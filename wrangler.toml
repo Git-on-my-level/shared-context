@@ -1,0 +1,16 @@
+name = "shared-context"
+main = "src/index.ts"
+compatibility_date = "2026-09-01"
+compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = true
+
+[vars]
+APP_ORIGIN = "http://localhost:8787"
+S3_REGION = "us-east-1"
+S3_BUCKET = "shared-context"
+ALLOWED_EMAILS = "replace-me@example.invalid"

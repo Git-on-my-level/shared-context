@@ -1,0 +1,93 @@
+import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
+import { z } from 'zod';
+import { api } from './api.ts';
+import { auth, type Bindings, type Env } from './auth.ts';
+import { mcp } from './mcp.ts';
+import { Problem, check, type Database } from './model.ts';
+import { storage, type Storage } from './s3.ts';
+
+export function createApp(
+  connect: (env: Env) => Database,
+  objects: (env: Env) => Storage = storage,
+  send = fetch,
+) {
+  const app = new Hono<Bindings>();
+  app.use(
+    '*',
+    bodyLimit({ maxSize: 1024 * 1024, onError: (c) => c.json({ error: 'Payload too large' }, 413) }),
+  );
+  app.use('*', async (c, next) => {
+    c.header('Cache-Control', 'no-store');
+    c.header('Referrer-Policy', 'no-referrer');
+    c.header('X-Content-Type-Options', 'nosniff');
+    const path = c.req.path;
+    const origin = c.req.header('origin');
+    const form = path === '/oauth/authorize' || path === '/auth/logout' || path.startsWith('/api/');
+    if (path === '/mcp' || form)
+      check(
+        (!origin && (!form || c.req.method === 'GET')) || origin === c.env.APP_ORIGIN,
+        403,
+        'Invalid origin',
+      );
+    if (path.startsWith('/api/') && ['POST', 'PATCH'].includes(c.req.method))
+      check(c.req.header('content-type')?.split(';')[0] === 'application/json', 415, 'JSON required');
+    c.set('db', connect(c.env));
+    c.set('s3', objects(c.env));
+    await next();
+  });
+  app.onError((error, c) => {
+    const status =
+      error instanceof Problem
+        ? error.status
+        : error instanceof z.ZodError || error instanceof SyntaxError
+          ? 400
+          : 'code' in error && error.code === '23505'
+            ? 409
+            : 500;
+    if (status === 401 && c.req.path === '/mcp')
+      c.header(
+        'WWW-Authenticate',
+        'Bearer resource_metadata="' + c.env.APP_ORIGIN + '/.well-known/oauth-protected-resource/mcp"',
+      );
+    if (c.req.path.startsWith('/oauth/'))
+      return c.json(
+        {
+          error:
+            error.message === 'invalid_grant'
+              ? 'invalid_grant'
+              : status === 500
+                ? 'server_error'
+                : 'invalid_request',
+        },
+        status,
+      );
+    if (error instanceof z.ZodError)
+      return c.json(
+        { error: 'Invalid input', fields: error.issues.map((issue) => issue.path.join('.')) },
+        400,
+      );
+    return c.json(
+      {
+        error:
+          error instanceof Problem
+            ? error.message
+            : status === 409
+              ? 'Already exists'
+              : status === 400
+                ? 'Malformed JSON'
+                : 'Internal error',
+      },
+      status,
+    );
+  });
+  auth(app, send);
+  api(app);
+  mcp(app);
+  app.notFound((c) =>
+    /^\/(api|oauth|auth|mcp|\.well-known)(\/|$)/.test(c.req.path) || c.req.method !== 'GET'
+      ? c.json({ error: 'Not found' }, 404)
+      : c.env.ASSETS.fetch(c.req.raw),
+  );
+  return app;
+}

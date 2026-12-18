@@ -1,0 +1,360 @@
+import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
+import type { Context, Hono } from 'hono';
+import { z } from 'zod';
+import { base64, bytes, digest, hash, hmac, hmacKey, random } from './crypto.ts';
+import {
+  check,
+  found,
+  id,
+  scopes,
+  type Principal,
+  type Database,
+  type Store,
+  type Token,
+  type TokenInput,
+} from './model.ts';
+import type { Storage, StorageConfig } from './s3.ts';
+
+export interface Env extends StorageConfig {
+  APP_ORIGIN: string;
+  SESSION_SECRET: string;
+  GOOGLE_CLIENT_ID: string;
+  GOOGLE_CLIENT_SECRET: string;
+  ALLOWED_EMAILS?: string;
+  ASSETS: { fetch: (r: Request) => Promise<Response> };
+  DATABASE_URL: string;
+}
+export type Bindings = { Bindings: Env; Variables: { db: Database; s3: Storage } };
+export type Ctx = Context<Bindings>;
+const cookie = '__Host-sc';
+const stateCookie = '__Host-sc-login';
+const options = { secure: true, httpOnly: true, sameSite: 'Lax' as const, path: '/' };
+const future = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString();
+function allowed(env: Env, email: string) {
+  if (env.ALLOWED_EMAILS?.trim())
+    check(
+      env.ALLOWED_EMAILS.toLowerCase()
+        .split(',')
+        .map((x) => x.trim())
+        .includes(email.toLowerCase()),
+      403,
+      'Account not allowed',
+    );
+}
+function secret(env: Env) {
+  if (!env.SESSION_SECRET || env.SESSION_SECRET.length < 32)
+    throw Error('Invalid session configuration');
+  return bytes(env.SESSION_SECRET);
+}
+async function seal(env: Env, purpose: string, value: string, lifetime: number) {
+  const payload = base64(bytes(JSON.stringify({ value, exp: Date.now() + 1000 * lifetime })));
+  return payload + '.' + base64(await hmac(secret(env), purpose + '.' + payload));
+}
+function decode(value: string) {
+  return Uint8Array.from(atob(value.replaceAll('-', '+').replaceAll('_', '/')), (ch) =>
+    ch.charCodeAt(0),
+  );
+}
+async function open(env: Env, purpose: string, signed?: string): Promise<string | undefined> {
+  if (!signed) return;
+  const key = await hmacKey(secret(env));
+  try {
+    const [payload, sig, ...rest] = signed.split('.');
+    if (
+      rest.length ||
+      !(await crypto.subtle.verify('HMAC', key, decode(sig), bytes(purpose + '.' + payload)))
+    )
+      return;
+    const { value, exp } = JSON.parse(new TextDecoder().decode(decode(payload)));
+    if (exp > Date.now()) return value;
+  } catch {
+    return;
+  }
+}
+export async function human(c: Ctx, db: Store): Promise<Principal> {
+  const uid = await open(c.env, cookie, getCookie(c, cookie));
+  const user = uid && (await db.user(uid));
+  check(user, 401, 'Login required');
+  allowed(c.env, user.email);
+  return { user };
+}
+export async function bearer(c: Ctx, db: Store): Promise<Principal> {
+  const value = c.req.header('authorization')?.match(/^Bearer (sc_[\w-]{43})$/i)?.[1];
+  const agent = value && (await db.authenticate(await hash(value)));
+  check(
+    agent && !agent.revoked_at && (!agent.expires_at || Date.parse(agent.expires_at) > Date.now()),
+    401,
+    'Invalid or expired bearer token',
+  );
+  const user = await db.user(agent.user_id);
+  check(user, 401, 'User unavailable');
+  allowed(c.env, user.email);
+  return { user, agent };
+}
+export async function issue(db: Store, p: Principal, input: TokenInput) {
+  check(!p.agent, 403, 'Human required');
+  check(
+    !input.expires_at || Date.parse(input.expires_at) > Date.now(),
+    400,
+    'Expiration must be in the future',
+  );
+  const circles = await db.memberships(p);
+  check(
+    input.allowed_circle_ids.every((id) => circles.some((c) => c.id === id)),
+    403,
+    'Circle access required',
+  );
+  const token = 'sc_' + random();
+  const record: Token = {
+    ...input,
+    id: crypto.randomUUID(),
+    token_prefix: token.slice(0, 11),
+    user_id: p.user.id,
+    last_used_at: null,
+    revoked_at: null,
+    created_at: future(0),
+  };
+  await db.addToken(record, await hash(token));
+  return { ...record, token };
+}
+
+const escape = (s: string) =>
+  s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+const redirect = z
+  .url()
+  .max(2048)
+  .refine((s) => {
+    const u = new URL(s);
+    return (
+      !u.username &&
+      !u.password &&
+      !s.includes('#') &&
+      (u.protocol === 'https:' ||
+        (u.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)))
+    );
+  });
+const authorize = z.object({
+  response_type: z.literal('code'),
+  client_id: id,
+  redirect_uri: redirect,
+  code_challenge_method: z.literal('S256'),
+  code_challenge: z.string().regex(/^[\w-]{43}$/),
+  state: z.string().max(2048).optional(),
+  resource: z.string().optional(),
+  scope: z.string().default('read'),
+});
+const exchange = z.object({
+  grant_type: z.literal('authorization_code'),
+  client_id: id,
+  redirect_uri: redirect,
+  code: z.string().regex(/^[\w-]{43}$/),
+  resource: z.string().optional(),
+  code_verifier: z.string().regex(/^[A-Za-z0-9._~-]{43,128}$/),
+});
+
+export function auth(app: Hono<Bindings>, send: typeof fetch) {
+  app.get('/auth/google', async (c) => {
+    const state = random();
+    const next = c.req.query('next') ?? '/';
+    check(next === '/' || next.startsWith('/oauth/authorize?'), 400, 'Invalid return path');
+    const verifier = random();
+    setCookie(
+      c,
+      stateCookie,
+      await seal(c.env, stateCookie, JSON.stringify({ state, next, verifier }), 600),
+      { ...options, maxAge: 600 },
+    );
+    const params = new URLSearchParams({
+      client_id: c.env.GOOGLE_CLIENT_ID,
+      redirect_uri: c.env.APP_ORIGIN + '/auth/google/callback',
+      response_type: 'code',
+      scope: 'openid email profile',
+      state,
+      code_challenge_method: 'S256',
+      code_challenge: base64(await digest(verifier)),
+    });
+    return c.redirect('https://accounts.google.com/o/oauth2/v2/auth?' + params);
+  });
+  app.get('/auth/google/callback', async (c) => {
+    const login = await open(c.env, stateCookie, getCookie(c, stateCookie));
+    const code = c.req.query('code');
+    check(login && code, 400, 'Missing login state');
+    const { state, next, verifier } = JSON.parse(login);
+    check(state === c.req.query('state'), 400, 'Invalid state');
+    deleteCookie(c, stateCookie, options);
+    const token = await send('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      body: new URLSearchParams({
+        client_id: c.env.GOOGLE_CLIENT_ID,
+        client_secret: c.env.GOOGLE_CLIENT_SECRET,
+        code,
+        code_verifier: verifier,
+        grant_type: 'authorization_code',
+        redirect_uri: c.env.APP_ORIGIN + '/auth/google/callback',
+      }),
+    });
+    check(token.ok, 401, 'Google login failed');
+    const { access_token } = z.object({ access_token: z.string().min(1) }).parse(await token.json());
+    const profile = await send('https://openidconnect.googleapis.com/v1/userinfo', {
+      headers: { Authorization: 'Bearer ' + access_token },
+    });
+    check(profile.ok, 401, 'Google identity unavailable');
+    const u = z
+      .object({
+        email: z.email(),
+        email_verified: z.boolean(),
+        name: z.string().optional(),
+        picture: z.string().optional(),
+      })
+      .parse(await profile.json());
+    check(u.email_verified, 403, 'Verified email required');
+    const email = u.email.toLowerCase();
+    allowed(c.env, email);
+    const user = await c.var.db.transaction((db) =>
+      db.login({ email, display_name: u.name || email, avatar_url: u.picture ?? null }),
+    );
+    const maxAge = 7 * 86400;
+    setCookie(c, cookie, await seal(c.env, cookie, user.id, maxAge), { ...options, maxAge });
+    return c.redirect(next);
+  });
+  app.post('/auth/logout', (c) => {
+    deleteCookie(c, cookie, options);
+    return c.json({ ok: true });
+  });
+
+  const supported = ['read', 'write', 'publish'];
+  const resource = (c: Ctx) =>
+    c.json({
+      resource: c.env.APP_ORIGIN + '/mcp',
+      authorization_servers: [c.env.APP_ORIGIN],
+      bearer_methods_supported: ['header'],
+      scopes_supported: supported,
+    });
+  app.get('/.well-known/oauth-protected-resource', resource);
+  app.get('/.well-known/oauth-protected-resource/mcp', resource);
+  app.get('/.well-known/oauth-authorization-server', (c) => {
+    const issuer = c.env.APP_ORIGIN;
+    return c.json({
+      issuer,
+      authorization_endpoint: issuer + '/oauth/authorize',
+      token_endpoint: issuer + '/oauth/token',
+      registration_endpoint: issuer + '/oauth/register',
+      response_types_supported: ['code'],
+      grant_types_supported: ['authorization_code'],
+      token_endpoint_auth_methods_supported: ['none'],
+      code_challenge_methods_supported: ['S256'],
+      scopes_supported: supported,
+    });
+  });
+  app.post('/oauth/register', async (c) => {
+    const input = z
+      .object({
+        client_name: z.string().trim().min(1).max(80).default('MCP client'),
+        redirect_uris: z.array(redirect).min(1).max(10),
+        token_endpoint_auth_method: z.literal('none').optional(),
+      })
+      .parse(await c.req.json());
+    const client = {
+      id: crypto.randomUUID(),
+      name: input.client_name,
+      redirect_uris: input.redirect_uris,
+    };
+    await c.var.db.transaction((db) => db.register(client));
+    return c.json(
+      {
+        ...input,
+        client_id: client.id,
+        token_endpoint_auth_method: 'none',
+        grant_types: ['authorization_code'],
+        response_types: ['code'],
+      },
+      201,
+    );
+  });
+  app.on(['GET', 'POST'], '/oauth/authorize', async (c) => {
+    const req = authorize.parse(c.req.query());
+    const grantScopes = scopes.parse(req.scope.split(' '));
+    const resource = c.env.APP_ORIGIN + '/mcp';
+    check(!req.resource || req.resource === resource, 400, 'Invalid resource');
+    if (c.req.method === 'GET' && !(await open(c.env, cookie, getCookie(c, cookie)))) {
+      const u = new URL(c.req.url);
+      return c.redirect('/auth/google?next=' + encodeURIComponent(u.pathname + u.search));
+    }
+    return c.var.db.transaction(async (db) => {
+      const p = await human(c, db);
+      const client = await db.client(req.client_id);
+      check(client && client.redirect_uris.includes(req.redirect_uri), 400, 'Unregistered redirect');
+      const circles = await db.memberships(p);
+      if (c.req.method === 'GET') {
+        // Preserve Origin on the same-site consent POST and allow only the
+        // registered destination for the resulting cross-origin redirect.
+        c.header('Referrer-Policy', 'same-origin');
+        c.header(
+          'Content-Security-Policy',
+          "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' " +
+            new URL(req.redirect_uri).origin,
+        );
+        return c.html(`<!doctype html><meta name="viewport" content="width=device-width"><title>Shared Context</title>
+          <h1>Connect ${escape(client.name)}?</h1><p>Account ${escape(p.user.email)}</p>
+          <p>Return to ${escape(req.redirect_uri)}</p><p>Permissions requested &mdash; ${escape(req.scope)}</p>
+          <form method="post"><label>Circle <select name="circle_id" required>
+          ${circles.map((circle) => '<option value="' + circle.id + '">' + escape(circle.name) + ' (' + circle.role + ')</option>').join('')}
+          </select></label><button name="approve" value="yes">Allow for one hour</button></form><a href="/">Cancel</a>`);
+      }
+      const form = await c.req.parseBody();
+      const circle_id = id.parse(form.circle_id);
+      check(form.approve === 'yes' && circles.some((c) => c.id === circle_id), 403, 'Consent required');
+      const code = random();
+      await db.grant(await hash(code), {
+        user_id: p.user.id,
+        client_id: client.id,
+        redirect_uri: req.redirect_uri,
+        resource,
+        challenge: req.code_challenge,
+        scopes: grantScopes,
+        circle_id,
+        expires_at: future(300),
+      });
+      const to = new URL(req.redirect_uri);
+      to.searchParams.set('code', code);
+      if (req.state !== undefined) to.searchParams.set('state', req.state);
+      return c.redirect(to.toString(), 303);
+    });
+  });
+  app.post('/oauth/token', async (c) => {
+    const req = exchange.parse(await c.req.parseBody());
+    return c.var.db.transaction(async (db) => {
+      const grant = await db.consume(await hash(req.code));
+      check(
+        grant &&
+          grant.client_id === req.client_id &&
+          grant.redirect_uri === req.redirect_uri &&
+          Date.parse(grant.expires_at) > Date.now() &&
+          grant.resource === c.env.APP_ORIGIN + '/mcp' &&
+          (req.resource ?? grant.resource) === grant.resource &&
+          grant.challenge === base64(await digest(req.code_verifier)),
+        400,
+        'invalid_grant',
+      );
+      const user = found(await db.user(grant.user_id));
+      allowed(c.env, user.email);
+      const client = found(await db.client(req.client_id));
+      const access = await issue(
+        db,
+        { user },
+        {
+          label: client.name,
+          scopes: grant.scopes,
+          allowed_circle_ids: [grant.circle_id],
+          expires_at: future(3600),
+        },
+      );
+      return c.json({
+        access_token: access.token,
+        token_type: 'Bearer',
+        expires_in: 3600,
+        scope: grant.scopes.join(' '),
+      });
+    });
+  });
+}

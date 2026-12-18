@@ -1,0 +1,10 @@
+# Copy to .dev.vars locally. Configure production secrets with wrangler secret put.
+DATABASE_URL=
+SESSION_SECRET=
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+S3_ENDPOINT=
+S3_ACCESS_KEY_ID=
+S3_SECRET_ACCESS_KEY=
+# Override the fail-closed example allowlist with comma-separated Google addresses.
+ALLOWED_EMAILS=replace-me@example.invalid
