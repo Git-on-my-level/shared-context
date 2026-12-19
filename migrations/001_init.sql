@@ -1,98 +1,87 @@
-BEGIN;
+-- Fresh dedicated database. Apply as the Worker login with psql -1 -v ON_ERROR_STOP=1.
+-- Without CREATEROLE, have the database administrator bootstrap the shared role
+-- and grant membership to this login first (see README).
+SET LOCAL search_path = public;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='shared_context_sql_exec') THEN
+    CREATE ROLE shared_context_sql_exec NOLOGIN NOINHERIT;
+    GRANT shared_context_sql_exec TO CURRENT_USER WITH INHERIT TRUE;
+    GRANT shared_context_sql_exec TO CURRENT_USER WITH SET TRUE;
+  END IF;
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname='shared_context_sql_exec'
+             AND (rolcanlogin OR rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls)) THEN
+    RAISE EXCEPTION 'shared_context_sql_exec must be a dedicated unprivileged NOLOGIN role';
+  END IF;
+  IF NOT pg_has_role(current_user,'shared_context_sql_exec','USAGE')
+     OR NOT pg_has_role(current_user,'shared_context_sql_exec','SET') THEN
+    RAISE EXCEPTION 'Grant shared_context_sql_exec to the Worker login WITH INHERIT TRUE, SET TRUE';
+  END IF;
+END $$;
+REVOKE ALL ON SCHEMA public FROM PUBLIC, shared_context_sql_exec;
 
-CREATE TABLE IF NOT EXISTS users (
+CREATE TABLE users (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  email text UNIQUE NOT NULL,
+  email text UNIQUE NOT NULL CHECK (email=lower(email)),
   display_name text NOT NULL,
   avatar_url text,
   created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE TABLE IF NOT EXISTS circles (
+CREATE TABLE circles (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   slug text UNIQUE NOT NULL,
   name text NOT NULL,
-  kind text NOT NULL,
-  created_by uuid NOT NULL REFERENCES users,
+  description text NOT NULL DEFAULT '',
+  schema_name text UNIQUE NOT NULL CHECK (schema_name ~ '^c_[a-f0-9]{12}$'),
+  role_name text UNIQUE NOT NULL CHECK (role_name='role_'||schema_name),
+  shared_executor boolean NOT NULL DEFAULT false,
+  head_commit_id uuid,
+  created_by uuid REFERENCES users,
   created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE TABLE IF NOT EXISTS circle_members (
+CREATE TABLE circle_members (
   circle_id uuid REFERENCES circles ON DELETE CASCADE,
-  user_id uuid REFERENCES users ON DELETE CASCADE,
+  email text NOT NULL CHECK (email=lower(email)),
+  user_id uuid REFERENCES users ON DELETE SET NULL,
   role text NOT NULL CHECK (role IN ('owner','editor','reader')),
+  invited_by uuid REFERENCES users,
   created_at timestamptz NOT NULL DEFAULT now(),
-  PRIMARY KEY (circle_id,user_id)
+  PRIMARY KEY(circle_id,email)
 );
-CREATE INDEX IF NOT EXISTS memberships_by_user ON circle_members (user_id);
-CREATE TABLE IF NOT EXISTS kind_schemas (
-  circle_id uuid REFERENCES circles ON DELETE CASCADE,
-  kind text,
-  description text,
-  suggested_keys jsonb NOT NULL DEFAULT '[]',
-  example jsonb,
-  updated_at timestamptz NOT NULL DEFAULT now(),
-  PRIMARY KEY (circle_id,kind)
-);
-
--- array_to_string is polymorphic and STABLE. Only text[] is accepted here.
-CREATE OR REPLACE FUNCTION sc_tag_text(text[]) RETURNS text
-LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT array_to_string($1,' ') $$;
-CREATE TABLE IF NOT EXISTS items (
+CREATE INDEX memberships_by_user ON circle_members(user_id);
+CREATE TABLE commits (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  circle_id uuid NOT NULL REFERENCES circles,
-  kind text NOT NULL DEFAULT 'note',
-  title text NOT NULL,
-  body_md text NOT NULL DEFAULT '',
-  data jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(data)='object'),
-  tags text[] NOT NULL DEFAULT '{}',
-  pinned boolean NOT NULL DEFAULT false,
-  protected boolean NOT NULL DEFAULT false,
-  version int NOT NULL DEFAULT 1 CHECK (version > 0),
-  idempotency_key text,
-  source_actor text NOT NULL,
-  source_human_id uuid REFERENCES users,
-  source_agent_id uuid,
-  external_id text,
-  source_url text,
-  copied_from uuid,
-  tsv tsvector GENERATED ALWAYS AS (
-    setweight(to_tsvector('simple'::regconfig,title),'A') ||
-    setweight(to_tsvector('simple'::regconfig,sc_tag_text(tags)),'B') ||
-    setweight(to_tsvector('simple'::regconfig,body_md),'C')
-  ) STORED,
-  created_at timestamptz NOT NULL DEFAULT now(),
-  updated_at timestamptz NOT NULL DEFAULT now(),
-  archived_at timestamptz,
-  UNIQUE (circle_id,id)
+  circle_id uuid NOT NULL REFERENCES circles ON DELETE CASCADE,
+  parent_commit_id uuid REFERENCES commits,
+  author_user_id uuid REFERENCES users,
+  author_email text NOT NULL,
+  author_agent_label text,
+  message text NOT NULL,
+  sql_text text NOT NULL,
+  tables_touched text[] NOT NULL DEFAULT '{}',
+  row_changes_count int NOT NULL DEFAULT 0,
+  truncated boolean NOT NULL DEFAULT false,
+  reverts_commit_id uuid REFERENCES commits,
+  created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE UNIQUE INDEX IF NOT EXISTS item_idempotency ON items (circle_id,idempotency_key)
-  WHERE idempotency_key IS NOT NULL;
-CREATE INDEX IF NOT EXISTS items_recent ON items (circle_id,updated_at DESC) WHERE archived_at IS NULL;
-CREATE INDEX IF NOT EXISTS items_kind ON items (circle_id,kind) WHERE archived_at IS NULL;
-CREATE INDEX IF NOT EXISTS items_fts ON items USING gin(tsv);
-CREATE TABLE IF NOT EXISTS item_revisions (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  item_id uuid NOT NULL REFERENCES items ON DELETE CASCADE,
+ALTER TABLE circles ADD FOREIGN KEY (head_commit_id) REFERENCES commits;
+CREATE INDEX circle_log ON commits(circle_id,created_at DESC);
+CREATE TABLE commit_changes (
+  id bigserial PRIMARY KEY,
+  commit_id uuid NOT NULL REFERENCES commits ON DELETE CASCADE,
   circle_id uuid NOT NULL,
-  version int NOT NULL,
-  title text NOT NULL,
-  body_md text NOT NULL,
-  data jsonb NOT NULL,
-  tags text[] NOT NULL,
-  kind text NOT NULL,
-  pinned boolean NOT NULL,
-  protected boolean NOT NULL,
-  archived_at timestamptz,
-  source_url text,
-  external_id text,
-  edited_by text NOT NULL,
-  created_at timestamptz NOT NULL DEFAULT now(),
-  UNIQUE (item_id,version),
-  FOREIGN KEY (circle_id,item_id) REFERENCES items(circle_id,id) ON DELETE CASCADE
+  table_name text NOT NULL,
+  op text NOT NULL CHECK (op IN ('INSERT','UPDATE','DELETE')),
+  pk jsonb NOT NULL,
+  before_diff jsonb,
+  after_diff jsonb,
+  created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE TABLE IF NOT EXISTS files (
+CREATE INDEX commit_diff ON commit_changes(circle_id,commit_id);
+CREATE INDEX row_history ON commit_changes(circle_id,table_name,pk);
+CREATE TABLE files (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  circle_id uuid NOT NULL REFERENCES circles,
-  item_id uuid REFERENCES items ON DELETE SET NULL,
+  circle_id uuid NOT NULL REFERENCES circles ON DELETE CASCADE,
   s3_key text UNIQUE NOT NULL,
   filename text NOT NULL,
   mime_type text NOT NULL,
@@ -101,105 +90,149 @@ CREATE TABLE IF NOT EXISTS files (
   status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','ready','deleted')),
   uploaded_by text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
-  finalized_at timestamptz,
-  FOREIGN KEY (circle_id,item_id) REFERENCES items(circle_id,id) ON DELETE SET NULL (item_id)
+  finalized_at timestamptz
 );
-CREATE INDEX IF NOT EXISTS files_attached ON files(circle_id,item_id) WHERE status='ready';
-CREATE TABLE IF NOT EXISTS agent_tokens (
+CREATE TABLE agent_tokens (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id uuid NOT NULL REFERENCES users,
   label text NOT NULL,
   token_prefix text NOT NULL,
   token_hash text UNIQUE NOT NULL,
   allowed_circle_ids uuid[] NOT NULL,
-  scopes text[] NOT NULL,
+  scopes text[] NOT NULL CHECK (scopes <@ ARRAY['read','write'] AND 'read'=ANY(scopes)),
   expires_at timestamptz,
   revoked_at timestamptz,
   last_used_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS tokens_user ON agent_tokens(user_id);
-CREATE TABLE IF NOT EXISTS audit_log (
-  id bigserial PRIMARY KEY,
-  actor_type text NOT NULL,
-  actor_id text NOT NULL,
-  circle_id uuid NOT NULL REFERENCES circles,
-  action text NOT NULL,
-  target_id text NOT NULL,
-  meta jsonb NOT NULL DEFAULT '{}',
-  created_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS activity_recent ON audit_log(circle_id,created_at DESC);
-CREATE TABLE IF NOT EXISTS oauth_clients (
+CREATE INDEX tokens_user ON agent_tokens(user_id);
+CREATE TABLE oauth_clients (
   id uuid PRIMARY KEY,
   name text NOT NULL,
   redirect_uris text[] NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE TABLE IF NOT EXISTS oauth_codes (
+CREATE TABLE oauth_codes (
   code_hash text PRIMARY KEY,
   client_id uuid NOT NULL REFERENCES oauth_clients,
   user_id uuid NOT NULL REFERENCES users,
   redirect_uri text NOT NULL,
   resource text NOT NULL,
   challenge text NOT NULL,
-  scopes text[] NOT NULL,
+  scopes text[] NOT NULL CHECK (scopes <@ ARRAY['read','write'] AND 'read'=ANY(scopes)),
   circle_id uuid NOT NULL REFERENCES circles,
   expires_at timestamptz NOT NULL
 );
 
--- Context is transaction-local. Use a dedicated non-owner role without BYPASSRLS.
-CREATE OR REPLACE FUNCTION sc_user() RETURNS uuid LANGUAGE sql STABLE AS
-$$ SELECT nullif(current_setting('sc.user_id',true),'')::uuid $$;
-CREATE OR REPLACE FUNCTION sc_agent() RETURNS uuid LANGUAGE sql STABLE AS
-$$ SELECT nullif(current_setting('sc.agent_id',true),'')::uuid $$;
-CREATE OR REPLACE FUNCTION sc_granted(cid uuid, permission text) RETURNS boolean
-LANGUAGE sql STABLE AS $$
-  SELECT sc_agent() IS NULL OR EXISTS (
-    SELECT FROM agent_tokens t WHERE t.id=sc_agent() AND t.user_id=sc_user()
-      AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at>now())
-      AND cid=ANY(t.allowed_circle_ids) AND permission=ANY(t.scopes))
-$$;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC, shared_context_sql_exec;
 
-ALTER TABLE circle_members ENABLE ROW LEVEL SECURITY;
-DROP POLICY IF EXISTS own_membership ON circle_members;
-CREATE POLICY own_membership ON circle_members FOR SELECT
-  USING (user_id=sc_user() AND sc_granted(circle_id,'read'));
-CREATE OR REPLACE FUNCTION sc_access(cid uuid, writing boolean) RETURNS boolean
-LANGUAGE sql STABLE AS $$
-  SELECT EXISTS (SELECT FROM circle_members m WHERE m.circle_id=cid AND m.user_id=sc_user()
-    AND (NOT writing OR (m.role IN ('owner','editor') AND sc_granted(cid,'write'))))
-$$;
-ALTER TABLE circles ENABLE ROW LEVEL SECURITY;
-DROP POLICY IF EXISTS circle_read ON circles;
-CREATE POLICY circle_read ON circles FOR SELECT USING (
-  sc_access(id,false) OR (sc_agent() IS NULL AND created_by=sc_user() AND created_at=now()));
-DROP POLICY IF EXISTS circle_create ON circles;
-CREATE POLICY circle_create ON circles FOR INSERT WITH CHECK (
-  sc_agent() IS NULL AND created_by=sc_user() AND created_at=now());
-DROP POLICY IF EXISTS bootstrap_owner ON circle_members;
-CREATE POLICY bootstrap_owner ON circle_members FOR INSERT WITH CHECK (
-  sc_agent() IS NULL AND user_id=sc_user() AND role='owner' AND EXISTS (
-    SELECT FROM circles WHERE id=circle_id AND created_by=sc_user() AND created_at=now()));
-
-DO $$
-DECLARE tab text;
+-- The shared executor sees only barrier views in r_c_... schemas. The
+-- transaction supplies the authorized circle IDs before switching roles.
+CREATE FUNCTION public.sc_read_view(s text, t text, cid uuid) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
-  FOREACH tab IN ARRAY ARRAY['kind_schemas','items','item_revisions','files','audit_log'] LOOP
-    EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY',tab);
-    EXECUTE format('DROP POLICY IF EXISTS circle_read ON %I',tab);
-    EXECUTE format('CREATE POLICY circle_read ON %I FOR SELECT USING (sc_access(circle_id,false))',tab);
-    EXECUTE format('DROP POLICY IF EXISTS circle_insert ON %I',tab);
-    EXECUTE format('CREATE POLICY circle_insert ON %I FOR INSERT WITH CHECK (sc_access(circle_id,true))',tab);
-    EXECUTE format('DROP POLICY IF EXISTS circle_update ON %I',tab);
-    IF tab IN ('kind_schemas','items','files') THEN
-      EXECUTE format('CREATE POLICY circle_update ON %I FOR UPDATE USING (sc_access(circle_id,true)) WITH CHECK (sc_access(circle_id,true))',tab);
+  EXECUTE format(
+    'CREATE OR REPLACE VIEW %I.%I WITH (security_barrier=true) AS
+     SELECT * FROM %I.%I WHERE %L = ANY(string_to_array(current_setting(''app.read_ids'',true),'','')) OFFSET 0',
+    'r_'||s,t,s,t,cid);
+  EXECUTE format('GRANT SELECT ON %I.%I TO shared_context_sql_exec','r_'||s,t);
+END $$;
+
+CREATE FUNCTION public.sc_provision_circle(p_circle_id uuid, p_schema_name text, p_role_name text)
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE
+  shared boolean := false;
+BEGIN
+  IF NOT EXISTS (SELECT FROM public.circles WHERE id=p_circle_id
+                 AND schema_name=p_schema_name AND role_name=p_role_name) THEN
+    RAISE EXCEPTION 'Invalid circle identifiers';
+  END IF;
+  BEGIN
+    EXECUTE format('CREATE ROLE %I NOLOGIN NOINHERIT',p_role_name);
+    EXECUTE format('GRANT %I TO CURRENT_USER WITH INHERIT TRUE',p_role_name);
+    EXECUTE format('GRANT %I TO CURRENT_USER WITH SET TRUE',p_role_name);
+  EXCEPTION WHEN insufficient_privilege THEN
+    shared := true;
+    UPDATE public.circles SET shared_executor=true WHERE id=p_circle_id;
+  END;
+  EXECUTE format('CREATE SCHEMA %I',p_schema_name);
+  IF NOT shared THEN
+    EXECUTE format('GRANT USAGE, CREATE ON SCHEMA %I TO %I',p_schema_name,p_role_name);
+  END IF;
+  EXECUTE format(
+    'CREATE VIEW %I._commits WITH (security_barrier=true) AS
+     SELECT id,parent_commit_id,author_email,author_agent_label,message,tables_touched,
+            row_changes_count,truncated,reverts_commit_id,created_at
+     FROM public.commits WHERE circle_id=%L OFFSET 0',p_schema_name,p_circle_id);
+  EXECUTE format('GRANT SELECT ON %I._commits TO %I',p_schema_name,
+                 CASE WHEN shared THEN 'shared_context_sql_exec' ELSE p_role_name END);
+  EXECUTE format('CREATE SCHEMA %I','r_'||p_schema_name);
+  EXECUTE format('GRANT USAGE ON SCHEMA %I TO shared_context_sql_exec','r_'||p_schema_name);
+  PERFORM public.sc_read_view(p_schema_name,'_commits',p_circle_id);
+END $$;
+
+CREATE FUNCTION public.sc_audit_trigger() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE
+  cid uuid := current_setting('app.circle_id',true)::uuid;
+  revision uuid := current_setting('app.commit_id',true)::uuid;
+  n int := coalesce(nullif(current_setting('app.commit_change_count',true),''),'0')::int;
+  prior jsonb := CASE WHEN TG_OP<>'INSERT' THEN to_jsonb(OLD) END;
+  following jsonb := CASE WHEN TG_OP<>'DELETE' THEN to_jsonb(NEW) END;
+  image jsonb := coalesce(following,prior);
+  row_key jsonb;
+BEGIN
+  IF TG_OP='UPDATE' THEN
+    SELECT jsonb_object_agg(k,prior->k),jsonb_object_agg(k,following->k)
+    INTO prior,following FROM jsonb_object_keys(prior) k
+    WHERE prior->k IS DISTINCT FROM following->k;
+    IF prior IS NULL THEN RETURN NULL; END IF;
+  END IF;
+  n := n+1;
+  PERFORM set_config('app.commit_change_count',n::text,true);
+  UPDATE public.commits SET row_changes_count=n, truncated=n>500,
+    tables_touched=CASE WHEN TG_TABLE_NAME::text=ANY(tables_touched) THEN tables_touched
+                       ELSE array_append(tables_touched,TG_TABLE_NAME::text) END
+    WHERE id=revision AND circle_id=cid AND EXISTS (
+      SELECT FROM public.circles WHERE id=cid AND schema_name=TG_TABLE_SCHEMA);
+  IF NOT FOUND THEN RAISE EXCEPTION 'Missing or invalid circle commit'; END IF;
+  IF n<=500 THEN
+    SELECT jsonb_object_agg(k,image->k) INTO row_key
+    FROM unnest(string_to_array(TG_ARGV[0],',')) k;
+    INSERT INTO public.commit_changes(commit_id,circle_id,table_name,op,pk,before_diff,after_diff)
+    VALUES(revision,cid,TG_TABLE_NAME,TG_OP,row_key,prior,following);
+  END IF;
+  RETURN NULL;
+END $$;
+
+-- Called as the runtime login after table/view DDL, before any subsequent DML.
+CREATE FUNCTION public.sc_instrument(cid uuid) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE
+  s text;
+  rel record;
+  keys text;
+BEGIN
+  SELECT schema_name INTO STRICT s FROM public.circles WHERE id=cid;
+  FOR rel IN SELECT c.oid,c.relname,c.relkind FROM pg_class c
+    JOIN pg_namespace ns ON ns.oid=c.relnamespace
+    WHERE ns.nspname=s AND c.relkind IN ('r','v') AND c.relname<>'_commits'
+  LOOP
+    IF rel.relkind='r' THEN
+      SELECT string_agg(a.attname,',' ORDER BY k.ord) INTO keys
+      FROM pg_constraint p CROSS JOIN LATERAL unnest(p.conkey) WITH ORDINALITY k(num,ord)
+      JOIN pg_attribute a ON a.attrelid=p.conrelid AND a.attnum=k.num
+      WHERE p.conrelid=rel.oid AND p.contype='p';
+      IF keys IS NULL THEN
+        RAISE EXCEPTION 'Declare a PRIMARY KEY on table %',rel.relname;
+      END IF;
+      IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid=rel.oid AND tgname='sc_audit') THEN
+        EXECUTE format('CREATE TRIGGER sc_audit AFTER INSERT OR UPDATE OR DELETE ON %I.%I
+                        FOR EACH ROW EXECUTE FUNCTION public.sc_audit_trigger(%L)',s,rel.relname,keys);
+      END IF;
     END IF;
+    PERFORM public.sc_read_view(s,rel.relname,cid);
   END LOOP;
 END $$;
-DROP POLICY IF EXISTS agent_protection ON items;
-CREATE POLICY agent_protection ON items AS RESTRICTIVE FOR UPDATE
-  USING (sc_agent() IS NULL OR NOT protected) WITH CHECK (sc_agent() IS NULL OR NOT protected);
-DROP POLICY IF EXISTS revision_prune ON item_revisions;
-CREATE POLICY revision_prune ON item_revisions FOR DELETE USING (sc_access(circle_id,true));
-COMMIT;
+
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC, shared_context_sql_exec;

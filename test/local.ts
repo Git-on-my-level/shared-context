@@ -1,0 +1,192 @@
+// Offline integration fixture. Run the production Worker, store and transaction
+// code against SQLite. Emulate PG-only catalog/trigger operations here. Real
+// role privileges and the PL/pgSQL implementation are tested by pg-smoke.sql.
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
+import { postgres } from '../src/postgres.ts';
+
+export function local() {
+  const sql = new DatabaseSync(':memory:');
+  let seq = 0;
+  sql.function('gen_random_uuid', () => crypto.randomUUID());
+  sql.function('now', () => new Date().toISOString());
+  sql.function('clock_timestamp', () => new Date(Date.now() + ++seq).toISOString());
+  const ddl = readFileSync('migrations/001_init.sql', 'utf8');
+  for (const [create] of ddl.matchAll(/CREATE TABLE [^;]+;/g)) {
+    sql.exec(
+      create
+        .replaceAll('uuid[]', 'text')
+        .replaceAll('text[]', 'text')
+        .replaceAll('DEFAULT gen_random_uuid()', 'DEFAULT (gen_random_uuid())')
+        .replaceAll('DEFAULT now()', 'DEFAULT (now())')
+        .replace("CHECK (schema_name ~ '^c_[a-f0-9]{12}$')", '')
+        .replaceAll(/CHECK \(scopes .*\)/g, '')
+        .replace('bigserial', 'integer')
+        .replaceAll(/REFERENCES \w+/g, '$& (id)'),
+    );
+  }
+  const calls: string[] = [];
+  let schema = '',
+    cid = '',
+    revision = '';
+  const arrays = ['allowed_circle_ids', 'scopes', 'redirect_uris', 'tables_touched'];
+  const json = ['pk', 'before_diff', 'after_diff'];
+  function instrument() {
+    const tables = sql.prepare(`SELECT name FROM ${schema}.sqlite_schema WHERE type='table'`).all();
+    return tables.map(({ name }) => {
+      const columns = sql.prepare(`PRAGMA ${schema}.table_info("${name}")`).all();
+      const keys = columns.filter((c) => c.pk);
+      if (!keys.length)
+        throw Object.assign(Error('Declare a PRIMARY KEY on table ' + name), { code: 'P0001' });
+      const obj = (alias: string, cols = columns) =>
+        'json_object(' + cols.map((c) => `'${c.name}',${alias}."${c.name}"`).join(',') + ')';
+      for (const op of ['INSERT', 'UPDATE', 'DELETE']) {
+        sql.exec(`CREATE TEMP TRIGGER IF NOT EXISTS audit_${schema}_${name}_${op} AFTER ${op} ON ${schema}."${name}"
+          BEGIN SELECT audit('${name}','${op}',${obj(op === 'DELETE' ? 'old' : 'new', keys)},
+          ${op === 'INSERT' ? 'NULL' : obj('old')},${op === 'DELETE' ? 'NULL' : obj('new')}); END`);
+      }
+      return {
+        name,
+        columns: columns.map((c) => ({
+          name: c.name,
+          type: c.type,
+          pk: !!c.pk,
+          nullable: !c.notnull,
+        })),
+      };
+    });
+  }
+  sql.function('audit', (name, op, pk, before, after) => {
+    if (op === 'UPDATE') {
+      const a = JSON.parse(String(before)),
+        b = JSON.parse(String(after));
+      for (const k of Object.keys(a))
+        if (a[k] === b[k]) {
+          delete a[k];
+          delete b[k];
+        }
+      if (!Object.keys(a).length) return null;
+      before = JSON.stringify(a);
+      after = JSON.stringify(b);
+    }
+    const row = sql
+      .prepare(
+        'UPDATE commits SET row_changes_count=row_changes_count+1,truncated=row_changes_count>=500 WHERE id=? RETURNING truncated',
+      )
+      .get(revision);
+    if (!row?.truncated)
+      sql
+        .prepare(
+          'INSERT INTO commit_changes(commit_id,circle_id,table_name,op,pk,before_diff,after_diff) VALUES(?,?,?,?,?,?,?)',
+        )
+        .run(revision, cid, name, op, pk, before, after);
+    return null;
+  });
+  function execute(statement: string, params: unknown[]) {
+    calls.push(statement);
+    let s = statement;
+    if (s.startsWith('BEGIN')) {
+      schema = '';
+      s = 'BEGIN';
+    }
+    if (s.startsWith('SET LOCAL search_path = "')) schema = s.split('"')[1].replace(/^r_/, '');
+    if (/^(SET LOCAL|RESET ROLE|GRANT |REVOKE |SELECT pg_advisory)/.test(s)) return [];
+    if (s.startsWith('SELECT public.sc_provision')) {
+      sql.exec(`ATTACH DATABASE ':memory:' AS "${params[1]}"`);
+      return [];
+    }
+    if (s.startsWith('SELECT set_config')) {
+      if (s.includes('commit_id')) [cid, revision] = params as string[];
+      return [];
+    }
+    if (s.startsWith('SELECT public.sc_instrument')) {
+      instrument();
+      return [];
+    }
+    if (s.startsWith('SELECT t.relname')) {
+      schema = String(params[0]);
+      return instrument();
+    }
+    const read = s.startsWith('SELECT CASE WHEN sum');
+    if (read) s = s.split('FROM (')[2].split(') AS r LIMIT')[0];
+    if (s.includes('jsonb_populate_record') || s.includes('to_jsonb(t.*)')) {
+      // Bind the same before image and compare keys/changed columns.
+      const insert = s.startsWith('INSERT'),
+        del = s.startsWith('DELETE');
+      const prior = JSON.parse(String(params[0]));
+      const match = insert
+        ? {}
+        : {
+            ...JSON.parse(String(params[del ? 0 : 1])),
+            ...JSON.parse(String(params[del ? 1 : 2])),
+          };
+      const verb = s.split('"')[0],
+        name = s.split('"')[1];
+      const cols = Object.keys(prior);
+      s =
+        verb +
+        '"' +
+        name +
+        '" ' +
+        (del
+          ? ''
+          : insert
+            ? `(${cols}) VALUES (${cols.map(() => '?')})`
+            : 'SET ' + cols.map((c) => c + '=?').join(','));
+      if (!insert)
+        s +=
+          ' WHERE ' +
+          Object.keys(match)
+            .map((k) => k + ' IS ?')
+            .join(' AND ');
+      s += ' RETURNING 1';
+      params = [...(del ? [] : Object.values(prior)), ...Object.values(match)];
+    }
+    if (
+      schema &&
+      (read ||
+        (/^(INSERT INTO|CREATE TABLE|UPDATE |DELETE FROM)/i.test(s) &&
+          !s.startsWith('UPDATE circles')))
+    ) {
+      s = s
+        .replaceAll('"r_c_', '"c_')
+        .replace(/\b(FROM|INTO|TABLE|UPDATE) (?!"c_)/gi, '$1 ' + schema + '.');
+    }
+    const raw = s.includes('pk::text');
+    s = s
+      .replace('=ANY($2::uuid[])', ' IN (SELECT value FROM json_each($2))')
+      .replaceAll(/::\w+/g, '')
+      .replace(' FOR UPDATE', '');
+    if (s.includes('LIMIT $3') && params[2] === null) params[2] = -1;
+    const args = params.map((v) =>
+      typeof v === 'object' && v !== null ? JSON.stringify(v) : (v as string | null),
+    );
+    const numbered = s.includes('$1');
+    const bindings = Object.fromEntries(args.map((v, i) => ['$' + (i + 1), v]));
+    const stmt = sql.prepare(s);
+    const rows = numbered ? stmt.all(bindings) : stmt.all(...args);
+    return rows.map((row) => {
+      if (read) return { payload: JSON.stringify(row) };
+      for (const k of [...arrays, ...(raw ? [] : json)])
+        if (row[k]) row[k] = JSON.parse(String(row[k]));
+      for (const k of ['truncated', 'shared_executor'])
+        if (k in row) Object.assign(row, { [k]: !!row[k] });
+      return row;
+    });
+  }
+  const db = postgres(() => ({
+    async connect() {},
+    async end() {},
+    async query(s, params = []) {
+      try {
+        return { rows: execute(s, params) };
+      } catch (e) {
+        if (e instanceof Error && e.message.includes('UNIQUE constraint'))
+          throw Object.assign(e, { code: '23505' });
+        if (!String(e).includes('PRIMARY KEY')) console.error(s, e);
+        throw e;
+      }
+    },
+  }));
+  return { db, sql, calls };
+}

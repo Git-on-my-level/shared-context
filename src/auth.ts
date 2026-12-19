@@ -222,7 +222,7 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
     return c.json({ ok: true });
   });
 
-  const supported = ['read', 'write', 'publish'];
+  const supported = ['read', 'write'];
   const resource = (c: Ctx) =>
     c.json({
       resource: c.env.APP_ORIGIN + '/mcp',
@@ -291,15 +291,15 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
         c.header('Referrer-Policy', 'same-origin');
         c.header(
           'Content-Security-Policy',
-          "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' " +
+          "default-src 'none'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' " +
             new URL(req.redirect_uri).origin,
         );
-        return c.html(`<!doctype html><meta name="viewport" content="width=device-width"><title>Shared Context</title>
+        return c.html(`<!doctype html><meta name="viewport" content="width=device-width"><title>Shared Context</title><link rel="stylesheet" href="/app.css"><main class="consent panel">
           <h1>Connect ${escape(client.name)}?</h1><p>Account ${escape(p.user.email)}</p>
           <p>Return to ${escape(req.redirect_uri)}</p><p>Permissions requested &mdash; ${escape(req.scope)}</p>
           <form method="post"><label>Circle <select name="circle_id" required>
           ${circles.map((circle) => '<option value="' + circle.id + '">' + escape(circle.name) + ' (' + circle.role + ')</option>').join('')}
-          </select></label><button name="approve" value="yes">Allow for one hour</button></form><a href="/">Cancel</a>`);
+          </select></label><button name="approve" value="yes">Allow for one hour</button></form><a href="/">Cancel</a></main>`);
       }
       const form = await c.req.parseBody();
       const circle_id = id.parse(form.circle_id);

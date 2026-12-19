@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createApp } from '../src/app.ts';
 import type { Env } from '../src/auth.ts';
-import { Memory } from './memory.ts';
+import { local } from './local.ts';
 import type { Storage } from '../src/s3.ts';
 
 export const origin = 'https://hub.test';
@@ -13,7 +13,7 @@ export async function json(r: Response, status = 200) {
   return JSON.parse(text);
 }
 export function fixture() {
-  const db = new Memory();
+  const { db, calls, sql } = local();
   const objects = new Map<string, number>();
   const s3: Storage = {
     async get(key) {
@@ -45,12 +45,14 @@ export function fixture() {
     () => db,
     () => s3,
     async (url) => {
-      if (url === 'https://oauth2.googleapis.com/token') return Response.json({ access_token: 'mock' });
+      if (url === 'https://oauth2.googleapis.com/token')
+        return Response.json({ access_token: 'mock' });
       assert.equal(url, 'https://openidconnect.googleapis.com/v1/userinfo');
       return Response.json(profile);
     },
   );
-  const request = async (path: string, init: RequestInit = {}) => app.request(origin + path, init, env);
+  const request = async (path: string, init: RequestInit = {}) =>
+    app.request(origin + path, init, env);
   async function login(email = googleEmail, status = 302) {
     profile.email = email;
     const start = await request('/auth/google');
@@ -100,7 +102,7 @@ export function fixture() {
     assert.deepEqual(JSON.parse(content[0].text), structuredContent);
     return structuredContent;
   };
-  return { request, login, api, rpc, call, db, objects, profile, env };
+  return { request, login, api, rpc, call, db, objects, profile, env, calls, sql };
 }
 export async function setup() {
   const f = fixture();
@@ -116,8 +118,7 @@ export async function setup() {
   );
   const run = (name: string, args: unknown = {}, status = 200) =>
     f.call(token.token, name, args, status);
-  const write = async (op: object, status = 200) => run('write_items', { operations: [op] }, status);
-  const create = async (fields: object = {}) =>
-    (await a('/circles/family/items', 'POST', { title: 'Receipt', ...fields }, 201)).item;
-  return { ...f, cookie, a, circle, user, token, run, write, create };
+  const commit = (sql: string, message = 'Change data', status = 200) =>
+    run('commit', { sql, message }, status);
+  return { ...f, cookie, a, circle, user, token, run, commit };
 }

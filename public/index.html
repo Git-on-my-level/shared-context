@@ -1,29 +1,75 @@
 <!doctype html>
 <html lang="en">
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Shared Context</title>
-  <style>
-    body {
-      font: 1.125rem/1.5 system-ui;
-      margin: 16vh auto;
-      max-width: 28rem;
-      padding: 1.5rem;
-      background: #faf8f2;
-      color: #183a33;
-    }
-    a {
-      display: inline-block;
-      background: #18584c;
-      color: white;
-      padding: 0.8em 1.25em;
-      border-radius: 0.6em;
-      text-decoration: none;
-    }
-  </style>
-  <main>
-    <h1>Shared Context</h1>
-    <p>Keep notes and files together in private circles.</p>
-    <a href="/auth/google">Sign in with Google</a>
-  </main>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#faf9f6" />
+    <title>Shared Context</title>
+    <link rel="stylesheet" href="/app.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <main>
+      <section id="signin" class="panel" hidden>
+        <span class="mark" aria-hidden="true"></span>
+        <h1>Shared Context</h1>
+        <p>Manage who can share context<br />and which agents can use it.</p>
+        <a class="button" href="/auth/google">Sign in with Google</a>
+      </section>
+      <div id="account" hidden>
+        <header>
+          <div class="brand"><span class="mark" aria-hidden="true"></span>Shared Context</div>
+          <div class="identity">
+            <span id="email"></span><button class="quiet" id="logout">Sign out</button>
+          </div>
+        </header>
+        <nav aria-label="Settings">
+          <button id="circles-tab" aria-controls="circles" aria-pressed="true">
+            Circles &amp; Members
+          </button>
+          <button id="agent-tab" aria-controls="agent" aria-pressed="false">
+            Connect an Agent
+          </button>
+        </nav>
+        <section id="circles">
+          <div class="row heading">
+            <h1>Circles</h1>
+            <button id="create">+ New circle</button>
+          </div>
+          <div class="layout">
+            <aside aria-label="Circles" id="list"></aside>
+            <div id="detail" class="panel"></div>
+          </div>
+        </section>
+        <section id="agent" hidden>
+          <h1>Connect an agent</h1>
+          <div class="panel">
+            <h2>MCP endpoint</h2>
+            <p>
+              Add this URL to your agent’s MCP settings. With OAuth 2.1, sign in and approve one
+              circle for an hour.
+            </p>
+            <div id="endpoint" class="copy"></div>
+          </div>
+          <div class="row heading">
+            <h2>Bearer tokens</h2>
+            <button id="mint">Mint token</button>
+          </div>
+          <div class="panel" id="tokens"></div>
+        </section>
+      </div>
+      <noscript>Enable JavaScript to manage Shared Context.</noscript>
+    </main>
+    <dialog>
+      <form id="form">
+        <h2 id="title"></h2>
+        <div id="fields"></div>
+        <div class="actions">
+          <button type="button" class="secondary" id="cancel">Cancel</button
+          ><button id="submit">Save</button>
+        </div>
+      </form>
+    </dialog>
+    <div id="notice" role="status" hidden></div>
+  </body>
 </html>

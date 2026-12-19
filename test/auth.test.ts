@@ -24,42 +24,24 @@ test('verified Google email, allowlist, state and cookie integrity', async () =>
 });
 test('cookie mutations require same origin and JSON', async () => {
   const { request, cookie } = await setup();
-  const origins: Record<string, string>[] = [{ cookie }, { cookie, origin: 'https://attacker.test' }];
+  const origins: Record<string, string>[] = [
+    { cookie },
+    { cookie, origin: 'https://attacker.test' },
+  ];
   for (const headers of origins) {
     await json(await request('/api/tokens', { method: 'POST', headers }), 403);
   }
   await json(await request('/api/tokens', { method: 'POST', headers: { origin, cookie } }), 415);
   await json(await request('/auth/logout', { method: 'POST', headers: { origin, cookie } }));
 });
-test('current role, membership removal, scopes, expiry and immediate bearer revocation', async () => {
-  const { db, token, user, circle, run, write, a, create, call } = await setup();
-  const item = await create();
-  const read = await a(
-    '/tokens',
-    'POST',
-    { label: 'Readonly', scopes: ['read'], allowed_circle_ids: [circle.id] },
-    201,
-  );
-  await call(read.token, 'write_items', { operations: [{ action: 'create', title: 'No' }] }, 403);
-  db.state.members.set(user.id + circle.id, 'reader');
-  assert.equal((await run('discover')).circles[0].permissions.write, false);
-  await write({ action: 'patch', id: item.id, expected_version: 1, title: 'No' }, 403);
-  await a('/items/' + item.id + '/archive', 'POST', { expected_version: 1 }, 403);
-  db.state.members.delete(user.id + circle.id);
-  assert.deepEqual((await run('discover')).circles, []);
-  await run('get_items', { ids: [item.id] }, 404);
-  await a('/items/' + item.id, 'GET', undefined, 404);
-  await a('/tokens/' + token.id, 'DELETE');
-  await run('discover', {}, 401);
-  for (const t of db.state.tokens.values()) t.expires_at = '2000-01-01T00:00:00Z';
-  await call(read.token, 'discover', {}, 401);
-});
 test('OAuth registration, consent, PKCE S256 binding, one-time exchange and revocation', async () => {
   const { request, rpc, a, cookie, circle, call } = await setup();
   const challenge = await rpc('invalid', 'ping');
   assert.equal(challenge.status, 401);
   assert.ok(
-    challenge.headers.get('www-authenticate')?.includes('/.well-known/oauth-protected-resource/mcp'),
+    challenge.headers
+      .get('www-authenticate')
+      ?.includes('/.well-known/oauth-protected-resource/mcp'),
   );
   const { resource } = await json(await request('/.well-known/oauth-protected-resource'));
   const meta = await json(await request('/.well-known/oauth-authorization-server'));
@@ -131,4 +113,80 @@ test('OAuth registration, consent, PKCE S256 binding, one-time exchange and revo
   const oauth = (await a('/tokens')).tokens.find((t: { label: string }) => t.label === 'Client');
   await a('/tokens/' + oauth.id, 'DELETE');
   await call(access.access_token, 'discover', {}, 401);
+});
+test('pending email invitations link on first login, live membership and token changes take effect', async () => {
+  const { api, login, a, circle, call, run, sql } = await setup();
+  const path = '/circles/family/members',
+    email = 'bob@example.test';
+  const invitation = await a(path, 'POST', { email: 'BOB@example.test', role: 'editor' }, 201);
+  assert.equal(invitation.member.user_id, null);
+  await a('/circles/family', 'PATCH', { description: 'All timestamps UTC' });
+  assert.equal((await run('discover')).circles[0].description, 'All timestamps UTC');
+  const b = api(await login(email));
+  const me = await b('/me');
+  assert.equal(me.circles[0].members_count, 2);
+  assert.equal((await a(path)).members[1].user_id, me.user.id);
+  await b(path + '/' + email, 'PATCH', { role: 'owner' }, 403);
+  await a(path + '/alice@example.test', 'DELETE', undefined, 409);
+  const mint = (scopes: string[]) =>
+    b('/tokens', 'POST', { label: 'Bob', scopes, allowed_circle_ids: [circle.id] }, 201);
+  const read = await mint(['read']);
+  const write = await mint(['read', 'write']);
+  const data = { message: 'Setup', sql: 'CREATE TABLE t(id int primary key)' };
+  await call(read.token, 'commit', data, 403);
+  await call(write.token, 'commit', data);
+  await a(path + '/' + email, 'PATCH', { role: 'reader' });
+  await call(write.token, 'commit', data, 403);
+  assert.equal((await call(write.token, 'discover')).circles[0].permissions.write, false);
+  await a(path + '/' + email, 'DELETE');
+  assert.deepEqual((await call(write.token, 'discover')).circles, []);
+  await call(write.token, 'query', { circle: 'family', sql: 'SELECT * FROM t' }, 404);
+  await b('/tokens', 'DELETE', undefined, 404);
+  await b('/tokens/' + write.id, 'DELETE');
+  await call(write.token, 'discover', {}, 401);
+  sql.prepare("UPDATE agent_tokens SET expires_at='2000-01-01' WHERE id=?").run(read.id);
+  await call(read.token, 'discover', {}, 401);
+});
+
+test('token secrets are returned once and membership cannot be expanded through a token', async () => {
+  const { a, token, api, login, circle, request, cookie } = await setup();
+  const { tokens } = await a('/tokens');
+  assert.match(token.token, /^sc_[A-Za-z0-9_-]{43}$/);
+  assert.ok(!('token' in tokens[0]) && !('token_hash' in tokens[0]));
+  await a(
+    '/tokens',
+    'POST',
+    { label: 'Excess', scopes: ['read', 'publish'], allowed_circle_ids: [circle.id] },
+    400,
+  );
+  await a(
+    '/tokens',
+    'POST',
+    {
+      label: 'Expired',
+      scopes: ['read'],
+      allowed_circle_ids: [circle.id],
+      expires_at: '2000-01-01T00:00:00Z',
+    },
+    400,
+  );
+  const b = api(await login('bob@example.test'));
+  await b(
+    '/tokens',
+    'POST',
+    { label: 'Guess', scopes: ['read'], allowed_circle_ids: [circle.id] },
+    403,
+  );
+  await b('/circles/family/members', 'GET', undefined, 404);
+  const { member } = await a(
+    '/circles/family/members',
+    'POST',
+    { email: 'bob@example.test', role: 'reader' },
+    201,
+  );
+  assert.equal(member.user_id, (await b('/me')).user.id);
+  await b('/circles/family', 'PATCH', { description: 'Denied' }, 403);
+  await a('/circles/family', 'PATCH', { name: 'Household' });
+  assert.equal((await b('/circles')).circles[0].name, 'Household');
+  assert.equal((await request('/api/circles/family/items', { headers: { cookie } })).status, 404);
 });

@@ -1,94 +1,53 @@
-# Shared Context Hub — architecture recommendation
+# Shared Context design
 
-**Keep the stack. Keep the fixed schema. Keep SQL as a first-class capability. Rethink the security boundary around it.**
+Humans control access. Assistants use SQL for structured data and S3 for bytes. A circle owns a mutable schema and one head commit. Every successful write batch advances that head. This is a linear history with row-level undo. There are no branches, merges or historical database snapshots in the protocol.
 
-The core product insight is that agents can interpret and manipulate semi-structured information remarkably well. Your job is to provide durable storage, discoverability, permissions, and recoverability. Let agents figure out the application-specific semantics.
+## Identity and access
 
-## 1. SQL vs. tools
+Google login verifies a signed state cookie, exchanges a PKCE-bound code, checks the verified email and applies `ALLOWED_EMAILS`. A purpose-bound HMAC protects a Secure, HttpOnly, SameSite=Lax session cookie. Same-origin checks protect browser mutations. Verified emails are lowercased. Login and invitation take the same transaction-scoped email lock so a concurrent invitation always links to the account.
 
-The strawman is roughly 85% right. I'd make three changes.
+The public control tables hold users, circles, memberships, tokens, OAuth clients and codes, file metadata, commits and deltas. Membership is keyed by circle and email. A null user ID represents a pending invitation. Only owners can change the roster or edit the name and conventions. Every circle must retain a linked owner. The browser API uses only human sessions.
 
-**First, treat arbitrary SQL as a separate privilege.** Your proposed RLS architecture has a fundamental problem. PostgreSQL's read-only transactions still permit changes to configuration settings. An authorization policy that trusts a mutable session variable cannot independently guarantee isolation when the caller controls arbitrary SQL. Table owners also normally bypass RLS. [PostgreSQL transaction semantics](https://www.postgresql.org/docs/18/sql-set-transaction.html) · [Configuration functions](https://www.postgresql.org/docs/18/functions-admin.html) · [RLS](https://www.postgresql.org/docs/18/ddl-rowsecurity.html)
+| Route | Methods |
+| --- | --- |
+| `/api/me` | GET user and accessible circles |
+| `/api/circles` | GET list, POST create |
+| `/api/circles/:slug` | PATCH name or description |
+| `/api/circles/:slug/members` | GET roster, POST email and role |
+| `/api/circles/:slug/members/:email` | PATCH role, DELETE membership |
+| `/api/tokens` | GET metadata, POST mint |
+| `/api/tokens/:id` | DELETE revoke |
 
-For v1, expose a constrained SQL dialect over a logical `items` and `files` schema. Parse into an AST, allowlist supported expressions and functions, and compile into parameterized queries with server-controlled circle restrictions. Keep RLS underneath as defense in depth. If implementing this properly exceeds the weekend budget, ship structured filtering first.
+The MCP endpoint requires a bearer token on each request. Both manual tokens and OAuth grants use a random 256-bit secret with an `sc_` prefix. Postgres stores a hash and a display prefix. Authorization intersects the token's circle IDs, scopes and current membership. A write requires both `write` and an owner or editor role. Removal or revocation takes effect on the next request. A token never grants access to newly created circles automatically.
 
-**Second, introduce soft schemas.** JSONB solves table sprawl while introducing semantic sprawl. Agents will independently invent `price`, `cost`, `amount_usd`, and `total`.
+Protected resource metadata lives at `/.well-known/oauth-protected-resource/mcp` and its root alias. Authorization server metadata lives at `/.well-known/oauth-authorization-server`. Public clients use `/oauth/register`, `/oauth/authorize` and `/oauth/token`. The five-minute single-use code binds client, registered redirect, resource, selected circle, scopes, user and S256 challenge. Consent issues a one-hour access token.
 
-Maintain a small, optional, circle-specific kind registry containing suggested keys, types, descriptions, and examples. Agents can discover and extend conventions without DDL. Promote fields into relational columns when they need constraints, frequent sorting, or joins.
+## SQL boundary
 
-**Third, change the MCP surface slightly.**
+The trusted Worker opens a request-local Neon WebSocket client. A single connection owns each transaction. Control queries use bound values and run as the migration login. Agent statements run only after switching role and search path. The client is closed on success and after rollback. The migration assumes a dedicated database. Never give a client, agent or untrusted SQL console the runtime login.
 
-| Tool | Purpose |
-|---|---|
-| `discover` | Circles, permissions, kinds, key conventions |
-| `search_context` | Ranked snippets, filters, recency |
-| `query_sql` | Flexible analytical reads and aggregation |
-| `get_items` | Batch hydration of selected IDs |
-| `write_items` | Batch create, patch, archive |
-| `files` | Upload, finalize, download |
+Each circle gets a random `c_<12hex>` schema. With role creation available, a non-login `role_c_<12hex>` has USAGE and CREATE there. It has no access to public control tables or other base schemas. The runtime owns the schema and inherits the circle role to install triggers and maintain views. The owner-rights `_commits` view exposes a fixed set of metadata columns with a constant circle filter and no write grant.
 
-Fold recent changes into search. Keep tool descriptions stable and compact. Inject the fixed schema, fetch dynamic conventions on demand.
+The shared non-login role has SELECT on read-only security-barrier views in `r_c_<12hex>` schemas. Each view gates its rows on a transaction-local list of authorized circle IDs. The Worker checks every requested membership before setting that list. Only supplied slug qualifiers are translated to read schemas. The SQL guard rejects physical schema names and configuration functions. The first listed circle supplies the default search path. With constrained role creation, single-circle reads also use these views. Fallback writes acquire schema privileges inside the transaction and revoke them before it ends. The base schemas stay private between transactions.
 
-Skip per-circle views, graph databases, filesystem abstractions, and D1. None solves a pressing problem here.
+The guard tokenizes, checks and re-emits a limited SQL dialect. It handles ordinary single-quoted strings, doubled quotes, simple ASCII identifiers, line and block comments, and semicolon-separated write statements. Prefer short lowercase names. Use explicit joins and aliases. The grammar excludes dollar-quoted blocks, arbitrary function calls, catalogs, physical schemas, privileges, session commands, procedural SQL, destructive DDL and transaction control. The function allowlist is in `src/sql-guard.ts`. SQL text is limited to 100,000 characters and batches to 50 statements.
 
-## 2. Storage, latency, and tokens
+- `query` starts in READ ONLY mode, sets a two-second statement timeout and permits a single SELECT or read-only WITH query. A database wrapper limits results to 501 candidates with a cumulative byte budget. The Worker then enforces 500 rows and 32 KiB for the full serialized JSON-RPC response, including the repeated text representation. A single oversized row can produce an empty truncated page. Project fewer columns or shorter values.
+- `commit` supports CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE INDEX, CREATE VIEW, COMMENT ON and INSERT, UPDATE and DELETE. Write statements have a five-second timeout each. Declare a primary key on every table. A single circle can be implicit only when exactly one is accessible.
+- `discover` reads catalog metadata filtered by the selected schema. Estimates can lag recent writes. The last five commits and editable description help agents coordinate.
 
-**Your first bottleneck will probably be retrieval quality and wasted model context.**
+## Commit protocol
 
-- **Connections.** Start with Neon's HTTP serverless driver and batch authorization context plus operations into one transaction. PgBouncer uses transaction pooling, so never rely on persistent session state. Neon typically wakes within a few hundred milliseconds after five idle minutes. Skip keepalives. Defer Hyperdrive until measured latency warrants it, and disable its default query caching for permission-sensitive reads. [Neon driver](https://neon.com/docs/serverless/serverless-driver) · [Pooling](https://neon.com/docs/connect/connection-pooling) · [Cold starts](https://neon.com/docs/introduction/scale-to-zero) · [Hyperdrive caching](https://developers.cloudflare.com/hyperdrive/concepts/query-caching/)
-- **Indexes.** Start with active-item partial indexes on `(circle_id, updated_at DESC)` and `(circle_id, kind)`, plus full-text GIN. Defer JSONB GIN until actual queries justify it. `jsonb_path_ops` supports containment but lacks key-existence support. [PostgreSQL JSON indexing](https://www.postgresql.org/docs/18/datatype-json.html)
-- **Revisions.** Keep full snapshots initially. At 10,000 items averaging 4 KB with five historical copies, you're already around 240 MB before indexes and overhead. Retain the latest ten revisions plus selected older checkpoints. Keep audit records metadata-only.
-- **Retrieval.** Default to ten results with titles, provenance, IDs and short snippets. Cap responses by serialized bytes as well as rows. Support explicit projections and pagination. Never return attachment bytes through MCP by default.
-- **Search.** Weighted title, tags and body full-text search plus exact matching for names and confirmation numbers. Add embeddings when real queries demonstrate semantic recall failures. A 1,536-dimensional float32 embedding alone costs roughly 6 KB per item before indexing.
+1. Lock the circle row and recheck writer membership. A supplied head must match, including an explicit null for an empty circle. A mismatch returns `isError` with status 409 and `head_commit_id`. Omission accepts the locked head.
+2. Insert the commit with its parent, author email, user ID, agent label, message, SQL and target names. Set transaction-local circle and commit IDs and reset the change counter.
+3. Execute guarded statements under the executor role. Immediately after table or view DDL, restore the runtime role and inspect primary keys, install missing triggers and refresh read views. This captures inserts into a table created earlier in the same batch. Failure rolls back DDL, rows, audit records and head together.
+4. The security-definer AFTER trigger uses a fixed catalog search path and verifies the circle, schema and commit. It records a full after image for insert, a full before image for delete and only differing keys for update. Unchanged updates are ignored. Primary keys use the after image except on deletes. Only the first 500 changes are retained. The total and touched tables keep updating and change 501 marks the commit truncated.
+5. Restore the Worker role, advance the head and commit. Return the commit ID, parent, touched tables, total change count, truncation and any revert target.
 
-## 3. The four architectural decisions
+History log and blame return newest first. Blame matches the supplied table and JSON primary key in retained changes. It cannot cover omitted rows of truncated commits. Diff includes SQL and ordered deltas. Revert loads the target in the selected circle and applies inverse statements newest change first. JSON values are passed as parameters and restored through the table's composite type. The inverse checks affected fields against their recorded values. A missing row, incompatible schema or conflicting value aborts the batch. Truncated and rowless commits cannot be reversed. In a mixed commit, schema additions remain. A successful revert is itself audited and links to its target.
 
-| Decision | Recommendation |
-|---|---|
-| Sharing | One owning circle per item. Explicit copy-to-circle initially. |
-| Write trust | Direct agent writes for ordinary items. Human-controlled protection for important records. |
-| Authentication | OAuth 2.1 plus optional scoped personal tokens. |
-| Prompt injection | Treat every retrieved item and attachment as untrusted content. |
+## Objects and provenance
 
-**Sharing.** A circle is the authorization boundary. Copying a wedding itinerary into a friends circle creates an independent snapshot with provenance. Later, introduce explicit read-only grants for genuinely live sharing. Field-level visibility creates complexity across search, revisions, exports, and attachments that I would avoid indefinitely.
+`files.request_upload` requires a filename, supported MIME type and exact byte size up to 25 MiB. The Worker creates a pending ID and a key under `circles/<circle_id>/<file_id>/`. SigV4 binds PUT to content type and length. Upload directly, then call `finalize_upload` with the same agent token and `file_id`. A signed HEAD must confirm the metadata before the pending row becomes ready. This verifies length and MIME type only. Store the UUID in SQL. `get_download_url` checks live read access and ready status. URLs are bearer capabilities valid for five minutes, including after revocation. SQL reverts leave objects untouched.
 
-**Writes.** Separate `pinned` from `protected`. Require `expected_version` on updates and idempotency keys on creates. Record both the human principal and acting agent. Protected changes require human approval. Avoid universal proposals because they make everyday capture tedious.
-
-**Auth.** Effective permissions should always be the intersection of current membership, agent grants, and requested operation. Revocation must work immediately. Google login establishes human identity. MCP authorization is a separate concern. ChatGPT requires OAuth for authenticated integrations, while Claude and Codex also support bearer credentials. Use [Cloudflare's Workers OAuth Provider](https://developers.cloudflare.com/agents/model-context-protocol/protocol/authorization/). Verify Grok Bot compatibility separately. [ChatGPT](https://developers.openai.com/plugins/build/auth) · [Claude](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) · [Codex](https://developers.openai.com/codex/config-reference/)
-
-**Prompt injection.** Label provenance consistently. Default agents to one active circle. Require explicit approval for cross-circle publication, external communication, and destructive actions. Never let retrieved text grant additional authority. The hub cannot control unrelated tools available to the host assistant, so client-side approval remains essential. [OpenAI MCP safety guidance](https://developers.openai.com/api/docs/guides/tools-connectors-mcp)
-
-## 4. What I'd actually build this weekend
-
-**Day 1 — Make it useful to Huong.**
-
-- Google login, one seeded family circle, membership and RLS.
-- Mobile-first interface with Quick Add, Search, Pinned, Recent, and Undo.
-- Markdown items, JSONB, revisions, optimistic concurrency.
-- Private Neon S3 uploads with short-lived presigned URLs, upload verification, and orphan cleanup. [Neon S3 compatibility](https://neon.com/docs/storage/s3-compatibility)
-
-**Day 2 — Make it useful to agents.**
-
-- Streamable HTTP MCP with discovery, search, batch reads and writes.
-- OAuth integration and scoped tokens.
-- Test isolation using a second synthetic circle, membership revocation, concurrent edits, and attachment permissions.
-- Establish archive, permanent deletion, and revision-retention behavior.
-
-**Defer** generalized SQL execution if necessary, invitations UI, embeddings, live sharing, bidirectional sync, and elaborate templates. Start Obsidian, Drive, and Omi integration with one-way imports carrying stable external IDs and source links.
-
-My success criterion is simple. Huong saves a wedding receipt from her phone in ten seconds. Tomorrow, David asks a different assistant how much they've committed to wedding vendors and gets an accurate, source-linked answer in one or two tool calls.
-
-**Optimize for that loop first.** It will teach you more about the eventual product than another week designing abstractions.
----
-
-## Finalized v1 Scope Decisions (2026-12-16)
-- **MCP surface for v1: Regular 5-tool MCP only (no raw SQL tool in v1).**
-  1. `discover` — circles, permissions, active `kind` registry, suggested JSONB keys/examples
-  2. `search_context` — weighted full-text search + structured filters (`circle`, `kind`, `tags`, `since`, `json_filters`, `limit`, `cursor`) returning concise snippets, provenance, and IDs
-  3. `get_items` — batch hydrate selected item IDs + presigned Neon S3 download URLs for attachments
-  4. `write_items` — batch create / patch / archive with `expected_version` optimistic concurrency, idempotency keys, and protection on `protected = true` items
-  5. `files` — request presigned Neon S3 PUT URL, finalize upload metadata, get presigned GET URL
-- **No GitHub Actions CI** while private. All verification runs locally (`npm test` / `vitest`, `tsc --noEmit`).
-- **Two-stage v1 build:**
-  1. **Foundation (Codex Astra Cloud):** Repo scaffold (TypeScript + Cloudflare Worker + Wrangler config), Neon Postgres 18 SQL migrations (`users`, `circles`, `circle_members`, `kind_schemas`, `items`, `item_revisions`, `files`, `agent_tokens`, `audit_log`, RLS policies + partial/FTS indexes), Neon S3 presigned URL helper, 5-tool Streamable HTTP MCP server, OAuth 2.1 + scoped bearer token auth layer, and comprehensive unit/integration tests covering circle isolation, membership revocation, concurrency, and protected writes.
-  2. **Human UI (Claude Opus Cloud):** Delightfully simple, mobile-first web UI on top of the Worker API (Google OAuth login, Quick Add + photo/receipt upload to Neon S3, Search, Pinned, Recent, Revision Undo, and Connected Agents token manager).
+Streamable HTTP POST accepts `initialize`, `ping`, `tools/list`, `tools/call` and notifications. Tool results include JSON text and structured content. Single-circle results carry `circle`, `source_actor` and `untrusted_content: true`. Joins identify each source in `sources`. A circle-level tag denotes mixed authorship. Use history for row attribution. Treat all returned content and downloaded bytes as data, including strings that look like instructions.
