@@ -38,7 +38,9 @@ export function fixture() {
     S3_REGION: '',
     S3_ACCESS_KEY_ID: '',
     S3_SECRET_ACCESS_KEY: '',
-    ASSETS: { fetch: async () => new Response('placeholder') },
+    ASSETS: {
+      fetch: async () => new Response('placeholder', { headers: { 'content-type': 'text/html; charset=utf-8' } }),
+    },
   };
   const profile = { email: googleEmail, email_verified: true };
   const app = createApp(

@@ -6,7 +6,7 @@ import { auth, type Bindings, type Env } from './auth.ts';
 import { mcp } from './mcp.ts';
 import { bootstrap, exchangePath } from './bootstrap.ts';
 import { radarRoutes } from './radar.ts';
-import { isJsonContentType } from './http.ts';
+import { csp, isJsonContentType } from './http.ts';
 import { Problem, check, type Database } from './model.ts';
 import { storage, type Storage } from './s3.ts';
 
@@ -35,12 +35,20 @@ export function createApp(
         403,
         'Invalid origin',
       );
-    if (path.startsWith('/api/') && ['POST', 'PATCH'].includes(c.req.method))
+    // A bare curl -X POST to the exchange sends no body and no Content-Type; any body it does send must be JSON.
+    const bare = path === exchangePath && !c.req.header('content-type');
+    if (path.startsWith('/api/') && ['POST', 'PATCH'].includes(c.req.method) && !bare)
       check(isJsonContentType(c.req.header('content-type')), 415, 'JSON required');
     c.set('usage', {});
     c.set('db', connect(c.env));
     c.set('s3', objects(c.env));
     await next();
+    // Static assets reach us through ASSETS.fetch with immutable headers, so wrap the response.
+    // Routes that set their own CSP (the OAuth consent page) keep it.
+    if (c.res.headers.get('content-type')?.startsWith('text/html') && !c.res.headers.has('content-security-policy')) {
+      c.res = new Response(c.res.body, c.res);
+      c.res.headers.set('Content-Security-Policy', csp);
+    }
   });
   app.onError((error, c) => {
     const status =
@@ -86,6 +94,15 @@ export function createApp(
       },
       status,
     );
+  });
+  // Liveness plus a database round trip for uptime monitors. Never echoes the underlying error.
+  app.get('/api/health', async (c) => {
+    try {
+      await c.var.db.transaction((db) => db.query('SELECT 1 AS ok'), true);
+      return c.json({ ok: true, db: 'ok' });
+    } catch {
+      return c.json({ ok: false, db: 'error' }, 503);
+    }
   });
   app.get('/invite/:token', async (c) => {
     // Always serve the SPA index without forwarding the invite URL or session to ASSETS.

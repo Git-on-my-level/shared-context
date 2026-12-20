@@ -2,6 +2,9 @@ name = "shared-context"
 main = "src/index.ts"
 compatibility_date = "2026-09-01"
 compatibility_flags = ["nodejs_compat"]
+# Production vars (APP_ORIGIN, ALLOWED_EMAILS) are managed in the Cloudflare dashboard, not here.
+# keep_vars stops a plain `wrangler deploy` from deleting dashboard-managed vars it does not name.
+keep_vars = true
 
 [assets]
 directory = "./public"
@@ -9,8 +12,8 @@ binding = "ASSETS"
 not_found_handling = "single-page-application"
 run_worker_first = true
 
+# Only non-identity defaults live in git. Never commit APP_ORIGIN or ALLOWED_EMAILS: a deploy would
+# overwrite the live values and lock everyone out. For `wrangler dev` set them in .dev.vars.
 [vars]
-APP_ORIGIN = "http://localhost:8787"
 S3_REGION = "us-east-1"
 S3_BUCKET = "shared-context"
-ALLOWED_EMAILS = "replace-me@example.invalid"

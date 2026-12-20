@@ -1,4 +1,4 @@
-import { check, found, slug, type Store, type User, type Workspace } from './model.ts';
+import { Problem, check, found, slug, type Store, type User, type Workspace } from './model.ts';
 
 export function makeSlug(name: string, fallback: string) {
   return slug.parse(
@@ -6,6 +6,24 @@ export function makeSlug(name: string, fallback: string) {
       .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
       .replace(/^(?=[0-9])/, 'c-').slice(0, 63).replace(/-$/, '') || fallback,
   );
+}
+
+/**
+ * Explicit slugs are the caller's choice, so a clash is a clear 409. A slug derived from a display name
+ * gets -2, -3, ... so two people can both create "Family" without thinking about handles.
+ */
+export async function freeSlug(db: Store, table: 'circles' | 'workspaces', base: string, explicit: boolean) {
+  const rows = await db.query<{ slug: string }>(
+    'SELECT slug FROM ' + table + ' WHERE slug=$1 OR slug LIKE $2', [base, base + '-%']);
+  const taken = new Set(rows.map((r) => r.slug));
+  if (!taken.has(base)) return base;
+  if (explicit)
+    throw new Problem(409, 'The slug "' + base + '" is already taken. Choose a different slug.');
+  for (let n = 2; ; n++) {
+    const suffix = '-' + n;
+    const candidate = base.slice(0, 63 - suffix.length).replace(/-$/, '') + suffix;
+    if (!taken.has(candidate)) return candidate;
+  }
 }
 
 const priority = `ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
@@ -40,7 +58,7 @@ export async function workspace(db: Store, user: User, key: string, manage = tru
 
 export async function createWorkspace(db: Store, user: User, name: string, key?: string) {
   const id = crypto.randomUUID();
-  const handle = key ?? makeSlug(name, 'workspace-' + id.slice(0, 8));
+  const handle = await freeSlug(db, 'workspaces', key ?? makeSlug(name, 'workspace-' + id.slice(0, 8)), !!key);
   await db.query('INSERT INTO workspaces(id,slug,name,created_by) VALUES($1,$2,$3,$4)',
     [id, handle, name, user.id]);
   await db.query(

@@ -27,10 +27,6 @@ const types: Record<string, string> = {
   '.json': 'application/json',
   '.txt': 'text/plain; charset=utf-8',
 };
-// Strict CSP for the local UI so violations (inline script/style, eval) surface in dev and tests.
-export const csp =
-  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; " +
-  "font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 
 export type DevOptions = {
   port?: number;
@@ -125,13 +121,8 @@ export async function startDevServer(options: DevOptions = {}) {
     const google = handleGoogle(request, origin, accounts, notes);
     if (google) return google;
     if (path.startsWith('/__dev/')) return new Response('Not found', { status: 404 });
-    const response = rewriteGoogleRedirect(await app.fetch(request, env, ctx));
-    if ((response.headers.get('content-type') ?? '').startsWith('text/html') && !path.startsWith('/oauth/')) {
-      const headers = new Headers(response.headers);
-      headers.set('content-security-policy', csp);
-      return new Response(response.body, { status: response.status, headers });
-    }
-    return response;
+    // The Worker itself adds the strict CSP to HTML, exactly as in production.
+    return rewriteGoogleRedirect(await app.fetch(request, env, ctx));
   }
   server.on('request', async (req, res) => {
     try {
