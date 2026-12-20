@@ -25,10 +25,11 @@ The callback checks the email and revalidates under a row lock. Account creation
 | `/api/workspaces/:slug/members` | GET roster, POST email and role, PATCH role or DELETE by email in body or path |
 | `/api/workspaces/:slug/invites` | GET list, POST create with optional circle_ids, workspace_role and circle_role |
 | `/api/workspaces/:slug/invites/:id` | DELETE revoke |
-| `/api/invites/:token` | GET public preview with names, workspace role, state and email-bound flag |
-| `/api/invites/:token/accept` | POST redeem with session |
+| `/api/invites/:token` | GET public preview with workspace name and slug, workspace role, state and email-bound flag |
+| `/api/invites/:token/accept` | POST redeem with session, returns the workspace slug |
 | `/api/workspaces/:slug/circles` | GET visible circles, POST create |
 | `/api/workspaces/:slug/usage` | GET plan, storage, activity and breakdowns |
+| `/api/workspaces/:slug/usage/daily` | GET workspace totals per UTC day for the rolling 30 days |
 | `/api/me` | GET user and accessible circles |
 | `/api/circles` | GET list, POST create |
 | `/api/circles/:slug` | PATCH name or description |

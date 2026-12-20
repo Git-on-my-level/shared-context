@@ -85,8 +85,8 @@ test('email-bound preview is public, minimal and hash-only in storage and lists'
   assert.ok(!listed.includes(i.token) && !listed.includes(digest) && !listed.includes('token_hash'));
   const preview = await json(await f.request('/api' + i.api));
   assert.deepEqual(preview, {
-    workspace_name: 'Personal', workspace_role: 'admin', circle_names: ['Family'],
-    email_bound: true, state: 'active',
+    workspace_name: 'Personal', workspace_slug: f.circle.workspace_slug, workspace_role: 'admin',
+    circle_names: ['Family'], email_bound: true, state: 'active',
   });
   assert.deepEqual(await f.a(i.api), preview);
   for (const token of ['bad', 'z'.repeat(43)]) {
@@ -134,7 +134,7 @@ test('copyable links support Google, session POST and signed-in join with finite
   const accept = i.api + '/accept';
   await f.api('')(accept, 'POST', {}, 401);
   const bob = f.api(await f.login('bob@example.test'));
-  await bob(accept, 'POST', {});
+  assert.deepEqual(await bob(accept, 'POST', {}), { ok: true, workspace_slug: f.circle.workspace_slug });
   assert.equal((await bob('/workspaces')).workspaces.length, 2);
   const response = await f.request(i.link + '/join', { headers: { cookie: f.cookie } });
   assert.equal(response.status, 302);
@@ -177,4 +177,18 @@ test('all chosen circles must still belong to the inviting workspace at redempti
   assert.deepEqual((await bob('/me')).circles, []);
   assert.equal((await bob('/workspaces')).workspaces.length, 1);
   assert.equal(f.sql.prepare('SELECT uses_count FROM invites WHERE id=?').get(stale.invite.id)?.uses_count, 0);
+});
+
+test('preview and accept identify the workspace by slug even when names collide', async () => {
+  const f = await invitations();
+  const { workspace } = await f.a('/workspaces', 'POST', { name: 'Personal', slug: 'personal-two' }, 201);
+  const first = await f.create();
+  const second = await f.a('/workspaces/personal-two/invites', 'POST', {}, 201);
+  const token = second.url.split('/').pop();
+  const [a, b] = [await f.a(first.api), await f.a('/invites/' + token)];
+  assert.equal(a.workspace_name, b.workspace_name);
+  assert.equal(a.workspace_slug, f.circle.workspace_slug);
+  assert.equal(b.workspace_slug, workspace.slug);
+  const bob = f.api(await f.login('bob@example.test'));
+  assert.equal((await bob('/invites/' + token + '/accept', 'POST', {})).workspace_slug, 'personal-two');
 });
