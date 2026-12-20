@@ -1,0 +1,383 @@
+import type { Hono } from 'hono';
+import { human, type Bindings, type Ctx } from './auth.ts';
+import { scheduleUsage } from './usage.ts';
+import { workspace } from './workspaces.ts';
+import { found, slug, type Principal, type Store } from './model.ts';
+
+// High-level, read-only "disk usage tree" for humans: footprint, momentum and
+// freshness per circle and table. Never returns row contents. Table names,
+// commit messages and contributors are limited to circles the viewer belongs
+// to; workspace admins see only aggregate numbers for other circles.
+
+const DAY = 86400000;
+const RECENT_DAYS = 7;
+const TREND_DAYS = 30;
+const MAX_TABLES = 40;
+const EXACT_ROWS_LIMIT = 200000;
+
+type Freshness = 'active' | 'quiet' | 'stale' | 'empty';
+type CircleRow = {
+  id: string;
+  slug: string;
+  name: string;
+  schema_name: string;
+  allow_agent_ddl: boolean;
+  created_at: string;
+  role: string | null;
+  members_count: number;
+};
+type CatalogRow = {
+  schema_name: string;
+  name: string;
+  kind: 'table' | 'view';
+  bytes: number;
+  approx_rows: number | null;
+  has_review_by: boolean;
+  has_status: boolean;
+};
+type Counts = { n: number; tracked: number | null; stale: number | null; active: number | null };
+
+const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"';
+const time = (v: unknown) => (v == null ? null : new Date(v as string).getTime() || null);
+const iso = (v: unknown) => (time(v) == null ? null : new Date(time(v)!).toISOString());
+const n = (v: unknown) => Number(v ?? 0) || 0;
+
+export function freshness(last: number | null, now = Date.now()): Freshness {
+  if (!last) return 'empty';
+  const age = now - last;
+  return age <= RECENT_DAYS * DAY ? 'active' : age <= TREND_DAYS * DAY ? 'quiet' : 'stale';
+}
+// Compare the last 7 days with the weekly average of the 23 days before.
+export function trend(recent: number, month: number, created: number | null, now = Date.now()) {
+  if (created && now - created < RECENT_DAYS * DAY) return 'new';
+  if (!month) return 'idle';
+  const base = ((month - recent) * RECENT_DAYS) / (TREND_DAYS - RECENT_DAYS);
+  if (recent > base * 1.25) return 'up';
+  if (recent < base * 0.75) return 'down';
+  return 'flat';
+}
+function fileKind(mime: string) {
+  if (mime.startsWith('image/')) return 'images';
+  if (mime === 'application/pdf') return 'pdf';
+  if (mime.startsWith('text/') || mime === 'application/json') return 'text';
+  if (mime.startsWith('video/') || mime.startsWith('audio/')) return 'media';
+  return 'other';
+}
+
+async function guarded<T>(db: Store, name: string, fallback: T, fn: () => Promise<T>) {
+  // A failing catalog probe must not abort the surrounding transaction.
+  await db.query('SAVEPOINT ' + name);
+  try {
+    return await fn();
+  } catch {
+    await db.query('ROLLBACK TO SAVEPOINT ' + name);
+    return fallback;
+  } finally {
+    await db.query('RELEASE SAVEPOINT ' + name);
+  }
+}
+
+function catalog(db: Store, schemas: string[]) {
+  return guarded(db, 'radar_catalog', [] as CatalogRow[], () =>
+    db.query<CatalogRow>(
+      `SELECT n.nspname AS schema_name,t.relname AS name,
+        CASE t.relkind WHEN 'v' THEN 'view' ELSE 'table' END AS kind,
+        (CASE WHEN t.relkind='r' THEN pg_total_relation_size(t.oid) ELSE 0 END)::float8 AS bytes,
+        (CASE WHEN t.relkind='r' THEN greatest(t.reltuples,coalesce(s.n_live_tup,0),0) END)::float8 AS approx_rows,
+        EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid=t.oid AND a.attname='review_by'
+          AND a.attnum>0 AND NOT a.attisdropped
+          AND a.atttypid IN ('timestamptz'::regtype,'timestamp'::regtype,'date'::regtype)) AS has_review_by,
+        EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid=t.oid AND a.attname='status'
+          AND a.attnum>0 AND NOT a.attisdropped
+          AND a.atttypid IN ('text'::regtype,'varchar'::regtype)) AS has_status
+       FROM pg_namespace n JOIN pg_class t ON t.relnamespace=n.oid AND t.relkind IN ('r','v')
+       LEFT JOIN pg_stat_user_tables s ON s.relid=t.oid
+       WHERE n.nspname=ANY($1::text[]) AND t.relname<>'_commits'
+       ORDER BY n.nspname,t.relname`,
+      [schemas],
+    ),
+  );
+}
+
+// Exact row and review counts for ordinary-sized tables, one statement per circle.
+async function counts(db: Store, schema: string, tables: CatalogRow[]) {
+  const small = tables.filter((t) => t.kind === 'table' && n(t.approx_rows) <= EXACT_ROWS_LIMIT);
+  if (!small.length) return new Map<string, Counts>();
+  const sql = small
+    .map((t, i) => {
+      const active = t.has_status ? " AND status='active'" : '';
+      return `SELECT ${i} AS i,count(*)::float8 AS n,
+        ${t.has_review_by ? 'sum(CASE WHEN review_by IS NOT NULL' + active + ' THEN 1 ELSE 0 END)::float8' : 'NULL::float8'} AS tracked,
+        ${t.has_review_by ? 'sum(CASE WHEN review_by<now()' + active + ' THEN 1 ELSE 0 END)::float8' : 'NULL::float8'} AS stale,
+        ${t.has_status ? "sum(CASE WHEN status='active' THEN 1 ELSE 0 END)::float8" : 'NULL::float8'} AS active
+        FROM ${quote(schema)}.${quote(t.name)}`;
+    })
+    .join(' UNION ALL ');
+  const rows = await guarded(db, 'radar_counts', [] as (Counts & { i: number })[], () =>
+    db.query<Counts & { i: number }>(sql),
+  );
+  return new Map(
+    rows.map((r) => [
+      small[n(r.i)].name,
+      {
+        n: n(r.n),
+        tracked: r.tracked == null ? null : n(r.tracked),
+        stale: r.stale == null ? null : n(r.stale),
+        active: r.active == null ? null : n(r.active),
+      },
+    ]),
+  );
+}
+
+export type RadarScope = {
+  user: Principal['user'];
+  workspaceId?: string;
+  workspaceRole?: string | null;
+  circleSlug?: string;
+  pulse?: number;
+};
+
+export async function radar(db: Store, scope: RadarScope) {
+  const now = Date.now();
+  const recent = new Date(now - RECENT_DAYS * DAY).toISOString();
+  const month = new Date(now - TREND_DAYS * DAY).toISOString();
+  const admin = scope.workspaceRole === 'owner' || scope.workspaceRole === 'admin';
+  const rows = await db.query<CircleRow>(
+    `SELECT c.id,c.slug,c.name,c.schema_name,c.allow_agent_ddl,c.created_at,m.role,
+       (SELECT count(*)::int FROM circle_members WHERE circle_id=c.id) members_count
+     FROM circles c LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$1
+     WHERE ($2::uuid IS NULL OR c.workspace_id=$2) AND ($3::text IS NULL OR c.slug=$3)
+     ORDER BY c.slug`,
+    [scope.user.id, scope.workspaceId ?? null, scope.circleSlug ?? null],
+  );
+  const circles = rows.filter((c) => c.role || admin);
+  const ids = circles.map((c) => c.id);
+  const data = new Set(circles.filter((c) => c.role).map((c) => c.id));
+  const dataIds = [...data];
+
+  const tables = await catalog(db, circles.map((c) => c.schema_name));
+  await db.query("SET LOCAL statement_timeout = '3000ms'");
+  const commitStats = ids.length
+    ? await db.query<Record<string, unknown>>(
+        `SELECT circle_id,count(*)::float8 AS commits_total,max(created_at) AS last_commit_at,
+          sum(CASE WHEN created_at>$2 THEN 1 ELSE 0 END)::float8 AS commits_7d,
+          sum(CASE WHEN created_at>$3 THEN 1 ELSE 0 END)::float8 AS commits_30d,
+          sum(CASE WHEN created_at>$2 THEN row_changes_count ELSE 0 END)::float8 AS writes_7d,
+          sum(CASE WHEN created_at>$3 THEN row_changes_count ELSE 0 END)::float8 AS writes_30d
+         FROM commits WHERE circle_id=ANY($1::uuid[]) GROUP BY circle_id`,
+        [ids, recent, month],
+      )
+    : [];
+  const tableStats = dataIds.length
+    ? await db.query<Record<string, unknown>>(
+        `SELECT circle_id,table_name,max(created_at) AS last_write_at,
+          sum(CASE WHEN created_at>$2 THEN 1 ELSE 0 END)::float8 AS writes_7d,
+          sum(CASE WHEN created_at>$3 THEN 1 ELSE 0 END)::float8 AS writes_30d
+         FROM commit_changes WHERE circle_id=ANY($1::uuid[]) GROUP BY circle_id,table_name`,
+        [dataIds, recent, month],
+      )
+    : [];
+  const people = dataIds.length
+    ? await db.query<Record<string, unknown>>(
+        `SELECT circle_id,author_email,coalesce(author_agent_label,'') AS agent_label,
+          count(*)::float8 AS commits,max(created_at) AS last_at
+         FROM commits WHERE circle_id=ANY($1::uuid[]) AND created_at>$2
+         GROUP BY circle_id,author_email,coalesce(author_agent_label,'')
+         ORDER BY commits DESC,last_at DESC`,
+        [dataIds, month],
+      )
+    : [];
+  const files = ids.length
+    ? await db.query<Record<string, unknown>>(
+        `SELECT circle_id,mime_type,count(*)::float8 AS n,coalesce(sum(size_bytes),0)::float8 AS bytes,
+          max(finalized_at) AS last_at
+         FROM files WHERE circle_id=ANY($1::uuid[]) AND status='ready' GROUP BY circle_id,mime_type`,
+        [ids],
+      )
+    : [];
+  const pulse = dataIds.length
+    ? await db.query<Record<string, unknown>>(
+        `SELECT circle_id,id,message,author_email,author_agent_label,tables_touched,
+          row_changes_count::float8 AS row_changes_count,reverts_commit_id,created_at
+         FROM commits WHERE circle_id=ANY($1::uuid[]) ORDER BY created_at DESC LIMIT $2`,
+        [dataIds, scope.pulse ?? 12],
+      )
+    : [];
+
+  const build = async (c: CircleRow) => {
+    const full = data.has(c.id);
+    const own = tables.filter((t) => t.schema_name === c.schema_name).slice(0, MAX_TABLES);
+    const exact = await counts(db, c.schema_name, own);
+    const stats = commitStats.find((s) => s.circle_id === c.id) ?? {};
+    const kinds = new Map<string, { kind: string; count: number; bytes: number }>();
+    let fileLast: number | null = null;
+    for (const f of files.filter((f) => f.circle_id === c.id)) {
+      const kind = fileKind(String(f.mime_type));
+      const k = kinds.get(kind) ?? { kind, count: 0, bytes: 0 };
+      k.count += n(f.n);
+      k.bytes += n(f.bytes);
+      kinds.set(kind, k);
+      fileLast = Math.max(fileLast ?? 0, time(f.last_at) ?? 0) || fileLast;
+    }
+    const fileList = [...kinds.values()].sort((a, b) => b.bytes - a.bytes);
+    const fileBytes = fileList.reduce((s, k) => s + k.bytes, 0);
+    const lastCommit = time(stats.last_commit_at);
+    const last = Math.max(lastCommit ?? 0, fileLast ?? 0) || null;
+    const detail = own.map((t) => {
+      const count = exact.get(t.name);
+      const changes = tableStats.find((s) => s.circle_id === c.id && s.table_name === t.name) ?? {};
+      const rowsCount = t.kind === 'view' ? null : (count?.n ?? Math.round(n(t.approx_rows)));
+      const lastWrite = time(changes.last_write_at);
+      return {
+        name: t.name,
+        kind: t.kind,
+        bytes: n(t.bytes),
+        rows: rowsCount,
+        rows_exact: !!count,
+        last_write_at: iso(lastWrite),
+        writes_7d: n(changes.writes_7d),
+        writes_30d: n(changes.writes_30d),
+        freshness: lastWrite ? freshness(lastWrite, now) : rowsCount ? 'quiet' : 'empty',
+        review:
+          count?.tracked == null
+            ? null
+            : { tracked: count.tracked, stale: count.stale ?? 0, active: count.active },
+      };
+    });
+    const real = detail.filter((t) => t.kind === 'table');
+    const postgres = real.reduce((s, t) => s + t.bytes, 0);
+    const reviewed = real.filter((t) => t.review);
+    return {
+      id: c.id,
+      slug: c.slug,
+      name: c.name,
+      role: c.role,
+      access: full ? 'data' : 'metadata',
+      allow_agent_ddl: !!c.allow_agent_ddl,
+      members_count: n(c.members_count),
+      created_at: iso(c.created_at),
+      bytes: postgres + fileBytes,
+      postgres_bytes: postgres,
+      s3_bytes: fileBytes,
+      rows: real.reduce((s, t) => s + (t.rows ?? 0), 0),
+      tables_count: real.length,
+      views_count: detail.length - real.length,
+      files: { count: fileList.reduce((s, k) => s + k.count, 0), bytes: fileBytes, kinds: full ? fileList : null },
+      commits_total: n(stats.commits_total),
+      commits_7d: n(stats.commits_7d),
+      commits_30d: n(stats.commits_30d),
+      writes_7d: n(stats.writes_7d),
+      writes_30d: n(stats.writes_30d),
+      last_commit_at: iso(lastCommit),
+      last_activity_at: iso(last),
+      freshness: freshness(last, now),
+      trend: trend(n(stats.commits_7d), n(stats.commits_30d), time(c.created_at), now),
+      review: reviewed.length
+        ? {
+            tracked: reviewed.reduce((s, t) => s + t.review!.tracked, 0),
+            stale: reviewed.reduce((s, t) => s + t.review!.stale, 0),
+          }
+        : null,
+      tables: full ? detail.sort((a, b) => b.bytes - a.bytes || (b.rows ?? 0) - (a.rows ?? 0)) : null,
+      contributors: full
+        ? people
+            .filter((x) => x.circle_id === c.id)
+            .slice(0, 3)
+            .map((x) => ({
+              author_email: x.author_email,
+              agent_label: x.agent_label || null,
+              commits: n(x.commits),
+              last_at: iso(x.last_at),
+            }))
+        : null,
+    };
+  };
+  const result: Awaited<ReturnType<typeof build>>[] = [];
+  for (const c of circles) result.push(await build(c));
+  result.sort((a, b) => b.bytes - a.bytes || a.slug.localeCompare(b.slug));
+  const sum = (k: 'bytes' | 'postgres_bytes' | 's3_bytes' | 'rows' | 'tables_count' | 'commits_7d' | 'commits_30d' | 'writes_7d' | 'writes_30d') =>
+    result.reduce((s, c) => s + c[k], 0);
+  const names = new Map(circles.map((c) => [c.id, c]));
+  return {
+    generated_at: new Date(now).toISOString(),
+    windows: { recent_days: RECENT_DAYS, trend_days: TREND_DAYS },
+    totals: {
+      circles: result.length,
+      bytes: sum('bytes'),
+      postgres_bytes: sum('postgres_bytes'),
+      s3_bytes: sum('s3_bytes'),
+      rows: sum('rows'),
+      tables: sum('tables_count'),
+      files: result.reduce((s, c) => s + c.files.count, 0),
+      commits_7d: sum('commits_7d'),
+      commits_30d: sum('commits_30d'),
+      writes_7d: sum('writes_7d'),
+      writes_30d: sum('writes_30d'),
+      stale_rows: result.reduce((s, c) => s + (c.review?.stale ?? 0), 0),
+      freshness: Object.fromEntries(
+        (['active', 'quiet', 'stale', 'empty'] as const).map((f) => [f, result.filter((c) => c.freshness === f).length]),
+      ),
+    },
+    circles: result,
+    pulse: pulse.map((x) => ({
+      id: x.id,
+      circle_slug: names.get(String(x.circle_id))?.slug,
+      circle_name: names.get(String(x.circle_id))?.name,
+      message: String(x.message).slice(0, 160),
+      author_email: x.author_email,
+      agent_label: x.author_agent_label || null,
+      tables_touched: x.tables_touched,
+      row_changes_count: n(x.row_changes_count),
+      revert: !!x.reverts_commit_id,
+      created_at: iso(x.created_at),
+    })),
+  };
+}
+
+type Handler = (c: Ctx, db: Store, p: Principal) => Promise<unknown>;
+function read(fn: Handler) {
+  return async (c: Ctx) => {
+    const { result, p } = await c.var.db.transaction(async (db) => {
+      const p = await human(c, db);
+      return { result: await fn(c, db, p), p };
+    });
+    scheduleUsage(c, p);
+    return c.json(result);
+  };
+}
+
+export function radarRoutes(app: Hono<Bindings>) {
+  app.get(
+    '/api/workspaces/:slug/radar',
+    read(async (c, db, p) => {
+      const w = await workspace(db, p.user, slug.parse(c.req.param('slug')), false);
+      c.var.usage.workspace_id = w.id;
+      return {
+        workspace: { slug: w.slug, name: w.name, role: w.role },
+        ...(await radar(db, { user: p.user, workspaceId: w.id, workspaceRole: w.role })),
+      };
+    }),
+  );
+  // Read-only drill-down for one circle the viewer belongs to. Still abstract:
+  // table shapes, counts and recent commit messages, never rows.
+  app.get(
+    '/api/circles/:slug/summary',
+    read(async (c, db, p) => {
+      const key = slug.parse(c.req.param('slug'));
+      const meta = found(
+        (
+          await db.query<{ id: string; workspace_id: string; description: string; head_commit_id: string | null }>(
+            `SELECT c.id,c.workspace_id,c.description,c.head_commit_id FROM circles c
+             JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$2 WHERE c.slug=$1`,
+            [key, p.user.id],
+          )
+        )[0],
+      );
+      c.var.usage.workspace_id = meta.workspace_id;
+      c.var.usage.circle_id = meta.id;
+      const report = await radar(db, { user: p.user, circleSlug: key, pulse: 15 });
+      const circle = found(report.circles[0]);
+      return { circle: { ...circle, head_commit_id: meta.head_commit_id }, pulse: report.pulse, windows: report.windows, generated_at: report.generated_at };
+    }),
+  );
+}

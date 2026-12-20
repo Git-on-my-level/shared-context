@@ -183,6 +183,8 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
     sql: parts.join(' '),
     table: parts[target]?.startsWith('"') ? parts[target].slice(1, -1) : w[target],
     instrument,
+    // Schema-changing statements, gated by circles.allow_agent_ddl for agents.
+    ddl: ['create', 'alter', 'comment'].includes(head),
   };
 }
 

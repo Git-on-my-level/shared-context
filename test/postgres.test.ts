@@ -176,7 +176,7 @@ test('bulk history retains 500 rows and counts the rest; queries truncate; incom
 });
 test('multi-circle joins require all memberships and token grants, writes stay single-circle', async () => {
   const { a, run, commit, call, circle, calls } = await setup();
-  const other = (await a('/circles', 'POST', { name: 'Japan Trip' }, 201)).circle;
+  const other = (await a('/circles', 'POST', { name: 'Japan Trip', template: 'blank' }, 201)).circle;
   const { token } = await a(
     '/tokens',
     'POST',

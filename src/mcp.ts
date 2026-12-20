@@ -40,7 +40,7 @@ const tools = [
   ),
   tool(
     'commit',
-    'Apply one atomic SQL batch in a circle. Use expected_head to detect conflicts. Every table needs a PRIMARY KEY. Additive DDL and row changes only.',
+    'Apply one atomic SQL batch in a circle. Use expected_head to detect conflicts. Every table needs a PRIMARY KEY. Additive DDL and row changes only; DDL only where discover shows allow_agent_ddl: true.',
     commit,
     (h, s) => h.commit(s),
   ),
