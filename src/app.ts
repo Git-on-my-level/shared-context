@@ -83,6 +83,13 @@ export function createApp(
       status,
     );
   });
+  app.get('/invite/:token', async (c) => {
+    // Always serve the SPA index without forwarding the invite URL or session to ASSETS.
+    const shell = await c.env.ASSETS.fetch(new Request(new URL('/', c.req.url)));
+    const response = c.newResponse(shell.body, shell);
+    response.headers.set('Cache-Control', 'no-store');
+    return response;
+  });
   auth(app, send);
   api(app);
   mcp(app);

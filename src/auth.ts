@@ -1,4 +1,5 @@
 import type { Activity } from './usage.ts';
+import { accepts } from 'hono/accepts';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import type { Context, Hono } from 'hono';
 import { activeInvite, redeem } from './invites.ts';
@@ -9,6 +10,7 @@ import {
   check,
   found,
   id,
+  Problem,
   scopes,
   type Principal,
   type Database,
@@ -179,13 +181,22 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
     return c.redirect('https://accounts.google.com/o/oauth2/v2/auth?' + params);
   }
   app.get('/auth/google', (c) => startGoogle(c));
-  app.get('/invite/:token', async (c) => {
+  app.get('/invite/:token/join', async (c) => {
     const token = c.req.param('token');
     const session = await open(c.env, cookie, getCookie(c, cookie));
-    await c.var.db.transaction(async db => {
-      if (session) await redeem(db, token, (await human(c, db)).user);
-      else await activeInvite(db, token);
-    });
+    try {
+      await c.var.db.transaction(async db => {
+        if (session) await redeem(db, token, (await human(c, db)).user);
+        else await activeInvite(db, token);
+      });
+    } catch (error) {
+      if (!(error instanceof Problem) || (error.status !== 404 && error.status !== 410)) throw error;
+      const format = accepts(c, {
+        header: 'Accept', supports: ['application/json', 'text/html'], default: 'application/json',
+      });
+      if (format === 'text/html') return c.redirect('/invite/' + encodeURIComponent(token));
+      throw error;
+    }
     return session ? c.redirect('/') : startGoogle(c, token);
   });
   app.get('/auth/google/callback', async (c) => {

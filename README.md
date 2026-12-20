@@ -43,7 +43,9 @@ Run the migration as `hub_runtime`. The fallback grants the shared executor acce
 
 A workspace groups circles for administration and billing. Collaborators are free and unlimited. Owners and admins create circles, manage members and issue invites. They can list all workspace circles and add themselves to one. Reading data still requires direct circle membership. Remove circle grants separately when offboarding a workspace member.
 
-Add a pending member by email or create an email-bound or shareable link with `POST /api/workspaces/:slug/invites`. Copy the returned `url` immediately and send it yourself. The Worker stores a hash and sends no email. The link signs the recipient in through Google if needed and joins the workspace and selected circles.
+Add a pending member by email or create an email-bound or shareable link with `POST /api/workspaces/:slug/invites`. Copy the returned `url` immediately and send it yourself. The Worker stores a hash and sends no email.
+
+Opening the link loads the invite landing page without signing in or using the invite. The page can preview the invite through `GET /api/invites/:token`. Following `/invite/:token/join` joins the workspace and selected circles, starting Google sign-in if needed.
 
 `GET /api/workspaces/:slug/usage` reports storage, 30-day activity and monthly operations. The free plan defaults to 512 MiB and 100,000 operations each month. Both limits are informational while accounting is best effort. The per-file 25 MiB cap still applies.
 

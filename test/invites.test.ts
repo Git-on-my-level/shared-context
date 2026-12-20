@@ -14,7 +14,7 @@ async function invitations() {
     return { url, invite, token, link: '/invite/' + token, api: '/invites/' + token };
   }
   async function begin(link: string) {
-    const start = await f.request(link);
+    const start = await f.request(link + '/join');
     assert.equal(start.status, 302);
     const google = new URL(start.headers.get('location')!);
     assert.equal(google.origin, 'https://accounts.google.com');
@@ -31,8 +31,49 @@ async function invitations() {
         { headers: { cookie: login + '; ' + proof } });
     };
   }
-  return { ...f, create, path, begin };
+  async function unavailable(link: string, status: 404 | 410) {
+    for (const cookie of ['', f.cookie]) {
+      const join = link + '/join';
+      const error = await f.request(join, { headers: { cookie, accept: 'application/json' } });
+      assert.equal(error.headers.has('set-cookie'), false);
+      await json(error, status);
+      const page = await f.request(join, { headers: { cookie, accept: 'text/html,*/*;q=0.8' } });
+      assert.equal(page.status, 302);
+      assert.equal(page.headers.get('location'), link);
+      assert.equal(page.headers.has('set-cookie'), false);
+    }
+  }
+  return { ...f, create, path, begin, unavailable };
 }
+
+test('invite landing serves the same SPA shell without looking up or redeeming any token', async () => {
+  const f = await invitations();
+  const active = await f.create({ max_uses: 1 });
+  const expired = await f.create();
+  f.sql.prepare("UPDATE invites SET expires_at='2000-01-01' WHERE id=?").run(expired.invite.id);
+  const shell = '<!doctype html><title>Shared Context</title>';
+  f.env.ASSETS.fetch = async request => {
+    assert.equal(request.url, origin + '/');
+    assert.equal(request.headers.has('cookie'), false);
+    return new Response(shell, { headers: { 'Content-Type': 'text/html', 'Cache-Control': 'public' } });
+  };
+  const before = f.calls.length;
+  for (const link of [active.link, expired.link, '/invite/bad', '/invite/' + 'z'.repeat(43)]) {
+    for (const cookie of ['', f.cookie]) {
+      const page = await f.request(link, { headers: { cookie } });
+      assert.equal(page.status, 200);
+      assert.equal(page.headers.get('content-type'), 'text/html');
+      assert.equal(page.headers.get('cache-control'), 'no-store');
+      assert.equal(page.headers.get('referrer-policy'), 'no-referrer');
+      assert.equal(page.headers.has('set-cookie'), false);
+      assert.equal(await page.text(), shell);
+    }
+  }
+  assert.equal(f.calls.length, before);
+  await json(await f.request('/invite'), 404);
+  await json(await f.request(active.link + '/extra'), 404);
+  await json(await f.request(active.link, { method: 'POST' }), 404);
+});
 
 test('email-bound preview is public, minimal and hash-only in storage and lists', async () => {
   const f = await invitations();
@@ -42,13 +83,15 @@ test('email-bound preview is public, minimal and hash-only in storage and lists'
   assert.ok(!('token_hash' in i.invite));
   const listed = JSON.stringify(await f.a(f.path));
   assert.ok(!listed.includes(i.token) && !listed.includes(digest) && !listed.includes('token_hash'));
-  assert.deepEqual(await json(await f.request('/api' + i.api)), {
+  const preview = await json(await f.request('/api' + i.api));
+  assert.deepEqual(preview, {
     workspace_name: 'Personal', workspace_role: 'admin', circle_names: ['Family'],
     email_bound: true, state: 'active',
   });
+  assert.deepEqual(await f.a(i.api), preview);
   for (const token of ['bad', 'z'.repeat(43)]) {
     await json(await f.request('/api/invites/' + token), 404);
-    await json(await f.request('/invite/' + token), 404);
+    await f.unavailable('/invite/' + token, 404);
     await f.a('/invites/' + token + '/accept', 'POST', {}, 404);
   }
   for (const input of [{ max_uses: 0 }, { expires_in_days: -1 }, { workspace_role: 'editor' },
@@ -77,12 +120,12 @@ test('Google callback binds the invite cookie, checks email and redeems once int
   assert.equal((await b('/circles')).circles[0].role, 'reader');
   assert.equal((await f.a(f.path)).invites[0].uses_count, 1);
   assert.equal((await f.a(i.api)).state, 'used_up');
-  await json(await f.request(i.link), 410);
+  await f.unavailable(i.link, 410);
   await b(i.api + '/accept', 'POST', {}, 410);
   await f.login(email);
 });
 
-test('copyable links support Google, session POST and signed-in landing with finite uses', async () => {
+test('copyable links support Google, session POST and signed-in join with finite uses', async () => {
   const f = await invitations();
   const i = await f.create({ max_uses: 3, circle_ids: [f.circle.id] });
   assert.equal((await f.a(i.api)).email_bound, false);
@@ -93,7 +136,8 @@ test('copyable links support Google, session POST and signed-in landing with fin
   const bob = f.api(await f.login('bob@example.test'));
   await bob(accept, 'POST', {});
   assert.equal((await bob('/workspaces')).workspaces.length, 2);
-  const response = await f.request(i.link, { headers: { cookie: f.cookie } });
+  const response = await f.request(i.link + '/join', { headers: { cookie: f.cookie } });
+  assert.equal(response.status, 302);
   assert.equal(response.headers.get('location'), '/');
   assert.equal((await f.a('/me')).circles[0].role, 'owner');
   assert.equal((await f.a('/workspaces')).workspaces[0].role, 'owner');
@@ -101,7 +145,7 @@ test('copyable links support Google, session POST and signed-in landing with fin
   await bob(accept, 'POST', {}, 410);
 });
 
-test('revocation and expiry between landing and callback block enrollment and leave no account', async () => {
+test('revocation and expiry between join and callback block enrollment and leave no account', async () => {
   const f = await invitations();
   for (const state of ['expired', 'revoked']) {
     const i = await f.create();
@@ -111,7 +155,7 @@ test('revocation and expiry between landing and callback block enrollment and le
     else await f.a(f.path + '/' + i.invite.id, 'DELETE');
     assert.equal((await f.a(i.api)).state, state);
     await json(await complete(email), 410);
-    await json(await f.request(i.link), 410);
+    await f.unavailable(i.link, 410);
     await f.a(i.api + '/accept', 'POST', {}, 410);
     await f.login(email, 403);
   }
