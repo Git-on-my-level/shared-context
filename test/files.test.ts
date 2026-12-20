@@ -93,3 +93,79 @@ test('MCP upload, uploader-bound HEAD verification, finalize once and download',
   await call(token, 'files', get, 404);
   await call(token, 'files', { action: 'request_upload', ...file }, 403);
 });
+
+test('upload boundaries, MIME policy and unsupported delete actions fail before signing', async () => {
+  const { rpc, token, run } = await setup();
+  for (const size_bytes of [1, 25 * 1024 * 1024]) {
+    const accepted = await run('files', {
+      action: 'request_upload',
+      filename: 'boundary.bin',
+      mime_type: 'application/octet-stream',
+      size_bytes,
+    });
+    assert.equal(accepted.size_bytes, size_bytes);
+    assert.equal(accepted.headers['Content-Type'], 'application/octet-stream');
+  }
+  const invalidUploads: Record<string, unknown>[] = [
+    { ...file, size_bytes: 0 },
+    { ...file, size_bytes: -1 },
+    { ...file, size_bytes: 1.5 },
+    { ...file, size_bytes: 25 * 1024 * 1024 + 1 },
+    { ...file, mime_type: 'text/html' },
+    { ...file, mime_type: 'image/svg+xml' },
+    { ...file, mime_type: 'IMAGE/PNG' },
+    { ...file, filename: '' },
+    { ...file, filename: 'x'.repeat(181) },
+  ];
+  for (const args of invalidUploads) {
+    const response = await rpc(token.token, 'tools/call', {
+      name: 'files',
+      arguments: { action: 'request_upload', ...args },
+    });
+    const body = await response.json();
+    assert.equal(body.error?.code, -32602, JSON.stringify(args));
+  }
+  const deleted = await rpc(token.token, 'tools/call', {
+    name: 'files',
+    arguments: { action: 'delete', file_id: crypto.randomUUID() },
+  });
+  assert.equal((await deleted.json()).error?.code, -32602);
+});
+
+test('file keys and SigV4 signing reject traversal, malformed configuration, oversize and missing objects', async () => {
+  for (const name of ['../../secret.txt', '..', '.', 'a/b/c.txt', 'a\\b.txt', 'á file.png']) {
+    const key = fileKey('circle', 'id', name);
+    const parts = key.split('/');
+    assert.equal(parts.length, 4);
+    assert.ok(!parts.includes('') && !parts.includes('.') && !parts.includes('..'), key);
+    assert.match(parts[3], /^[a-zA-Z0-9._-]+$/);
+  }
+  assert.equal(fileKey('circle', 'id', '').endsWith('/file'), true);
+
+  const signer = storage(config, () => new Date('2026-01-01T12:00:00Z'));
+  for (const key of ['', '..', 'a//b', 'a/./b', 'a/../b']) {
+    await assert.rejects(signer.get(key), /Invalid path/);
+  }
+  assert.throws(() => signer.put('safe', { ...file, size_bytes: 25 * 1024 * 1024 + 1 }));
+
+  for (const override of [
+    { S3_ENDPOINT: 'http://storage.test' },
+    { S3_ENDPOINT: 'https://storage.test/?x=1' },
+    { S3_ENDPOINT: 'https://user@storage.test' },
+    { S3_BUCKET: '' },
+    { S3_ACCESS_KEY_ID: '' },
+    { S3_SECRET_ACCESS_KEY: '' },
+    { S3_REGION: '' },
+  ]) {
+    await assert.rejects(storage({ ...config, ...override }).get('k'), /Invalid storage configuration/);
+  }
+
+  for (const response of [
+    new Response(null, { status: 404 }),
+    new Response(null, { headers: { 'content-length': '12' } }),
+    new Response(null, { headers: { 'content-length': '12', 'content-type': 'image/jpeg' } }),
+  ]) {
+    const verifier = storage(config, undefined, async () => response);
+    assert.equal(await verifier.verify('missing', file), false);
+  }
+});

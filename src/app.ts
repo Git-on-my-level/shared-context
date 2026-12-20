@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { api } from './api.ts';
 import { auth, type Bindings, type Env } from './auth.ts';
 import { mcp } from './mcp.ts';
+import { isJsonContentType } from './http.ts';
 import { Problem, check, type Database } from './model.ts';
 import { storage, type Storage } from './s3.ts';
 
@@ -31,7 +32,7 @@ export function createApp(
         'Invalid origin',
       );
     if (path.startsWith('/api/') && ['POST', 'PATCH'].includes(c.req.method))
-      check(c.req.header('content-type')?.split(';')[0] === 'application/json', 415, 'JSON required');
+      check(isJsonContentType(c.req.header('content-type')), 415, 'JSON required');
     c.set('db', connect(c.env));
     c.set('s3', objects(c.env));
     await next();
