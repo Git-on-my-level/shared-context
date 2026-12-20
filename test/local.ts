@@ -21,6 +21,23 @@ export function migrateWorkspaces(sql: DatabaseSync) {
     .replaceAll(/REFERENCES \w+/g, '$& (id)'));
 }
 
+// Execute 003's DDL, translating only PostgreSQL syntax. Safe to repeat like the real file.
+export function migrateTemplates(sql: DatabaseSync) {
+  const added = sql.prepare("SELECT 1 FROM pragma_table_info('circles') WHERE name='allow_agent_ddl'").get();
+  sql.exec(readFileSync('migrations/003_templates_radar_bootstrap.sql', 'utf8')
+    .replace(/SET LOCAL .*;/, '')
+    .replace(/ALTER TABLE circles ADD COLUMN IF NOT EXISTS (.*);/,
+      added ? '' : 'ALTER TABLE circles ADD COLUMN $1;')
+    .replace(/REVOKE ALL .*;/, '')
+    .replaceAll('uuid[]', 'text')
+    .replaceAll('text[]', 'text')
+    .replaceAll(/CHECK \(scopes .*\),/g, ',')
+    .replace(" DEFAULT now() + interval '10 minutes'", '')
+    .replaceAll('DEFAULT gen_random_uuid()', 'DEFAULT (gen_random_uuid())')
+    .replaceAll('DEFAULT now()', 'DEFAULT (now())')
+    .replaceAll(/REFERENCES \w+/g, '$& (id)'));
+}
+
 export function local(legacy = false) {
   const sql = new DatabaseSync(':memory:');
   let seq = 0;
@@ -41,7 +58,10 @@ export function local(legacy = false) {
         .replaceAll(/REFERENCES \w+/g, '$& (id)'),
     );
   }
-  if (!legacy) migrateWorkspaces(sql);
+  if (!legacy) {
+    migrateWorkspaces(sql);
+    migrateTemplates(sql);
+  }
   const calls: string[] = [];
   let schema = '',
     cid = '',
@@ -120,6 +140,7 @@ export function local(legacy = false) {
       instrument();
       return [];
     }
+    if (s.startsWith('SELECT n.nspname AS schema_name')) return radarCatalog(params[0] as string[]);
     if (s.includes('pg_total_relation_size')) return [];
     if (s.startsWith('SELECT t.relname')) {
       schema = String(params[0]);
@@ -160,7 +181,10 @@ export function local(legacy = false) {
       s += ' RETURNING 1';
       params = [...(del ? [] : Object.values(prior)), ...Object.values(match)];
     }
-    if (
+    if (schema && s.startsWith('CREATE VIEW ')) {
+      // SQLite views resolve unqualified names in their own (attached) database.
+      s = s.replace('CREATE VIEW ', 'CREATE VIEW ' + schema + '.');
+    } else if (
       schema &&
       (read ||
         (/^(INSERT INTO|CREATE TABLE|UPDATE |DELETE FROM)/i.test(s) &&
@@ -172,12 +196,14 @@ export function local(legacy = false) {
     }
     const raw = s.includes('pk::text');
     s = s
-      .replace('=ANY($2::uuid[])', ' IN (SELECT value FROM json_each($2))')
+      .replaceAll(/=ANY\((\$\d+)::\w+\[\]\)/g, ' IN (SELECT value FROM json_each($1))')
+      .replaceAll(/DEFAULT now \( \)/gi, 'DEFAULT (now())')
       .replaceAll(/::\w+/g, '')
       .replace(/ FOR (NO KEY )?UPDATE/, '');
     if (s.includes('LIMIT $3') && params[2] === null) params[2] = -1;
     const args = params.map((v) =>
-      typeof v === 'object' && v !== null ? JSON.stringify(v) : (v as string | null),
+      typeof v === 'boolean' ? Number(v)
+        : typeof v === 'object' && v !== null ? JSON.stringify(v) : (v as string | null),
     );
     const numbered = s.includes('$1');
     const bindings = Object.fromEntries(args.map((v, i) => ['$' + (i + 1), v]));
@@ -187,10 +213,31 @@ export function local(legacy = false) {
       if (read) return { payload: JSON.stringify(row) };
       for (const k of [...arrays, ...(raw ? [] : json)])
         if (row[k]) row[k] = JSON.parse(String(row[k]));
-      for (const k of ['truncated', 'shared_executor'])
+      for (const k of ['truncated', 'shared_executor', 'allow_agent_ddl'])
         if (k in row) Object.assign(row, { [k]: !!row[k] });
       return row;
     });
+  }
+  // Emulate the radar catalog probe. Sizes are a deterministic stand-in for
+  // pg_total_relation_size: 8 KiB per table plus 100 bytes per row.
+  function radarCatalog(schemas: string[]) {
+    const attached = new Set(sql.prepare('PRAGMA database_list').all().map((d) => d.name));
+    return schemas.filter((x) => attached.has(x)).sort().flatMap((x) =>
+      sql.prepare(`SELECT name,type FROM "${x}".sqlite_schema WHERE type IN ('table','view')
+        AND name NOT LIKE 'sqlite_%' ORDER BY name`).all().map(({ name, type }) => {
+        const columns = sql.prepare(`PRAGMA "${x}".table_info("${name}")`).all().map((c) => c.name);
+        const rows = Number(sql.prepare(`SELECT count(*) n FROM "${x}"."${name}"`).get()?.n);
+        const table = type === 'table';
+        return {
+          schema_name: x,
+          name,
+          kind: table ? 'table' : 'view',
+          bytes: table ? 8192 + 100 * rows : 0,
+          approx_rows: table ? rows : null,
+          has_review_by: columns.includes('review_by'),
+          has_status: columns.includes('status'),
+        };
+      }));
   }
   const db = postgres(() => ({
     async connect() {},
@@ -206,5 +253,15 @@ export function local(legacy = false) {
       }
     },
   }));
-  return { db, sql, calls };
+  // One SQLite connection cannot interleave transactions. Queue them, which also
+  // models Postgres row locks for tests that race two requests.
+  let queue: Promise<unknown> = Promise.resolve();
+  const serial: typeof db = {
+    transaction(fn, readOnly) {
+      const run = queue.then(() => db.transaction(fn, readOnly));
+      queue = run.catch(() => {});
+      return run;
+    },
+  };
+  return { db: serial, sql, calls };
 }

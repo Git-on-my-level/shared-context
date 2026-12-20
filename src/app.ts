@@ -4,6 +4,8 @@ import { z } from 'zod';
 import { api } from './api.ts';
 import { auth, type Bindings, type Env } from './auth.ts';
 import { mcp } from './mcp.ts';
+import { bootstrap, exchangePath } from './bootstrap.ts';
+import { radarRoutes } from './radar.ts';
 import { isJsonContentType } from './http.ts';
 import { Problem, check, type Database } from './model.ts';
 import { storage, type Storage } from './s3.ts';
@@ -24,7 +26,9 @@ export function createApp(
     c.header('X-Content-Type-Options', 'nosniff');
     const path = c.req.path;
     const origin = c.req.header('origin');
-    const form = path === '/oauth/authorize' || path === '/auth/logout' || path.startsWith('/api/');
+    // The bootstrap exchange is called by curl and authenticated only by its scb_ code.
+    const form = (path === '/oauth/authorize' || path === '/auth/logout' || path.startsWith('/api/')) &&
+      path !== exchangePath;
     if (path === '/mcp' || form)
       check(
         (!origin && (!form || c.req.method === 'GET')) || origin === c.env.APP_ORIGIN,
@@ -92,6 +96,8 @@ export function createApp(
   });
   auth(app, send);
   api(app);
+  bootstrap(app);
+  radarRoutes(app);
   mcp(app);
   app.notFound((c) =>
     /^\/(api|invite|oauth|auth|mcp|\.well-known)(\/|$)/.test(c.req.path) || c.req.method !== 'GET'

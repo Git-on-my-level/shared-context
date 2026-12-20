@@ -84,6 +84,7 @@ function icon(name, cls = 'ic') {
     edit: 'M3.5 12.5h2l7-7-2-2-7 7zM9.5 4.5l2 2',
     alert: 'M8 2.5 14 13H2zM8 6.5v3M8 11.2v.1',
     grid: 'M3 3h4v4H3zM9 3h4v4H9zM3 9h4v4H3zM9 9h4v4H9z',
+    radar: 'M2.5 2.5h11v11h-11zM2.5 8.5h6v5M8.5 2.5v11M8.5 6h5',
   };
   return svg('svg', { class: cls, viewBox: '0 0 16 16', 'aria-hidden': 'true' }, svg('path', { d: paths[name] }));
 }
@@ -528,6 +529,7 @@ function setWorkspace(ws, navigate = true) {
 /* ---------- chrome: switcher, nav, sidebar circles ---------- */
 
 const NAV = [
+  { view: 'overview', label: 'Overview', icon: 'radar' },
   { view: 'circles', label: 'Circles', icon: 'circles' },
   { view: 'members', label: 'Members', icon: 'users', match: ['members', 'invites'] },
   { view: 'usage', label: 'Usage', icon: 'chart' },
@@ -755,7 +757,7 @@ async function route() {
   renderChrome();
   const seq = ++renderSeq;
   if (!state.ws) return renderNoWorkspace();
-  const views = { circles: viewCircles, circle: viewCircle, members: viewMembers, invites: viewMembers, usage: viewUsage, agents: viewAgents };
+  const views = { overview: viewOverview, circles: viewCircles, circle: viewCircle, members: viewMembers, invites: viewMembers, usage: viewUsage, agents: viewAgents };
   const fn = views[r.view] || viewCircles;
   try {
     await fn(seq, r);
@@ -851,7 +853,31 @@ async function viewCircles(seq) {
 }
 
 /* Circle create / edit */
-function editCircle(circle) {
+const TEMPLATE_FALLBACK = [{ name: 'blank', label: 'Blank', summary: 'Empty schema. Agents may create their own tables.', tables: [], views: [], allow_agent_ddl: true, description: '' }];
+async function circleTemplates() {
+  if (!state.templates) state.templates = (await api('circle-templates')).templates;
+  return state.templates;
+}
+function ddlToggle(checked) {
+  const box = h('input', { type: 'checkbox', name: 'allow_agent_ddl', id: 'allow-ddl', checked });
+  const wrap = h(
+    'div',
+    { class: 'check toggle-row' },
+    box,
+    h('label', { for: 'allow-ddl' }, h('span', null, 'Agents can change the schema'), h('small', null, 'Off keeps agents to row changes in the existing tables. Turn on only when a new table or column is truly needed.')),
+  );
+  return { box, wrap };
+}
+async function editCircle(circle) {
+  let templates = [];
+  if (!circle) {
+    try {
+      templates = await circleTemplates();
+    } catch (e) {
+      if (e?.status === 401) return;
+      templates = TEMPLATE_FALLBACK;
+    }
+  }
   const body = [];
   let nameField;
   if (circle) {
@@ -863,18 +889,44 @@ function editCircle(circle) {
   }
   const desc = h('textarea', { name: 'description', maxlength: 4000, rows: 5, placeholder: 'e.g. One row per guest. Dates in ISO 8601. Never delete — mark cancelled.' });
   desc.value = circle?.description || '';
+  const ddl = ddlToggle(circle ? !!circle.allow_agent_ddl : false);
+  if (!circle) {
+    // Template picker: prefill conventions and the schema lock until the person edits them.
+    let descTouched = false;
+    let ddlTouched = false;
+    desc.addEventListener('input', () => (descTouched = true));
+    ddl.box.addEventListener('change', () => (ddlTouched = true));
+    const apply = (t) => {
+      if (!descTouched) desc.value = t.description;
+      if (!ddlTouched) ddl.box.checked = t.allow_agent_ddl;
+    };
+    const list = h('div', { class: 'template-list', role: 'radiogroup', 'aria-label': 'Starter template' });
+    const initial = templates.find((t) => t.name === 'core') || templates[0];
+    for (const t of templates) {
+      const id = 'tpl-' + t.name;
+      const radio = h('input', { type: 'radio', name: 'template', value: t.name, id, checked: t === initial });
+      radio.addEventListener('change', () => apply(t));
+      const shape = t.tables.length ? t.tables.join(', ') : 'No tables';
+      list.append(h('div', { class: 'template-option' }, radio, h('label', { for: id }, h('strong', null, t.label, t.name === 'core' ? h('span', { class: 'pill accent' }, 'Recommended') : null), h('small', null, t.summary), h('small', { class: 'mono truncate', title: shape }, shape))));
+    }
+    if (initial) apply(initial);
+    body.push(h('fieldset', { class: 'field group' }, h('legend', null, 'Start from'), list));
+  }
   body.push(field('Conventions for agents', desc, 'Agents read this before every change.'));
+  body.push(h('fieldset', { class: 'field group' }, h('legend', null, 'Schema'), ddl.wrap));
   if (!circle) body.unshift(h('div', { class: 'context-chip' }, h('span', { class: 'ws-avatar xs ' + hue(state.ws.name), 'aria-hidden': 'true' }, initials(state.ws.name)), h('span', { class: 'truncate' }, 'In ' + state.ws.name)));
   openModal({
-    title: circle ? 'Edit circle' : 'New circle',
+    title: circle ? 'Circle settings' : 'New circle',
+    size: circle ? '' : 'md',
     body,
     footer: footer('Cancel', circle ? 'Save changes' : 'Create circle'),
     onSubmit: async (data) => {
-      const payload = { name: data.get('name').trim(), description: data.get('description') };
+      const payload = { name: data.get('name').trim(), description: data.get('description'), allow_agent_ddl: data.get('allow_agent_ddl') === 'on' };
       if (circle) {
         await api('circles/' + enc(circle.slug), 'PATCH', payload);
       } else {
         if (data.get('slug')) payload.slug = data.get('slug');
+        if (data.get('template')) payload.template = data.get('template');
         const res = await api('workspaces/' + enc(state.ws.slug) + '/circles', 'POST', payload);
         state.ws.circles_count++;
         circle = res.circle;
@@ -903,11 +955,11 @@ async function viewCircle(seq, r) {
   if (!c) return mount(seq, back, emptyState('circles', 'Circle not found', 'It may have moved or you no longer have access.', h('a', { class: 'button secondary', href: href('circles') }, 'All circles')));
   const manage = c.role === 'owner' || isAdmin();
   const actions = [];
-  if (manage) actions.push(h('button', { type: 'button', class: 'secondary', onclick: () => editCircle(c) }, icon('edit'), 'Edit'));
+  if (manage) actions.push(h('button', { type: 'button', class: 'secondary', onclick: () => editCircle(c) }, icon('edit'), 'Settings'));
   if (manage) actions.push(h('button', { type: 'button', onclick: () => addCircleMember(c) }, icon('plus'), 'Add member'));
   const head = page(c.name, {
     eyebrow: back,
-    subtitle: h('span', { class: 'meta-line' }, h('span', { class: 'mono' }, c.slug), c.role ? pill(CIRCLE_ROLES[c.role], c.role === 'owner' ? 'accent' : '') : pill('Workspace admin', 'outline')),
+    subtitle: h('span', { class: 'meta-line' }, h('span', { class: 'mono' }, c.slug), c.role ? pill(CIRCLE_ROLES[c.role], c.role === 'owner' ? 'accent' : '') : pill('Workspace admin', 'outline'), c.allow_agent_ddl === false ? h('span', { class: 'pill outline', title: 'Agents can change rows but not tables. Change it in Settings.' }, icon('lock'), 'Schema locked') : null),
     actions,
   });
   const body = h('div', { class: 'circle-detail' });
@@ -936,6 +988,7 @@ async function viewCircle(seq, r) {
   body.append(
     h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, 'Conventions')), c.description ? h('p', { class: 'prose' }, c.description) : h('p', { class: 'muted' }, manage ? 'No conventions yet. Add a few lines so agents keep the data consistent.' : 'No conventions yet.')),
   );
+  if (c.role) body.append(circleShapeCard(c));
   const membersCard = h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, 'Members'), c.members_count != null ? h('span', { class: 'count' }, nf.format(c.members_count)) : null), skeleton(3));
   body.append(membersCard);
   mount(seq, head, body);
@@ -1467,11 +1520,292 @@ function agentTable(u) {
   return section;
 }
 
+/* Overview: a high-level "disk usage tree" of the workspace. Abstract shapes only:
+   sizes, row counts, freshness and commit pulse. No rows, no SQL. */
+
+const FRESH = {
+  active: { label: 'Active', hint: 'Written in the last 7 days' },
+  quiet: { label: 'Quiet', hint: 'Last write 8–30 days ago' },
+  stale: { label: 'Going stale', hint: 'No writes for 30+ days' },
+  empty: { label: 'Empty', hint: 'Nothing written yet' },
+};
+const TREND = {
+  up: ['↑', 'Growing'],
+  down: ['↓', 'Slowing'],
+  flat: ['→', 'Steady'],
+  new: ['✦', 'New'],
+  idle: ['·', 'Idle'],
+};
+const timeFmt = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+function relTime(value) {
+  if (!value) return 'never';
+  const s = (Date.now() - Date.parse(value)) / 1000;
+  if (s < 60) return 'just now';
+  if (s < 3600) return Math.round(s / 60) + ' min ago';
+  if (s < 86400) return Math.round(s / 3600) + ' h ago';
+  const d = Math.round(s / 86400);
+  if (d < 30) return d === 1 ? 'yesterday' : d + ' days ago';
+  return date(value);
+}
+function freshDot(f) {
+  return h('span', { class: 'fresh-dot fr-' + f, title: FRESH[f].label + ' · ' + FRESH[f].hint, 'aria-hidden': 'true' });
+}
+function trendTag(t) {
+  const [glyph, label] = TREND[t] || TREND.idle;
+  return h('span', { class: 'trend trend-' + t, title: label + ' (last 7 days vs. the 23 before)' }, h('span', { 'aria-hidden': 'true' }, glyph), h('span', { class: 'trend-text' }, label));
+}
+function freshLegend(counts) {
+  return h(
+    'ul',
+    { class: 'legend fresh-legend' },
+    Object.entries(FRESH).map(([k, v]) => h('li', { title: v.hint }, freshDot(k), v.label + ' ', counts ? h('strong', null, nf.format(counts[k] || 0)) : null)),
+  );
+}
+function sizeBar(value, max, fresh, label) {
+  const w = max ? Math.max(value ? 2 : 0, (value / max) * 100) : 0;
+  const s = svg('svg', { class: 'size-bar', viewBox: '0 0 100 8', preserveAspectRatio: 'none', 'aria-hidden': 'true' });
+  s.append(svg('rect', { class: 'track', x: 0, y: 0, width: 100, height: 8, rx: 2 }), svg('rect', { class: 'bar fr-' + fresh, x: 0, y: 0, width: w, height: 8, rx: 2 }));
+  if (label) s.append(svg('title', {}, label));
+  return s;
+}
+
+// Squarified treemap (Bruls et al.) over items with a positive .value.
+function squarify(items, x, y, w, h) {
+  const total = items.reduce((s, i) => s + i.value, 0);
+  if (!total || w <= 0 || h <= 0) return [];
+  const scale = (w * h) / total;
+  let rest = items.map((i) => ({ ...i, area: i.value * scale }));
+  const out = [];
+  const worst = (row, side) => {
+    const sum = row.reduce((s, r) => s + r.area, 0);
+    const max = Math.max(...row.map((r) => r.area));
+    const min = Math.min(...row.map((r) => r.area));
+    return Math.max((side * side * max) / (sum * sum), (sum * sum) / (side * side * min));
+  };
+  while (rest.length) {
+    const side = Math.min(w, h);
+    let n = 1;
+    while (n < rest.length && worst(rest.slice(0, n + 1), side) <= worst(rest.slice(0, n), side)) n++;
+    const row = rest.slice(0, n);
+    const sum = row.reduce((s, r) => s + r.area, 0);
+    if (w >= h) {
+      const cw = sum / h;
+      let cy = y;
+      for (const r of row) {
+        const rh = r.area / cw;
+        out.push({ ...r, x, y: cy, w: cw, h: rh });
+        cy += rh;
+      }
+      x += cw;
+      w -= cw;
+    } else {
+      const rh = sum / w;
+      let cx = x;
+      for (const r of row) {
+        const rw = r.area / rh;
+        out.push({ ...r, x: cx, y, w: rw, h: rh });
+        cx += rw;
+      }
+      y += rh;
+      h -= rh;
+    }
+    rest = rest.slice(n);
+  }
+  return out;
+}
+function fitText(text, width, px = 7) {
+  const room = Math.floor(width / px);
+  if (room < 3) return '';
+  return text.length <= room ? text : text.slice(0, room - 1) + '…';
+}
+function treemapSvg(circles, W) {
+  const H = Math.round(Math.max(200, Math.min(380, W * 0.5)));
+  const root = svg('svg', { class: 'treemap-svg', viewBox: '0 0 ' + W + ' ' + H, width: W, height: H, role: 'img', 'aria-label': 'Circles sized by storage and colored by freshness' });
+  const total = circles.reduce((s, c) => s + c.bytes, 0);
+  // Keep empty circles visible as small tiles.
+  const floor = Math.max(total * 0.03, 1);
+  const items = circles.map((c) => ({ c, value: Math.max(c.bytes, floor) })).sort((a, b) => b.value - a.value);
+  for (const cell of squarify(items, 0, 0, W, H)) {
+    const { c } = cell;
+    const x = cell.x + 2, y = cell.y + 2, w = Math.max(0, cell.w - 4), hgt = Math.max(0, cell.h - 4);
+    const tip = c.name + ' · ' + bytes(c.bytes) + ' · ' + num(c.rows) + ' rows · ' + FRESH[c.freshness].label + ' · last write ' + relTime(c.last_activity_at);
+    const link = svg('a', { href: href('circle', c.slug), class: 'tm-link', 'aria-label': tip });
+    link.append(svg('rect', { class: 'tm-cell fr-' + c.freshness, x, y, width: w, height: hgt, rx: 8 }), svg('title', {}, tip));
+    const labelled = w > 60 && hgt > 34;
+    if (labelled) {
+      link.append(svg('text', { class: 'tm-label', x: x + 10, y: y + 20 }, fitText(c.name, w - 20, 7.4)));
+      if (hgt > 50) link.append(svg('text', { class: 'tm-sub', x: x + 10, y: y + 37 }, fitText(bytes(c.bytes) + ' · ' + num(c.rows) + ' rows', w - 20, 6.6)));
+    }
+    // Nested tables and the files bucket, like a disk usage map.
+    const inner = { x: x + 6, y: y + (labelled && hgt > 50 ? 46 : labelled ? 30 : 6), w: w - 12 };
+    inner.h = y + hgt - 6 - inner.y;
+    if (c.tables && inner.w > 40 && inner.h > 26) {
+      const parts = c.tables.filter((t) => t.kind === 'table').map((t) => ({ t, value: t.bytes, name: t.name, fresh: t.freshness, sub: num(t.rows) + ' rows' }));
+      if (c.files.count) parts.push({ value: c.files.bytes, name: 'uploads', fresh: c.freshness, sub: plural(c.files.count, 'file'), file: true });
+      const sum = parts.reduce((s, p) => s + p.value, 0);
+      const minPart = sum * 0.04;
+      const sized = parts.filter((p) => p.value > 0).map((p) => ({ ...p, value: Math.max(p.value, minPart) })).sort((a, b) => b.value - a.value);
+      for (const p of squarify(sized, inner.x, inner.y, inner.w, inner.h)) {
+        const px = p.x + 1.5, py = p.y + 1.5, pw = Math.max(0, p.w - 3), ph = Math.max(0, p.h - 3);
+        link.append(svg('rect', { class: 'tm-part fr-' + p.fresh + (p.file ? ' tm-files' : ''), x: px, y: py, width: pw, height: ph, rx: 4 }, svg('title', {}, c.name + ' / ' + p.name + ' · ' + bytes(p.value) + ' · ' + p.sub)));
+        if (pw > 54 && ph > 20) link.append(svg('text', { class: 'tm-part-label', x: px + 6, y: py + 14 }, fitText(p.name, pw - 12, 6.4)));
+      }
+    }
+    root.append(link);
+  }
+  return root;
+}
+function mapCard(r) {
+  const holder = h('div', { class: 'treemap' });
+  let lastWidth = 0;
+  const observer = new ResizeObserver(() => {
+    if (!holder.isConnected) return observer.disconnect();
+    const width = Math.round(holder.clientWidth);
+    if (!width || width === lastWidth) return;
+    lastWidth = width;
+    holder.replaceChildren(treemapSvg(r.circles, width));
+  });
+  observer.observe(holder);
+  return h(
+    'section',
+    { class: 'card map-card' },
+    h('div', { class: 'card-head' }, h('h2', null, 'Context map'), h('small', null, 'Size is storage · color is last write')),
+    holder,
+    freshLegend(r.totals.freshness),
+  );
+}
+function tableRow(t, max, circle) {
+  const review = t.review && t.review.stale ? pill(nf.format(t.review.stale) + ' overdue', 'warn') : null;
+  const meta = t.kind === 'view' ? 'view' : num(t.rows) + (t.rows_exact ? '' : '≈') + ' rows · ' + (t.last_write_at ? 'written ' + relTime(t.last_write_at) : 'no writes yet');
+  return h(
+    'li',
+    { class: 'tree-row child' },
+    freshDot(t.freshness),
+    h('span', { class: 'tree-name' }, h('span', { class: 'mono truncate', title: t.name }, t.name), review),
+    sizeBar(t.bytes, max, t.freshness, circle + ' / ' + t.name + ' · ' + bytes(t.bytes)),
+    h('span', { class: 'tree-size' }, t.kind === 'view' ? '—' : bytes(t.bytes)),
+    h('small', { class: 'tree-meta' }, meta),
+  );
+}
+function filesRow(c, max) {
+  const kinds = (c.files.kinds || []).map((k) => k.kind + ' ' + k.count).join(', ');
+  return h(
+    'li',
+    { class: 'tree-row child' },
+    freshDot(c.freshness),
+    h('span', { class: 'tree-name' }, h('span', null, 'Uploads (S3)')),
+    sizeBar(c.files.bytes, max, c.freshness, 'Uploaded files · ' + bytes(c.files.bytes)),
+    h('span', { class: 'tree-size' }, bytes(c.files.bytes)),
+    h('small', { class: 'tree-meta' }, plural(c.files.count, 'file') + (kinds ? ' · ' + kinds : '')),
+  );
+}
+function circleChildren(c) {
+  const list = h('ul', { class: 'tree-children' });
+  const tables = (c.tables || []).filter((t) => t.kind === 'table');
+  const max = Math.max(c.bytes, 1);
+  for (const t of tables) list.append(tableRow(t, max, c.name));
+  if (c.files.count) list.append(filesRow(c, max));
+  const views = (c.tables || []).filter((t) => t.kind === 'view');
+  if (views.length) list.append(h('li', { class: 'tree-note' }, h('small', null, 'Views: ', views.map((v) => v.name).join(', '))));
+  if (!tables.length && !c.files.count) list.append(h('li', { class: 'tree-note' }, h('small', null, 'No tables or files yet.')));
+  return list;
+}
+function circleLine(c, max, tag = 'div') {
+  return h(
+    tag,
+    { class: 'tree-row' },
+    freshDot(c.freshness),
+    h('span', { class: 'tree-name' }, h('strong', { class: 'truncate', title: c.name }, c.name), trendTag(c.trend), c.review?.stale ? pill(nf.format(c.review.stale) + ' overdue', 'warn') : null),
+    sizeBar(c.bytes, max, c.freshness, c.name + ' · ' + bytes(c.bytes)),
+    h('span', { class: 'tree-size' }, bytes(c.bytes)),
+    h('small', { class: 'tree-meta' }, num(c.rows) + ' rows · ' + (c.last_activity_at ? 'last write ' + relTime(c.last_activity_at) : 'no writes yet')),
+  );
+}
+function treeCard(r) {
+  const max = Math.max(...r.circles.map((c) => c.bytes), 1);
+  const list = h('ul', { class: 'tree' });
+  for (const c of r.circles) {
+    if (c.access === 'data') {
+      const details = h('details', { class: 'tree-item' }, circleLine(c, max, 'summary'), circleChildren(c));
+      const open = h('a', { href: href('circle', c.slug), class: 'tree-open' }, 'Open circle');
+      details.append(h('div', { class: 'tree-foot' }, open, c.contributors?.length ? h('small', null, 'Top writers: ' + c.contributors.map((p) => p.agent_label || p.author_email).join(', ')) : null));
+      list.append(h('li', null, details));
+    } else {
+      list.append(h('li', { class: 'tree-item locked' }, circleLine(c, max), h('small', { class: 'tree-note' }, icon('lock'), 'Aggregate only. Join the circle to see its tables.')));
+    }
+  }
+  return h('section', { class: 'card flush tree-card' }, h('div', { class: 'card-head pad' }, h('h2', null, 'Storage tree'), h('small', null, 'Largest first · expand a circle for its tables')), list);
+}
+function pulseList(pulse, showCircle = true) {
+  if (!pulse.length) return emptyState('clock', 'No commits yet', 'Writes from people and agents show up here.');
+  const list = h('ul', { class: 'rows pulse' });
+  for (const p of pulse) {
+    const who = p.agent_label || p.author_email || 'Unknown';
+    const meta = [];
+    if (showCircle && p.circle_name) meta.push(p.circle_name);
+    meta.push(p.agent_label ? p.agent_label + ' for ' + p.author_email : p.author_email);
+    meta.push(p.revert ? 'revert' : p.row_changes_count ? '+' + num(p.row_changes_count) + ' row ' + (p.row_changes_count === 1 ? 'change' : 'changes') : 'schema');
+    list.append(
+      h(
+        'li',
+        { class: 'row pulse-row' },
+        h('div', { class: 'who' }, avatar(who, 'sm'), h('div', { class: 'who-text' }, h('span', { class: 'truncate-2 pulse-msg' }, p.message), h('small', { class: 'truncate' }, meta.join(' · ')))),
+        h('small', { class: 'pulse-time', title: p.created_at ? new Date(p.created_at).toLocaleString() : '' }, relTime(p.created_at)),
+      ),
+    );
+  }
+  return list;
+}
+function pulseCard(pulse) {
+  return h('section', { class: 'card flush' }, h('div', { class: 'card-head pad' }, h('h2', null, 'Recent commits'), h('small', null, 'Who wrote what, newest first')), pulseList(pulse));
+}
+async function viewOverview(seq) {
+  const head = page('Overview', { subtitle: 'Where the context lives, what is growing and what is going stale' });
+  if (!view.querySelector('.map-card')) mount(seq, head, skeleton(4, 'tiles'), skeleton(5));
+  const r = await api('workspaces/' + enc(state.ws.slug) + '/radar');
+  if (!current(seq)) return;
+  if (!r.circles.length) {
+    return mount(
+      seq,
+      head,
+      isAdmin()
+        ? emptyState('radar', 'Nothing to map yet', 'Create a circle and connect an agent. Its tables, files and commits show up here.', h('button', { type: 'button', onclick: () => editCircle() }, icon('plus'), 'New circle'))
+        : emptyState('radar', 'Nothing to map yet', 'Ask an admin of ' + state.ws.name + ' to add you to a circle.'),
+    );
+  }
+  const t = r.totals;
+  const overdue = tile('Overdue reviews', num(t.stale_rows), t.stale_rows ? 'Active rows past review_by' : 'Nothing overdue');
+  if (t.stale_rows) overdue.classList.add('warn');
+  const tiles = h(
+    'div',
+    { class: 'tiles' },
+    tile('Footprint', bytes(t.bytes), plural(t.tables, 'table') + ' · ' + plural(t.files, 'file')),
+    tile('Rows', num(t.rows), 'Across ' + plural(t.circles, 'circle')),
+    tile('Commits · 7 days', num(t.commits_7d), num(t.commits_30d) + ' in 30 days'),
+    overdue,
+  );
+  mount(seq, head, tiles, mapCard(r), h('div', { class: 'overview-grid' }, treeCard(r), pulseCard(r.pulse)));
+}
+/* Circle drill-down: the same abstract shapes for one circle. */
+function circleShapeCard(c) {
+  const card = h('section', { class: 'card flush shape-card' }, h('div', { class: 'card-head pad' }, h('h2', null, 'Shape'), h('small', null, 'Tables, files and recent commits')), skeleton(3));
+  api('circles/' + enc(c.slug) + '/summary')
+    .then(({ circle: s, pulse }) => {
+      if (!card.isConnected) return;
+      const stats = h('div', { class: 'shape-stats' }, freshDot(s.freshness), h('span', null, FRESH[s.freshness].label), trendTag(s.trend), h('span', null, bytes(s.bytes)), h('span', null, num(s.rows) + ' rows'), h('span', null, num(s.commits_7d) + ' commits this week'), s.review?.stale ? pill(nf.format(s.review.stale) + ' overdue', 'warn') : null);
+      card.querySelector('.skeleton').replaceWith(h('div', { class: 'shape-body' }, stats, circleChildren(s), h('h3', { class: 'shape-sub' }, 'Recent commits'), pulseList(pulse, false)));
+    })
+    .catch((e) => card.isConnected && card.querySelector('.skeleton')?.replaceWith(h('p', { class: 'muted pad' }, e.message)));
+  return card;
+}
+
 /* Agents: MCP endpoint + bearer tokens (original feature, restyled) */
 
 // One source for the quick-start prompt. circle = {name, slug} narrows to one circle;
 // circles = [{name, slug}] lists a token's circles; token replaces the placeholder.
-function buildPrompt({ origin, workspaceName, circle = null, circles = [], token = null }) {
+// bootstrap = {code, expires_at} swaps the token for a single-use setup code that the
+// agent exchanges once and stores at ~/.config/shared-context/token.
+function buildPrompt({ origin, workspaceName, circle = null, circles = [], token = null, bootstrap = null }) {
   const one = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
   const url = origin + '/mcp';
   const label = (c) => one(c.name) + ' (' + c.slug + ')';
@@ -1480,17 +1814,35 @@ function buildPrompt({ origin, workspaceName, circle = null, circles = [], token
   else if (circles.length) where += ' — circles: ' + circles.map(label).join(', ');
   const args = circle ? '{"circle":"' + circle.slug + '"}' : '{}';
   const secret = token || '<YOUR_TOKEN>';
+  const file = '~/.config/shared-context/token';
+  const expiry = bootstrap?.expires_at ? new Date(bootstrap.expires_at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'in 10 minutes';
+  const connect = bootstrap
+    ? [
+        '## Connect (one-time setup)',
+        '- MCP endpoint: ' + url + ' (Streamable HTTP, JSON-RPC 2.0, POST only)',
+        '- Run this once now. It trades a single-use setup code (expires ' + expiry + ') for your own token and saves it to ' + file + ' (mode 600). The code stops working after this.',
+        '',
+        '  (umask 077 && mkdir -p ~/.config/shared-context && curl -fsS -X POST ' + origin + "/api/tokens/exchange -H 'Accept: text/plain' -H 'Content-Type: application/json' -H 'Authorization: Bearer " + bootstrap.code + "' -d '{}' -o " + file + ') && chmod 600 ' + file + " && echo 'Shared Context token saved'",
+        '',
+        '- A 409 or 410 means the code was already used or has expired: ask your human for a fresh setup prompt. Never guess or reuse codes.',
+        '- Never print, paste, log or commit the saved token. Load it in each session:',
+        '',
+        '  export SHARED_CONTEXT_TOKEN="$(cat ' + file + ')"',
+      ]
+    : [
+        '## Connect',
+        '- MCP endpoint: ' + url + ' (Streamable HTTP, JSON-RPC 2.0, POST only)',
+        '- Auth: Authorization: Bearer $SHARED_CONTEXT_TOKEN, or OAuth if your client supports it (approves one circle for one hour).',
+        '- Keep the token in an env var, OS keychain or your agent’s secret settings. Never put it in git, logs or chat.',
+        '',
+        "  export SHARED_CONTEXT_TOKEN='" + secret + "'",
+      ];
   return [
     '# Shared Context: agent quick start',
     '',
     'You are connecting to Shared Context (' + where + '): a shared SQL database with commit history and file storage that people and agents work in together. It is the source of truth for this work.',
     '',
-    '## Connect',
-    '- MCP endpoint: ' + url + ' (Streamable HTTP, JSON-RPC 2.0, POST only)',
-    '- Auth: Authorization: Bearer $SHARED_CONTEXT_TOKEN, or OAuth if your client supports it (approves one circle for one hour).',
-    '- Keep the token in an env var, OS keychain or your agent’s secret settings. Never put it in git, logs or chat.',
-    '',
-    "  export SHARED_CONTEXT_TOKEN='" + secret + "'",
+    ...connect,
     '  claude mcp add --transport http shared-context ' + url + ' --header "Authorization: Bearer $SHARED_CONTEXT_TOKEN"',
     '',
     'Other MCP clients (JSON config):',
@@ -1502,7 +1854,7 @@ function buildPrompt({ origin, workspaceName, circle = null, circles = [], token
     '## Tools',
     '- discover {circle?}: circles, conventions, permissions, schemas, recent commits, head_commit_id',
     '- query {circle | circles[], sql, params?}: one SELECT with $1 params; across circles use slug.table, hyphens → underscores; max 500 rows / 32 KiB',
-    '- commit {circle, message, sql, expected_head}: one atomic SQL batch in one circle; every table needs a PRIMARY KEY; additive DDL and row changes only',
+    '- commit {circle, message, sql, expected_head}: one atomic SQL batch in one circle; every table needs a PRIMARY KEY; additive DDL and row changes only; DDL only where discover shows allow_agent_ddl: true',
     '- history {circle, action: log|diff|blame|revert, commit_id?, table?, pk?}: revert makes a new commit and reverses row changes only',
     '- files {action: request_upload|finalize_upload|get_download_url}: request a PUT URL, PUT the bytes, finalize, store the file UUID in a column; download URLs expire',
     '',
@@ -1528,24 +1880,80 @@ function buildPrompt({ origin, workspaceName, circle = null, circles = [], token
     'Confirm you can connect by calling discover and reply with the circle names and one-line summaries.',
   ].join('\n');
 }
+// Copy text that is still being produced. ClipboardItem keeps the user gesture alive in
+// Safari while the setup code is minted; other browsers fall back to writeText.
+async function copyPending(pending) {
+  if (window.ClipboardItem && navigator.clipboard?.write) {
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ 'text/plain': pending.then((t) => new Blob([t], { type: 'text/plain' })) })]);
+      return true;
+    } catch {
+      // Fall through to writeText once the text is ready.
+    }
+  }
+  try {
+    return await copyText(await pending);
+  } catch {
+    return false;
+  }
+}
 function quickStartCard() {
   const ws = state.ws;
   const circles = state.circles.filter((c) => c.workspace_slug === ws.slug && c.role).sort((a, b) => a.name.localeCompare(b.name));
   const options = { '': 'Whole workspace — ' + ws.name };
   for (const c of circles) options[c.id] = c.name + ' (' + c.slug + ')';
   const scope = selectEl('prompt-scope', options, '');
-  const promptText = () => buildPrompt({ origin: location.origin, workspaceName: ws.name, circle: circles.find((c) => c.id === scope.value) || null });
+  const access = selectEl('prompt-access', { write: 'Read and write', read: 'Read only' }, 'write');
+  const chosen = () => circles.find((c) => c.id === scope.value) || null;
+  const promptText = (bootstrap = null) => buildPrompt({ origin: location.origin, workspaceName: ws.name, circle: chosen(), bootstrap });
   const preview = h('pre', { class: 'prompt-preview', id: 'prompt-preview', tabindex: '0', role: 'region', 'aria-label': 'Prompt preview' });
-  const render = () => (preview.textContent = promptText());
+  const render = () => (preview.textContent = promptText({ code: '<SETUP_CODE minted when you copy>', expires_at: null }));
   render();
   scope.onchange = render;
-  const [copy, live] = copyButton('Copy prompt', promptText, {
-    primary: true,
+  const status = h('div', { class: 'callout ok setup-status', role: 'status', 'aria-live': 'polite', hidden: true });
+  const fallback = h('textarea', { class: 'mono prompt-fallback', rows: 6, readOnly: true, hidden: true, 'aria-label': 'Setup prompt', spellcheck: 'false' });
+  const setup = h('button', { type: 'button', class: 'copy-btn prompt-copy', disabled: !circles.length }, icon('copy'), h('span', null, 'Copy setup prompt'));
+  setup.onclick = async () => {
+    const picked = chosen() ? [chosen()] : circles.slice(0, 100);
+    setup.disabled = true;
+    status.hidden = true;
+    fallback.hidden = true;
+    const pending = api('bootstrap-tokens', 'POST', {
+      label: 'Quick start · ' + (chosen()?.name || ws.name),
+      scopes: access.value === 'read' ? ['read'] : ['read', 'write'],
+      allowed_circle_ids: picked.map((c) => c.id),
+      expires_at: null,
+    }).then((b) => ({ b, text: promptText({ code: b.bootstrap_token, expires_at: b.expires_at }) }));
+    pending.catch(() => {});
+    const copied = await copyPending(pending.then((r) => r.text));
+    let minted;
+    try {
+      minted = await pending;
+    } catch (e) {
+      fail(e);
+      setup.disabled = false;
+      return;
+    }
+    setup.disabled = false;
+    const until = timeFmt.format(new Date(minted.b.expires_at));
+    status.replaceChildren(icon('check'), h('span', null, h('strong', null, copied ? 'Setup prompt copied.' : 'Setup code ready.'), ' Paste it into your agent before ' + until + '. The code works once and expires in 10 minutes; the agent saves its own token to ~/.config/shared-context/token.'));
+    status.hidden = false;
+    if (!copied) {
+      fallback.value = minted.text;
+      fallback.hidden = false;
+      fallback.focus();
+      fallback.select();
+      toast('Press Ctrl+C or ⌘C to copy', 'error');
+    } else toast('Setup prompt copied · expires ' + until);
+  };
+  const [plain, live] = copyButton('Copy without token', () => promptText(), {
     cls: 'prompt-copy',
     announce: 'Prompt copied to clipboard',
     onFail: () => {
-      preview.focus();
-      getSelection()?.selectAllChildren(preview);
+      fallback.value = promptText();
+      fallback.hidden = false;
+      fallback.focus();
+      fallback.select();
     },
   });
   const toggle = h('button', { type: 'button', class: 'secondary sm', 'aria-expanded': 'false', 'aria-controls': 'prompt-preview' }, 'Expand');
@@ -1559,9 +1967,12 @@ function quickStartCard() {
     { class: 'card quick-start' },
     h('div', { class: 'card-head' }, h('h2', null, 'Agent quick start')),
     h('p', { class: 'muted' }, 'Paste this into any agent. It connects, orients and follows the house rules.'),
-    h('div', { class: 'quick-controls' }, field('Scope', scope), copy, live),
+    h('div', { class: 'quick-controls' }, field('Scope', scope), field('Access', access), h('div', { class: 'quick-buttons' }, setup, plain, live)),
+    h('p', { class: 'setup-note' }, icon('clock'), h('span', null, h('strong', null, 'Copy setup prompt'), ' mints a single-use setup code that expires in 10 minutes. The agent trades it for its own token, so no long-lived secret lands in the chat.')),
+    status,
+    fallback,
     preview,
-    h('div', { class: 'quick-foot' }, h('small', null, 'Replace <YOUR_TOKEN> with a token minted below, or mint one to copy a ready-to-use prompt.'), toggle),
+    h('div', { class: 'quick-foot' }, h('small', null, circles.length ? 'Copy without token leaves <YOUR_TOKEN> to fill in from + Mint token.' : 'Join or create a circle in this workspace to mint a setup code.'), toggle),
   );
 }
 
