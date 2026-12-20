@@ -2,6 +2,7 @@ import type { Hono } from 'hono';
 import { z } from 'zod';
 import { bearer, type Bindings } from './auth.ts';
 import { bytes } from './crypto.ts';
+import { isJsonContentType } from './http.ts';
 import { context, type Hub } from './context.ts';
 import { Problem, check, discover, query, commit, history, fileAction } from './model.ts';
 
@@ -62,6 +63,16 @@ const rpc = z.object({
   method: z.string(),
   params: z.record(z.string(), z.unknown()).optional(),
 });
+const rpcResponse = z
+  .strictObject({
+    jsonrpc: z.literal('2.0'),
+    id: z.union([z.string().max(128), z.int(), z.null()]),
+    result: z.unknown().optional(),
+    error: z
+      .strictObject({ code: z.number(), message: z.string(), data: z.unknown().optional() })
+      .optional(),
+  })
+  .refine((value) => ('result' in value) !== ('error' in value));
 type RpcId = string | number | null;
 const reply = (id: RpcId, result: unknown) => ({ jsonrpc: '2.0', id, result });
 const failure = (id: RpcId, code: number, message: string) => ({
@@ -102,7 +113,7 @@ export function mcp(app: Hono<Bindings>) {
   app.post('/mcp', async (c) => {
     const version = c.req.header('MCP-Protocol-Version');
     check(!version || versions.includes(version), 400, 'Unsupported MCP version');
-    check(c.req.header('content-type')?.split(';')[0] === 'application/json', 415, 'JSON required');
+    check(isJsonContentType(c.req.header('content-type')), 415, 'JSON required');
     let request: z.infer<typeof rpc> | undefined;
     try {
       const body: unknown = await c.req.json().catch(() => undefined);
@@ -112,7 +123,10 @@ export function mcp(app: Hono<Bindings>) {
       const response = await c.var.db.transaction(async (db) => {
         const p = await bearer(c, db);
         if (body === undefined) return failure(null, -32700, 'Parse error');
-        if (!request) return failure(null, -32600, 'Invalid request');
+        if (!request)
+          return rpcResponse.safeParse(body).success
+            ? null
+            : failure(null, -32600, 'Invalid request');
         const { id, method, params = {} } = request;
         if (id === undefined)
           return method.startsWith('notifications/')

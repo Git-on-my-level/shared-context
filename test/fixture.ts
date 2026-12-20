@@ -78,7 +78,12 @@ export function fixture() {
         status,
       );
   }
-  function rpc(token: string, method: string, params: unknown = {}, id: number | undefined = 1) {
+  function rpc(
+    token: string,
+    method: string,
+    params: unknown = {},
+    id: number | string | undefined = 1,
+  ) {
     return request('/mcp', {
       method: 'POST',
       headers: {

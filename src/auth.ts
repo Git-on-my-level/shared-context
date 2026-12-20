@@ -124,14 +124,18 @@ const redirect = z
   .url()
   .max(2048)
   .refine((s) => {
-    const u = new URL(s);
-    return (
-      !u.username &&
-      !u.password &&
-      !s.includes('#') &&
-      (u.protocol === 'https:' ||
-        (u.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)))
-    );
+    try {
+      const u = new URL(s);
+      return (
+        !u.username &&
+        !u.password &&
+        !s.includes('#') &&
+        (u.protocol === 'https:' ||
+          (u.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)))
+      );
+    } catch {
+      return false;
+    }
   });
 const authorize = z.object({
   response_type: z.literal('code'),
