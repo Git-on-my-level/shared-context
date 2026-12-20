@@ -2,7 +2,7 @@ import type { Hono } from 'hono';
 import { human, issue, type Bindings, type Ctx } from './auth.ts';
 import { visible } from './context.ts';
 import { createInvite, listInvites, preview, redeem } from './invites.ts';
-import { createWorkspace, makeSlug, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
+import { createWorkspace, freeSlug, makeSlug, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
 import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
 import { write } from './engine.ts';
 import { seedSql, templateList, templateName, templates } from './templates.ts';
@@ -81,7 +81,7 @@ async function createCircle(c: Ctx, db: Store, p: Principal) {
   const target = key ?? input.workspace_slug ?? (await primaryWorkspace(db, p.user)).slug;
   const w = await workspace(db, p.user, slug.parse(target));
   const cid = crypto.randomUUID();
-  const handle = input.slug ?? makeSlug(input.name, 'circle-' + cid.slice(0, 8));
+  const handle = await freeSlug(db, 'circles', input.slug ?? makeSlug(input.name, 'circle-' + cid.slice(0, 8)), !!input.slug);
   const schema = 'c_' + cid.replaceAll('-', '').slice(0, 12);
   const role = 'role_' + schema;
   await db.query(

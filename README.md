@@ -40,7 +40,9 @@ Run the migration as `hub_runtime`. The fallback grants the shared executor acce
 2. Set `DATABASE_URL`, a random `SESSION_SECRET` of at least 32 characters, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Register `${APP_ORIGIN}/auth/google/callback` with Google. Set `APP_ORIGIN` without a trailing slash. The local default is `http://localhost:8787`.
 3. Set `ALLOWED_EMAILS` to comma-separated bootstrap Google accounts. Existing users, pending members and holders of active invites can also sign in. A blank list admits no new strangers.
 4. Configure a private Neon S3 bucket. Set `S3_ENDPOINT` to its HTTPS endpoint before the bucket path, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`. The Worker signs path-style PUT, HEAD and GET requests.
-5. Run `npm run dev`. For production, configure the HTTPS origin, allowlist, region and bucket in Wrangler and store sensitive values with `wrangler secret put`. Keep local credentials and signed URLs private.
+5. Run `npm run dev`. For production, set `APP_ORIGIN` and `ALLOWED_EMAILS` in the Cloudflare dashboard (they are deliberately absent from `wrangler.toml`, which also sets `keep_vars = true`, so a plain `wrangler deploy` cannot overwrite them) and store sensitive values with `wrangler secret put`. Keep local credentials and signed URLs private.
+
+The Worker adds a strict Content-Security-Policy to every HTML response, including ones served from static assets, and exposes `GET /api/health` (`{ ok, db }`, 503 when the database is unreachable) for uptime checks. `public/robots.txt` disallows crawlers.
 
 ## Workspaces and invites
 

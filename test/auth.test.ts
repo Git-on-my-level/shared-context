@@ -70,7 +70,10 @@ test('OAuth registration, consent, PKCE S256 binding, one-time exchange and revo
   assert.equal((await request(path)).status, 302);
   await json(await request(path.replace('S256', 'plain'), { headers: { cookie } }), 400);
   await json(await request(path.replace('client.test', 'evil.test'), { headers: { cookie } }), 400);
-  assert.match(await (await request(path, { headers: { cookie } })).text(), /Family/);
+  const consent = await request(path, { headers: { cookie } });
+  // The consent page keeps its own narrower CSP; the global HTML wrapper must not replace it.
+  assert.match(consent.headers.get('content-security-policy')!, /^default-src 'none'; .*form-action 'self' https:\/\/client.test$/);
+  assert.match(await consent.text(), /Family/);
   const post = (circle_id: string) =>
     request(path, {
       method: 'POST',

@@ -1,4 +1,8 @@
-# Copy to .dev.vars locally. Configure production secrets with wrangler secret put.
+# Copy to .dev.vars for `wrangler dev`. Configure production secrets with `wrangler secret put`.
+# APP_ORIGIN and ALLOWED_EMAILS are deliberately NOT in wrangler.toml, so a plain `wrangler deploy`
+# can never overwrite the live values. Set them here for local runs and in the Cloudflare dashboard for production.
+APP_ORIGIN=http://localhost:8787
+ALLOWED_EMAILS=you@example.com
 DATABASE_URL=
 SESSION_SECRET=
 GOOGLE_CLIENT_ID=
@@ -6,5 +10,3 @@ GOOGLE_CLIENT_SECRET=
 S3_ENDPOINT=
 S3_ACCESS_KEY_ID=
 S3_SECRET_ACCESS_KEY=
-# Override the fail-closed example allowlist with comma-separated Google addresses.
-ALLOWED_EMAILS=replace-me@example.invalid
