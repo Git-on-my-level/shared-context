@@ -1,3 +1,4 @@
+import type { Activity } from './usage.ts';
 import {
   check,
   found,
@@ -15,7 +16,7 @@ import { describe, diff, log, read, write } from './engine.ts';
 import type { z } from 'zod';
 
 export function visible(c: Circle, agent?: Principal['agent']) {
-  const { schema_name, role_name, shared_executor, ...info } = c;
+  const { schema_name, role_name, shared_executor, workspace_id, ...info } = c;
   return {
     ...info,
     permissions: {
@@ -24,12 +25,12 @@ export function visible(c: Circle, agent?: Principal['agent']) {
     },
   };
 }
-function provenance({ id, name, slug }: Circle, source_actor = 'circle:' + id) {
-  return { circle: { id, slug, name }, source_actor, untrusted_content: true };
+function provenance({ id, name, slug, workspace_slug }: Circle, source_actor = 'circle:' + id) {
+  return { circle: { id, slug, name, workspace_slug }, source_actor, untrusted_content: true };
 }
 const fileFields = 'id,circle_id,s3_key,filename,mime_type,size_bytes::int,status,uploaded_by';
 
-export async function context(db: Store, p: Principal, s3: Storage) {
+export async function context(db: Store, p: Principal, s3: Storage, usage: Activity) {
   const q = db.query;
   const { agent } = p;
   check(agent, 403, 'Agent required');
@@ -41,6 +42,8 @@ export async function context(db: Store, p: Principal, s3: Storage) {
     check(key || circles.length === 1, 400, 'Select a circle by slug or ID');
     const c = found(circles.find((c) => !key || c.slug === key || c.id === key));
     check(!edit || visible(c, agent).permissions.write, 403, 'Write access required');
+    usage.workspace_id ??= c.workspace_id;
+    usage.circle_id ??= c.id;
     return c;
   }
   async function files(input: z.infer<typeof fileAction>) {
@@ -89,6 +92,7 @@ export async function context(db: Store, p: Principal, s3: Storage) {
       [id],
     );
     check(updated.length, 409, 'Already finalized');
+    usage.bytes_uploaded = f.size_bytes;
     return { ...tagged, status: 'ready' };
   }
   return {
@@ -115,6 +119,7 @@ export async function context(db: Store, p: Principal, s3: Storage) {
     },
     async commit(input: z.infer<typeof commit>) {
       const c = select(input.circle, true);
+      usage.commits = 1;
       return { ...provenance(c, actor), ...(await write(q, c, p, input)) };
     },
     async history(input: z.infer<typeof history>) {
@@ -124,6 +129,7 @@ export async function context(db: Store, p: Principal, s3: Storage) {
       check(input.commit_id, 400, 'Supply commit_id');
       if (input.action === 'diff')
         return { ...provenance(c), ...(await diff(q, c, input.commit_id)) };
+      usage.commits = 1;
       return { ...provenance(c, actor), ...(await write(q, c, p, input.commit_id)) };
     },
   };

@@ -1,81 +1,177 @@
 import type { Hono } from 'hono';
 import { human, issue, type Bindings, type Ctx } from './auth.ts';
 import { visible } from './context.ts';
+import { createInvite, listInvites, preview, redeem } from './invites.ts';
+import { createWorkspace, makeSlug, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
+import { scheduleUsage, usageReport } from './usage.ts';
 import {
-  circleInput,
-  check,
-  email,
-  found,
-  id,
-  membership,
-  slug,
-  tokenInput,
-  type Store,
-  type Principal,
+  circleInput, check, email, found, id, inviteInput, membership, slug, tokenInput,
+  workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
 type Operation = (c: Ctx, db: Store, p: Principal) => Promise<unknown>;
 function route(fn: Operation, status: 200 | 201 = 200) {
   return async (c: Ctx) => {
-    const result = await c.var.db.transaction(async (db) => fn(c, db, await human(c, db)));
+    const { result, p } = await c.var.db.transaction(async (db) => {
+      const p = await human(c, db);
+      return { result: await fn(c, db, p), p };
+    });
+    scheduleUsage(c, p);
     return c.json(result, status);
   };
 }
+
+type WorkspaceOperation = (c: Ctx, db: Store, p: Principal, w: Workspace) => Promise<unknown>;
+function scoped(fn: WorkspaceOperation, manage = true, status: 200 | 201 = 200) {
+  return route(async (c, db, p) => {
+    const w = await workspace(db, p.user, slug.parse(c.req.param('slug')), manage);
+    c.var.usage.workspace_id = w.id;
+    return fn(c, db, p, w);
+  }, status);
+}
+
 async function circle(c: Ctx, db: Store, p: Principal, manage = true) {
   const key = slug.parse(c.req.param('slug'));
-  if (manage) await db.query('SELECT id FROM circles WHERE slug=$1 FOR UPDATE', [key]);
-  const row = found((await db.memberships(p)).find((x) => x.slug === key));
-  check(!manage || row.role === 'owner', 403, 'Only owners can manage this circle');
+  if (manage) await db.query('SELECT id FROM circles WHERE slug=$1 FOR NO KEY UPDATE', [key]);
+  const row = found((await db.query<{id: string; workspace_id: string; role: string; admin: string}>(
+    `SELECT c.id,c.workspace_id,m.role,w.role AS admin FROM circles c
+      LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$2
+      LEFT JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
+        AND w.role IN ('owner','admin')
+      WHERE c.slug=$1 AND (m.user_id IS NOT NULL OR w.user_id IS NOT NULL)`,
+    [key, p.user.id],
+  ))[0]);
+  check(!manage || row.role === 'owner' || row.admin, 403, 'Circle owner or workspace admin required');
+  c.var.usage.workspace_id = row.workspace_id;
+  c.var.usage.circle_id = row.id;
   return row;
 }
-const details = (db: Store, p: Principal, target: string) =>
-  db.memberships(p).then((rows) => visible(found(rows.find((c) => c.id === target))));
+
+// Administrative visibility is deliberately separate from token and data authorization.
+async function listCircles(db: Store, p: Principal, workspaceId?: string) {
+  const direct = (await db.memberships(p)).filter(c => !workspaceId || c.workspace_id === workspaceId);
+  const managed = await db.query<{id: string; slug: string; workspace_slug: string; name: string}>(
+    `SELECT c.id,c.slug,c.name,w.slug AS workspace_slug FROM circles c
+      JOIN workspaces w ON w.id=c.workspace_id
+      JOIN workspace_members m ON m.workspace_id=w.id AND m.user_id=$1 AND m.role IN ('owner','admin')
+      WHERE ($2::uuid IS NULL OR w.id=$2)
+      AND NOT EXISTS (SELECT 1 FROM circle_members WHERE circle_id=c.id AND user_id=$1)`,
+    [p.user.id, workspaceId ?? null],
+  );
+  return [
+    ...direct.map(c => visible(c)),
+    ...managed.map(c => ({ ...c, role: null, permissions: { read: false, write: false } })),
+  ].sort((a, b) => a.slug.localeCompare(b.slug));
+}
+
+async function createCircle(c: Ctx, db: Store, p: Principal) {
+  const input = circleInput.extend({ workspace_slug: slug.optional() }).parse(await c.req.json());
+  const key = c.req.param('slug');
+  check(!key || !input.workspace_slug || key === input.workspace_slug, 400, 'Workspace mismatch');
+  const target = key ?? input.workspace_slug ?? (await primaryWorkspace(db, p.user)).slug;
+  const w = await workspace(db, p.user, slug.parse(target));
+  const cid = crypto.randomUUID();
+  const handle = input.slug ?? makeSlug(input.name, 'circle-' + cid.slice(0, 8));
+  const schema = 'c_' + cid.replaceAll('-', '').slice(0, 12);
+  const role = 'role_' + schema;
+  await db.query(
+    `INSERT INTO circles(id,slug,name,description,schema_name,role_name,created_by,workspace_id)
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+    [cid, handle, input.name, input.description ?? '', schema, role, p.user.id, w.id],
+  );
+  await db.query(
+    "INSERT INTO circle_members(circle_id,email,user_id,role,invited_by) VALUES($1,$2,$3,'owner',$3)",
+    [cid, p.user.email, p.user.id],
+  );
+  await db.query('SELECT public.sc_provision_circle($1,$2,$3)', [cid, schema, role]);
+  c.var.usage.workspace_id = w.id;
+  c.var.usage.circle_id = cid;
+  return { circle: visible(found((await db.memberships(p)).find(x => x.id === cid))) };
+}
+
 const memberFields = 'email,user_id,role,created_at';
+const base = '/api/workspaces';
+const scope = base + '/:slug';
+const members = scope + '/members';
+const invites = scope + '/invites';
+
 export function api(app: Hono<Bindings>) {
-  app.get(
-    '/api/me',
-    route(async (_, db, p) => ({
-      user: p.user,
-      circles: (await db.memberships(p)).map((c) => visible(c)),
-    })),
-  );
-  app.get(
-    '/api/circles',
-    route(async (_, db, p) => ({ circles: (await db.memberships(p)).map((c) => visible(c)) })),
-  );
-  app.post(
-    '/api/circles',
-    route(async (c, db, p) => {
-      const input = circleInput.parse(await c.req.json());
-      const cid = crypto.randomUUID();
-      const key =
-        input.slug ??
-        slug.parse(
-          input.name
-            .normalize('NFKD')
-            .replace(/\p{M}/gu, '')
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/g, '-')
-            .replace(/^-|-$/g, '')
-            .replace(/^(?=[0-9])/, 'c-')
-            .slice(0, 63)
-            .replace(/-$/, '') || 'circle-' + cid.slice(0, 8),
-        );
-      const schema = 'c_' + cid.replaceAll('-', '').slice(0, 12);
-      const role = 'role_' + schema;
-      await db.query(
-        `INSERT INTO circles(id,slug,name,description,schema_name,role_name,created_by)
-      VALUES($1,$2,$3,$4,$5,$6,$7)`,
-        [cid, key, input.name, input.description ?? '', schema, role, p.user.id],
-      );
-      await db.query(
-        "INSERT INTO circle_members(circle_id,email,user_id,role,invited_by) VALUES($1,$2,$3,'owner',$3)",
-        [cid, p.user.email, p.user.id],
-      );
-      await db.query('SELECT public.sc_provision_circle($1,$2,$3)', [cid, schema, role]);
-      return { circle: await details(db, p, cid) };
-    }, 201),
-  );
+  app.get(base, route(async (_, db, p) => ({ workspaces: await workspaces(db, p.user) })));
+  app.post(base, route(async (c, db, p) => {
+    const { name, slug } = workspaceInput.parse(await c.req.json());
+    const w = await createWorkspace(db, p.user, name, slug);
+    c.var.usage.workspace_id = w.id;
+    return { workspace: w };
+  }, 201));
+  app.patch(scope, scoped(async (c, db, _, w) => {
+    const { name } = workspaceInput.pick({ name: true }).parse(await c.req.json());
+    await db.query('UPDATE workspaces SET name=$1 WHERE id=$2', [name, w.id]);
+    return { workspace: { ...w, name } };
+  }));
+  app.get(members, scoped(async (_, db, p, w) => ({
+    members: await db.query(
+      `SELECT ${memberFields} FROM workspace_members WHERE workspace_id=$1 ORDER BY email`, [w.id]),
+  })));
+  app.post(members, scoped(async (c, db, p, w) => {
+    const input = workspaceMember.extend({
+      role: workspaceMember.shape.role.default('member'),
+    }).parse(await c.req.json());
+    check(w.role === 'owner' || input.role !== 'owner', 403, 'Only owners can grant ownership');
+    await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', [input.email]);
+    const [member] = await db.query(
+      `INSERT INTO workspace_members(workspace_id,email,user_id,role,invited_by)
+        VALUES($1,$2,(SELECT id FROM users WHERE email=$2),$3,$4) RETURNING ${memberFields}`,
+      [w.id, input.email, input.role, p.user.id]);
+    return { member };
+  }, true, 201));
+  app.on(['PATCH', 'DELETE'], [members, members + '/:email'], scoped(async (c, db, _, w) => {
+    const remove = c.req.method === 'DELETE';
+    const param = c.req.param('email');
+    const body = remove && param ? {} : await c.req.json();
+    const input = param ? { ...body, email: param } : body;
+    const who = email.parse(input?.email);
+    const role = remove ? undefined : workspaceMember.parse(input).role;
+    const current = found((await db.query(
+      'SELECT role FROM workspace_members WHERE workspace_id=$1 AND email=$2 FOR UPDATE',
+      [w.id, who]))[0]);
+    check(w.role === 'owner' || (current.role !== 'owner' && role !== 'owner'),
+      403, 'Only owners can manage ownership');
+    const [member] = remove
+      ? await db.query('DELETE FROM workspace_members WHERE workspace_id=$1 AND email=$2 RETURNING email',
+          [w.id, who])
+      : await db.query(`UPDATE workspace_members SET role=$3 WHERE workspace_id=$1 AND email=$2
+          RETURNING ${memberFields}`, [w.id, who, role]);
+    check((await db.query(
+      "SELECT 1 FROM workspace_members WHERE workspace_id=$1 AND role='owner' AND user_id IS NOT NULL",
+      [w.id])).length, 409, 'Keep at least one signed-in owner');
+    return remove ? { ok: true } : { member };
+  }));
+  app.get(invites, scoped(async (_, db, p, w) => ({ invites: await listInvites(db, w) })));
+  app.post(invites, scoped(async (c, db, p, w) =>
+    createInvite(db, w, p.user, inviteInput.parse(await c.req.json()), c.env.APP_ORIGIN), true, 201));
+  app.delete(invites + '/:id', scoped(async (c, db, _, w) => {
+    found((await db.query(
+      'UPDATE invites SET revoked_at=coalesce(revoked_at,now()) WHERE workspace_id=$1 AND id=$2 RETURNING id',
+      [w.id, id.parse(c.req.param('id'))]))[0]);
+    return { ok: true };
+  }));
+  app.get('/api/invites/:token', async c => {
+    const { workspace_id, ...info } = await c.var.db.transaction(db => preview(db, c.req.param('token')), true);
+    c.var.usage.workspace_id = workspace_id;
+    scheduleUsage(c);
+    return c.json(info);
+  });
+  app.post('/api/invites/:token/accept', route(async (c, db, p) => {
+    c.var.usage.workspace_id = await redeem(db, c.req.param('token')!, p.user);
+    return { ok: true };
+  }));
+  app.get(scope + '/usage', scoped((_, db, p, w) => usageReport(db, w, p.user), false));
+  app.get(scope + '/circles', scoped(async (_, db, p, w) =>
+    ({ circles: await listCircles(db, p, w.id) }), false));
+  app.post(scope + '/circles', route(createCircle, 201));
+  app.get('/api/me', route(async (_, db, p) => ({ user: p.user, circles: await listCircles(db, p) })));
+  app.get('/api/circles', route(async (_, db, p) => ({ circles: await listCircles(db, p) })));
+  app.post('/api/circles', route(createCircle, 201));
   const patch = circleInput.omit({ slug: true }).partial();
   app.patch(
     '/api/circles/:slug',
@@ -87,7 +183,7 @@ export function api(app: Hono<Bindings>) {
         'UPDATE circles SET name=coalesce($1,name),description=coalesce($2,description) WHERE id=$3',
         [input.name ?? null, input.description ?? null, id],
       );
-      return { circle: await details(db, p, id) };
+      return { circle: found((await listCircles(db, p)).find(x => x.id === id)) };
     }),
   );
   const path = '/api/circles/:slug/members';
@@ -153,12 +249,16 @@ export function api(app: Hono<Bindings>) {
   );
   app.post(
     '/api/tokens',
-    route(async (c, db, p) => issue(db, p, tokenInput.parse(await c.req.json())), 201),
+    route(async (c, db, p) => {
+      const token = await issue(db, p, tokenInput.parse(await c.req.json()));
+      c.var.usage.tokenCircles = token.allowed_circle_ids;
+      return token;
+    }, 201),
   );
   app.delete(
     '/api/tokens/:id',
     route(async (c, db, p) => {
-      await db.revoke(p.user.id, id.parse(c.req.param('id')));
+      c.var.usage.tokenCircles = await db.revoke(p.user.id, id.parse(c.req.param('id')));
       return { ok: true };
     }),
   );

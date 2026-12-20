@@ -6,13 +6,14 @@ The Cloudflare Worker serves a small control plane and a Streamable HTTP JSON-RP
 
 ## Set up Postgres 18
 
-Use a **fresh dedicated database**. This is a replacement baseline for the draft schema. It changes public schema privileges and does not upgrade an existing database. Use the same trusted login for migration and Worker transactions. Keep its credentials out of agent configuration.
+Use a **fresh dedicated database** for the 001 baseline, which changes public schema privileges. On an existing 001 installation, run only the repeatable 002 migration before deploying the new Worker. It groups existing circles by creator and backfills workspace owners. Use the same trusted login for migration and Worker transactions. Keep its credentials out of agent configuration.
 
-Use the direct Neon URL for the following commands. The first command loads the migration inside a rollback-only smoke test. It requires a login with `CREATEROLE`. The second applies the migration for real.
+Use the direct Neon URL for the following commands. On a fresh database, the first command runs a rollback-only smoke test with `CREATEROLE`. The remaining commands apply the migrations.
 
 ```sh
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -f test/pg-smoke.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/001_init.sql
+psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/002_workspaces_invites_usage.sql
 ```
 
 Use the database owner (typically `neondb_owner`) with schema creation and role creation privileges for independent circle roles. The migration creates `shared_context_sql_exec` for cross-circle reads. Each new circle gets its own non-login role when the Worker login can create it and grant membership.
@@ -34,9 +35,19 @@ Run the migration as `hub_runtime`. The fallback grants the shared executor acce
 
 1. Use Node 22.13+ and install dependencies with `npm install`. Copy `.dev.vars.example` to `.dev.vars` for local secrets.
 2. Set `DATABASE_URL`, a random `SESSION_SECRET` of at least 32 characters, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Register `${APP_ORIGIN}/auth/google/callback` with Google. Set `APP_ORIGIN` without a trailing slash. The local default is `http://localhost:8787`.
-3. Set `ALLOWED_EMAILS` to a comma-separated list of permitted Google accounts. Include invitees before they sign in. Omitting the list or leaving it blank allows any verified Google email. The checked-in example limits login to a placeholder.
+3. Set `ALLOWED_EMAILS` to comma-separated bootstrap Google accounts. Existing users, pending members and holders of active invites can also sign in. A blank list admits no new strangers.
 4. Configure a private Neon S3 bucket. Set `S3_ENDPOINT` to its HTTPS endpoint before the bucket path, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`. The Worker signs path-style PUT, HEAD and GET requests.
 5. Run `npm run dev`. For production, configure the HTTPS origin, allowlist, region and bucket in Wrangler and store sensitive values with `wrangler secret put`. Keep local credentials and signed URLs private.
+
+## Workspaces and invites
+
+A workspace groups circles for administration and billing. Collaborators are free and unlimited. Owners and admins create circles, manage members and issue invites. They can list all workspace circles and add themselves to one. Reading data still requires direct circle membership. Remove circle grants separately when offboarding a workspace member.
+
+Add a pending member by email or create an email-bound or shareable link with `POST /api/workspaces/:slug/invites`. Copy the returned `url` immediately and send it yourself. The Worker stores a hash and sends no email.
+
+Opening the link loads the invite landing page without signing in or using the invite. The page can preview the invite through `GET /api/invites/:token`. Following `/invite/:token/join` joins the workspace and selected circles, starting Google sign-in if needed.
+
+`GET /api/workspaces/:slug/usage` reports storage, 30-day activity and monthly operations. The free plan defaults to 512 MiB and 100,000 operations each month. Both limits are informational while accounting is best effort. The per-file 25 MiB cap still applies.
 
 ## Connect an agent
 
@@ -82,8 +93,8 @@ For history, try `{"circle":"family","action":"blame","table":"contacts","pk":{"
 ## Verify locally
 
 ```sh
+timeout 600 npx vitest run --testTimeout=120000 --hookTimeout=120000
 npm run typecheck
-timeout 120s npx vitest run
 npm run build
 ```
 

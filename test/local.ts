@@ -5,7 +5,23 @@ import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import { postgres } from '../src/postgres.ts';
 
-export function local() {
+// Execute 002's actual DDL and backfill, translating only PostgreSQL syntax.
+export function migrateWorkspaces(sql: DatabaseSync) {
+  const added = sql.prepare("SELECT 1 FROM pragma_table_info('circles') WHERE name='workspace_id'").get();
+  sql.exec(readFileSync('migrations/002_workspaces_invites_usage.sql', 'utf8')
+    .replace(/SET LOCAL .*;/, '')
+    .replace(/DO \$\$[\s\S]*?END \$\$;/, '')
+    .replace(/ALTER TABLE circles ADD COLUMN .*;/,
+      added ? '' : 'ALTER TABLE circles ADD COLUMN workspace_id uuid REFERENCES workspaces;')
+    .replace(/ALTER TABLE circles ALTER COLUMN .*;/, '')
+    .replace(/REVOKE ALL .*;/, '')
+    .replaceAll('::text', '')
+    .replaceAll('DEFAULT gen_random_uuid()', 'DEFAULT (gen_random_uuid())')
+    .replaceAll('DEFAULT now()', 'DEFAULT (now())')
+    .replaceAll(/REFERENCES \w+/g, '$& (id)'));
+}
+
+export function local(legacy = false) {
   const sql = new DatabaseSync(':memory:');
   let seq = 0;
   sql.function('gen_random_uuid', () => crypto.randomUUID());
@@ -25,12 +41,13 @@ export function local() {
         .replaceAll(/REFERENCES \w+/g, '$& (id)'),
     );
   }
+  if (!legacy) migrateWorkspaces(sql);
   const calls: string[] = [];
   let schema = '',
     cid = '',
     revision = '';
   const arrays = ['allowed_circle_ids', 'scopes', 'redirect_uris', 'tables_touched'];
-  const json = ['pk', 'before_diff', 'after_diff'];
+  const json = ['pk', 'before_diff', 'after_diff', 'circle_ids'];
   function instrument() {
     const tables = sql.prepare(`SELECT name FROM ${schema}.sqlite_schema WHERE type='table'`).all();
     return tables.map(({ name }) => {
@@ -103,6 +120,7 @@ export function local() {
       instrument();
       return [];
     }
+    if (s.includes('pg_total_relation_size')) return [];
     if (s.startsWith('SELECT t.relname')) {
       schema = String(params[0]);
       return instrument();
@@ -156,7 +174,7 @@ export function local() {
     s = s
       .replace('=ANY($2::uuid[])', ' IN (SELECT value FROM json_each($2))')
       .replaceAll(/::\w+/g, '')
-      .replace(' FOR UPDATE', '');
+      .replace(/ FOR (NO KEY )?UPDATE/, '');
     if (s.includes('LIMIT $3') && params[2] === null) params[2] = -1;
     const args = params.map((v) =>
       typeof v === 'object' && v !== null ? JSON.stringify(v) : (v as string | null),

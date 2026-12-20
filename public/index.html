@@ -2,74 +2,68 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#faf9f6" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#f6f6f3" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#111312" media="(prefers-color-scheme: dark)" />
+    <meta name="color-scheme" content="light dark" />
     <title>Shared Context</title>
     <link rel="stylesheet" href="/app.css" />
     <script type="module" src="/app.js"></script>
   </head>
   <body>
-    <main>
-      <section id="signin" class="panel" hidden>
-        <span class="mark" aria-hidden="true"></span>
-        <h1>Shared Context</h1>
-        <p>Manage who can share context<br />and which agents can use it.</p>
-        <a class="button" href="/auth/google">Sign in with Google</a>
-      </section>
-      <div id="account" hidden>
-        <header>
-          <div class="brand"><span class="mark" aria-hidden="true"></span>Shared Context</div>
-          <div class="identity">
-            <span id="email"></span><button class="quiet" id="logout">Sign out</button>
-          </div>
-        </header>
-        <nav aria-label="Settings">
-          <button id="circles-tab" aria-controls="circles" aria-pressed="true">
-            Circles &amp; Members
-          </button>
-          <button id="agent-tab" aria-controls="agent" aria-pressed="false">
-            Connect an Agent
-          </button>
-        </nav>
-        <section id="circles">
-          <div class="row heading">
-            <h1>Circles</h1>
-            <button id="create">+ New circle</button>
-          </div>
-          <div class="layout">
-            <aside aria-label="Circles" id="list"></aside>
-            <div id="detail" class="panel"></div>
-          </div>
-        </section>
-        <section id="agent" hidden>
-          <h1>Connect an agent</h1>
-          <div class="panel">
-            <h2>MCP endpoint</h2>
-            <p>
-              Add this URL to your agent’s MCP settings. With OAuth 2.1, sign in and approve one
-              circle for an hour.
-            </p>
-            <div id="endpoint" class="copy"></div>
-          </div>
-          <div class="row heading">
-            <h2>Bearer tokens</h2>
-            <button id="mint">Mint token</button>
-          </div>
-          <div class="panel" id="tokens"></div>
-        </section>
+    <div id="boot" class="boot" role="status" aria-label="Loading">
+      <span class="mark mark-lg" aria-hidden="true"></span>
+    </div>
+
+    <section id="signin" class="gate" hidden aria-labelledby="signin-title">
+      <div class="gate-card">
+        <span class="mark mark-lg" aria-hidden="true"></span>
+        <h1 id="signin-title">Shared Context</h1>
+        <p class="lede">One place for your people and their agents to share data, files and history.</p>
+        <a class="button google" href="/auth/google">
+          <svg class="g" viewBox="0 0 18 18" aria-hidden="true">
+            <path fill="#4285F4" d="M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.92c1.7-1.57 2.68-3.88 2.68-6.62z" />
+            <path fill="#34A853" d="M9 18c2.43 0 4.47-.8 5.96-2.18l-2.92-2.26c-.8.54-1.84.86-3.04.86-2.34 0-4.32-1.58-5.03-3.7H.96v2.33A9 9 0 0 0 9 18z" />
+            <path fill="#FBBC05" d="M3.97 10.72A5.4 5.4 0 0 1 3.68 9c0-.6.1-1.18.29-1.72V4.95H.96A9 9 0 0 0 0 9c0 1.45.35 2.83.96 4.05l3.01-2.33z" />
+            <path fill="#EA4335" d="M9 3.58c1.32 0 2.5.45 3.44 1.35l2.58-2.58A9 9 0 0 0 .96 4.95l3.01 2.33C4.68 5.16 6.66 3.58 9 3.58z" />
+          </svg>
+          Continue with Google
+        </a>
+        <ul class="gate-points">
+          <li><strong>Circles</strong> SQL tables with full version history</li>
+          <li><strong>Agents</strong> MCP access scoped per circle</li>
+          <li><strong>People</strong> Free, unlimited collaborators</li>
+        </ul>
       </div>
-      <noscript>Enable JavaScript to manage Shared Context.</noscript>
-    </main>
-    <dialog>
-      <form id="form">
-        <h2 id="title"></h2>
-        <div id="fields"></div>
-        <div class="actions">
-          <button type="button" class="secondary" id="cancel">Cancel</button
-          ><button id="submit">Save</button>
+    </section>
+
+    <section id="invite" class="gate" hidden aria-live="polite"></section>
+
+    <div id="app" class="shell" hidden>
+      <aside class="sidebar" aria-label="Workspace">
+        <div class="switcher">
+          <button type="button" id="ws-button" class="ws-button" aria-haspopup="menu" aria-expanded="false" aria-controls="ws-menu">
+            <span class="ws-avatar" id="ws-avatar" aria-hidden="true"></span>
+            <span class="ws-text"><span class="ws-name" id="ws-name"></span><span class="ws-role" id="ws-role"></span></span>
+            <svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5" /></svg>
+          </button>
+          <div id="ws-menu" class="menu" role="menu" aria-label="Switch workspace" hidden></div>
         </div>
-      </form>
-    </dialog>
-    <div id="notice" role="status" hidden></div>
+        <nav class="nav" id="nav" aria-label="Sections"></nav>
+        <div class="side-circles" id="side-circles"></div>
+        <div class="side-foot">
+          <span class="avatar sm" id="me-avatar" aria-hidden="true"></span>
+          <span class="me-email" id="me-email"></span>
+          <button type="button" class="icon-button" id="logout" aria-label="Sign out" title="Sign out">
+            <svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3H3.5v10H6M10 5l3 3-3 3M13 8H6" /></svg>
+          </button>
+        </div>
+      </aside>
+      <main id="view" class="view" tabindex="-1"></main>
+    </div>
+
+    <dialog id="modal" aria-labelledby="modal-title"></dialog>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    <noscript>Enable JavaScript to use Shared Context.</noscript>
   </body>
 </html>

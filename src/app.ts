@@ -33,6 +33,7 @@ export function createApp(
       );
     if (path.startsWith('/api/') && ['POST', 'PATCH'].includes(c.req.method))
       check(isJsonContentType(c.req.header('content-type')), 415, 'JSON required');
+    c.set('usage', {});
     c.set('db', connect(c.env));
     c.set('s3', objects(c.env));
     await next();
@@ -82,11 +83,18 @@ export function createApp(
       status,
     );
   });
+  app.get('/invite/:token', async (c) => {
+    // Always serve the SPA index without forwarding the invite URL or session to ASSETS.
+    const shell = await c.env.ASSETS.fetch(new Request(new URL('/', c.req.url)));
+    const response = c.newResponse(shell.body, shell);
+    response.headers.set('Cache-Control', 'no-store');
+    return response;
+  });
   auth(app, send);
   api(app);
   mcp(app);
   app.notFound((c) =>
-    /^\/(api|oauth|auth|mcp|\.well-known)(\/|$)/.test(c.req.path) || c.req.method !== 'GET'
+    /^\/(api|invite|oauth|auth|mcp|\.well-known)(\/|$)/.test(c.req.path) || c.req.method !== 'GET'
       ? c.json({ error: 'Not found' }, 404)
       : c.env.ASSETS.fetch(c.req.raw),
   );

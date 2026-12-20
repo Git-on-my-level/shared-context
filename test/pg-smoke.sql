@@ -13,6 +13,18 @@ END $$;
 INSERT INTO circles(id,slug,name,schema_name,role_name) VALUES
  ('00000000-0000-4000-8000-000000000001','one','One','c_111111111111','role_c_111111111111'),
  ('00000000-0000-4000-8000-000000000002','two','Two','c_222222222222','role_c_222222222222');
+INSERT INTO users(email,display_name) VALUES('owner@example.test','Owner');
+UPDATE circles SET created_by=(SELECT id FROM users) WHERE slug='one';
+\ir ../migrations/002_workspaces_invites_usage.sql
+\ir ../migrations/002_workspaces_invites_usage.sql
+DO $$
+BEGIN
+  IF (SELECT count(*) FROM workspaces)<>2 OR
+    NOT EXISTS (SELECT FROM circles c JOIN workspace_members m ON c.workspace_id=m.workspace_id
+      WHERE c.slug='one' AND c.created_by=m.user_id AND m.role='owner') THEN
+    RAISE EXCEPTION 'Workspace backfill failed';
+  END IF;
+END $$;
 SELECT sc_provision_circle(id,schema_name,role_name) FROM circles;
 DO $$
 BEGIN

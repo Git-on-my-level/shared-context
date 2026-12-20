@@ -1,3 +1,4 @@
+import { check } from './model.ts';
 import type { Database, Store, Query, User, Token, Circle, Code, ClientInfo } from './model.ts';
 export interface SqlConnection {
   connect(): Promise<unknown>;
@@ -40,8 +41,13 @@ function store(query: Query, readOnly: boolean): Store {
 
   return {
     query,
-    async login(u) {
+    async login(u, admitted) {
       await query('SELECT pg_advisory_xact_lock(hashtext($1))', [u.email]);
+      if (!admitted)
+        check(await one(`SELECT 1 FROM users WHERE email=$1
+          UNION ALL SELECT 1 FROM workspace_members WHERE email=$1
+          UNION ALL SELECT 1 FROM circle_members WHERE email=$1 LIMIT 1`, [u.email]),
+          403, 'Account not allowed');
       const user = (await one<User>(
         `INSERT INTO users(email,display_name,avatar_url) VALUES($1,$2,$3)
         ON CONFLICT(email) DO UPDATE SET display_name=excluded.display_name,avatar_url=excluded.avatar_url
@@ -49,6 +55,10 @@ function store(query: Query, readOnly: boolean): Store {
         [u.email, u.display_name, u.avatar_url],
       ))!;
       await query('UPDATE circle_members SET user_id=$1 WHERE email=$2 AND user_id IS NULL', [
+        user.id,
+        u.email,
+      ]);
+      await query('UPDATE workspace_members SET user_id=$1 WHERE email=$2 AND user_id IS NULL', [
         user.id,
         u.email,
       ]);
@@ -117,16 +127,18 @@ function store(query: Query, readOnly: boolean): Store {
         [user],
       ),
     async revoke(user, id) {
-      await query(
-        'UPDATE agent_tokens SET revoked_at=now() WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL',
+      const token = await one<Pick<Token, 'allowed_circle_ids'>>(
+        `UPDATE agent_tokens SET revoked_at=now() WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL
+         RETURNING allowed_circle_ids`,
         [user, id],
       );
+      return token?.allowed_circle_ids;
     },
     async memberships(p) {
       return query<Circle>(
-        `SELECT c.id,c.name,c.slug,c.description,c.head_commit_id,c.schema_name,c.role_name,c.shared_executor,m.role,
+        `SELECT c.workspace_id,w.slug workspace_slug,c.id,c.name,c.slug,c.description,c.head_commit_id,c.schema_name,c.role_name,c.shared_executor,m.role,
         (SELECT count(*)::int FROM circle_members WHERE circle_id=c.id) members_count
-        FROM circles c JOIN circle_members m ON m.circle_id=c.id
+        FROM circles c JOIN workspaces w ON w.id=c.workspace_id JOIN circle_members m ON m.circle_id=c.id
         WHERE m.user_id=$1 ORDER BY c.slug`,
         [p.user.id],
       );

@@ -3,7 +3,7 @@ import { upload, type Upload } from './s3.ts';
 
 export class Problem extends Error {
   details: Record<string, unknown>;
-  status: 400 | 401 | 403 | 404 | 409 | 415 | 502;
+  status: 400 | 401 | 403 | 404 | 410 | 409 | 415 | 502;
   constructor(status: Problem['status'], message: string, details: Record<string, unknown> = {}) {
     super(message);
     this.details = details;
@@ -35,6 +35,27 @@ export const circleInput = z.strictObject({
 export const role = z.enum(['owner', 'editor', 'reader']);
 export const email = z.email().max(254).toLowerCase();
 export const membership = z.strictObject({ email, role });
+export const workspaceInput = z.strictObject({ name: label, slug: slug.optional() });
+export const workspaceRole = z.enum(['owner', 'admin', 'member']);
+export const workspaceMember = z.strictObject({ email, role: workspaceRole });
+export const inviteInput = z.strictObject({
+  email: email.nullable().default(null),
+  workspace_role: workspaceRole.default('member'),
+  circle_ids: z.array(id.toLowerCase()).refine(ids => new Set(ids).size === ids.length).default([]),
+  circle_role: role.default('editor'),
+  max_uses: z.int().positive().max(2147483647).nullable().default(null),
+  expires_in_days: z.int().positive().max(3650).nullable().default(null),
+});
+export type Workspace = {
+  id: string;
+  slug: string;
+  name: string;
+  role: z.infer<typeof workspaceRole>;
+  plan: string;
+  storage_limit_bytes: number;
+  monthly_ops_limit: number;
+  circles_count: number;
+};
 const selector = { circle: z.string().min(1).max(63).optional() };
 const sql = z.string().trim().min(1).max(100000);
 export const discover = z.strictObject(selector);
@@ -83,6 +104,8 @@ export const tokenInput = z.strictObject({
 });
 export type User = { id: string; email: string; display_name: string; avatar_url: string | null };
 export type Circle = {
+  workspace_id: string;
+  workspace_slug: string;
   id: string;
   slug: string;
   name: string;
@@ -126,7 +149,7 @@ export type FileRow = Upload & {
 export type Query = <T = Record<string, unknown>>(sql: string, params?: unknown[]) => Promise<T[]>;
 export interface Store {
   query: Query;
-  login(profile: Omit<User, 'id'>): Promise<User>;
+  login(profile: Omit<User, 'id'>, admitted: boolean): Promise<User>;
   user(id: string): Promise<User | undefined>;
   authenticate(hash: string): Promise<Token | undefined>;
   register(c: ClientInfo): Promise<void>;
@@ -135,7 +158,7 @@ export interface Store {
   consume(hash: string): Promise<Code | undefined>;
   addToken(token: Token, hash: string): Promise<void>;
   tokens(user: string): Promise<Token[]>;
-  revoke(user: string, id: string): Promise<void>;
+  revoke(user: string, id: string): Promise<string[] | undefined>;
   memberships(p: Principal): Promise<Circle[]>;
 }
 export interface Database {

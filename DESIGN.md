@@ -4,12 +4,31 @@ Humans control access. Assistants use SQL for structured data and S3 for bytes. 
 
 ## Identity and access
 
-Google login verifies a signed state cookie, exchanges a PKCE-bound code, checks the verified email and applies `ALLOWED_EMAILS`. A purpose-bound HMAC protects a Secure, HttpOnly, SameSite=Lax session cookie. Same-origin checks protect browser mutations. Verified emails are lowercased. Login and invitation take the same transaction-scoped email lock so a concurrent invitation always links to the account.
+Google login verifies a signed state cookie, exchanges a PKCE-bound code, requires a verified email and admits bootstrap addresses in `ALLOWED_EMAILS`, known users, pending members or holders of valid invites. A purpose-bound HMAC protects a Secure, HttpOnly, SameSite=Lax session cookie. Same-origin checks protect browser mutations. Verified emails are lowercased. Login and invitation take the same transaction-scoped email lock so a concurrent invitation always links to the account.
 
-The public control tables hold users, circles, memberships, tokens, OAuth clients and codes, file metadata, commits and deltas. Membership is keyed by circle and email. A null user ID represents a pending invitation. Only owners can change the roster or edit the name and conventions. Every circle must retain a linked owner. The browser API uses only human sessions.
+The public control tables hold users, circles, memberships, tokens, OAuth clients and codes, file metadata, commits and deltas. Membership is keyed by workspace or circle and normalized email. Each login links pending rows with a null user ID in both rosters. Each roster must retain a linked owner. The management API uses human sessions.
+
+Workspaces have unlimited free members. Workspace owners and admins can create circles and manage rosters and invites. Only owners can grant or change workspace ownership. Circle owners and workspace admins (including workspace owners) can manage a circle. Admin-only listings return metadata with null circle role and no data permissions. Admins can add themselves. SQL, files, token issuance and OAuth consent require direct circle membership, which is independent of workspace membership.
+
+`POST /api/circles` accepts `workspace_slug`. The default is the oldest membership in the highest role (owner, admin, member). Bootstrap login and unscoped creation provision a personal workspace if none exists.
+
+`GET /invite/:token` serves the same SPA shell for every token without looking up the invite, setting cookies or redeeming it. The UI can fetch the public preview from `GET /api/invites/:token` and check sign-in separately through `GET /api/me`.
+
+`GET /invite/:token/join` redeems an active invite for a signed-in user and redirects to `/`. Signed-out users start Google login with a ten-minute signed HttpOnly invite cookie bound to the login state. For unknown or inactive invites, HTML requests redirect to the landing page. JSON requests receive 404 for unknown tokens or 410 for expired, revoked or exhausted invites.
+
+The callback checks the email and revalidates under a row lock. Account creation, linking, grants and the use increment commit together. A weaker grant preserves existing permissions. Only the SHA-256 hash persists in `invites`. Creation returns `{invite, url}` once. Omit `email` for a shareable link and set optional `max_uses` and `expires_in_days` to restrict it.
 
 | Route | Methods |
 | --- | --- |
+| `/api/workspaces` | GET list with roles and counts, POST create |
+| `/api/workspaces/:slug` | PATCH name |
+| `/api/workspaces/:slug/members` | GET roster, POST email and role, PATCH role or DELETE by email in body or path |
+| `/api/workspaces/:slug/invites` | GET list, POST create with optional circle_ids, workspace_role and circle_role |
+| `/api/workspaces/:slug/invites/:id` | DELETE revoke |
+| `/api/invites/:token` | GET public preview with names, workspace role, state and email-bound flag |
+| `/api/invites/:token/accept` | POST redeem with session |
+| `/api/workspaces/:slug/circles` | GET visible circles, POST create |
+| `/api/workspaces/:slug/usage` | GET plan, storage, activity and breakdowns |
 | `/api/me` | GET user and accessible circles |
 | `/api/circles` | GET list, POST create |
 | `/api/circles/:slug` | PATCH name or description |
@@ -21,6 +40,12 @@ The public control tables hold users, circles, memberships, tokens, OAuth client
 The MCP endpoint requires a bearer token on each request. Both manual tokens and OAuth grants use a random 256-bit secret with an `sc_` prefix. Postgres stores a hash and a display prefix. Authorization intersects the token's circle IDs, scopes and current membership. A write requires both `write` and an owner or editor role. Removal or revocation takes effect on the next request. A token never grants access to newly created circles automatically.
 
 Protected resource metadata lives at `/.well-known/oauth-protected-resource/mcp` and its root alias. Authorization server metadata lives at `/.well-known/oauth-authorization-server`. Public clients use `/oauth/register`, `/oauth/authorize` and `/oauth/token`. The five-minute single-use code binds client, registered redirect, resource, selected circle, scopes, user and S256 challenge. Consent issues a one-hour access token.
+
+## Usage
+
+After an API or MCP transaction commits, a separate best-effort Worker task increments `usage_daily` by UTC day, workspace, circle, user and token. One call counts as one monthly operation. Cross-circle queries use the first selected circle. Unscoped browser calls use the primary workspace. Token-wide calls use the first authorized circle by slug to identify the workspace. Commits include reverts and bytes count only successful finalizations.
+
+Members see workspace totals, visible circle details and agent activity for themselves or their circles. Owners and admins see all details. The rolling 30 days include today. Storage sums live Postgres table sizes including indexes and TOAST, plus ready `files.size_bytes` verified by HEAD. Missing size probes contribute zero. Plan limits are advisory.
 
 ## SQL boundary
 

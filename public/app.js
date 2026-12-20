@@ -1,382 +1,1648 @@
-const $ = (selector) => document.querySelector(selector);
-const dialog = $('dialog'),
-  form = $('#form'),
-  notice = $('#notice');
-let circles = [],
-  selected,
-  timer,
-  submit,
-  sequence = 0;
-function el(tag, text, cls) {
+// Shared Context control plane. Vanilla ES module, no build step, strict-CSP safe:
+// every node is created through h()/svg() and all user text goes through textContent.
+
+const $ = (selector, root = document) => root.querySelector(selector);
+const SVGNS = 'http://www.w3.org/2000/svg';
+const STORE_WS = 'ctx.workspace';
+const STORE_JOIN = 'ctx.joining';
+
+const WS_ROLES = { owner: 'Owner', admin: 'Admin', member: 'Member' };
+const WS_ROLE_HINT = {
+  owner: 'Full control, including ownership',
+  admin: 'Manages circles, people and invites',
+  member: 'Works in the circles they are added to',
+};
+const CIRCLE_ROLES = { owner: 'Owner', editor: 'Editor', reader: 'Reader' };
+const CIRCLE_ROLE_HINT = {
+  owner: 'Manages members and conventions',
+  editor: 'Reads and commits changes',
+  reader: 'Reads data and history',
+};
+const INVITE_STATES = { active: 'Active', expired: 'Expired', revoked: 'Revoked', used_up: 'Used up' };
+
+const state = {
+  user: null,
+  circles: [], // every circle visible to the user (from /api/me)
+  workspaces: [],
+  ws: null,
+  wsCircles: [],
+  wsCirclesFor: null,
+};
+let renderSeq = 0;
+
+/* ---------- DOM helpers ---------- */
+
+function h(tag, props, ...children) {
   const node = document.createElement(tag);
-  if (cls) node.className = cls;
-  if (text != null) node.textContent = text;
+  if (props) setProps(node, props);
+  append(node, children);
   return node;
 }
-function notify(text) {
-  clearTimeout(timer);
-  (dialog.open ? dialog : document.body).append(notice);
-  notice.hidden = false;
-  notice.textContent = text;
-  timer = setTimeout(() => (notice.hidden = true), 4000);
+function svg(tag, attrs = {}, ...children) {
+  const node = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs)) if (v != null) node.setAttribute(k, String(v));
+  append(node, children);
+  return node;
 }
-async function api(path, method = 'GET', data) {
-  const r = await fetch('/api/' + path, {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(data),
-  });
-  if (r.status === 401) {
-    dialog.close();
-    $('#signin').hidden = false;
-    $('#account').hidden = true;
-    throw Error('Sign in to continue');
+function setProps(node, props) {
+  for (const [key, value] of Object.entries(props)) {
+    if (value == null || value === false) continue;
+    if (key === 'class') node.className = value;
+    else if (key === 'text') node.textContent = value;
+    else if (key.startsWith('on')) node[key] = value;
+    else if (key === 'dataset') Object.assign(node.dataset, value);
+    else if (['value', 'checked', 'disabled', 'hidden', 'required', 'selected', 'readOnly', 'open'].includes(key))
+      node[key] = value;
+    else if (key === 'style') throw Error('Inline styles are blocked by CSP');
+    else node.setAttribute(key, value === true ? '' : String(value));
   }
-  const result = await r.json();
-  if (!r.ok) throw Error([result.error, ...(result.fields || [])].join(' · '));
-  return result;
 }
-function button(text, action, cls) {
-  const b = el('button', text, cls);
-  b.type = 'button';
-  b.onclick = action;
-  return b;
+function append(node, children) {
+  for (const child of children.flat(Infinity)) {
+    if (child == null || child === false) continue;
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
 }
-function copy(value) {
-  const box = el('div', null, 'copy');
-  box.append(
-    el('code', value),
-    button(
-      'Copy',
-      async () => {
-        try {
-          await navigator.clipboard.writeText(value);
-          notify('Copied');
-        } catch {
-          notify('Select the text to copy it manually');
-        }
-      },
-      'secondary',
-    ),
-  );
-  return box;
+function icon(name, cls = 'ic') {
+  const paths = {
+    plus: 'M8 3.5v9M3.5 8h9',
+    check: 'm3.5 8.5 3 3 6-7',
+    copy: 'M5.5 5.5V3.5h7v7h-2M3.5 5.5h7v7h-7z',
+    link: 'M7 9a2.5 2.5 0 0 0 3.5 0l2-2A2.5 2.5 0 0 0 9 3.5l-.7.7M9 7a2.5 2.5 0 0 0-3.5 0l-2 2A2.5 2.5 0 0 0 7 12.5l.7-.7',
+    mail: 'M2.5 4.5h11v7h-11zM2.5 4.5 8 9l5.5-4.5',
+    trash: 'M3.5 4.5h9M6.5 4.5V3h3v1.5M4.5 4.5l.5 8h6l.5-8',
+    x: 'm4.5 4.5 7 7M11.5 4.5l-7 7',
+    circles: 'M6 8.5a3 3 0 1 0 0-.01M10 8.5a3 3 0 1 0 0-.01',
+    users: 'M6 7.5a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM2.5 12.5c0-2 1.6-3.3 3.5-3.3s3.5 1.3 3.5 3.3M10.5 7.3a1.8 1.8 0 1 0 0-3.6M11.2 9.3c1.4.3 2.3 1.4 2.3 3.2',
+    chart: 'M3 12.5h10M4.5 10.5v-3M7 10.5v-6M9.5 10.5v-4M12 10.5v-7',
+    plug: 'M6 2.5v3M10 2.5v3M4.5 5.5h7v2a3.5 3.5 0 0 1-7 0zM8 11v2.5',
+    arrow: 'M9.5 4 5.5 8l4 4',
+    search: 'M7 11.5a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9zM10.5 10.5l3 3',
+    clock: 'M8 13.5a5.5 5.5 0 1 0 0-11 5.5 5.5 0 0 0 0 11zM8 5v3l2 1.5',
+    lock: 'M4.5 7.5h7v6h-7zM5.5 7.5V5.5a2.5 2.5 0 0 1 5 0v2',
+    share: 'M8 2.5v8M5 5.5l3-3 3 3M3.5 9v4.5h9V9',
+    edit: 'M3.5 12.5h2l7-7-2-2-7 7zM9.5 4.5l2 2',
+    alert: 'M8 2.5 14 13H2zM8 6.5v3M8 11.2v.1',
+    grid: 'M3 3h4v4H3zM9 3h4v4H9zM3 9h4v4H3zM9 9h4v4H9z',
+  };
+  return svg('svg', { class: cls, viewBox: '0 0 16 16', 'aria-hidden': 'true' }, svg('path', { d: paths[name] }));
 }
-function field(title, name, value = '', type = 'text', required = true) {
-  const label = el('label', title);
-  const input = el(type === 'textarea' ? 'textarea' : 'input');
-  if (type !== 'textarea') input.type = type;
-  input.name = name;
-  input.required = required;
-  input.maxLength = type === 'textarea' ? 4000 : type === 'email' ? 254 : 80;
-  input.value = value;
-  label.append(input);
-  return label;
+function btn(text, onclick, cls = '', extra = {}) {
+  return h('button', { type: 'button', class: cls, onclick, ...extra }, text);
 }
-function select(name, options, value) {
-  const node = el('select');
-  node.name = name;
-  for (const [key, text] of Object.entries(options)) node.add(new Option(text, key));
+function initials(text) {
+  const base = String(text || '?').split('@')[0].replace(/[^\p{L}\p{N} ._-]/gu, '');
+  const parts = base.split(/[ ._-]+/).filter(Boolean);
+  return ((parts[0]?.[0] || '?') + (parts[1]?.[0] || '')).toUpperCase();
+}
+function hue(text) {
+  let n = 0;
+  for (const ch of String(text)) n = (n * 31 + ch.codePointAt(0)) >>> 0;
+  return 'tone-' + (n % 6);
+}
+function avatar(text, cls = '') {
+  return h('span', { class: 'avatar ' + hue(text) + ' ' + cls, 'aria-hidden': 'true' }, initials(text));
+}
+function pill(text, tone = '') {
+  return h('span', { class: 'pill ' + tone }, text);
+}
+
+/* ---------- formatting ---------- */
+
+const nf = new Intl.NumberFormat();
+const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
+function num(n) {
+  n = Number(n) || 0;
+  return n >= 100000 ? compact.format(n) : nf.format(n);
+}
+function bytes(n) {
+  n = Number(n) || 0;
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i++;
+  }
+  return (i === 0 ? String(Math.round(n)) : n.toFixed(n >= 100 ? 0 : n >= 10 ? 1 : 2)) + ' ' + units[i];
+}
+const dateFmt = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+function date(value) {
+  return value ? dateFmt.format(new Date(value)) : '';
+}
+function relDay(day) {
+  if (!day) return '—';
+  const today = new Date().toISOString().slice(0, 10);
+  const diff = Math.round((Date.parse(today) - Date.parse(day)) / 86400000);
+  if (diff <= 0) return 'Today';
+  if (diff === 1) return 'Yesterday';
+  if (diff < 30) return diff + ' days ago';
+  return date(day);
+}
+function relFuture(value) {
+  const ms = Date.parse(value) - Date.now();
+  if (ms <= 0) return 'expired';
+  const days = Math.round(ms / 86400000);
+  if (days >= 1) return 'in ' + days + (days === 1 ? ' day' : ' days');
+  const hours = Math.max(1, Math.round(ms / 3600000));
+  return 'in ' + hours + (hours === 1 ? ' hour' : ' hours');
+}
+function plural(n, one, many = one + 's') {
+  return nf.format(n) + ' ' + (n === 1 ? one : many);
+}
+
+/* ---------- API ---------- */
+
+class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+const FRIENDLY = {
+  'Keep at least one signed-in owner': 'Make someone else a signed-in owner first.',
+  'Only owners can grant ownership': 'Only owners can make someone an owner.',
+  'Only owners can manage ownership': 'Only owners can change an owner.',
+  'Workspace owner or admin required': 'Owners and admins only.',
+  'Circle owner or workspace admin required': 'Circle owners and workspace admins only.',
+  'Already exists': 'That name or URL is taken.',
+  'Invite is for a different account': 'This invite is for a different Google account.',
+};
+async function api(path, method = 'GET', data, { quiet401 = false } = {}) {
+  let r;
+  try {
+    r = await fetch('/api/' + path, {
+      method,
+      headers: data === undefined ? {} : { 'Content-Type': 'application/json' },
+      body: data === undefined ? undefined : JSON.stringify(data),
+      credentials: 'same-origin',
+    });
+  } catch {
+    throw new ApiError(0, 'Network error. Check your connection.');
+  }
+  let body = {};
+  try {
+    body = await r.json();
+  } catch {
+    // Non-JSON error bodies fall through to the generic message.
+  }
+  if (r.status === 401 && !quiet401) {
+    showSignin();
+    throw new ApiError(401, 'Sign in to continue');
+  }
+  if (!r.ok) {
+    let message = body.error || 'Something went wrong (' + r.status + ')';
+    if (message === 'Invalid input' && body.fields?.length) message = 'Check ' + body.fields.join(', ');
+    throw new ApiError(r.status, FRIENDLY[message] || message);
+  }
+  return body;
+}
+const enc = encodeURIComponent;
+
+/* ---------- toast ---------- */
+
+const toastEl = $('#toast');
+let toastTimer;
+function toast(text, tone = '') {
+  clearTimeout(toastTimer);
+  const dialog = $('#modal');
+  (dialog.open ? dialog : document.body).append(toastEl);
+  toastEl.className = 'toast ' + tone;
+  toastEl.replaceChildren(tone === 'error' ? icon('alert') : icon('check'), h('span', null, text));
+  toastEl.hidden = false;
+  toastEl.classList.remove('leaving');
+  toastTimer = setTimeout(() => (toastEl.hidden = true), tone === 'error' ? 6000 : 3200);
+}
+function fail(e) {
+  if (e?.status === 401) return;
+  console.warn(e);
+  toast(e?.message || 'Something went wrong', 'error');
+}
+
+/* ---------- clipboard ---------- */
+
+async function copyText(value) {
+  try {
+    await navigator.clipboard.writeText(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function copyField(value, label, { primary = false, onCopied } = {}) {
+  const input = h('input', { class: 'mono', value, readOnly: true, 'aria-label': label, spellcheck: 'false' });
+  input.onfocus = () => input.select();
+  const text = h('span', null, 'Copy');
+  const b = h('button', { type: 'button', class: primary ? 'copy-btn' : 'secondary copy-btn' }, icon('copy'), text);
+  b.onclick = async () => {
+    const ok = await copyText(value);
+    if (!ok) {
+      input.focus();
+      input.select();
+      toast('Press Ctrl+C or ⌘C to copy', 'error');
+      return;
+    }
+    b.replaceChildren(icon('check'), h('span', null, 'Copied'));
+    b.classList.add('copied');
+    onCopied?.();
+    setTimeout(() => {
+      b.replaceChildren(icon('copy'), h('span', null, 'Copy'));
+      b.classList.remove('copied');
+    }, 2200);
+  };
+  return h('div', { class: 'copy-field' }, input, b);
+}
+
+/* ---------- modal ---------- */
+
+const dialog = $('#modal');
+let modalReturn = null;
+let modalBusy = false;
+let modalOnClose = null;
+function openModal({ title, body, footer, onSubmit, size = '', onClose }) {
+  if (!dialog.open) modalReturn = document.activeElement;
+  modalOnClose = onClose || null;
+  const titleEl = h('h2', { id: 'modal-title' }, title);
+  const close = h('button', { type: 'button', class: 'icon-button', 'aria-label': 'Close' }, icon('x'));
+  close.onclick = () => closeModal();
+  const form = h('form', { class: 'modal-form', novalidate: true });
+  form.append(h('div', { class: 'modal-head' }, titleEl, close), h('div', { class: 'modal-body' }, body));
+  if (footer) form.append(h('div', { class: 'modal-foot' }, footer));
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (!onSubmit || modalBusy) return;
+    if (!form.checkValidity()) {
+      const bad = form.querySelector(':invalid');
+      bad?.focus();
+      markInvalid(form);
+      return;
+    }
+    const submitter = event.submitter || form.querySelector('button[type=submit]');
+    setBusy(form, submitter, true);
+    try {
+      await onSubmit(new FormData(form), form);
+    } catch (e) {
+      showFormError(form, e);
+    } finally {
+      if (form.isConnected) setBusy(form, submitter, false);
+    }
+  };
+  dialog.className = 'modal ' + size;
+  dialog.replaceChildren(form);
+  if (!dialog.open) dialog.showModal();
+  const first = form.querySelector('[autofocus], .modal-body input:not([type=hidden]):not([readonly]), .modal-body select, .modal-body textarea');
+  (first || close).focus();
+  return form;
+}
+function markInvalid(form) {
+  for (const input of form.querySelectorAll('input,select,textarea'))
+    input.toggleAttribute('aria-invalid', !input.checkValidity());
+}
+function setBusy(form, submitter, busy) {
+  modalBusy = busy;
+  form.classList.toggle('busy', busy);
+  for (const b of form.querySelectorAll('button')) b.disabled = busy;
+  if (submitter) submitter.setAttribute('aria-busy', String(busy));
+}
+function showFormError(form, e) {
+  if (e?.status === 401) return;
+  let box = form.querySelector('.form-error');
+  if (!box) {
+    box = h('div', { class: 'form-error', role: 'alert' });
+    form.querySelector('.modal-body').prepend(box);
+  }
+  box.replaceChildren(icon('alert'), h('span', null, e?.message || 'Something went wrong'));
+}
+function closeModal() {
+  if (modalBusy) return;
+  dialog.close();
+}
+dialog.addEventListener('cancel', (e) => {
+  if (modalBusy) e.preventDefault();
+});
+dialog.addEventListener('close', () => {
+  dialog.replaceChildren();
+  if (toastEl.parentNode === dialog) document.body.append(toastEl);
+  const cb = modalOnClose;
+  modalOnClose = null;
+  cb?.();
+  if (modalReturn?.isConnected) modalReturn.focus();
+  modalReturn = null;
+});
+dialog.addEventListener('click', (e) => {
+  if (e.target === dialog) closeModal(); // backdrop click
+});
+function footer(cancelText, submitText, { danger = false, cancel = true } = {}) {
+  return [
+    cancel ? btn(cancelText, () => closeModal(), 'secondary') : null,
+    h('button', { type: 'submit', class: danger ? 'danger' : '' }, submitText),
+  ];
+}
+function confirmModal({ title, text, action, danger = true, work }) {
+  openModal({
+    title,
+    body: h('p', { class: 'modal-text' }, text),
+    footer: footer('Cancel', action, { danger }),
+    size: 'sm',
+    onSubmit: async () => {
+      await work();
+      modalBusy = false;
+      closeModal();
+    },
+  });
+}
+function field(labelText, input, hint) {
+  const id = 'f' + Math.random().toString(36).slice(2, 9);
+  input.id = id;
+  const wrap = h('div', { class: 'field' }, h('label', { for: id }, labelText), input);
+  if (hint) {
+    const hintEl = hint instanceof Node ? hint : h('small', { class: 'hint' }, hint);
+    hintEl.id = id + '-hint';
+    input.setAttribute('aria-describedby', hintEl.id);
+    wrap.append(hintEl);
+  }
+  return wrap;
+}
+function input(name, props = {}) {
+  return h('input', { name, type: 'text', autocomplete: 'off', ...props });
+}
+function selectEl(name, options, value, props = {}) {
+  const node = h('select', { name, ...props });
+  for (const [k, v] of Object.entries(options)) node.add(new Option(v, k));
   node.value = value;
   return node;
 }
-const roles = { reader: 'Reader', editor: 'Editor', owner: 'Owner' };
-function modal(title, fields, action, save, danger = false) {
-  $('#title').textContent = title;
-  $('#fields').replaceChildren(...fields);
-  $('#submit').textContent = action;
-  $('#submit').className = danger ? 'danger' : '';
-  $('#cancel').hidden = !save;
-  submit = save;
-  if (!dialog.open) dialog.showModal();
+function slugify(text) {
+  return String(text)
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .replace(/^(?=[0-9])/, 'c-')
+    .slice(0, 63)
+    .replace(/-$/, '');
 }
-$('#cancel').onclick = () => dialog.close();
-dialog.onclose = () => {
-  $('#fields').replaceChildren();
-  submit = null;
-  if (notice.parentNode === dialog) notice.hidden = true;
-};
-form.onsubmit = async (event) => {
-  event.preventDefault();
-  if (!submit) {
+const SLUG_PATTERN = '[a-z][a-z0-9]*(?:-[a-z0-9]+)*';
+
+/* ---------- routing ---------- */
+
+function parseHash() {
+  const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
+  return { ws: parts[0] || null, view: parts[1] || 'circles', sub: parts[2] || null };
+}
+function href(view, sub) {
+  return '#/' + enc(state.ws?.slug || '') + '/' + view + (sub ? '/' + enc(sub) : '');
+}
+function go(view, sub) {
+  const target = href(view, sub);
+  if (location.hash === target) route();
+  else location.hash = target;
+}
+const isAdmin = () => state.ws && state.ws.role !== 'member';
+const isOwner = () => state.ws?.role === 'owner';
+
+/* ---------- boot ---------- */
+
+function showOnly(id) {
+  for (const s of ['boot', 'signin', 'invite', 'app']) $('#' + s).hidden = s !== id;
+}
+function showSignin() {
+  if (location.pathname.startsWith('/invite/')) return;
+  if (dialog.open) {
+    modalBusy = false;
     dialog.close();
+  }
+  showOnly('signin');
+  document.title = 'Sign in · Shared Context';
+}
+
+async function boot() {
+  const invite = location.pathname.match(/^\/invite\/([^/]+)\/?$/);
+  if (invite) return renderInvite(decodeURIComponent(invite[1]));
+  try {
+    const me = await api('me');
+    state.user = me.user;
+    state.circles = me.circles;
+    await loadWorkspaces();
+  } catch (e) {
+    if (e.status !== 401) {
+      showOnly('signin');
+      fail(e);
+    }
     return;
   }
-  $('#submit').disabled = true;
-  $('#cancel').disabled = true;
+  showOnly('app');
+  $('#me-email').textContent = state.user.email;
+  $('#me-email').title = state.user.email;
+  $('#me-avatar').replaceWith(avatar(state.user.email, 'sm'));
+  pickInitialWorkspace();
+  window.addEventListener('hashchange', () => {
+    route();
+    window.scrollTo(0, 0);
+    view.focus({ preventScroll: true });
+  });
+  route();
+}
+
+async function loadWorkspaces() {
+  const { workspaces } = await api('workspaces');
+  state.workspaces = workspaces;
+}
+
+function pickInitialWorkspace() {
+  const fromHash = parseHash().ws;
+  let joining = null;
   try {
-    const secret = await submit(new FormData(form));
-    if (secret) {
-      modal(
-        'Copy your token',
-        [
-          el('p', 'Save this in your agent’s secret settings. You can only see it once.'),
-          copy(secret),
-        ],
-        'Done',
-      );
-    } else dialog.close();
-    await load();
-  } catch (e) {
-    notify(e.message);
-  } finally {
-    $('#submit').disabled = false;
-    $('#cancel').disabled = false;
+    joining = JSON.parse(localStorage.getItem(STORE_JOIN) || 'null');
+    localStorage.removeItem(STORE_JOIN);
+  } catch {
+    // Storage may be unavailable in private browsing.
   }
-};
-dialog.oncancel = (e) => {
-  if ($('#submit').disabled) e.preventDefault();
-};
-function confirmAction(title, text, action, work) {
-  modal(
-    title,
-    [el('p', text)],
-    action,
-    async () => {
-      await work();
-    },
-    true,
-  );
+  const fresh = joining && Date.now() - joining.at < 30 * 60000;
+  const joined = fresh && state.workspaces.find((w) => w.name === joining.name);
+  const stored = safeGet(STORE_WS);
+  const pick =
+    state.workspaces.find((w) => w.slug === fromHash) ||
+    joined ||
+    state.workspaces.find((w) => w.slug === stored) ||
+    state.workspaces[0] ||
+    null;
+  setWorkspace(pick, false);
+  if (joined) setTimeout(() => toast('Welcome to ' + joined.name), 300);
+  if (pick && fromHash !== pick.slug) history.replaceState(null, '', href('circles'));
 }
-function edit(circle) {
-  const fields = [field('Circle name', 'name', circle?.name)];
-  if (!circle) {
-    const slug = field('Slug (optional)', 'slug', '', 'text', false);
-    Object.assign(slug.firstElementChild, {
-      placeholder: 'japan-trip',
-      pattern: '[a-z][a-z0-9]*(?:-[a-z0-9]+)*',
-      maxLength: 63,
-    });
-    fields.push(slug);
+function safeGet(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
   }
-  fields.push(
-    field('Conventions for agents', 'description', circle?.description, 'textarea', false),
-  );
-  modal(
-    circle ? 'Edit circle' : 'New circle',
-    fields,
-    circle ? 'Save changes' : 'Create circle',
-    async (data) => {
-      if (!data.get('slug')) data.delete('slug');
-      const response = await api(
-        circle ? 'circles/' + circle.slug : 'circles',
-        circle ? 'PATCH' : 'POST',
-        Object.fromEntries(data),
-      );
-      selected = response.circle.id;
-    },
-  );
 }
-$('#create').onclick = () => edit();
-function invite(path) {
-  const access = el('label', 'Role');
-  access.append(select('role', roles, 'reader'));
-  modal(
-    'Invite a member',
-    [
-      field('Google account email', 'email', '', 'email'),
-      access,
-      el(
-        'p',
-        'Access starts when they sign in with this address. Share the site link with them directly.',
+function safeSet(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore unavailable storage.
+  }
+}
+
+function setWorkspace(ws, navigate = true) {
+  const changed = state.ws?.id !== ws?.id;
+  state.ws = ws;
+  if (changed) {
+    state.wsCircles = [];
+    state.wsCirclesFor = null;
+  }
+  if (ws) safeSet(STORE_WS, ws.slug);
+  renderChrome();
+  if (navigate) go('circles');
+}
+
+/* ---------- chrome: switcher, nav, sidebar circles ---------- */
+
+const NAV = [
+  { view: 'circles', label: 'Circles', icon: 'circles' },
+  { view: 'members', label: 'Members', icon: 'users', match: ['members', 'invites'] },
+  { view: 'usage', label: 'Usage', icon: 'chart' },
+  { view: 'agents', label: 'Agents', icon: 'plug' },
+];
+
+function renderChrome() {
+  const ws = state.ws;
+  const wsAvatar = $('#ws-avatar');
+  wsAvatar.className = 'ws-avatar ' + hue(ws?.name || '');
+  wsAvatar.textContent = initials(ws?.name || '+');
+  $('#ws-name').textContent = ws?.name || 'No workspace';
+  $('#ws-role').textContent = ws ? WS_ROLES[ws.role] + ' · ' + plural(ws.circles_count, 'circle') : 'Create one to start';
+  $('#ws-button').title = ws?.name || '';
+  const nav = $('#nav');
+  const { view } = parseHash();
+  nav.replaceChildren(
+    ...NAV.map((n) => {
+      const active = (n.match || [n.view]).includes(view === 'circle' ? 'circles' : view);
+      return h(
+        'a',
+        { href: ws ? href(n.view) : '#', class: 'nav-link', 'aria-current': active ? 'page' : null },
+        icon(n.icon),
+        h('span', null, n.label),
+      );
+    }),
+  );
+  nav.hidden = !ws;
+  renderSideCircles();
+}
+
+function renderSideCircles() {
+  const box = $('#side-circles');
+  if (!state.ws) {
+    box.replaceChildren();
+    return;
+  }
+  const { view, sub } = parseHash();
+  const head = h('div', { class: 'side-head' }, h('span', null, 'Circles'));
+  if (isAdmin()) {
+    head.append(
+      h('button', { type: 'button', class: 'icon-button sm', 'aria-label': 'New circle', title: 'New circle', onclick: () => editCircle() }, icon('plus')),
+    );
+  }
+  const list = h('ul', { class: 'side-list' });
+  const circles = state.wsCirclesFor === state.ws.id ? state.wsCircles : [];
+  for (const c of circles.slice(0, 50)) {
+    list.append(
+      h(
+        'li',
+        null,
+        h(
+          'a',
+          { href: href('circle', c.slug), class: 'side-item', 'aria-current': view === 'circle' && sub === c.slug ? 'page' : null, title: c.name },
+          h('span', { class: 'dot ' + hue(c.slug), 'aria-hidden': 'true' }),
+          h('span', { class: 'truncate' }, c.name),
+        ),
       ),
-    ],
-    'Invite',
-    async (data) => {
-      await api(path, 'POST', Object.fromEntries(data));
+    );
+  }
+  if (circles.length > 50) list.append(h('li', null, h('a', { href: href('circles'), class: 'side-item muted' }, 'All ' + circles.length + ' circles')));
+  box.replaceChildren(head, list);
+}
+
+// Workspace switcher menu (Linear-style): roving focus with arrow keys, Esc returns focus.
+const wsButton = $('#ws-button');
+const wsMenu = $('#ws-menu');
+function openMenu() {
+  const items = [];
+  wsMenu.replaceChildren();
+  wsMenu.append(h('div', { class: 'menu-label' }, 'Workspaces'));
+  for (const w of state.workspaces) {
+    const active = w.id === state.ws?.id;
+    const item = h(
+      'button',
+      { type: 'button', role: 'menuitemradio', 'aria-checked': String(active), class: 'menu-item', title: w.name },
+      h('span', { class: 'ws-avatar xs ' + hue(w.name), 'aria-hidden': 'true' }, initials(w.name)),
+      h('span', { class: 'menu-text' }, h('span', { class: 'truncate' }, w.name), h('small', null, WS_ROLES[w.role] + ' · ' + plural(w.circles_count, 'circle'))),
+      active ? icon('check', 'ic check') : h('span', { class: 'ic' }),
+    );
+    item.onclick = () => {
+      closeMenu(false);
+      setWorkspace(w);
+    };
+    items.push(item);
+    wsMenu.append(item);
+  }
+  wsMenu.append(h('hr'));
+  const create = h('button', { type: 'button', role: 'menuitem', class: 'menu-item' }, icon('plus'), h('span', null, 'New workspace'));
+  create.onclick = () => {
+    closeMenu(false);
+    newWorkspace();
+  };
+  items.push(create);
+  wsMenu.append(create);
+  if (isAdmin()) {
+    const rename = h('button', { type: 'button', role: 'menuitem', class: 'menu-item' }, icon('edit'), h('span', null, 'Rename workspace'));
+    rename.onclick = () => {
+      closeMenu(false);
+      renameWorkspace();
+    };
+    items.push(rename);
+    wsMenu.append(rename);
+  }
+  wsMenu.append(h('hr'));
+  const out = h('button', { type: 'button', role: 'menuitem', class: 'menu-item' }, avatar(state.user.email, 'xs'), h('span', { class: 'menu-text' }, h('span', null, 'Sign out'), h('small', { class: 'truncate' }, state.user.email)));
+  out.onclick = () => signOut();
+  items.push(out);
+  wsMenu.append(out);
+  wsMenu.hidden = false;
+  wsButton.setAttribute('aria-expanded', 'true');
+  (items.find((i) => i.getAttribute('aria-checked') === 'true') || items[0]).focus();
+  wsMenu.onkeydown = (e) => {
+    const i = items.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown') items[(i + 1) % items.length].focus();
+    else if (e.key === 'ArrowUp') items[(i - 1 + items.length) % items.length].focus();
+    else if (e.key === 'Home') items[0].focus();
+    else if (e.key === 'End') items.at(-1).focus();
+    else if (e.key === 'Escape') closeMenu(true);
+    else if (e.key === 'Tab') closeMenu(false);
+    else return;
+    e.preventDefault();
+  };
+}
+function closeMenu(refocus) {
+  if (wsMenu.hidden) return;
+  wsMenu.hidden = true;
+  wsButton.setAttribute('aria-expanded', 'false');
+  if (refocus) wsButton.focus();
+}
+wsButton.onclick = () => (wsMenu.hidden ? openMenu() : closeMenu(true));
+wsButton.onkeydown = (e) => {
+  if (e.key === 'ArrowDown' && wsMenu.hidden) {
+    e.preventDefault();
+    openMenu();
+  }
+};
+document.addEventListener('pointerdown', (e) => {
+  if (!wsMenu.hidden && !e.target.closest('.switcher')) closeMenu(false);
+});
+
+async function signOut() {
+  const r = await fetch('/auth/logout', { method: 'POST' }).catch(() => null);
+  if (r?.ok) location.assign('/');
+  else toast('Could not sign out', 'error');
+}
+$('#logout').onclick = signOut;
+
+/* ---------- workspace modals ---------- */
+
+function slugPair(nameLabel, namePlaceholder, slugPrefix, initialName = '') {
+  const name = input('name', { required: true, maxlength: 80, placeholder: namePlaceholder, value: initialName, autofocus: true });
+  const slug = input('slug', { maxlength: 63, pattern: SLUG_PATTERN, placeholder: 'auto', spellcheck: 'false', class: 'mono' });
+  let touched = false;
+  name.oninput = () => {
+    if (!touched) slug.value = slugify(name.value);
+  };
+  slug.oninput = () => (touched = slug.value !== '');
+  const slugField = h('div', { class: 'field' }, h('label', { for: 'slug-input' }, 'URL'), h('div', { class: 'affix' }, h('span', { class: 'affix-pre', 'aria-hidden': 'true' }, slugPrefix), slug));
+  slug.id = 'slug-input';
+  slug.setAttribute('aria-describedby', 'slug-hint');
+  slugField.append(h('small', { class: 'hint', id: 'slug-hint' }, 'Lowercase letters, numbers and dashes.'));
+  return { nameField: field(nameLabel, name), slugField };
+}
+
+function newWorkspace() {
+  const { nameField, slugField } = slugPair('Workspace name', 'Acme Research', 'ctx/');
+  openModal({
+    title: 'New workspace',
+    body: [nameField, slugField],
+    footer: footer('Cancel', 'Create workspace'),
+    onSubmit: async (data) => {
+      const payload = { name: data.get('name').trim() };
+      if (data.get('slug')) payload.slug = data.get('slug');
+      const { workspace } = await api('workspaces', 'POST', payload);
+      await loadWorkspaces();
+      modalBusy = false;
+      closeModal();
+      setWorkspace(state.workspaces.find((w) => w.id === workspace.id) || workspace);
+      toast(workspace.name + ' created');
     },
+  });
+}
+
+function renameWorkspace() {
+  const ws = state.ws;
+  const name = input('name', { required: true, maxlength: 80, value: ws.name, autofocus: true });
+  openModal({
+    title: 'Rename workspace',
+    body: field('Workspace name', name),
+    footer: footer('Cancel', 'Save'),
+    size: 'sm',
+    onSubmit: async (data) => {
+      await api('workspaces/' + enc(ws.slug), 'PATCH', { name: data.get('name').trim() });
+      await loadWorkspaces();
+      state.ws = state.workspaces.find((w) => w.id === ws.id) || state.ws;
+      modalBusy = false;
+      closeModal();
+      renderChrome();
+      route();
+    },
+  });
+}
+
+/* ---------- views ---------- */
+
+const view = $('#view');
+async function route() {
+  if (!state.user) return;
+  closeMenu(false);
+  const r = parseHash();
+  if (r.ws && r.ws !== state.ws?.slug) {
+    const w = state.workspaces.find((x) => x.slug === r.ws);
+    if (w) {
+      state.ws = w;
+      state.wsCircles = [];
+      state.wsCirclesFor = null;
+      safeSet(STORE_WS, w.slug);
+    } else if (state.ws) {
+      toast('Workspace not found or no access', 'error');
+      history.replaceState(null, '', href('circles'));
+      r.view = 'circles';
+    }
+  }
+  renderChrome();
+  const seq = ++renderSeq;
+  if (!state.ws) return renderNoWorkspace();
+  const views = { circles: viewCircles, circle: viewCircle, members: viewMembers, invites: viewMembers, usage: viewUsage, agents: viewAgents };
+  const fn = views[r.view] || viewCircles;
+  try {
+    await fn(seq, r);
+  } catch (e) {
+    if (seq !== renderSeq || e.status === 401) return;
+    view.replaceChildren(errorState(e, () => route()));
+  }
+  if (seq === renderSeq && state.wsCirclesFor !== state.ws.id) await fetchWsCircles().catch(() => {});
+  if (seq === renderSeq) renderSideCircles();
+}
+const current = (seq) => seq === renderSeq;
+
+function page(title, { subtitle, actions, eyebrow } = {}) {
+  const head = h('header', { class: 'page-head' });
+  const titles = h('div', { class: 'page-titles' });
+  if (eyebrow) titles.append(eyebrow);
+  titles.append(h('h1', { class: 'truncate-2' }, title));
+  if (subtitle) titles.append(h('p', { class: 'page-sub' }, subtitle));
+  head.append(titles);
+  if (actions?.length) head.append(h('div', { class: 'page-actions' }, actions));
+  return head;
+}
+function mount(seq, ...nodes) {
+  if (!current(seq)) return false;
+  view.replaceChildren(...nodes);
+  document.title = (nodes[0]?.querySelector?.('h1')?.textContent || 'Shared Context') + ' · ' + (state.ws?.name || 'Shared Context');
+  return true;
+}
+function skeleton(rows = 4, cls = '') {
+  return h('div', { class: 'skeleton ' + cls, 'aria-busy': 'true', 'aria-label': 'Loading' }, Array.from({ length: rows }, () => h('div', { class: 'sk-row' })));
+}
+function emptyState(iconName, title, text, action) {
+  return h('div', { class: 'empty' }, h('div', { class: 'empty-icon' }, icon(iconName)), h('h3', null, title), text ? h('p', null, text) : null, action || null);
+}
+function errorState(e, retry) {
+  return h('div', { class: 'empty error' }, h('div', { class: 'empty-icon' }, icon('alert')), h('h3', null, e.status === 404 ? 'Not found' : e.status === 403 ? 'No access' : 'Could not load this page'), h('p', null, e.message), retry ? btn('Try again', retry, 'secondary') : null);
+}
+
+function renderNoWorkspace() {
+  view.replaceChildren(
+    h('div', { class: 'onboard' }, emptyState('grid', 'Create your first workspace', 'Workspaces hold your circles, people and agents.', btn('New workspace', newWorkspace))),
   );
 }
-function memberLine(m, path, owner) {
-  const row = el('div', null, 'member');
-  const who = el('div', m.email);
-  if (!m.user_id) who.append(el('small', 'Pending sign-in'));
-  row.append(who);
-  if (!owner) {
-    row.append(el('small', roles[m.role]));
+
+async function fetchWsCircles(force = false) {
+  const ws = state.ws;
+  if (!force && state.wsCirclesFor === ws.id) return state.wsCircles;
+  const { circles } = await api('workspaces/' + enc(ws.slug) + '/circles');
+  if (state.ws?.id === ws.id) {
+    state.wsCircles = circles;
+    state.wsCirclesFor = ws.id;
+  }
+  return circles;
+}
+
+/* Circles home */
+async function viewCircles(seq) {
+  const actions = isAdmin() ? [h('button', { type: 'button', onclick: () => editCircle() }, icon('plus'), 'New circle')] : [];
+  const head = page('Circles', { actions });
+  if (!view.querySelector('.circle-grid') || !state.wsCirclesFor) mount(seq, head, skeleton(3, 'cards'));
+  const circles = await fetchWsCircles(true);
+  renderSideCircles();
+  head.querySelector('h1').after(h('p', { class: 'page-sub' }, plural(circles.length, 'circle') + ' in ' + state.ws.name));
+  if (!circles.length) {
+    return mount(
+      seq,
+      head,
+      isAdmin()
+        ? emptyState('circles', 'No circles yet', 'A circle is a shared space with its own tables, files and history.', h('button', { type: 'button', onclick: () => editCircle() }, icon('plus'), 'New circle'))
+        : emptyState('circles', 'No circles yet', 'Ask an admin of ' + state.ws.name + ' to add you to one.'),
+    );
+  }
+  const grid = h('ul', { class: 'circle-grid' });
+  for (const c of circles) {
+    const meta = h('div', { class: 'card-meta' });
+    meta.append(c.role ? pill(CIRCLE_ROLES[c.role], c.role === 'owner' ? 'accent' : '') : pill('Admin access', 'outline'));
+    if (c.members_count != null) meta.append(h('span', null, plural(c.members_count, 'member')));
+    grid.append(
+      h(
+        'li',
+        null,
+        h(
+          'a',
+          { class: 'circle-card', href: href('circle', c.slug) },
+          h('div', { class: 'card-top' }, h('span', { class: 'circle-badge ' + hue(c.slug), 'aria-hidden': 'true' }, initials(c.name)), h('span', { class: 'card-title' }, h('strong', { class: 'truncate' }, c.name), h('small', { class: 'mono truncate' }, c.slug))),
+          h('p', { class: 'card-desc' }, c.description || (c.role ? 'No conventions yet.' : 'Join to see conventions and data.')),
+          meta,
+        ),
+      ),
+    );
+  }
+  mount(seq, head, grid);
+}
+
+/* Circle create / edit */
+function editCircle(circle) {
+  const body = [];
+  let nameField;
+  if (circle) {
+    nameField = field('Circle name', input('name', { required: true, maxlength: 80, value: circle.name, autofocus: true }));
+    body.push(nameField);
+  } else {
+    const pair = slugPair('Circle name', 'Japan trip', '/');
+    body.push(pair.nameField, pair.slugField);
+  }
+  const desc = h('textarea', { name: 'description', maxlength: 4000, rows: 5, placeholder: 'e.g. One row per guest. Dates in ISO 8601. Never delete — mark cancelled.' });
+  desc.value = circle?.description || '';
+  body.push(field('Conventions for agents', desc, 'Agents read this before every change.'));
+  if (!circle) body.unshift(h('div', { class: 'context-chip' }, h('span', { class: 'ws-avatar xs ' + hue(state.ws.name), 'aria-hidden': 'true' }, initials(state.ws.name)), h('span', { class: 'truncate' }, 'In ' + state.ws.name)));
+  openModal({
+    title: circle ? 'Edit circle' : 'New circle',
+    body,
+    footer: footer('Cancel', circle ? 'Save changes' : 'Create circle'),
+    onSubmit: async (data) => {
+      const payload = { name: data.get('name').trim(), description: data.get('description') };
+      if (circle) {
+        await api('circles/' + enc(circle.slug), 'PATCH', payload);
+      } else {
+        if (data.get('slug')) payload.slug = data.get('slug');
+        const res = await api('workspaces/' + enc(state.ws.slug) + '/circles', 'POST', payload);
+        state.ws.circles_count++;
+        circle = res.circle;
+        toast(circle.name + ' created');
+      }
+      await refreshMe();
+      modalBusy = false;
+      closeModal();
+      if (location.hash === href('circle', circle.slug)) route();
+      else go('circle', circle.slug);
+    },
+  });
+}
+async function refreshMe() {
+  const me = await api('me');
+  state.circles = me.circles;
+  state.wsCirclesFor = null;
+}
+
+/* Circle detail (keeps the original per-circle member management) */
+async function viewCircle(seq, r) {
+  const back = h('a', { href: href('circles'), class: 'back' }, icon('arrow'), 'Circles');
+  if (!view.querySelector('.circle-detail')) mount(seq, back, skeleton(4));
+  const circles = await fetchWsCircles();
+  const c = circles.find((x) => x.slug === r.sub);
+  if (!c) return mount(seq, back, emptyState('circles', 'Circle not found', 'It may have moved or you no longer have access.', h('a', { class: 'button secondary', href: href('circles') }, 'All circles')));
+  const manage = c.role === 'owner' || isAdmin();
+  const actions = [];
+  if (manage) actions.push(h('button', { type: 'button', class: 'secondary', onclick: () => editCircle(c) }, icon('edit'), 'Edit'));
+  if (manage) actions.push(h('button', { type: 'button', onclick: () => addCircleMember(c) }, icon('plus'), 'Add member'));
+  const head = page(c.name, {
+    eyebrow: back,
+    subtitle: h('span', { class: 'meta-line' }, h('span', { class: 'mono' }, c.slug), c.role ? pill(CIRCLE_ROLES[c.role], c.role === 'owner' ? 'accent' : '') : pill('Workspace admin', 'outline')),
+    actions,
+  });
+  const body = h('div', { class: 'circle-detail' });
+  if (!c.role) {
+    body.append(
+      h(
+        'div',
+        { class: 'banner' },
+        icon('lock'),
+        h('div', null, h('strong', null, 'You manage this circle as a workspace admin.'), h('span', null, ' Join it to read data and connect agents.')),
+        btn('Join circle', async (e) => {
+          e.currentTarget.disabled = true;
+          try {
+            await api('circles/' + enc(c.slug) + '/members', 'POST', { email: state.user.email, role: 'owner' });
+            await refreshMe();
+            toast('You joined ' + c.name);
+            route();
+          } catch (err) {
+            fail(err);
+            e.currentTarget.disabled = false;
+          }
+        }),
+      ),
+    );
+  }
+  body.append(
+    h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, 'Conventions')), c.description ? h('p', { class: 'prose' }, c.description) : h('p', { class: 'muted' }, manage ? 'No conventions yet. Add a few lines so agents keep the data consistent.' : 'No conventions yet.')),
+  );
+  const membersCard = h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, 'Members'), c.members_count != null ? h('span', { class: 'count' }, nf.format(c.members_count)) : null), skeleton(3));
+  body.append(membersCard);
+  mount(seq, head, body);
+  if (!c.role) {
+    membersCard.querySelector('.skeleton').replaceWith(h('p', { class: 'muted' }, 'Join the circle to see its members.'));
+    return;
+  }
+  const path = 'circles/' + enc(c.slug) + '/members';
+  const { members } = await api(path);
+  if (!current(seq)) return;
+  const list = h('ul', { class: 'rows' });
+  for (const m of members) list.append(circleMemberRow(m, path, manage, c));
+  membersCard.querySelector('.skeleton').replaceWith(list);
+}
+
+function circleMemberRow(m, path, manage, circle) {
+  const you = m.email === state.user.email;
+  const who = h('div', { class: 'who' }, avatar(m.email), h('div', { class: 'who-text' }, h('span', { class: 'who-line' }, h('span', { class: 'truncate', title: m.email }, m.email), you ? pill('You', 'outline') : null, !m.user_id ? pill('Pending', 'warn') : null), h('small', null, m.user_id ? 'Added ' + date(m.created_at) : 'Gets access on first sign-in')));
+  const row = h('li', { class: 'row' }, who);
+  if (!manage) {
+    row.append(h('span', { class: 'role-text' }, CIRCLE_ROLES[m.role]));
     return row;
   }
-  const url = path + '/' + encodeURIComponent(m.email);
-  const access = select('role', roles, m.role);
-  access.setAttribute('aria-label', 'Role for ' + m.email);
-  access.onchange = async () => {
-    access.disabled = true;
+  const url = path + '/' + enc(m.email);
+  const sel = selectEl('role', CIRCLE_ROLES, m.role, { 'aria-label': 'Role for ' + m.email, class: 'compact' });
+  sel.onchange = async () => {
+    sel.disabled = true;
     try {
-      await api(url, 'PATCH', { role: access.value });
-      await load();
+      await api(url, 'PATCH', { role: sel.value });
+      m.role = sel.value;
+      toast(m.email + ' is now ' + CIRCLE_ROLES[sel.value].toLowerCase());
     } catch (e) {
-      access.value = m.role;
-      notify(e.message);
+      sel.value = m.role;
+      fail(e);
     } finally {
-      access.disabled = false;
+      sel.disabled = false;
     }
   };
-  row.append(
-    access,
-    button(
-      'Remove',
-      () =>
-        confirmAction(
-          'Remove member?',
-          m.email + ' will lose access to this circle.',
-          'Remove',
-          () => api(url, 'DELETE'),
-        ),
-      'quiet danger',
-    ),
-  );
+  const remove = h('button', { type: 'button', class: 'icon-button danger-hover', 'aria-label': 'Remove ' + m.email, title: 'Remove' }, icon('trash'));
+  remove.onclick = () =>
+    confirmModal({
+      title: 'Remove from ' + circle.name + '?',
+      text: m.email + ' loses access to this circle and its agents lose it on their next request.',
+      action: 'Remove',
+      work: async () => {
+        await api(url, 'DELETE');
+        await refreshMe();
+        toast(m.email + ' removed');
+        route();
+      },
+    });
+  row.classList.add('stack');
+  row.append(h('div', { class: 'row-actions' }, sel, remove));
   return row;
 }
-async function showCircle() {
-  const seq = ++sequence;
-  const list = $('#list'),
-    detail = $('#detail');
-  const active = circles.find((c) => c.id === selected) || circles[0];
-  list.replaceChildren();
-  detail.replaceChildren();
-  if (!active) {
-    detail.append(
-      el('h2', 'Create your first circle'),
-      el('p', 'A circle gives people and their agents a private space to work together.'),
-    );
-    return;
-  }
-  selected = active.id;
-  for (const c of circles) {
-    const item = button(c.name, () => {
-      selected = c.id;
-      showCircle().catch((e) => notify(e.message));
-    });
-    item.setAttribute('aria-pressed', String(c.id === selected));
-    list.append(item);
-  }
-  const owner = active.role === 'owner';
-  const path = 'circles/' + active.slug + '/members';
-  const top = el('div', null, 'row');
-  const title = el('div');
-  title.append(el('h2', active.name), el('small', active.slug + ' · ' + roles[active.role]));
-  top.append(title);
-  if (owner) top.append(button('Edit', () => edit(active), 'secondary'));
-  const members = el('div', null, 'row members');
-  members.append(el('h3', 'Members · ' + active.members_count));
-  if (owner) members.append(button('Invite member', () => invite(path), 'secondary'));
-  detail.append(
-    top,
-    el('span', 'Agent conventions', 'eyebrow'),
-    el('p', active.description || 'No conventions set.'),
-    members,
-  );
-  const data = await api(path);
-  if (seq === sequence) detail.append(...data.members.map((m) => memberLine(m, path, owner)));
+
+function addCircleMember(circle) {
+  const email = input('email', { type: 'email', required: true, maxlength: 254, placeholder: 'name@gmail.com', autocomplete: 'email', autofocus: true });
+  const role = selectEl('role', CIRCLE_ROLES, 'editor');
+  const hint = h('small', { class: 'hint' }, CIRCLE_ROLE_HINT.editor);
+  role.onchange = () => (hint.textContent = CIRCLE_ROLE_HINT[role.value]);
+  openModal({
+    title: 'Add to ' + circle.name,
+    body: [field('Google account email', email), field('Role', role, hint), h('p', { class: 'note' }, 'They get access the next time they sign in. For someone new to ' + state.ws.name + ', send an invite link from Members.')],
+    footer: footer('Cancel', 'Add member'),
+    onSubmit: async (data) => {
+      await api('circles/' + enc(circle.slug) + '/members', 'POST', Object.fromEntries(data));
+      modalBusy = false;
+      closeModal();
+      toast(data.get('email') + ' added');
+      route();
+    },
+  });
 }
-$('#endpoint').append(...copy(location.origin + '/mcp').childNodes);
-$('#mint').onclick = () => {
-  if (!circles.length) {
-    notify('Create a circle first');
-    return;
+
+/* Members & invites */
+async function viewMembers(seq, r) {
+  const tab = r.view === 'invites' ? 'invites' : 'members';
+  const actions = isAdmin() ? [h('button', { type: 'button', onclick: () => inviteModal() }, icon('plus'), 'Invite people')] : [];
+  const head = page('Members', { actions });
+  if (!isAdmin()) return viewMembersReadOnly(seq, head);
+  const tabs = h('nav', { class: 'tabs', 'aria-label': 'Members and invites' });
+  const panel = h('div', { class: 'tab-panel' }, skeleton(6));
+  mount(seq, head, tabs, panel);
+  const base = 'workspaces/' + enc(state.ws.slug);
+  const [membersRes, invitesRes, circles] = await Promise.all([api(base + '/members'), api(base + '/invites'), fetchWsCircles()]);
+  if (!current(seq)) return;
+  const members = membersRes.members;
+  const invites = invitesRes.invites;
+  const activeInvites = invites.filter((i) => i.state === 'active');
+  const pendingMembers = members.filter((m) => !m.user_id).length;
+  head.querySelector('h1').after(h('p', { class: 'page-sub' }, plural(members.length, 'member') + (pendingMembers ? ' · ' + pendingMembers + ' pending' : '') + ' · free and unlimited'));
+  for (const [key, label, count] of [['members', 'People', members.length], ['invites', 'Invites', activeInvites.length]]) {
+    tabs.append(h('a', { href: href(key), class: 'tab', 'aria-current': key === tab ? 'page' : null }, label, h('span', { class: 'count' }, nf.format(count))));
   }
-  const access = el('label', 'Access');
-  access.append(select('scope', { read: 'Read only', write: 'Read and write' }, 'read'));
-  const choices = el('fieldset');
-  choices.append(el('legend', 'Allowed circles'));
+  panel.replaceChildren(tab === 'members' ? membersPanel(members) : invitesPanel(invites, circles));
+}
+
+function membersPanel(members) {
+  const rank = { owner: 0, admin: 1, member: 2 };
+  members = [...members].sort((a, b) => rank[a.role] - rank[b.role] || a.email.localeCompare(b.email));
+  const wrap = h('div');
+  const owners = members.filter((m) => m.role === 'owner' && m.user_id).length;
+  const list = h('ul', { class: 'rows' });
+  const search = input('q', { type: 'search', placeholder: 'Filter by email', 'aria-label': 'Filter members', class: 'search' });
+  const counter = h('span', { class: 'muted small', 'aria-live': 'polite' });
+  const draw = () => {
+    const q = search.value.trim().toLowerCase();
+    const shown = members.filter((m) => m.email.includes(q) || WS_ROLES[m.role].toLowerCase() === q);
+    list.replaceChildren(...shown.map((m) => wsMemberRow(m, owners)));
+    if (!shown.length) list.append(h('li', { class: 'row empty-row' }, 'No one matches “' + search.value + '”'));
+    counter.textContent = q ? shown.length + ' of ' + members.length : '';
+  };
+  search.oninput = draw;
+  if (members.length > 6) wrap.append(h('div', { class: 'toolbar' }, h('div', { class: 'search-wrap' }, icon('search'), search), counter));
+  draw();
+  wrap.append(h('section', { class: 'card flush' }, list));
+  return wrap;
+}
+
+function wsMemberRow(m, owners) {
+  const you = m.email === state.user.email;
+  const who = h(
+    'div',
+    { class: 'who' },
+    avatar(m.email),
+    h('div', { class: 'who-text' }, h('span', { class: 'who-line' }, h('span', { class: 'truncate', title: m.email }, m.email), you ? pill('You', 'outline') : null, !m.user_id ? pill('Pending', 'warn') : null), h('small', null, m.user_id ? 'Joined ' + date(m.created_at) : 'Added ' + date(m.created_at) + ' · not signed in yet')),
+  );
+  const row = h('li', { class: 'row' }, who);
+  const canTouch = isOwner() || m.role !== 'owner';
+  if (!canTouch) {
+    row.append(h('div', { class: 'row-actions' }, h('span', { class: 'role-text', title: 'Only owners can change an owner' }, icon('lock'), 'Owner')));
+    return row;
+  }
+  const options = isOwner() ? WS_ROLES : { admin: 'Admin', member: 'Member' };
+  const url = 'workspaces/' + enc(state.ws.slug) + '/members/' + enc(m.email);
+  const sel = selectEl('role', options, m.role, { 'aria-label': 'Workspace role for ' + m.email, class: 'compact' });
+  const lastOwner = m.role === 'owner' && m.user_id && owners <= 1;
+  sel.onchange = async () => {
+    if (lastOwner) {
+      sel.value = m.role;
+      return toast('Make someone else an owner first.', 'error');
+    }
+    sel.disabled = true;
+    try {
+      await api(url, 'PATCH', { role: sel.value });
+      toast(m.email + ' is now ' + WS_ROLES[sel.value].toLowerCase());
+      if (you) {
+        await loadWorkspaces();
+        state.ws = state.workspaces.find((w) => w.id === state.ws.id) || state.ws;
+      }
+      route();
+    } catch (e) {
+      sel.value = m.role;
+      fail(e);
+    } finally {
+      sel.disabled = false;
+    }
+  };
+  const remove = h('button', { type: 'button', class: 'icon-button danger-hover', 'aria-label': (you ? 'Leave ' + state.ws.name : 'Remove ' + m.email), title: you ? 'Leave workspace' : 'Remove' }, icon('trash'));
+  remove.onclick = () => {
+    if (lastOwner) return toast('A workspace needs a signed-in owner. Promote someone first.', 'error');
+    confirmModal({
+      title: you ? 'Leave ' + state.ws.name + '?' : 'Remove from ' + state.ws.name + '?',
+      text: (you ? 'You lose' : m.email + ' loses') + ' workspace access. Circle memberships stay until removed from each circle.',
+      action: you ? 'Leave' : 'Remove',
+      work: async () => {
+        await api(url, 'DELETE');
+        toast(you ? 'You left ' + state.ws.name : m.email + ' removed');
+        if (you) {
+          await loadWorkspaces();
+          setWorkspace(state.workspaces[0] || null);
+        } else route();
+      },
+    });
+  };
+  row.classList.add('stack');
+  row.append(h('div', { class: 'row-actions' }, sel, remove));
+  return row;
+}
+
+function invitesPanel(invites, circles) {
+  const wrap = h('div');
+  const names = new Map(circles.map((c) => [c.id, c.name]));
+  const active = invites.filter((i) => i.state === 'active');
+  const inactive = invites.filter((i) => i.state !== 'active');
+  if (!invites.length) {
+    wrap.append(emptyState('link', 'No invites yet', 'Create a link and share it anywhere. People join in two clicks.', h('button', { type: 'button', onclick: () => inviteModal() }, icon('plus'), 'Invite people')));
+    return wrap;
+  }
+  const list = h('ul', { class: 'rows' });
+  for (const i of active) list.append(inviteRow(i, names));
+  if (!active.length) list.append(h('li', { class: 'row empty-row' }, 'No active invites.'));
+  wrap.append(h('section', { class: 'card flush' }, list));
+  if (inactive.length) {
+    const details = h('details', { class: 'inactive' }, h('summary', null, 'Inactive invites', h('span', { class: 'count' }, nf.format(inactive.length))));
+    const old = h('ul', { class: 'rows' });
+    for (const i of inactive) old.append(inviteRow(i, names));
+    details.append(h('section', { class: 'card flush' }, old));
+    wrap.append(details);
+  }
+  return wrap;
+}
+
+function inviteRow(i, names) {
+  const circleNames = i.circle_ids.map((id) => names.get(id) || 'Removed circle');
+  const meta = [WS_ROLES[i.workspace_role]];
+  if (circleNames.length) meta.push(circleNames.length <= 2 ? circleNames.join(', ') + ' (' + CIRCLE_ROLES[i.circle_role].toLowerCase() + ')' : circleNames.length + ' circles (' + CIRCLE_ROLES[i.circle_role].toLowerCase() + ')');
+  meta.push(i.max_uses ? nf.format(i.uses_count) + ' of ' + nf.format(i.max_uses) + ' used' : plural(i.uses_count, 'join'));
+  if (i.state === 'active') meta.push(i.expires_at ? 'expires ' + relFuture(i.expires_at) : 'no expiry');
+  else if (i.state === 'expired') meta.push('expired ' + date(i.expires_at));
+  const title = i.email || 'Shareable link';
+  const who = h(
+    'div',
+    { class: 'who' },
+    h('span', { class: 'avatar icon-avatar', 'aria-hidden': 'true' }, icon(i.email ? 'mail' : 'link')),
+    h('div', { class: 'who-text' }, h('span', { class: 'who-line' }, h('span', { class: 'truncate', title }, title), i.state !== 'active' ? pill(INVITE_STATES[i.state]) : null), h('small', { class: 'truncate-2', title: circleNames.join(', ') }, meta.join(' · ')), h('small', null, 'Created ' + date(i.created_at))),
+  );
+  const row = h('li', { class: 'row' + (i.state !== 'active' ? ' dim' : '') }, who);
+  if (i.state === 'active') {
+    const revoke = btn('Revoke', () =>
+      confirmModal({
+        title: 'Revoke invite?',
+        text: (i.email ? 'The link for ' + i.email : 'This link') + ' stops working immediately. People who already joined keep access.',
+        action: 'Revoke',
+        work: async () => {
+          await api('workspaces/' + enc(state.ws.slug) + '/invites/' + enc(i.id), 'DELETE');
+          toast('Invite revoked');
+          route();
+        },
+      }), 'secondary sm');
+    revoke.setAttribute('aria-label', 'Revoke invite ' + title);
+    row.append(h('div', { class: 'row-actions' }, revoke));
+  }
+  return row;
+}
+
+async function viewMembersReadOnly(seq, head) {
+  mount(seq, head, skeleton(5));
+  const mine = state.circles.filter((c) => c.role && c.workspace_slug === state.ws.slug).slice(0, 20);
+  const results = await Promise.all(mine.map((c) => api('circles/' + enc(c.slug) + '/members').then((r) => [c, r.members]).catch(() => [c, []])));
+  const people = new Map();
+  for (const [c, members] of results)
+    for (const m of members) {
+      const p = people.get(m.email) || { email: m.email, user_id: m.user_id, circles: [] };
+      p.circles.push(c.name + ' (' + CIRCLE_ROLES[m.role].toLowerCase() + ')');
+      people.set(m.email, p);
+    }
+  const banner = h('div', { class: 'banner' }, icon('lock'), h('div', null, h('strong', null, 'You are a member of ' + state.ws.name + '.'), h('span', null, ' Owners and admins manage people and invites.')));
+  const list = h('ul', { class: 'rows' });
+  for (const p of [...people.values()].sort((a, b) => a.email.localeCompare(b.email)))
+    list.append(h('li', { class: 'row' }, h('div', { class: 'who' }, avatar(p.email), h('div', { class: 'who-text' }, h('span', { class: 'who-line' }, h('span', { class: 'truncate', title: p.email }, p.email), p.email === state.user.email ? pill('You', 'outline') : null, !p.user_id ? pill('Pending', 'warn') : null), h('small', { class: 'truncate-2' }, p.circles.join(', '))))));
+  mount(
+    seq,
+    head,
+    banner,
+    h('h2', { class: 'section-title' }, 'People in your circles'),
+    people.size ? h('section', { class: 'card flush' }, list) : emptyState('users', 'No shared circles yet', 'People appear here once you share a circle.'),
+  );
+}
+
+/* Invite modal (Notion/Dropbox-style): email or shareable link, then a one-time link reveal. */
+async function inviteModal(preset = {}) {
+  const circles = await fetchWsCircles().catch(() => []);
+  const ws = state.ws;
+  const modeLink = h('input', { type: 'radio', name: 'mode', value: 'link', checked: preset.mode !== 'email', id: 'mode-link' });
+  const modeEmail = h('input', { type: 'radio', name: 'mode', value: 'email', checked: preset.mode === 'email', id: 'mode-email' });
+  const seg = h('fieldset', { class: 'segmented' }, h('legend', { class: 'sr-only' }, 'Invite type'), modeLink, h('label', { for: 'mode-link' }, icon('link'), 'Share link'), modeEmail, h('label', { for: 'mode-email' }, icon('mail'), 'By email'));
+  const email = input('email', { type: 'email', maxlength: 254, placeholder: 'huong@gmail.com', autocomplete: 'email' });
+  const emailField = field('Google account email', email, 'Only this account can use the link.');
+  const wsRole = selectEl('workspace_role', isOwner() ? WS_ROLES : { admin: 'Admin', member: 'Member' }, 'member');
+  const wsHint = h('small', { class: 'hint' }, WS_ROLE_HINT.member);
+  wsRole.onchange = () => (wsHint.textContent = WS_ROLE_HINT[wsRole.value]);
+
+  const circleList = h('div', { class: 'check-list' });
   for (const c of circles) {
-    const label = el('label', c.name + ' · ' + roles[c.role]);
-    label.prepend(
-      Object.assign(el('input'), {
-        type: 'checkbox',
-        name: 'circles',
-        value: c.id,
-        checked: circles.length === 1,
-      }),
-    );
-    choices.append(label);
+    const id = 'ic-' + c.id;
+    circleList.append(h('div', { class: 'check' }, h('input', { type: 'checkbox', name: 'circle_ids', value: c.id, id, checked: preset.circle === c.id }), h('label', { for: id }, h('span', { class: 'dot ' + hue(c.slug), 'aria-hidden': 'true' }), h('span', { class: 'truncate' }, c.name))));
   }
-  modal(
-    'Mint token',
-    [
-      field('Agent label', 'label'),
-      choices,
-      access,
-      field('Expires (optional, local time)', 'expires', '', 'datetime-local', false),
+  const circleRole = selectEl('circle_role', CIRCLE_ROLES, 'editor', { 'aria-label': 'Role in selected circles', class: 'compact' });
+  const circleRoleWrap = h('div', { class: 'inline-field' }, h('span', { class: 'muted small' }, 'as'), circleRole);
+  const circleCount = h('span', { class: 'muted small' });
+  const syncCircles = () => {
+    const n = circleList.querySelectorAll('input:checked').length;
+    circleRoleWrap.hidden = !n;
+    circleCount.textContent = n ? n + ' selected' : 'Optional';
+  };
+  circleList.onchange = syncCircles;
+  const circleBlock = circles.length
+    ? h('fieldset', { class: 'field group' }, h('legend', null, h('span', null, 'Add to circles'), circleCount), circleList, circleRoleWrap)
+    : h('p', { class: 'note' }, 'No circles yet. They join the workspace only.');
+
+  const expires = selectEl('expires_in_days', { '': 'Never', 1: '1 day', 7: '7 days', 30: '30 days' }, '7');
+  const maxUses = selectEl('max_uses', { '': 'Unlimited', 1: '1 use', 5: '5 uses', 25: '25 uses' }, '');
+  const limits = h('div', { class: 'grid-2' }, field('Expires', expires), field('Max uses', maxUses));
+
+  const sync = () => {
+    const emailMode = modeEmail.checked;
+    emailField.hidden = !emailMode;
+    email.required = emailMode;
+    maxUses.closest('.field').hidden = emailMode;
+    submit.textContent = emailMode ? 'Create invite' : 'Create link';
+  };
+  seg.onchange = sync;
+  const submit = h('button', { type: 'submit' }, 'Create link');
+  openModal({
+    title: 'Invite people',
+    size: 'md',
+    body: [h('div', { class: 'context-chip' }, h('span', { class: 'ws-avatar xs ' + hue(ws.name), 'aria-hidden': 'true' }, initials(ws.name)), h('span', { class: 'truncate' }, ws.name)), seg, emailField, field('Workspace role', wsRole, wsHint), circleBlock, limits],
+    footer: [btn('Cancel', () => closeModal(), 'secondary'), submit],
+    onSubmit: async (data) => {
+      const emailMode = data.get('mode') === 'email';
+      const payload = {
+        email: emailMode ? data.get('email').trim().toLowerCase() : null,
+        workspace_role: data.get('workspace_role'),
+        circle_ids: data.getAll('circle_ids'),
+        circle_role: data.get('circle_role'),
+        max_uses: !emailMode && data.get('max_uses') ? Number(data.get('max_uses')) : null,
+        expires_in_days: data.get('expires_in_days') ? Number(data.get('expires_in_days')) : null,
+      };
+      const res = await api('workspaces/' + enc(ws.slug) + '/invites', 'POST', payload);
+      modalBusy = false;
+      const names = new Map(circles.map((c) => [c.id, c.name]));
+      inviteCreated(res, payload, payload.circle_ids.map((id) => names.get(id)));
+    },
+  });
+  syncCircles();
+  sync();
+  setTimeout(() => (modeEmail.checked ? email : modeLink).focus());
+}
+
+function inviteCreated({ url }, payload, circleNames) {
+  const ws = state.ws;
+  let copied = false;
+  const warn = h('div', { class: 'callout warn', role: 'note' }, icon('alert'), h('span', null, h('strong', null, 'Shown once.'), ' Copy it now — only a hash is stored.'));
+  const linkField = copyField(url, 'Invite link', {
+    primary: true,
+    onCopied: () => {
+      copied = true;
+      warn.className = 'callout ok';
+      warn.replaceChildren(icon('check'), h('span', null, h('strong', null, 'Copied.'), ' Paste it in a message to ' + (payload.email || 'anyone you want in') + '.'));
+    },
+  });
+  const summary = [WS_ROLES[payload.workspace_role]];
+  if (circleNames.length) summary.push(circleNames.join(', ') + ' as ' + CIRCLE_ROLES[payload.circle_role].toLowerCase());
+  const limits = [];
+  if (payload.expires_in_days) limits.push('expires in ' + plural(payload.expires_in_days, 'day'));
+  if (payload.max_uses) limits.push(plural(payload.max_uses, 'use'));
+  const shareRow = h('div', { class: 'share-row' });
+  if (payload.email) {
+    const subject = 'Join ' + ws.name + ' on Shared Context';
+    const bodyText = 'You are invited to ' + ws.name + '.\n\n' + url + '\n';
+    shareRow.append(h('a', { class: 'button secondary', href: 'mailto:' + enc(payload.email) + '?subject=' + enc(subject) + '&body=' + enc(bodyText) }, icon('mail'), 'Open email draft'));
+  }
+  if (navigator.share) {
+    shareRow.append(btn([icon('share'), 'Share…'], () => navigator.share({ title: 'Join ' + ws.name, url }).catch(() => {}), 'secondary'));
+  }
+  openModal({
+    title: 'Invite link ready',
+    size: 'md',
+    body: [
+      h('div', { class: 'reveal' }, h('div', { class: 'reveal-icon' }, icon(payload.email ? 'mail' : 'link')), h('div', null, h('strong', { class: 'truncate', title: payload.email || '' }, payload.email ? 'For ' + payload.email : 'Anyone with the link can join'), h('small', null, summary.join(' · ') + (limits.length ? ' · ' + limits.join(', ') : '')))),
+      linkField,
+      warn,
+      shareRow.childElementCount ? shareRow : null,
     ],
-    'Mint token',
-    async (data) => {
-      const allowed_circle_ids = data.getAll('circles');
-      if (!allowed_circle_ids.length) throw Error('Select at least one circle');
+    footer: [btn('Invite another', () => inviteModal({ mode: payload.email ? 'email' : 'link' }), 'secondary'), h('button', { type: 'submit' }, 'Done')],
+    onSubmit: async () => {
+      closeModal();
+    },
+    onClose: () => {
+      if (!copied) toast('Invite created. The link is no longer viewable.');
+      if (/^(members|invites)$/.test(parseHash().view)) {
+        if (parseHash().view === 'invites') route();
+        else go('invites');
+      }
+    },
+  });
+  linkField.querySelector('button').focus();
+}
+
+/* Usage (Vercel-style meters + Stripe-style tables) */
+async function viewUsage(seq) {
+  const head = page('Usage', { subtitle: 'Last 30 days · ' + state.ws.name });
+  mount(seq, head, skeleton(2, 'meters'), skeleton(4, 'tiles'), skeleton(5));
+  const u = await api('workspaces/' + enc(state.ws.slug) + '/usage');
+  if (!current(seq)) return;
+  head.querySelector('.page-titles').prepend(pill(capitalize(u.plan) + ' plan', 'accent plan'));
+  const meters = h('div', { class: 'meters' }, storageMeter(u), opsMeter(u));
+  const t = u.totals_30d || {};
+  const tiles = h(
+    'div',
+    { class: 'tiles' },
+    tile('API calls', num(t.api_calls), 'People in the app'),
+    tile('MCP calls', num(t.mcp_calls), 'Agents via MCP'),
+    tile('Commits', num(t.commits), 'Including reverts'),
+    tile('Uploaded', bytes(t.bytes_uploaded), 'Finalized files'),
+  );
+  const nodes = [head, meters, tiles, circleTable(u), agentTable(u)];
+  mount(seq, ...nodes);
+}
+function capitalize(s) {
+  s = String(s || 'free');
+  return s[0].toUpperCase() + s.slice(1);
+}
+function tile(label, value, hint) {
+  return h('div', { class: 'tile' }, h('span', { class: 'tile-label' }, label), h('strong', { class: 'tile-value' }, value), h('small', null, hint));
+}
+function level(pct) {
+  return pct >= 100 ? 'critical' : pct >= 80 ? 'warning' : '';
+}
+function meterBar(segments, limit, label) {
+  // Single-row stacked bar in inline SVG (CSP-safe); 2px surface gap between segments.
+  const W = 1000;
+  const bar = svg('svg', { class: 'meter-bar', viewBox: '0 0 ' + W + ' 10', preserveAspectRatio: 'none', role: 'img', 'aria-label': label });
+  bar.append(svg('rect', { class: 'track', x: 0, y: 0, width: W, height: 10, rx: 5 }));
+  let x = 0;
+  const total = segments.reduce((s, g) => s + g.value, 0);
+  for (const g of segments) {
+    if (!g.value) continue;
+    let w = (g.value / Math.max(limit, total)) * W;
+    if (w < 6) w = 6;
+    const rect = svg('rect', { class: g.cls, x, y: 0, width: Math.max(0, Math.min(w, W - x) - (segments.length > 1 ? 4 : 0)), height: 10, rx: 0 });
+    rect.append(svg('title', {}, g.label + ': ' + g.text));
+    bar.append(rect);
+    x += w;
+  }
+  return bar;
+}
+function storageMeter(u) {
+  const limit = u.storage_limit_bytes || 1;
+  const pct = (u.storage_bytes / limit) * 100;
+  const lv = level(pct);
+  return h(
+    'section',
+    { class: 'card meter ' + lv },
+    h('div', { class: 'meter-head' }, h('h2', null, 'Storage'), lv ? pill(lv === 'critical' ? 'Over limit' : 'Near limit', lv) : null),
+    h('div', { class: 'meter-figure' }, h('strong', null, bytes(u.storage_bytes)), h('span', null, ' of ' + bytes(limit)), h('span', { class: 'pct' }, fmtPct(pct))),
+    meterBar(
+      [
+        { value: u.postgres_bytes, cls: 's1', label: 'Tables', text: bytes(u.postgres_bytes) },
+        { value: u.s3_bytes, cls: 's2', label: 'Files', text: bytes(u.s3_bytes) },
+      ],
+      limit,
+      'Storage ' + fmtPct(pct) + ' used: tables ' + bytes(u.postgres_bytes) + ', files ' + bytes(u.s3_bytes),
+    ),
+    h('ul', { class: 'legend' }, h('li', null, h('span', { class: 'key s1', 'aria-hidden': 'true' }), 'Tables ', h('strong', null, bytes(u.postgres_bytes))), h('li', null, h('span', { class: 'key s2', 'aria-hidden': 'true' }), 'Files ', h('strong', null, bytes(u.s3_bytes)))),
+  );
+}
+function opsMeter(u) {
+  const limit = u.monthly_ops_limit || 1;
+  const pct = (u.monthly_ops / limit) * 100;
+  const lv = level(pct);
+  const now = new Date();
+  const reset = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+  return h(
+    'section',
+    { class: 'card meter ' + lv },
+    h('div', { class: 'meter-head' }, h('h2', null, 'Operations this month'), lv ? pill(lv === 'critical' ? 'Over limit' : 'Near limit', lv) : null),
+    h('div', { class: 'meter-figure' }, h('strong', null, num(u.monthly_ops)), h('span', null, ' of ' + num(limit)), h('span', { class: 'pct' }, fmtPct(pct))),
+    meterBar([{ value: u.monthly_ops, cls: 's1', label: 'Operations', text: num(u.monthly_ops) }], limit, 'Operations ' + fmtPct(pct) + ' of monthly limit'),
+    h('ul', { class: 'legend' }, h('li', null, icon('clock'), 'Resets ' + new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' }).format(reset))),
+  );
+}
+function fmtPct(p) {
+  return (p > 0 && p < 1 ? '<1' : Math.round(p)) + '%';
+}
+function inlineBar(value, max, label) {
+  const w = max ? Math.max(value ? 3 : 0, (value / max) * 100) : 0;
+  const s = svg('svg', { class: 'inline-bar', viewBox: '0 0 100 6', preserveAspectRatio: 'none', 'aria-hidden': 'true' });
+  s.append(svg('rect', { class: 'track', x: 0, y: 0, width: 100, height: 6, rx: 3 }), svg('rect', { class: 's1', x: 0, y: 0, width: w, height: 6, rx: 3 }));
+  if (label) s.append(svg('title', {}, label));
+  return s;
+}
+function table(columns, rows, caption) {
+  const t = h('table', { class: 'data' }, h('caption', { class: 'sr-only' }, caption));
+  const thead = h('thead', null, h('tr', null, columns.map((c) => h('th', { scope: 'col', class: c.num ? 'num' : '' }, c.label))));
+  const tbody = h('tbody');
+  for (const r of rows) tbody.append(h('tr', null, columns.map((c, i) => (i === 0 ? h('th', { scope: 'row' }, c.cell(r)) : h('td', { class: c.num ? 'num' : '' }, c.cell(r))))));
+  t.append(thead, tbody);
+  return h('div', { class: 'table-wrap', tabindex: '0', role: 'region', 'aria-label': caption }, t);
+}
+function circleTable(u) {
+  const rows = [...u.by_circle].sort((a, b) => b.storage_bytes - a.storage_bytes || b.api_calls + b.mcp_calls - a.api_calls - a.mcp_calls);
+  const section = h('section', { class: 'card flush' }, h('div', { class: 'card-head pad' }, h('h2', null, 'By circle'), h('span', { class: 'count' }, nf.format(rows.length))));
+  if (!rows.length) {
+    section.append(emptyState('circles', 'No circles yet', 'Storage and activity per circle shows up here.'));
+    return section;
+  }
+  const maxStore = Math.max(...rows.map((r) => r.storage_bytes));
+  const maxOps = Math.max(...rows.map((r) => r.api_calls + r.mcp_calls));
+  section.append(
+    table(
+      [
+        { label: 'Circle', cell: (r) => h('a', { href: href('circle', r.slug), class: 'cell-link' }, h('span', { class: 'dot ' + hue(r.slug), 'aria-hidden': 'true' }), h('span', { class: 'truncate', title: r.name }, r.name)) },
+        { label: 'Storage', cell: (r) => h('div', { class: 'cell-bar' }, h('span', { class: 'num-cell' }, bytes(r.storage_bytes)), inlineBar(r.storage_bytes, maxStore, 'Tables ' + bytes(r.postgres_bytes) + ' · Files ' + bytes(r.s3_bytes))) },
+        { label: 'Activity', cell: (r) => h('div', { class: 'cell-bar' }, h('span', { class: 'num-cell' }, num(r.api_calls + r.mcp_calls)), inlineBar(r.api_calls + r.mcp_calls, maxOps)) },
+        { label: 'API', num: true, cell: (r) => num(r.api_calls) },
+        { label: 'MCP', num: true, cell: (r) => num(r.mcp_calls) },
+        { label: 'Commits', num: true, cell: (r) => num(r.commits) },
+      ],
+      rows,
+      'Storage and 30-day activity by circle',
+    ),
+  );
+  return section;
+}
+function agentTable(u) {
+  const rows = u.by_agent;
+  const section = h('section', { class: 'card flush' }, h('div', { class: 'card-head pad' }, h('h2', null, 'By agent'), h('span', { class: 'count' }, nf.format(rows.length))));
+  if (!rows.length) {
+    section.append(emptyState('plug', 'No agent activity yet', 'Connect an agent and its calls show up here.', h('a', { class: 'button secondary', href: href('agents') }, 'Connect an agent')));
+    return section;
+  }
+  section.append(
+    table(
+      [
+        { label: 'Agent', cell: (r) => h('div', { class: 'cell-stack' }, h('span', { class: 'truncate', title: r.agent_label || 'Unnamed agent' }, r.agent_label || 'Unnamed agent'), h('small', { class: 'mono' }, String(r.token_id).slice(0, 8))) },
+        { label: 'Person', cell: (r) => h('span', { class: 'truncate cell-email', title: r.email || '' }, r.email || 'Former member') },
+        { label: 'API', num: true, cell: (r) => num(r.api_calls) },
+        { label: 'MCP', num: true, cell: (r) => num(r.mcp_calls) },
+        { label: 'Commits', num: true, cell: (r) => num(r.commits) },
+        { label: 'Last active', num: true, cell: (r) => relDay(r.last_active_day) },
+      ],
+      rows,
+      'Agent activity over the last 30 days',
+    ),
+  );
+  return section;
+}
+
+/* Agents: MCP endpoint + bearer tokens (original feature, restyled) */
+async function viewAgents(seq) {
+  const mintBtn = h('button', { type: 'button', onclick: () => mintToken() }, icon('plus'), 'Mint token');
+  const head = page('Agents', { actions: [mintBtn] });
+  const endpoint = h(
+    'section',
+    { class: 'card' },
+    h('div', { class: 'card-head' }, h('h2', null, 'MCP endpoint')),
+    h('p', { class: 'muted' }, 'Add this URL to your agent’s MCP settings. OAuth clients sign in and approve one circle for an hour.'),
+    copyField(location.origin + '/mcp', 'MCP endpoint URL'),
+  );
+  const tokensCard = h('section', { class: 'card flush' }, h('div', { class: 'card-head pad' }, h('h2', null, 'Bearer tokens')), skeleton(3));
+  mount(seq, head, endpoint, tokensCard);
+  const { tokens } = await api('tokens');
+  if (!current(seq)) return;
+  const live = tokens.filter((t) => !t.revoked_at);
+  const list = h('ul', { class: 'rows' });
+  for (const t of live) list.append(tokenRow(t));
+  tokensCard.querySelector('.skeleton').replaceWith(live.length ? list : emptyState('plug', 'No tokens', 'Mint one for agents that use a bearer token.', null));
+  tokensCard.querySelector('.card-head').append(h('span', { class: 'count' }, nf.format(live.length)));
+}
+function tokenRow(t) {
+  const names = t.allowed_circle_ids.map((id) => state.circles.find((c) => c.id === id)?.name || 'Access removed');
+  const expired = t.expires_at && Date.parse(t.expires_at) < Date.now();
+  const meta = [t.scopes.includes('write') ? 'Read & write' : 'Read only', names.join(', '), t.expires_at ? (expired ? 'Expired' : 'Expires ' + relFuture(t.expires_at)) : 'No expiry'];
+  if (t.last_used_at) meta.push('used ' + date(t.last_used_at));
+  const row = h(
+    'li',
+    { class: 'row' + (expired ? ' dim' : '') },
+    h('div', { class: 'who' }, h('span', { class: 'avatar icon-avatar', 'aria-hidden': 'true' }, icon('plug')), h('div', { class: 'who-text' }, h('span', { class: 'who-line' }, h('span', { class: 'truncate', title: t.label }, t.label), h('code', { class: 'prefix' }, t.token_prefix + '…')), h('small', { class: 'truncate-2' }, meta.join(' · ')))),
+  );
+  const revoke = btn('Revoke', () =>
+    confirmModal({
+      title: 'Revoke token?',
+      text: t.label + ' loses access through this token immediately.',
+      action: 'Revoke',
+      work: async () => {
+        await api('tokens/' + enc(t.id), 'DELETE');
+        toast('Token revoked');
+        route();
+      },
+    }), 'secondary sm');
+  revoke.setAttribute('aria-label', 'Revoke token ' + t.label);
+  row.append(h('div', { class: 'row-actions' }, revoke));
+  return row;
+}
+function mintToken() {
+  const direct = state.circles.filter((c) => c.role);
+  if (!direct.length) return toast('Join or create a circle first', 'error');
+  const sorted = [...direct].sort((a, b) => (a.workspace_slug === state.ws.slug ? -1 : 0) - (b.workspace_slug === state.ws.slug ? -1 : 0) || a.name.localeCompare(b.name));
+  const multi = new Set(direct.map((c) => c.workspace_slug)).size > 1;
+  const wsNames = new Map(state.workspaces.map((w) => [w.slug, w.name]));
+  const list = h('div', { class: 'check-list' });
+  for (const c of sorted) {
+    const id = 'tc-' + c.id;
+    list.append(h('div', { class: 'check' }, h('input', { type: 'checkbox', name: 'circles', value: c.id, id, checked: direct.length === 1 }), h('label', { for: id }, h('span', { class: 'dot ' + hue(c.slug), 'aria-hidden': 'true' }), h('span', { class: 'truncate' }, c.name), h('small', null, (multi ? (wsNames.get(c.workspace_slug) || c.workspace_slug) + ' · ' : '') + CIRCLE_ROLES[c.role]))));
+  }
+  const scope = selectEl('scope', { read: 'Read only', write: 'Read and write' }, 'read');
+  openModal({
+    title: 'Mint token',
+    size: 'md',
+    body: [
+      field('Agent label', input('label', { required: true, maxlength: 80, placeholder: 'Claude on laptop', autofocus: true })),
+      h('fieldset', { class: 'field group' }, h('legend', null, 'Allowed circles'), list),
+      h('div', { class: 'grid-2' }, field('Access', scope), field('Expires (optional)', input('expires', { type: 'datetime-local' }))),
+    ],
+    footer: footer('Cancel', 'Mint token'),
+    onSubmit: async (data) => {
+      const allowed = data.getAll('circles');
+      if (!allowed.length) throw new ApiError(400, 'Select at least one circle');
       const { token } = await api('tokens', 'POST', {
-        label: data.get('label'),
-        allowed_circle_ids,
+        label: data.get('label').trim(),
+        allowed_circle_ids: allowed,
         scopes: data.get('scope') === 'read' ? ['read'] : ['read', 'write'],
         expires_at: data.get('expires') ? new Date(data.get('expires')).toISOString() : null,
       });
-      return token;
+      modalBusy = false;
+      openModal({
+        title: 'Copy your token',
+        size: 'md',
+        body: [h('div', { class: 'callout warn' }, icon('alert'), h('span', null, h('strong', null, 'Shown once.'), ' Store it in your agent’s secret settings.')), copyField(token, 'Token secret', { primary: true })],
+        footer: [h('button', { type: 'submit' }, 'Done')],
+        onSubmit: async () => closeModal(),
+        onClose: () => route(),
+      });
+      dialog.querySelector('.copy-btn').focus();
     },
-  );
-};
-async function showTokens() {
-  const box = $('#tokens');
-  const { tokens } = await api('tokens');
-  box.replaceChildren();
-  for (const t of tokens.filter((t) => !t.revoked_at)) {
-    const row = el('div', null, 'member'),
-      label = el('div', t.label);
-    const names = t.allowed_circle_ids.map(
-      (id) => circles.find((c) => c.id === id)?.name || 'Access removed',
-    );
-    const expires = t.expires_at
-      ? Date.parse(t.expires_at) < Date.now()
-        ? 'Expired'
-        : 'Expires ' + new Date(t.expires_at).toLocaleString()
-      : 'No expiry';
-    label.append(
-      el(
-        'small',
-        t.token_prefix + '… · ' + t.scopes.join(' + ') + ' · ' + names.join(', ') + ' · ' + expires,
-      ),
-    );
-    row.append(
-      label,
-      button(
-        'Revoke',
-        () =>
-          confirmAction(
-            'Revoke token?',
-            t.label + ' will lose access through this token immediately.',
-            'Revoke',
-            () => api('tokens/' + t.id, 'DELETE'),
-          ),
-        'quiet danger',
-      ),
-    );
-    box.append(row);
+  });
+}
+
+/* ---------- invite landing (/invite/:token) ---------- */
+
+async function renderInvite(token) {
+  const root = $('#invite');
+  showOnly('invite');
+  document.title = 'Invitation · Shared Context';
+  const card = h('div', { class: 'gate-card invite-card' }, skeleton(4));
+  root.replaceChildren(h('a', { href: '/', class: 'gate-brand' }, h('span', { class: 'mark', 'aria-hidden': 'true' }), 'Shared Context'), card);
+  let preview, me = null;
+  try {
+    [preview, me] = await Promise.all([
+      api('invites/' + enc(token), 'GET', undefined, { quiet401: true }),
+      api('me', 'GET', undefined, { quiet401: true }).catch((e) => (e.status === 401 ? null : Promise.reject(e))),
+    ]);
+  } catch (e) {
+    if (e.status === 404 || e.status === 400) return inviteState(card, 'unknown');
+    return inviteState(card, 'error', { message: e.message, retry: () => renderInvite(token) });
   }
-  if (!box.childElementCount)
-    box.append(
-      el('p', 'For agents that use a bearer token, mint one with access to selected circles.'),
-    );
+  if (preview.state !== 'active') return inviteState(card, preview.state, { preview, me });
+  document.title = 'Join ' + preview.workspace_name + ' · Shared Context';
+  const parts = [
+    h('div', { class: 'invite-hero' }, h('span', { class: 'ws-avatar xl ' + hue(preview.workspace_name), 'aria-hidden': 'true' }, initials(preview.workspace_name)), h('p', { class: 'eyebrow' }, 'You’re invited to join'), h('h1', null, preview.workspace_name)),
+    h('ul', { class: 'invite-facts' }, h('li', null, h('span', null, 'Role'), h('strong', null, WS_ROLES[preview.workspace_role])), preview.circle_names.length ? h('li', null, h('span', null, preview.circle_names.length === 1 ? 'Circle' : 'Circles'), h('span', { class: 'chips' }, preview.circle_names.map((n) => h('span', { class: 'chip', title: n }, n)))) : null),
+  ];
+  if (preview.email_bound) parts.push(h('p', { class: 'note center' }, icon('lock'), 'This invite works with one specific Google account.'));
+  const actions = h('div', { class: 'invite-actions' });
+  if (!me) {
+    const go = h('a', { class: 'button google lg', href: '/invite/' + enc(token) + '/join' }, googleMark(), 'Continue with Google to join');
+    go.onclick = () => safeSet(STORE_JOIN, JSON.stringify({ name: preview.workspace_name, at: Date.now() }));
+    actions.append(go);
+  } else {
+    const accept = h('button', { type: 'button', class: 'lg' }, 'Accept invite');
+    accept.onclick = () => acceptInvite(token, preview, me, card, accept);
+    actions.append(accept, h('p', { class: 'signed-as' }, 'Signed in as ', h('strong', { class: 'truncate', title: me.user.email }, me.user.email), btn('Switch account', () => switchAccount(token, preview.workspace_name), 'link')));
+  }
+  parts.push(actions);
+  card.replaceChildren(...parts);
 }
-async function load() {
-  const data = await api('me');
-  circles = data.circles;
-  $('#email').textContent = data.user.email;
-  $('#account').hidden = false;
-  $('#signin').hidden = true;
-  await ($('#agent').hidden ? showCircle() : showTokens());
+
+function googleMark() {
+  const s = svg('svg', { class: 'g', viewBox: '0 0 18 18', 'aria-hidden': 'true' });
+  const paths = [
+    ['#4285F4', 'M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.92c1.7-1.57 2.68-3.88 2.68-6.62z'],
+    ['#34A853', 'M9 18c2.43 0 4.47-.8 5.96-2.18l-2.92-2.26c-.8.54-1.84.86-3.04.86-2.34 0-4.32-1.58-5.03-3.7H.96v2.33A9 9 0 0 0 9 18z'],
+    ['#FBBC05', 'M3.97 10.72A5.4 5.4 0 0 1 3.68 9c0-.6.1-1.18.29-1.72V4.95H.96A9 9 0 0 0 0 9c0 1.45.35 2.83.96 4.05l3.01-2.33z'],
+    ['#EA4335', 'M9 3.58c1.32 0 2.5.45 3.44 1.35l2.58-2.58A9 9 0 0 0 .96 4.95l3.01 2.33C4.68 5.16 6.66 3.58 9 3.58z'],
+  ];
+  for (const [fill, d] of paths) s.append(svg('path', { fill, d }));
+  return s;
 }
-for (const tab of ['circles', 'agent'])
-  $('#' + tab + '-tab').onclick = () => {
-    for (const section of ['circles', 'agent']) {
-      $('#' + section).hidden = tab !== section;
-      $('#' + section + '-tab').setAttribute('aria-pressed', String(section === tab));
+
+async function switchAccount(token, name) {
+  if (name) safeSet(STORE_JOIN, JSON.stringify({ name, at: Date.now() }));
+  await fetch('/auth/logout', { method: 'POST' }).catch(() => null);
+  location.assign('/invite/' + enc(token) + '/join');
+}
+
+async function acceptInvite(token, preview, me, card, button) {
+  button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  button.textContent = 'Joining…';
+  try {
+    const before = await api('workspaces', 'GET', undefined, { quiet401: true }).then((r) => r.workspaces).catch(() => []);
+    await api('invites/' + enc(token) + '/accept', 'POST', {}, { quiet401: true });
+    const after = (await api('workspaces', 'GET', undefined, { quiet401: true })).workspaces;
+    const known = new Set(before.map((w) => w.id));
+    const joined = after.find((w) => !known.has(w.id)) || after.find((w) => w.name === preview.workspace_name);
+    card.replaceChildren(h('div', { class: 'invite-hero' }, h('div', { class: 'success-mark' }, icon('check')), h('h1', null, 'You’re in'), h('p', { class: 'lede' }, 'Opening ' + preview.workspace_name + '…')));
+    if (joined) safeSet(STORE_WS, joined.slug);
+    setTimeout(() => location.assign('/' + (joined ? '#/' + enc(joined.slug) + '/circles' : '')), 700);
+  } catch (e) {
+    if (e.status === 401) return location.assign('/invite/' + enc(token) + '/join');
+    if (e.status === 403) return inviteState(card, 'mismatch', { preview, me, token });
+    if (e.status === 410) return inviteState(card, 'gone', { preview, me });
+    if (e.status === 404) return inviteState(card, 'unknown');
+    button.disabled = false;
+    button.removeAttribute('aria-busy');
+    button.textContent = 'Accept invite';
+    toast(e.message, 'error');
+  }
+}
+
+function inviteState(card, kind, { preview, me, message, retry, token } = {}) {
+  const ws = preview?.workspace_name;
+  const copy = {
+    expired: ['clock', 'This invite has expired', 'Ask ' + (ws ? 'an admin of ' + ws : 'the sender') + ' for a fresh link.'],
+    revoked: ['x', 'This invite was revoked', 'Ask ' + (ws ? 'an admin of ' + ws : 'the sender') + ' for a new one.'],
+    used_up: ['users', 'This invite is fully used', 'It reached its limit. Ask ' + (ws ? 'an admin of ' + ws : 'the sender') + ' for another.'],
+    gone: ['clock', 'This invite is no longer active', 'Ask ' + (ws ? 'an admin of ' + ws : 'the sender') + ' for a new link.'],
+    unknown: ['link', 'Invite not found', 'Check that you copied the whole link, or ask for a new one.'],
+    mismatch: ['lock', 'Wrong Google account', 'This invite is for a different account than ' + (me?.user.email || 'yours') + '.'],
+    error: ['alert', 'Could not load the invite', message || 'Try again in a moment.'],
+  }[kind];
+  const [ic, title, text] = copy;
+  const actions = h('div', { class: 'invite-actions' });
+  if (kind === 'mismatch') actions.append(btn('Switch Google account', () => switchAccount(token, ws), 'lg'), h('a', { class: 'button secondary lg', href: '/' }, 'Go to my workspaces'));
+  else if (kind === 'error') actions.append(btn('Try again', retry, 'lg'));
+  else actions.append(h('a', { class: 'button secondary lg', href: '/' }, me ? 'Go to my workspaces' : 'Go to Shared Context'));
+  card.replaceChildren(h('div', { class: 'invite-hero' }, h('div', { class: 'state-mark ' + kind }, icon(ic)), ws && kind !== 'mismatch' ? h('p', { class: 'eyebrow truncate', title: ws }, ws) : null, h('h1', null, title), h('p', { class: 'lede' }, text)), actions);
+  actions.querySelector('a,button').focus();
+}
+
+/* ---------- start ---------- */
+
+document.addEventListener('keydown', (e) => {
+  // "/" focuses the member filter when present, like most dashboards.
+  if (e.key === '/' && !dialog.open && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName)) {
+    const search = view.querySelector('input[type=search]');
+    if (search) {
+      e.preventDefault();
+      search.focus();
     }
-    load().catch((e) => notify(e.message));
-  };
-$('#logout').onclick = async () => {
-  const result = await fetch('/auth/logout', { method: 'POST' });
-  if (result.ok) location.reload();
-  else notify('Could not sign out');
-};
-load().catch((e) => {
-  if (!$('#signin').hidden) return;
-  if ($('#account').hidden) $('#signin').hidden = false;
-  notify(e.message);
+  }
 });
+
+boot().catch(fail);

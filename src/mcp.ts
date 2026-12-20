@@ -1,3 +1,4 @@
+import { scheduleUsage } from './usage.ts';
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import { bearer, type Bindings } from './auth.ts';
@@ -114,6 +115,7 @@ export function mcp(app: Hono<Bindings>) {
     const version = c.req.header('MCP-Protocol-Version');
     check(!version || versions.includes(version), 400, 'Unsupported MCP version');
     check(isJsonContentType(c.req.header('content-type')), 415, 'JSON required');
+    let principal: Awaited<ReturnType<typeof bearer>> | undefined;
     let request: z.infer<typeof rpc> | undefined;
     try {
       const body: unknown = await c.req.json().catch(() => undefined);
@@ -122,6 +124,7 @@ export function mcp(app: Hono<Bindings>) {
       const readOnly = request?.method === 'tools/call' && request.params?.name === 'query';
       const response = await c.var.db.transaction(async (db) => {
         const p = await bearer(c, db);
+        principal = p;
         if (body === undefined) return failure(null, -32700, 'Parse error');
         if (!request)
           return rpcResponse.safeParse(body).success
@@ -146,12 +149,13 @@ export function mcp(app: Hono<Bindings>) {
           case 'tools/call': {
             const t = tools.find((t) => t.definition.name === params.name);
             if (!t) return failure(id, -32602, 'Unknown tool');
-            return t.call(id, await context(db, p, c.var.s3), params.arguments ?? {});
+            return t.call(id, await context(db, p, c.var.s3, c.var.usage), params.arguments ?? {});
           }
           default:
             return failure(id, -32601, 'Method not found');
         }
       }, readOnly);
+      scheduleUsage(c, principal);
       return response ? c.json(response) : c.body(null, 202);
     } catch (e) {
       const id = request?.id ?? null;
