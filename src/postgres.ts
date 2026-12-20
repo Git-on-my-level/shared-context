@@ -136,7 +136,7 @@ function store(query: Query, readOnly: boolean): Store {
     },
     async memberships(p) {
       return query<Circle>(
-        `SELECT c.workspace_id,w.slug workspace_slug,c.id,c.name,c.slug,c.description,c.head_commit_id,c.schema_name,c.role_name,c.shared_executor,m.role,
+        `SELECT c.workspace_id,w.slug workspace_slug,c.id,c.name,c.slug,c.description,c.head_commit_id,c.schema_name,c.role_name,c.shared_executor,c.allow_agent_ddl,m.role,
         (SELECT count(*)::int FROM circle_members WHERE circle_id=c.id) members_count
         FROM circles c JOIN workspaces w ON w.id=c.workspace_id JOIN circle_members m ON m.circle_id=c.id
         WHERE m.user_id=$1 ORDER BY c.slug`,

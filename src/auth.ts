@@ -90,7 +90,8 @@ export async function bearer(c: Ctx, db: Store): Promise<Principal> {
   check(user, 401, 'User unavailable');
   return { user, agent };
 }
-export async function issue(db: Store, p: Principal, input: TokenInput) {
+// Shared by bearer tokens and bootstrap codes: a human may only delegate live circle access.
+export async function authorizeGrant(db: Store, p: Principal, input: TokenInput) {
   check(!p.agent, 403, 'Human required');
   check(
     !input.expires_at || Date.parse(input.expires_at) > Date.now(),
@@ -103,6 +104,10 @@ export async function issue(db: Store, p: Principal, input: TokenInput) {
     403,
     'Circle access required',
   );
+  return circles.filter((c) => input.allowed_circle_ids.includes(c.id));
+}
+export async function issue(db: Store, p: Principal, input: TokenInput) {
+  await authorizeGrant(db, p, input);
   const token = 'sc_' + random();
   const record: Token = {
     ...input,

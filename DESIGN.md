@@ -36,6 +36,19 @@ The callback checks the email and revalidates under a row lock. Account creation
 | `/api/circles/:slug/members/:email` | PATCH role, DELETE membership |
 | `/api/tokens` | GET metadata, POST mint |
 | `/api/tokens/:id` | DELETE revoke |
+| `/api/bootstrap-tokens` | POST mint a 10-minute single-use `scb_` setup code with the same grant as a token |
+| `/api/tokens/exchange` | POST with `Authorization: Bearer scb_…` or `{bootstrap_token}`, no session; returns a new `sc_` token once |
+| `/api/circle-templates` | GET starter templates |
+| `/api/workspaces/:slug/radar` | GET footprint, momentum, freshness and recent commits |
+| `/api/circles/:slug/summary` | GET the same metrics for one circle the caller belongs to |
+
+### Bootstrap codes
+
+Only the SHA-256 hash of a setup code is stored, with the grant, `expires_at` (ten minutes) and `used_at`. The exchange runs `UPDATE … SET used_at=now() WHERE token_hash=$1 AND used_at IS NULL AND expires_at>now() RETURNING …` and mints the bearer token in the same transaction. A concurrent exchange waits on the row lock, re-checks `used_at` and matches nothing, so exactly one caller succeeds. Unknown codes return 401, used codes 409 and expired codes 410. Minting revalidates live circle membership, so a code cannot outlive access. The exchange is exempt from the browser origin check because it never reads cookies. `Accept: text/plain` returns only the secret for `curl -o`.
+
+### Radar
+
+The radar reads catalog sizes (`pg_total_relation_size`), exact `count(*)` per table below 200,000 estimated rows, `commits` and `commit_changes` for 7- and 30-day activity, and ready `files`. Tables with a timestamp `review_by` report rows past due, counting only `status='active'` rows when a text `status` exists. Freshness is active (7 days), quiet (30 days), stale or empty. Trend compares the last 7 days with the weekly average of the 23 before. Catalog probes run under savepoints and a three-second statement timeout. Table names, commit messages and contributors are returned only for circles where the caller is a direct member. Workspace admins see aggregate numbers for the rest.
 
 The MCP endpoint requires a bearer token on each request. Both manual tokens and OAuth grants use a random 256-bit secret with an `sc_` prefix. Postgres stores a hash and a display prefix. Authorization intersects the token's circle IDs, scopes and current membership. A write requires both `write` and an owner or editor role. Removal or revocation takes effect on the next request. A token never grants access to newly created circles automatically.
 
@@ -58,7 +71,7 @@ The shared non-login role has SELECT on read-only security-barrier views in `r_c
 The guard tokenizes, checks and re-emits a limited SQL dialect. It handles ordinary single-quoted strings, doubled quotes, simple ASCII identifiers, line and block comments, and semicolon-separated write statements. Prefer short lowercase names. Use explicit joins and aliases. The grammar excludes dollar-quoted blocks, arbitrary function calls, catalogs, physical schemas, privileges, session commands, procedural SQL, destructive DDL and transaction control. The function allowlist is in `src/sql-guard.ts`. SQL text is limited to 100,000 characters and batches to 50 statements.
 
 - `query` starts in READ ONLY mode, sets a two-second statement timeout and permits a single SELECT or read-only WITH query. A database wrapper limits results to 501 candidates with a cumulative byte budget. The Worker then enforces 500 rows and 32 KiB for the full serialized JSON-RPC response, including the repeated text representation. A single oversized row can produce an empty truncated page. Project fewer columns or shorter values.
-- `commit` supports CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE INDEX, CREATE VIEW, COMMENT ON and INSERT, UPDATE and DELETE. Write statements have a five-second timeout each. Declare a primary key on every table. A single circle can be implicit only when exactly one is accessible.
+- `commit` supports CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE INDEX, CREATE VIEW, COMMENT ON and INSERT, UPDATE and DELETE. When `circles.allow_agent_ddl` is false, any CREATE, ALTER or COMMENT statement from an agent token fails with 403 before the commit row is written. The flag is read under the circle row lock. Human-initiated template seeding uses the same guard and commit path. Write statements have a five-second timeout each. Declare a primary key on every table. A single circle can be implicit only when exactly one is accessible.
 - `discover` reads catalog metadata filtered by the selected schema. Estimates can lag recent writes. The last five commits and editable description help agents coordinate.
 
 ## Commit protocol

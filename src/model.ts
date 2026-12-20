@@ -116,6 +116,7 @@ export type Circle = {
   schema_name: string;
   role_name: string;
   shared_executor: boolean;
+  allow_agent_ddl: boolean;
 };
 export type TokenInput = z.infer<typeof tokenInput>;
 export type Token = TokenInput & {

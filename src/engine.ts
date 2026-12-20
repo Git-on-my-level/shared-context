@@ -103,7 +103,23 @@ export async function diff(q: Query, c: Circle, id: string) {
   );
   return { commit, changes };
 }
-type Statement = { sql: string; table: string; instrument?: boolean; params?: unknown[] };
+type Statement = {
+  sql: string;
+  table: string;
+  instrument?: boolean;
+  ddl?: boolean;
+  params?: unknown[];
+};
+function schemaLocked(sql: string) {
+  return new Problem(
+    403,
+    'Schema changes are locked in this circle (allow_agent_ddl is off). Use the existing tables ' +
+      'and views (run discover to see them) and row changes only. If a new table or column is truly ' +
+      'needed, ask a circle owner or workspace admin to turn on "Agents can change the schema" in ' +
+      'Circle settings, then retry.',
+    { allow_agent_ddl: false, blocked_statement: sql.slice(0, 120) },
+  );
+}
 type Delta = {
   op: string;
   table_name: string;
@@ -165,9 +181,15 @@ export async function write(
   input: z.infer<typeof commit> | string,
 ) {
   const target = typeof input === 'string' ? input : null;
-  const head = found(
-    (await q('SELECT head_commit_id FROM circles WHERE id=$1 FOR UPDATE', [c.id]))[0],
-  ).head_commit_id;
+  const locked = found(
+    (
+      await q<{ head_commit_id: string | null; allow_agent_ddl: boolean }>(
+        'SELECT head_commit_id,allow_agent_ddl FROM circles WHERE id=$1 FOR UPDATE',
+        [c.id],
+      )
+    )[0],
+  );
+  const head = locked.head_commit_id;
   // Membership changes lock the same circle. Recheck after waiting for it.
   const writer = await q(
     "SELECT 1 FROM circle_members WHERE circle_id=$1 AND user_id=$2 AND role IN ('owner','editor')",
@@ -184,6 +206,9 @@ export async function write(
     typeof input === 'string'
       ? await revertPlan(q, c, input)
       : { message: input.message, statements: guardCommit(input.sql) };
+  // Read under the circle lock so a concurrent settings change cannot race the batch.
+  const ddl = statements.find((s) => s.ddl);
+  if (p.agent && ddl && !locked.allow_agent_ddl) throw schemaLocked(ddl.sql);
   const id = crypto.randomUUID();
   await q(
     `INSERT INTO commits(id,circle_id,parent_commit_id,author_user_id,author_email,author_agent_label,

@@ -14,7 +14,10 @@ Use the direct Neon URL for the following commands. On a fresh database, the fir
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -f test/pg-smoke.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/001_init.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/002_workspaces_invites_usage.sql
+psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/003_templates_radar_bootstrap.sql
 ```
+
+Migration 003 is re-runnable. It adds `circles.allow_agent_ddl` (existing circles keep `true`), the `bootstrap_tokens` table and a radar index.
 
 Use the database owner (typically `neondb_owner`) with schema creation and role creation privileges for independent circle roles. The migration creates `shared_context_sql_exec` for cross-circle reads. Each new circle gets its own non-login role when the Worker login can create it and grant membership.
 
@@ -55,7 +58,17 @@ Sign in with Google. Create a circle, add conventions and invite members by Goog
 
 In **Connect an Agent**, copy the MCP URL. OAuth clients register at `/oauth/register` and use authorization code with S256 PKCE. Consent grants one selected circle for one hour. For a manual integration, mint a token with selected circles, read or read/write access and an optional expiry. Copy the `sc_…` secret once and send it as `Authorization: Bearer sc_…`. Revoke either type from the same screen.
 
-**Agent quick start** on the same tab copies a ready-made prompt for agents that run on their own machine (Claude Code, Codex, OpenCode, Devin and similar). It covers connecting, calling `discover` first, and the working rules. Scope it to the whole workspace or one circle. After minting, **Copy prompt with this token** copies the same prompt with the secret filled in. The secret is never stored.
+**Agent quick start** on the same tab copies a ready-made prompt for agents that run on their own machine (Claude Code, Codex, OpenCode, Devin and similar). It covers connecting, calling `discover` first, and the working rules. Scope it to the whole workspace or one circle and pick read or read/write.
+
+**Copy setup prompt** mints a single-use `scb_…` setup code that expires in 10 minutes (`POST /api/bootstrap-tokens`) and copies a prompt with a one-line `curl` to `POST /api/tokens/exchange`. The agent's machine trades the code once for its own `sc_…` token and writes it to `~/.config/shared-context/token` with mode 600, so the long-lived secret never appears in a chat transcript. A used code returns 409 and an expired one 410. **Copy without token** keeps the `<YOUR_TOKEN>` placeholder. After a manual **Mint token**, **Copy prompt with this token** still copies the prompt with the secret filled in. Secrets are never stored, only hashes.
+
+## Starter templates and the overview
+
+New circles start from a template (`template` on `POST /api/workspaces/:slug/circles`, default `core`). `core` seeds `items`, `decisions`, `files` and `handoffs` plus the `v_active_items` and `v_stale_queue` views in one audited commit, with editable conventions. `family`, `team-knowledge` and `agent-fleet` add `family_events`, `metrics` and `agent_runs`. `blank` starts empty. `GET /api/circle-templates` lists them.
+
+Seeded circles start with `allow_agent_ddl` off, so agents change rows but cannot invent overlapping tables. Blank circles keep it on. Circle owners and workspace admins toggle it in **Settings** (`PATCH /api/circles/:slug`). Agent DDL in a locked circle returns a 403 tool error that explains how to ask for it.
+
+**Overview** (`GET /api/workspaces/:slug/radar`) is a read-only map of the workspace: a treemap sized by storage and colored by last write, a storage tree per circle and table with row counts and overdue `review_by` rows, and a feed of recent commits. Each circle page shows the same shapes through `GET /api/circles/:slug/summary`. Neither returns row contents.
 
 ## Agent workflow
 

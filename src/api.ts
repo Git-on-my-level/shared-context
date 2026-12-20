@@ -4,6 +4,9 @@ import { visible } from './context.ts';
 import { createInvite, listInvites, preview, redeem } from './invites.ts';
 import { createWorkspace, makeSlug, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
 import { scheduleUsage, usageReport } from './usage.ts';
+import { write } from './engine.ts';
+import { seedSql, templateList, templateName, templates } from './templates.ts';
+import { z } from 'zod';
 import {
   circleInput, check, email, found, id, inviteInput, membership, slug, tokenInput,
   workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
@@ -50,8 +53,8 @@ async function circle(c: Ctx, db: Store, p: Principal, manage = true) {
 // Administrative visibility is deliberately separate from token and data authorization.
 async function listCircles(db: Store, p: Principal, workspaceId?: string) {
   const direct = (await db.memberships(p)).filter(c => !workspaceId || c.workspace_id === workspaceId);
-  const managed = await db.query<{id: string; slug: string; workspace_slug: string; name: string}>(
-    `SELECT c.id,c.slug,c.name,w.slug AS workspace_slug FROM circles c
+  const managed = await db.query<{id: string; slug: string; workspace_slug: string; name: string; allow_agent_ddl: boolean}>(
+    `SELECT c.id,c.slug,c.name,c.allow_agent_ddl,w.slug AS workspace_slug FROM circles c
       JOIN workspaces w ON w.id=c.workspace_id
       JOIN workspace_members m ON m.workspace_id=w.id AND m.user_id=$1 AND m.role IN ('owner','admin')
       WHERE ($2::uuid IS NULL OR w.id=$2)
@@ -60,12 +63,19 @@ async function listCircles(db: Store, p: Principal, workspaceId?: string) {
   );
   return [
     ...direct.map(c => visible(c)),
-    ...managed.map(c => ({ ...c, role: null, permissions: { read: false, write: false } })),
+    ...managed.map(c => ({ ...c, allow_agent_ddl: !!c.allow_agent_ddl, role: null, permissions: { read: false, write: false } })),
   ].sort((a, b) => a.slug.localeCompare(b.slug));
 }
 
 async function createCircle(c: Ctx, db: Store, p: Principal) {
-  const input = circleInput.extend({ workspace_slug: slug.optional() }).parse(await c.req.json());
+  const input = circleInput
+    .extend({
+      workspace_slug: slug.optional(),
+      template: templateName.default('core'),
+      allow_agent_ddl: z.boolean().optional(),
+    })
+    .parse(await c.req.json());
+  const template = templates[input.template];
   const key = c.req.param('slug');
   check(!key || !input.workspace_slug || key === input.workspace_slug, 400, 'Workspace mismatch');
   const target = key ?? input.workspace_slug ?? (await primaryWorkspace(db, p.user)).slug;
@@ -75,9 +85,10 @@ async function createCircle(c: Ctx, db: Store, p: Principal) {
   const schema = 'c_' + cid.replaceAll('-', '').slice(0, 12);
   const role = 'role_' + schema;
   await db.query(
-    `INSERT INTO circles(id,slug,name,description,schema_name,role_name,created_by,workspace_id)
-     VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
-    [cid, handle, input.name, input.description ?? '', schema, role, p.user.id, w.id],
+    `INSERT INTO circles(id,slug,name,description,schema_name,role_name,created_by,workspace_id,allow_agent_ddl)
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+    [cid, handle, input.name, input.description || template.description, schema, role, p.user.id, w.id,
+      input.allow_agent_ddl ?? template.allow_agent_ddl],
   );
   await db.query(
     "INSERT INTO circle_members(circle_id,email,user_id,role,invited_by) VALUES($1,$2,$3,'owner',$3)",
@@ -86,7 +97,16 @@ async function createCircle(c: Ctx, db: Store, p: Principal) {
   await db.query('SELECT public.sc_provision_circle($1,$2,$3)', [cid, schema, role]);
   c.var.usage.workspace_id = w.id;
   c.var.usage.circle_id = cid;
-  return { circle: visible(found((await db.memberships(p)).find(x => x.id === cid))) };
+  const created = found((await db.memberships(p)).find(x => x.id === cid));
+  if (!template.statements.length) return { circle: visible(created), template: template.name };
+  // One initial commit through the same guard and audit path agents use.
+  const seed = await write(db.query, created, p, {
+    message: `Start from the ${template.label} template`, sql: seedSql(template), expected_head: null,
+  });
+  return {
+    circle: visible({ ...created, head_commit_id: seed.commit_id as string }),
+    template: template.name,
+  };
 }
 
 const memberFields = 'email,user_id,role,created_at';
@@ -172,16 +192,19 @@ export function api(app: Hono<Bindings>) {
   app.get('/api/me', route(async (_, db, p) => ({ user: p.user, circles: await listCircles(db, p) })));
   app.get('/api/circles', route(async (_, db, p) => ({ circles: await listCircles(db, p) })));
   app.post('/api/circles', route(createCircle, 201));
-  const patch = circleInput.omit({ slug: true }).partial();
+  app.get('/api/circle-templates', route(async () => ({ templates: templateList() })));
+  const patch = circleInput.omit({ slug: true }).partial().extend({ allow_agent_ddl: z.boolean().optional() });
   app.patch(
     '/api/circles/:slug',
     route(async (c, db, p) => {
       const { id } = await circle(c, db, p);
       const input = patch.parse(await c.req.json());
-      check(input.name || input.description !== undefined, 400, 'Supply a name or description');
+      check(input.name || input.description !== undefined || input.allow_agent_ddl !== undefined,
+        400, 'Supply a name, description or allow_agent_ddl');
       await db.query(
-        'UPDATE circles SET name=coalesce($1,name),description=coalesce($2,description) WHERE id=$3',
-        [input.name ?? null, input.description ?? null, id],
+        `UPDATE circles SET name=coalesce($1,name),description=coalesce($2,description),
+          allow_agent_ddl=coalesce($4,allow_agent_ddl) WHERE id=$3`,
+        [input.name ?? null, input.description ?? null, id, input.allow_agent_ddl ?? null],
       );
       return { circle: found((await listCircles(db, p)).find(x => x.id === id)) };
     }),
