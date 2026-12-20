@@ -122,3 +122,21 @@ export async function usageReport(db: Store, w: Workspace, user: User) {
     monthly_ops: monthly.ops, by_circle, by_agent,
   };
 }
+
+/** Workspace-wide daily totals for the rolling 30 days, oldest first, with empty days as zeros. */
+export async function usageDaily(db: Store, w: Workspace) {
+  const today = new Date().toISOString().slice(0, 10);
+  const start = Date.parse(today) - 29 * 86400000;
+  const since = new Date(start).toISOString().slice(0, 10);
+  const rows = await db.query<{ day: string; api_calls: number; mcp_calls: number;
+    commits: number; bytes_uploaded: number }>(
+    `SELECT day::text AS day,${sums} FROM usage_daily
+     WHERE workspace_id=$1 AND day BETWEEN $2 AND $3 GROUP BY day ORDER BY day`, [w.id, since, today]);
+  const byDay = new Map(rows.map(r => [r.day, r]));
+  const days = Array.from({ length: 30 }, (_, i) => {
+    const day = new Date(start + i * 86400000).toISOString().slice(0, 10);
+    const { api_calls = 0, mcp_calls = 0, commits = 0, bytes_uploaded = 0 } = byDay.get(day) ?? {};
+    return { day, api_calls, mcp_calls, commits, bytes_uploaded };
+  });
+  return { since, until: today, days };
+}

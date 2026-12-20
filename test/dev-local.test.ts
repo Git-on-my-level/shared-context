@@ -1,0 +1,223 @@
+// Boots `npm run dev:local` in-process (PGlite + S3 shim + local sign-in) and drives
+// human and agent flows over real HTTP against real Postgres.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from './runner.ts';
+import { startDevServer } from '../dev/server.ts';
+
+type Dev = Awaited<ReturnType<typeof startDevServer>>;
+
+async function signIn(dev: Dev, email: string) {
+  const start = await fetch(dev.origin + '/auth/google', { redirect: 'manual' });
+  assert.equal(start.status, 302);
+  const picker = new URL(start.headers.get('location')!, dev.origin);
+  assert.equal(picker.pathname, '/__dev/google');
+  const login = start.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+  const pick = new URL('/__dev/google/pick', dev.origin);
+  pick.searchParams.set('state', picker.searchParams.get('state')!);
+  pick.searchParams.set('email', email);
+  const code = await fetch(pick, { redirect: 'manual' });
+  const callback = await fetch(new URL(code.headers.get('location')!), {
+    redirect: 'manual',
+    headers: { cookie: login },
+  });
+  const session = callback.headers.getSetCookie().find((c) => c.startsWith('__Host-sc='));
+  return { status: callback.status, cookie: session?.split(';')[0] ?? '' };
+}
+
+function client(dev: Dev, cookie: string) {
+  return async (path: string, method = 'GET', body?: unknown, status = 200) => {
+    const r = await fetch(dev.origin + '/api' + path, {
+      method,
+      headers: { cookie, origin: dev.origin, 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await r.text();
+    assert.equal(r.status, status, method + ' ' + path + ': ' + text);
+    return JSON.parse(text);
+  };
+}
+
+function mcp(dev: Dev, token: string) {
+  let id = 0;
+  const rpc = async (method: string, params: unknown = {}) => {
+    const r = await fetch(dev.origin + '/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer ' + token,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }),
+    });
+    return { status: r.status, body: await r.json() };
+  };
+  const call = async (name: string, args: unknown, status = 200) => {
+    const { body } = await rpc('tools/call', { name, arguments: args });
+    assert.ok(body.result, JSON.stringify(body));
+    assert.equal(body.result.isError, status !== 200, JSON.stringify(body.result.structuredContent));
+    if (status !== 200) assert.equal(body.result.structuredContent.status, status);
+    return body.result.structuredContent;
+  };
+  return { rpc, call };
+}
+
+test('dev:local boots with real migrations, local sign-in and seeded personas', async () => {
+  const dev = await startDevServer({ port: 0, quiet: true });
+  try {
+    assert.deepEqual(dev.applied, ['001_init.sql', '002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql']);
+    assert.ok(dev.bootMs < 30000);
+    const { rows } = await dev.pg.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM pg_roles WHERE rolname='shared_context_sql_exec'",
+    );
+    assert.equal(rows[0].n, 1);
+    const shell = await fetch(dev.origin + '/');
+    assert.match(shell.headers.get('content-security-policy')!, /script-src 'self'/);
+    assert.match(await shell.text(), /<script type="module" src="\/app.js">/);
+    assert.equal((await fetch(dev.origin + '/api/me')).status, 401);
+    // Requests under a foreign Host header are refused.
+    const rebound = await dev.fetch(new Request(dev.origin + '/api/me', { headers: { host: 'evil.test' } }));
+    assert.equal(rebound.status, 403);
+    for (const [email, role] of [
+      ['owner@dev.local', 'owner'],
+      ['admin@dev.local', 'admin'],
+      ['member@dev.local', 'member'],
+    ]) {
+      const { status, cookie } = await signIn(dev, email);
+      assert.equal(status, 302);
+      const { workspaces } = await client(dev, cookie)('/workspaces');
+      assert.equal(workspaces[0].slug, 'dev');
+      assert.equal(workspaces[0].role, role);
+    }
+    // A fresh invitee is not on the allowlist: sign-in fails closed until they use an invite.
+    assert.equal((await signIn(dev, 'invitee@dev.local')).status, 403);
+    const token = dev.seeded!.invite_url.split('/').pop()!;
+    const preview = await (await fetch(dev.origin + '/api/invites/' + token)).json();
+    assert.equal(preview.workspace_slug, 'dev');
+    assert.equal(preview.email_bound, true);
+  } finally {
+    await dev.close();
+  }
+});
+
+test('dev:local persists Postgres and files across restarts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sc-dev-'));
+  try {
+    let dev = await startDevServer({ port: 0, quiet: true, pgDir: join(dir, 'pg'), s3Dir: join(dir, 's3') });
+    assert.ok(dev.seeded);
+    await dev.close();
+    dev = await startDevServer({ port: 0, quiet: true, pgDir: join(dir, 'pg'), s3Dir: join(dir, 's3') });
+    try {
+      assert.deepEqual(dev.applied, ['002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql']);
+      assert.equal(dev.seeded, undefined);
+      const { rows } = await dev.pg.query<{ n: number }>('SELECT count(*)::int AS n FROM circles');
+      assert.equal(rows[0].n, 2);
+    } finally {
+      await dev.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('agent flows over real HTTP: MCP tools, SQL history, files, usage and errors', async () => {
+  const dev = await startDevServer({ port: 0, quiet: true });
+  try {
+    const owner = client(dev, (await signIn(dev, 'owner@dev.local')).cookie);
+    const { circles } = await owner('/me');
+    const family = circles.find((c: { slug: string }) => c.slug === 'family');
+    const trip = circles.find((c: { slug: string }) => c.slug === 'japan-trip');
+    const minted = await owner('/tokens', 'POST', {
+      label: 'Laptop agent', scopes: ['read', 'write'], allowed_circle_ids: [family.id],
+    }, 201);
+    const agent = mcp(dev, minted.token);
+    const init = await agent.rpc('initialize', { protocolVersion: '2025-06-18' });
+    assert.equal(init.body.result.protocolVersion, '2025-06-18');
+    const tools = (await agent.rpc('tools/list')).body.result.tools.map((t: { name: string }) => t.name);
+    assert.deepEqual(tools, ['discover', 'query', 'commit', 'history', 'files']);
+    const found = await agent.call('discover', {});
+    assert.deepEqual(found.circles.map((c: { slug: string }) => c.slug), ['family']);
+    const first = await agent.call('commit', {
+      circle: 'family', expected_head: null, message: 'Start directory',
+      sql: "CREATE TABLE people (id int PRIMARY KEY, name text NOT NULL, photo uuid); INSERT INTO people VALUES (1,'Huong',NULL),(2,'Minh',NULL)",
+    });
+    assert.equal(first.row_changes_count, 2);
+    const second = await agent.call('commit', {
+      circle: 'family', expected_head: first.commit_id, message: 'Rename',
+      sql: "UPDATE people SET name='Minh Anh' WHERE id=2",
+    });
+    await agent.call('commit', { circle: 'family', expected_head: first.commit_id, message: 'Stale', sql: 'DELETE FROM people' }, 409);
+    const rows = await agent.call('query', { circle: 'family', sql: 'SELECT id,name FROM people WHERE id>$1 ORDER BY id', params: [0] });
+    assert.deepEqual(rows.rows, [{ id: 1, name: 'Huong' }, { id: 2, name: 'Minh Anh' }]);
+    const blame = await agent.call('history', { circle: 'family', action: 'blame', table: 'people', pk: { id: 2 } });
+    assert.deepEqual(blame.commits.map((c: { id: string }) => c.id), [second.commit_id, first.commit_id]);
+    const diff = await agent.call('history', { circle: 'family', action: 'diff', commit_id: second.commit_id });
+    assert.deepEqual(diff.changes[0].after_diff, { name: 'Minh Anh' });
+    const revert = await agent.call('history', { circle: 'family', action: 'revert', commit_id: second.commit_id });
+    assert.equal(revert.reverts_commit_id, second.commit_id);
+    assert.equal((await agent.call('query', { circle: 'family', sql: 'SELECT name FROM people WHERE id=2' })).rows[0].name, 'Minh');
+    // Agents cannot reach control tables or other circles' schemas from SQL.
+    await agent.call('query', { circle: 'family', sql: 'SELECT * FROM public.users' }, 400);
+    // Files: request a presigned PUT, upload to the S3 shim, finalize, download.
+    const bytes = new TextEncoder().encode('hello, family');
+    const file = { filename: 'note.txt', mime_type: 'text/plain', size_bytes: bytes.byteLength };
+    const up = await agent.call('files', { circle: 'family', action: 'request_upload', ...file });
+    await agent.call('files', { action: 'finalize_upload', file_id: up.file_id }, 409);
+    const tampered = await fetch(up.upload_url, { method: 'PUT', headers: { 'content-type': 'image/png' }, body: bytes });
+    assert.equal(tampered.status, 403);
+    const put = await fetch(up.upload_url, { method: 'PUT', headers: up.headers, body: bytes });
+    assert.equal(put.status, 200);
+    const ready = await agent.call('files', { action: 'finalize_upload', file_id: up.file_id });
+    assert.equal(ready.status, 'ready');
+    const link = await agent.call('files', { action: 'get_download_url', file_id: up.file_id });
+    const download = await fetch(link.download_url);
+    assert.equal(download.headers.get('content-type'), 'text/plain');
+    assert.equal(await download.text(), 'hello, family');
+    // Error cases.
+    const oversize = await agent.rpc('tools/call', {
+      name: 'files', arguments: { circle: 'family', action: 'request_upload', ...file, size_bytes: 26 * 1024 * 1024 },
+    });
+    assert.equal(oversize.body.error.code, -32602);
+    const malformed = await agent.rpc('tools/call', { name: 'query', arguments: { circle: 'family' } });
+    assert.equal(malformed.body.error.code, -32602);
+    await agent.call('discover', { circle: 'japan-trip' }, 404);
+    await agent.call('query', { circle: trip.id, sql: 'SELECT 1' }, 404);
+    assert.equal((await mcp(dev, 'sc_' + 'x'.repeat(43)).rpc('ping')).status, 401);
+    // Usage counters reflect committed MCP work once the best-effort writes land.
+    await dev.idle();
+    const usage = await owner('/workspaces/dev/usage');
+    assert.equal(usage.totals_30d.mcp_calls, 13, 'only successful MCP calls count');
+    assert.equal(usage.totals_30d.commits, 3);
+    assert.equal(usage.totals_30d.bytes_uploaded, bytes.byteLength);
+    assert.equal(usage.s3_bytes, bytes.byteLength);
+    assert.ok(usage.postgres_bytes > 0, 'real Postgres reports relation sizes');
+    assert.equal(usage.by_agent[0].agent_label, 'Laptop agent');
+    const daily = await owner('/workspaces/dev/usage/daily');
+    assert.equal(daily.days.length, 30);
+    assert.deepEqual(daily.days.at(-1), { day: daily.until, api_calls: usage.totals_30d.api_calls + 1,
+      mcp_calls: 13, commits: 3, bytes_uploaded: bytes.byteLength });
+    // Revocation takes effect on the next request.
+    await owner('/tokens/' + minted.id, 'DELETE');
+    assert.equal((await agent.rpc('ping')).status, 401);
+  } finally {
+    await dev.close();
+  }
+});
+
+test('the deployed Worker bundle contains no dev:local code or PGlite', async () => {
+  const out = mkdtempSync(join(tmpdir(), 'sc-build-'));
+  try {
+    const build = spawnSync('npx', ['wrangler', 'deploy', '--dry-run', '--outdir', out], {
+      encoding: 'utf8', env: { ...process.env, WRANGLER_SEND_METRICS: 'false' },
+    });
+    assert.equal(build.status, 0, build.stderr);
+    const bundle = readFileSync(join(out, 'index.js'), 'utf8');
+    for (const marker of ['pglite', '__dev/', 'fakeGoogleFetch', 'dev.local'])
+      assert.ok(!bundle.includes(marker), 'bundle contains ' + marker);
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
+});

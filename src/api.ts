@@ -3,7 +3,7 @@ import { human, issue, type Bindings, type Ctx } from './auth.ts';
 import { visible } from './context.ts';
 import { createInvite, listInvites, preview, redeem } from './invites.ts';
 import { createWorkspace, makeSlug, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
-import { scheduleUsage, usageReport } from './usage.ts';
+import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
 import { write } from './engine.ts';
 import { seedSql, templateList, templateName, templates } from './templates.ts';
 import { z } from 'zod';
@@ -182,10 +182,13 @@ export function api(app: Hono<Bindings>) {
     return c.json(info);
   });
   app.post('/api/invites/:token/accept', route(async (c, db, p) => {
-    c.var.usage.workspace_id = await redeem(db, c.req.param('token')!, p.user);
-    return { ok: true };
+    const workspace_id = await redeem(db, c.req.param('token')!, p.user);
+    c.var.usage.workspace_id = workspace_id;
+    const [w] = await db.query<{ slug: string }>('SELECT slug FROM workspaces WHERE id=$1', [workspace_id]);
+    return { ok: true, workspace_slug: w.slug };
   }));
   app.get(scope + '/usage', scoped((_, db, p, w) => usageReport(db, w, p.user), false));
+  app.get(scope + '/usage/daily', scoped((_, db, _p, w) => usageDaily(db, w), false));
   app.get(scope + '/circles', scoped(async (_, db, p, w) =>
     ({ circles: await listCircles(db, p, w.id) }), false));
   app.post(scope + '/circles', route(createCircle, 201));

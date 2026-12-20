@@ -60,10 +60,13 @@ async function lookup(db: Store, token: string, lock = false) {
 
 export async function preview(db: Store, token: string) {
   const i = await lookup(db, token);
-  const [w] = await db.query('SELECT name FROM workspaces WHERE id=$1', [i.workspace_id]);
+  const [w] = await db.query<{ name: string; slug: string }>(
+    'SELECT name,slug FROM workspaces WHERE id=$1', [i.workspace_id]);
   return {
     workspace_id: i.workspace_id,
     workspace_name: found(w).name,
+    // Lets a client open exactly this workspace after joining instead of matching by name.
+    workspace_slug: w.slug,
     workspace_role: i.workspace_role,
     circle_names: (await circles(db, i.workspace_id, i.circle_ids)).map(c => c.name),
     state: state(i),

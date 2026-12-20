@@ -114,3 +114,18 @@ npm run build
 ```
 
 Vitest runs offline through the Worker and a SQLite test adapter with simulated Google, storage and Postgres-specific behavior. The separate `psql` smoke test exercises real privileges, views, trigger installation, composite keys, column deltas and bulk truncation. The Wrangler build is a deployment dry run. Verification is local and there are no GitHub Actions workflows.
+
+## Local dev environment (`npm run dev:local`)
+
+`npm run dev:local` boots the real Worker app, the UI, `/mcp`, Postgres and file storage in one Node process in a few seconds. It needs only `npm install`: no Docker, root, Neon, S3 or Google credentials.
+
+- **Postgres** is [PGlite](https://pglite.dev) (Postgres compiled to WASM). It applies `migrations/001_init.sql` and `002_workspaces_invites_usage.sql` unmodified. Data is in memory by default. Set `DEV_PG_DIR=.dev-pg` to persist it.
+- **Files** go to a local S3 stand-in that serves the presigned PUT, GET and HEAD calls the Worker makes under `/__dev/s3/`. Files are in memory, or in `DEV_S3_DIR` (default `.dev-s3` when `DEV_PG_DIR` is set).
+- **Sign-in** uses a local account picker in place of Google. The Worker still runs its real OAuth callback, allowlist and invite checks. A fresh database is seeded with `owner@`, `admin@` and `member@dev.local` in a `dev` workspace, plus an email invite for `invitee@dev.local`. Its link is printed at startup. Any other email can be typed in.
+- Open `http://localhost:8787` (`DEV_PORT` changes the port). The MCP endpoint is `http://localhost:8787/mcp`. Mint a token on the Agents tab.
+
+The dev entrypoint lives in `dev/` and binds to loopback only. It rejects foreign `Host` headers and refuses to start with `NODE_ENV=production`. `src/index.ts` never imports it, so the deployed bundle contains none of it. `test/dev-local.test.ts` builds the Worker and checks this.
+
+`npm test` includes a smoke test that boots dev:local, checks that migrations apply cleanly and drives the agent flows over HTTP. `npm run e2e:local` runs a headless Chromium pass over the human flows at 1280 and 390 px in light and dark. It saves screenshots to `.dev-e2e/`. It needs a resolvable `playwright` package with Chromium, which is not a project dependency: run `npm i --no-save playwright && npx playwright install chromium`.
+
+PGlite is a single connection running as a superuser. dev:local serializes transactions and cannot reproduce multi-role privilege behavior, such as a constrained Worker login, `REVOKE` checks or the `shared_context_sql_exec` fallback. Keep using `test/pg-smoke.sql` against a real Postgres 18 database for those.

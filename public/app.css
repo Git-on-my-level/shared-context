@@ -2183,6 +2183,79 @@ dialog::backdrop {
   }
 }
 
+/* ---------- usage: daily activity (one series, see dailyCard in app.js) ---------- */
+.daily-chart {
+  display: block;
+  width: 100%;
+  height: 88px;
+  margin-top: 8px;
+}
+.daily-chart .hit {
+  fill: transparent;
+}
+.daily-chart .day:hover .s1 {
+  fill: var(--accent);
+}
+.daily-chart .baseline {
+  stroke: var(--line-strong);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.daily-axis {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.daily-table {
+  margin-top: 10px;
+}
+.daily-table summary {
+  cursor: pointer;
+  color: var(--accent-text);
+  font-size: 13px;
+  width: max-content;
+}
+.daily-table .table-wrap {
+  margin-top: 8px;
+  max-height: 320px;
+  overflow: auto;
+}
+
+/* ---------- audit fixes (dev:local UX pass) ---------- */
+/* Scroll shadows: a CSS-only cue that a wide table continues sideways. The "local" covers
+   move with the content and hide the fixed shadows once an edge is reached. */
+.table-wrap {
+  background:
+    linear-gradient(to right, var(--surface) 40%, transparent) left / 32px 100% no-repeat local,
+    linear-gradient(to left, var(--surface) 40%, transparent) right / 32px 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, rgb(0 0 0 / 18%), transparent) left / 12px 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, rgb(0 0 0 / 18%), transparent) right / 12px 100% no-repeat scroll;
+}
+.table-wrap:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+@media (prefers-color-scheme: dark) {
+  .table-wrap {
+    background:
+      linear-gradient(to right, var(--surface) 40%, transparent) left / 32px 100% no-repeat local,
+      linear-gradient(to left, var(--surface) 40%, transparent) right / 32px 100% no-repeat local,
+      radial-gradient(farthest-side at 0 50%, rgb(0 0 0 / 60%), transparent) left / 12px 100% no-repeat scroll,
+      radial-gradient(farthest-side at 100% 50%, rgb(0 0 0 / 60%), transparent) right / 12px 100% no-repeat scroll;
+  }
+}
+@media (max-width: 760px) {
+  /* Keep the sticky mobile header at its content height on short pages. */
+  .shell {
+    grid-template-rows: auto 1fr;
+    align-content: start;
+  }
+}
+
 /* ---------- overview: context map, storage tree, pulse ---------- */
 :root {
   --fresh: #2e8a62;

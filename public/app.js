@@ -348,8 +348,9 @@ dialog.addEventListener('cancel', (e) => {
   if (modalBusy) e.preventDefault();
 });
 dialog.addEventListener('close', () => {
-  dialog.replaceChildren();
+  // Rescue a toast shown from inside the dialog before clearing it, or it is discarded.
   if (toastEl.parentNode === dialog) document.body.append(toastEl);
+  dialog.replaceChildren();
   const cb = modalOnClose;
   modalOnClose = null;
   cb?.();
@@ -487,7 +488,7 @@ function pickInitialWorkspace() {
     // Storage may be unavailable in private browsing.
   }
   const fresh = joining && Date.now() - joining.at < 30 * 60000;
-  const joined = fresh && state.workspaces.find((w) => w.name === joining.name);
+  const joined = fresh && joining.slug && state.workspaces.find((w) => w.slug === joining.slug);
   const stored = safeGet(STORE_WS);
   const pick =
     state.workspaces.find((w) => w.slug === fromHash) ||
@@ -1165,9 +1166,18 @@ function wsMemberRow(m, owners) {
       },
     });
   };
+  if (lastOwner) lockLastOwner(who, sel, remove);
   row.classList.add('stack');
   row.append(h('div', { class: 'row-actions' }, sel, remove));
   return row;
+}
+// The API keeps one signed-in owner per workspace; say so up front instead of failing on change.
+function lockLastOwner(who, sel, remove) {
+  const why = 'A workspace needs a signed-in owner. Make someone else an owner first.';
+  sel.disabled = true;
+  remove.disabled = true;
+  sel.title = remove.title = why;
+  who.querySelector('.who-text small')?.append(' · Only owner');
 }
 
 function invitesPanel(invites, circles) {
@@ -1357,6 +1367,7 @@ function inviteCreated({ url }, payload, circleNames) {
     ],
     footer: [btn('Invite another', () => inviteModal({ mode: payload.email ? 'email' : 'link' }), 'secondary'), h('button', { type: 'submit' }, 'Done')],
     onSubmit: async () => {
+      modalBusy = false; // the submit itself marks the modal busy; release it so Done closes
       closeModal();
     },
     onClose: () => {
@@ -1374,7 +1385,8 @@ function inviteCreated({ url }, payload, circleNames) {
 async function viewUsage(seq) {
   const head = page('Usage', { subtitle: 'Last 30 days · ' + state.ws.name });
   mount(seq, head, skeleton(2, 'meters'), skeleton(4, 'tiles'), skeleton(5));
-  const u = await api('workspaces/' + enc(state.ws.slug) + '/usage');
+  const base = 'workspaces/' + enc(state.ws.slug) + '/usage';
+  const [u, daily] = await Promise.all([api(base), api(base + '/daily').catch(() => null)]);
   if (!current(seq)) return;
   head.querySelector('.page-titles').prepend(pill(capitalize(u.plan) + ' plan', 'accent plan'));
   const meters = h('div', { class: 'meters' }, storageMeter(u), opsMeter(u));
@@ -1387,8 +1399,49 @@ async function viewUsage(seq) {
     tile('Commits', num(t.commits), 'Including reverts'),
     tile('Uploaded', bytes(t.bytes_uploaded), 'Finalized files'),
   );
-  const nodes = [head, meters, tiles, circleTable(u), agentTable(u)];
+  const nodes = [head, meters, tiles, daily ? dailyCard(daily) : null, circleTable(u), agentTable(u)].filter(Boolean);
   mount(seq, ...nodes);
+}
+// Daily operations (people + agents) over the rolling 30 days: one series, CSP-safe inline SVG,
+// a native tooltip per day and a table view for screen readers and exact values.
+function dailyCard(daily) {
+  const days = daily.days || [];
+  const ops = (d) => (Number(d.api_calls) || 0) + (Number(d.mcp_calls) || 0);
+  const total = days.reduce((n, d) => n + ops(d), 0);
+  const peak = Math.max(0, ...days.map(ops));
+  const short = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
+  const label = (d) => short.format(new Date(d.day + 'T00:00:00Z'));
+  const section = h('section', { class: 'card daily' }, h('div', { class: 'card-head' }, h('h2', null, 'Daily activity'), h('span', { class: 'muted small' }, num(total) + ' operations')));
+  if (!total) {
+    section.append(h('p', { class: 'muted' }, 'No activity in the last 30 days. People and agent calls show up here by day.'));
+    return section;
+  }
+  const W = 300, H = 72, gap = 2, bw = (W - gap * (days.length - 1)) / days.length;
+  const chart = svg('svg', { class: 'daily-chart', viewBox: '0 0 ' + W + ' ' + H, preserveAspectRatio: 'none', role: 'img', 'aria-label': num(total) + ' operations over 30 days, peak ' + num(peak) + ' in a day' });
+  chart.append(svg('line', { class: 'baseline', x1: 0, x2: W, y1: H - 0.5, y2: H - 0.5 }));
+  days.forEach((d, i) => {
+    const v = ops(d);
+    const x = i * (bw + gap);
+    const bh = v ? Math.max(2, (v / peak) * (H - 4)) : 0;
+    const g = svg('g', { class: 'day' }, svg('title', {}, label(d) + ': ' + num(v) + ' operations (' + num(d.api_calls) + ' app, ' + num(d.mcp_calls) + ' MCP), ' + plural(Number(d.commits) || 0, 'commit')));
+    g.append(svg('rect', { class: 'hit', x, y: 0, width: bw + gap, height: H }));
+    if (bh) g.append(svg('rect', { class: 's1', x, y: H - bh, width: bw, height: bh, rx: Math.min(2, bw / 2) }));
+    chart.append(g);
+  });
+  const axis = h('div', { class: 'daily-axis', 'aria-hidden': 'true' }, h('span', null, label(days[0])), h('span', null, 'Peak ' + num(peak)), h('span', null, 'Today'));
+  const tableView = h('details', { class: 'daily-table' }, h('summary', null, 'View as table'), table(
+    [
+      { label: 'Day', cell: (d) => label(d) },
+      { label: 'App', num: true, cell: (d) => num(d.api_calls) },
+      { label: 'MCP', num: true, cell: (d) => num(d.mcp_calls) },
+      { label: 'Commits', num: true, cell: (d) => num(d.commits) },
+      { label: 'Uploaded', num: true, cell: (d) => bytes(d.bytes_uploaded) },
+    ],
+    [...days].reverse(),
+    'Daily activity over the last 30 days',
+  ));
+  section.append(chart, axis, tableView);
+  return section;
 }
 function capitalize(s) {
   s = String(s || 'free');
@@ -2086,7 +2139,10 @@ function mintToken() {
           h('div', { class: 'token-prompt' }, promptBtn, live, h('small', { class: 'hint' }, 'The token is only shown once and is not saved after you close this window.'), fallback),
         ],
         footer: [h('button', { type: 'submit' }, 'Done')],
-        onSubmit: async () => closeModal(),
+        onSubmit: async () => {
+          modalBusy = false;
+          closeModal();
+        },
         onClose: () => {
           secret = null;
           route();
@@ -2125,12 +2181,12 @@ async function renderInvite(token) {
   const actions = h('div', { class: 'invite-actions' });
   if (!me) {
     const go = h('a', { class: 'button google lg', href: '/invite/' + enc(token) + '/join' }, googleMark(), 'Continue with Google to join');
-    go.onclick = () => safeSet(STORE_JOIN, JSON.stringify({ name: preview.workspace_name, at: Date.now() }));
+    go.onclick = () => rememberJoin(preview);
     actions.append(go);
   } else {
     const accept = h('button', { type: 'button', class: 'lg' }, 'Accept invite');
     accept.onclick = () => acceptInvite(token, preview, me, card, accept);
-    actions.append(accept, h('p', { class: 'signed-as' }, 'Signed in as ', h('strong', { class: 'truncate', title: me.user.email }, me.user.email), btn('Switch account', () => switchAccount(token, preview.workspace_name), 'link')));
+    actions.append(accept, h('p', { class: 'signed-as' }, 'Signed in as ', h('strong', { class: 'truncate', title: me.user.email }, me.user.email), btn('Switch account', () => switchAccount(token, preview), 'link')));
   }
   parts.push(actions);
   card.replaceChildren(...parts);
@@ -2148,8 +2204,13 @@ function googleMark() {
   return s;
 }
 
-async function switchAccount(token, name) {
-  if (name) safeSet(STORE_JOIN, JSON.stringify({ name, at: Date.now() }));
+// Remember the invited workspace by slug so the app opens exactly that one after sign-in.
+function rememberJoin(preview) {
+  if (preview?.workspace_slug) safeSet(STORE_JOIN, JSON.stringify({ slug: preview.workspace_slug, at: Date.now() }));
+}
+
+async function switchAccount(token, preview) {
+  rememberJoin(preview);
   await fetch('/auth/logout', { method: 'POST' }).catch(() => null);
   location.assign('/invite/' + enc(token) + '/join');
 }
@@ -2159,11 +2220,8 @@ async function acceptInvite(token, preview, me, card, button) {
   button.setAttribute('aria-busy', 'true');
   button.textContent = 'Joining…';
   try {
-    const before = await api('workspaces', 'GET', undefined, { quiet401: true }).then((r) => r.workspaces).catch(() => []);
-    await api('invites/' + enc(token) + '/accept', 'POST', {}, { quiet401: true });
-    const after = (await api('workspaces', 'GET', undefined, { quiet401: true })).workspaces;
-    const known = new Set(before.map((w) => w.id));
-    const joined = after.find((w) => !known.has(w.id)) || after.find((w) => w.name === preview.workspace_name);
+    const res = await api('invites/' + enc(token) + '/accept', 'POST', {}, { quiet401: true });
+    const joined = res.workspace_slug ? { slug: res.workspace_slug } : null;
     card.replaceChildren(h('div', { class: 'invite-hero' }, h('div', { class: 'success-mark' }, icon('check')), h('h1', null, 'You’re in'), h('p', { class: 'lede' }, 'Opening ' + preview.workspace_name + '…')));
     if (joined) safeSet(STORE_WS, joined.slug);
     setTimeout(() => location.assign('/' + (joined ? '#/' + enc(joined.slug) + '/circles' : '')), 700);
@@ -2192,7 +2250,7 @@ function inviteState(card, kind, { preview, me, message, retry, token } = {}) {
   }[kind];
   const [ic, title, text] = copy;
   const actions = h('div', { class: 'invite-actions' });
-  if (kind === 'mismatch') actions.append(btn('Switch Google account', () => switchAccount(token, ws), 'lg'), h('a', { class: 'button secondary lg', href: '/' }, 'Go to my workspaces'));
+  if (kind === 'mismatch') actions.append(btn('Switch Google account', () => switchAccount(token, preview), 'lg'), h('a', { class: 'button secondary lg', href: '/' }, 'Go to my workspaces'));
   else if (kind === 'error') actions.append(btn('Try again', retry, 'lg'));
   else actions.append(h('a', { class: 'button secondary lg', href: '/' }, me ? 'Go to my workspaces' : 'Go to Shared Context'));
   card.replaceChildren(h('div', { class: 'invite-hero' }, h('div', { class: 'state-mark ' + kind }, icon(ic)), ws && kind !== 'mismatch' ? h('p', { class: 'eyebrow truncate', title: ws }, ws) : null, h('h1', null, title), h('p', { class: 'lede' }, text)), actions);

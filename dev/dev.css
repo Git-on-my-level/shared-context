@@ -1,0 +1,8 @@
+/* Styles for the local-only dev sign-in page (served by dev/server.ts, never deployed). */
+.dev-card { max-width: 30rem; text-align: left; }
+.dev-accounts { list-style: none; padding: 0; margin: 1rem 0; display: grid; gap: 0.5rem; }
+.dev-account { width: 100%; display: grid; justify-content: stretch; justify-items: start; gap: 0.15rem; text-align: left; padding: 0.7rem 0.9rem; height: auto; }
+.dev-account small { opacity: 0.75; font-weight: 400; }
+.dev-custom { display: grid; grid-template-columns: 1fr auto; gap: 0.5rem; align-items: end; margin-top: 1rem; }
+.dev-custom label { grid-column: 1 / -1; font-weight: 600; }
+.dev-card .note { overflow-wrap: anywhere; }

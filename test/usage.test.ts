@@ -79,6 +79,14 @@ test('daily counters use a rolling 30 UTC days and a separate calendar month', a
   assert.equal(report.totals_30d.api_calls, 2);
   assert.equal(report.totals_30d.mcp_calls, 4);
   assert.equal(report.monthly_ops, monthly);
+  const daily = await f.a('/workspaces/' + w.slug + '/usage/daily');
+  assert.equal(daily.days.length, 30);
+  assert.equal(daily.until, today);
+  assert.equal(daily.days.at(-1).day, today);
+  assert.equal(daily.days[0].day, daily.since);
+  assert.deepEqual(daily.days[0], { day: daily.since, api_calls: 1, mcp_calls: 2, commits: 0, bytes_uploaded: 0 });
+  assert.equal(daily.days.reduce((n: number, d: { mcp_calls: number }) => n + d.mcp_calls, 0), 4);
+  assert.equal(daily.days.filter((d: { api_calls: number }) => d.api_calls).length, 2);
 });
 
 test('usage write failures do not affect API, MCP or committed data and log no details', async () => {
