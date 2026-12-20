@@ -51,8 +51,16 @@ export function fixture() {
       return Response.json(profile);
     },
   );
-  const request = async (path: string, init: RequestInit = {}) =>
-    app.request(origin + path, init, env);
+  const request = async (path: string, init: RequestInit = {}) => {
+    const pending: Promise<unknown>[] = [];
+    const response = await app.request(origin + path, init, env, {
+      waitUntil: task => pending.push(task),
+      passThroughOnException() {},
+      props: {},
+    });
+    await Promise.all(pending);
+    return response;
+  };
   async function login(email = googleEmail, status = 302) {
     profile.email = email;
     const start = await request('/auth/google');

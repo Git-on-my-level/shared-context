@@ -33,6 +33,7 @@ export function createApp(
       );
     if (path.startsWith('/api/') && ['POST', 'PATCH'].includes(c.req.method))
       check(isJsonContentType(c.req.header('content-type')), 415, 'JSON required');
+    c.set('usage', {});
     c.set('db', connect(c.env));
     c.set('s3', objects(c.env));
     await next();
@@ -86,7 +87,7 @@ export function createApp(
   api(app);
   mcp(app);
   app.notFound((c) =>
-    /^\/(api|oauth|auth|mcp|\.well-known)(\/|$)/.test(c.req.path) || c.req.method !== 'GET'
+    /^\/(api|invite|oauth|auth|mcp|\.well-known)(\/|$)/.test(c.req.path) || c.req.method !== 'GET'
       ? c.json({ error: 'Not found' }, 404)
       : c.env.ASSETS.fetch(c.req.raw),
   );

@@ -1,0 +1,109 @@
+import { hash, random } from './crypto.ts';
+import { check, found, inviteInput, type Store, type User, type Workspace } from './model.ts';
+import type { z } from 'zod';
+
+type Input = z.infer<typeof inviteInput>;
+type Invite = Omit<Input, 'expires_in_days'> & {
+  id: string;
+  workspace_id: string;
+  created_by: string;
+  uses_count: number;
+  revoked_at: string | null;
+  expires_at: string | null;
+};
+const fields = `id,workspace_id,email,workspace_role,circle_ids,circle_role,max_uses,
+  uses_count,expires_at,revoked_at,created_by,created_at`;
+
+function state(i: Invite) {
+  if (i.revoked_at) return 'revoked';
+  if (i.expires_at && Date.parse(i.expires_at) <= Date.now()) return 'expired';
+  if (i.max_uses !== null && i.uses_count >= i.max_uses) return 'used_up';
+  return 'active';
+}
+
+async function circles(db: Store, workspace: string, ids: string[]) {
+  if (!ids.length) return [];
+  return db.query<{id: string; name: string}>(
+    'SELECT id,name FROM circles WHERE workspace_id=$1 AND id=ANY($2::uuid[]) ORDER BY name,id',
+    [workspace, ids],
+  );
+}
+
+export async function createInvite(db: Store, w: Workspace, user: User, input: Input, origin: string) {
+  check(w.role === 'owner' || input.workspace_role !== 'owner', 403, 'Only owners can grant ownership');
+  check((await circles(db, w.id, input.circle_ids)).length === input.circle_ids.length,
+    400, 'Select circles in this workspace');
+  const raw = random();
+  const expires = input.expires_in_days ? new Date(Date.now() + input.expires_in_days * 86400000) : null;
+  const [invite] = await db.query<Invite>(
+    `INSERT INTO invites(token_hash,workspace_id,email,workspace_role,circle_ids,circle_role,
+      max_uses,expires_at,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING ${fields}`,
+    [await hash(raw), w.id, input.email, input.workspace_role, JSON.stringify(input.circle_ids),
+      input.circle_role, input.max_uses, expires?.toISOString() ?? null, user.id],
+  );
+  return { invite, url: origin + '/invite/' + raw };
+}
+
+export async function listInvites(db: Store, w: Workspace) {
+  const rows = await db.query<Invite>(
+    `SELECT ${fields} FROM invites WHERE workspace_id=$1 ORDER BY created_at DESC`, [w.id]);
+  return rows.map(i => ({ ...i, state: state(i) }));
+}
+
+async function lookup(db: Store, token: string, lock = false) {
+  check(/^[\w-]{43}$/.test(token), 404, 'Invite not found');
+  return found((await db.query<Invite>(
+    `SELECT ${fields} FROM invites WHERE token_hash=$1` + (lock ? ' FOR UPDATE' : ''),
+    [await hash(token)],
+  ))[0]);
+}
+
+export async function preview(db: Store, token: string) {
+  const i = await lookup(db, token);
+  const [w] = await db.query('SELECT name FROM workspaces WHERE id=$1', [i.workspace_id]);
+  return {
+    workspace_id: i.workspace_id,
+    workspace_name: found(w).name,
+    workspace_role: i.workspace_role,
+    circle_names: (await circles(db, i.workspace_id, i.circle_ids)).map(c => c.name),
+    state: state(i),
+    email_bound: i.email !== null,
+  };
+}
+
+export async function activeInvite(db: Store, token: string, lock = false) {
+  const i = await lookup(db, token, lock);
+  check(state(i) === 'active', 410, 'Invite is no longer active');
+  return i;
+}
+
+export async function redeem(db: Store, token: string, user: User) {
+  const i = await activeInvite(db, token, true);
+  check(!i.email || i.email === user.email, 403, 'Invite is for a different account');
+  // A weaker invitation must never demote an existing member or the last owner.
+  await db.query(
+    `INSERT INTO workspace_members(workspace_id,email,user_id,role,invited_by)
+      VALUES($1,$2,$3,$4,$5) ON CONFLICT(workspace_id,email) DO UPDATE SET
+      user_id=excluded.user_id,role=CASE WHEN workspace_members.role='owner' OR excluded.role='member'
+      THEN workspace_members.role ELSE excluded.role END`,
+    [i.workspace_id, user.email, user.id, i.workspace_role, i.created_by],
+  );
+  if (i.circle_ids.length) {
+    const granted = await db.query(
+      `INSERT INTO circle_members(circle_id,email,user_id,role,invited_by)
+        SELECT id,$3,$4,$5,$6 FROM circles WHERE workspace_id=$1 AND id=ANY($2::uuid[])
+        ORDER BY id
+        ON CONFLICT(circle_id,email) DO UPDATE SET
+        user_id=excluded.user_id,role=CASE WHEN circle_members.role='owner' OR excluded.role='reader'
+        THEN circle_members.role ELSE excluded.role END RETURNING circle_id`,
+      [i.workspace_id, i.circle_ids, user.email, user.id, i.circle_role, i.created_by],
+    );
+    check(granted.length === i.circle_ids.length, 410, 'Invited circle unavailable');
+  }
+  const used = await db.query(
+    `UPDATE invites SET uses_count=uses_count+1 WHERE id=$1 AND revoked_at IS NULL
+      AND (max_uses IS NULL OR uses_count<max_uses)
+      AND (expires_at IS NULL OR expires_at>clock_timestamp()) RETURNING id`, [i.id]);
+  check(used.length, 410, 'Invite is no longer active');
+  return i.workspace_id;
+}

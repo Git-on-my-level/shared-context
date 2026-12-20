@@ -1,5 +1,8 @@
+import type { Activity } from './usage.ts';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import type { Context, Hono } from 'hono';
+import { activeInvite, redeem } from './invites.ts';
+import { primaryWorkspace } from './workspaces.ts';
 import { z } from 'zod';
 import { base64, bytes, digest, hash, hmac, hmacKey, random } from './crypto.ts';
 import {
@@ -24,22 +27,15 @@ export interface Env extends StorageConfig {
   ASSETS: { fetch: (r: Request) => Promise<Response> };
   DATABASE_URL: string;
 }
-export type Bindings = { Bindings: Env; Variables: { db: Database; s3: Storage } };
+export type Bindings = { Bindings: Env; Variables: { db: Database; s3: Storage; usage: Activity } };
 export type Ctx = Context<Bindings>;
 const cookie = '__Host-sc';
+const inviteCookie = '__Host-sc-invite';
 const stateCookie = '__Host-sc-login';
 const options = { secure: true, httpOnly: true, sameSite: 'Lax' as const, path: '/' };
 const future = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString();
-function allowed(env: Env, email: string) {
-  if (env.ALLOWED_EMAILS?.trim())
-    check(
-      env.ALLOWED_EMAILS.toLowerCase()
-        .split(',')
-        .map((x) => x.trim())
-        .includes(email.toLowerCase()),
-      403,
-      'Account not allowed',
-    );
+function bootstrap(env: Env, email: string) {
+  return env.ALLOWED_EMAILS?.toLowerCase().split(',').some(x => x.trim() === email) ?? false;
 }
 function secret(env: Env) {
   if (!env.SESSION_SECRET || env.SESSION_SECRET.length < 32)
@@ -72,10 +68,12 @@ async function open(env: Env, purpose: string, signed?: string): Promise<string 
   }
 }
 export async function human(c: Ctx, db: Store): Promise<Principal> {
-  const uid = await open(c.env, cookie, getCookie(c, cookie));
-  const user = uid && (await db.user(uid));
+  const session = await open(c.env, cookie, getCookie(c, cookie));
+  const user = session && (await db.user(session.replace(/^bootstrap:/, '')));
   check(user, 401, 'Login required');
-  allowed(c.env, user.email);
+  // Require fresh Google verification if a bootstrap account was removed from the list.
+  if (session.startsWith('bootstrap:'))
+    check(bootstrap(c.env, user.email), 403, 'Sign in again');
   return { user };
 }
 export async function bearer(c: Ctx, db: Store): Promise<Principal> {
@@ -88,7 +86,6 @@ export async function bearer(c: Ctx, db: Store): Promise<Principal> {
   );
   const user = await db.user(agent.user_id);
   check(user, 401, 'User unavailable');
-  allowed(c.env, user.email);
   return { user, agent };
 }
 export async function issue(db: Store, p: Principal, input: TokenInput) {
@@ -157,15 +154,17 @@ const exchange = z.object({
 });
 
 export function auth(app: Hono<Bindings>, send: typeof fetch) {
-  app.get('/auth/google', async (c) => {
+  async function startGoogle(c: Ctx, invite?: string) {
     const state = random();
-    const next = c.req.query('next') ?? '/';
+    const next = invite ? '/' : c.req.query('next') ?? '/';
     check(next === '/' || next.startsWith('/oauth/authorize?'), 400, 'Invalid return path');
     const verifier = random();
+    if (invite)
+      setCookie(c, inviteCookie, await seal(c.env, inviteCookie, invite, 600), { ...options, maxAge: 600 });
     setCookie(
       c,
       stateCookie,
-      await seal(c.env, stateCookie, JSON.stringify({ state, next, verifier }), 600),
+      await seal(c.env, stateCookie, JSON.stringify({ state, next, verifier, inviteHash: invite && await hash(invite) }), 600),
       { ...options, maxAge: 600 },
     );
     const params = new URLSearchParams({
@@ -178,14 +177,30 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
       code_challenge: base64(await digest(verifier)),
     });
     return c.redirect('https://accounts.google.com/o/oauth2/v2/auth?' + params);
+  }
+  app.get('/auth/google', (c) => startGoogle(c));
+  app.get('/invite/:token', async (c) => {
+    const token = c.req.param('token');
+    const session = await open(c.env, cookie, getCookie(c, cookie));
+    await c.var.db.transaction(async db => {
+      if (session) await redeem(db, token, (await human(c, db)).user);
+      else await activeInvite(db, token);
+    });
+    return session ? c.redirect('/') : startGoogle(c, token);
   });
   app.get('/auth/google/callback', async (c) => {
     const login = await open(c.env, stateCookie, getCookie(c, stateCookie));
     const code = c.req.query('code');
     check(login && code, 400, 'Missing login state');
-    const { state, next, verifier } = JSON.parse(login);
+    const { state, next, verifier, inviteHash } = JSON.parse(login);
     check(state === c.req.query('state'), 400, 'Invalid state');
     deleteCookie(c, stateCookie, options);
+    let invite: string | undefined;
+    if (inviteHash) {
+      invite = await open(c.env, inviteCookie, getCookie(c, inviteCookie));
+      deleteCookie(c, inviteCookie, options);
+      check(invite && await hash(invite) === inviteHash, 410, 'Invalid or expired invite cookie');
+    }
     const token = await send('https://oauth2.googleapis.com/token', {
       method: 'POST',
       body: new URLSearchParams({
@@ -213,12 +228,16 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
       .parse(await profile.json());
     check(u.email_verified, 403, 'Verified email required');
     const email = u.email.toLowerCase();
-    allowed(c.env, email);
-    const user = await c.var.db.transaction((db) =>
-      db.login({ email, display_name: u.name || email, avatar_url: u.picture ?? null }),
-    );
+    const admin = bootstrap(c.env, email);
+    const user = await c.var.db.transaction(async db => {
+      const account = await db.login(
+        { email, display_name: u.name || email, avatar_url: u.picture ?? null }, admin || !!invite);
+      if (invite) await redeem(db, invite, account);
+      if (admin) await primaryWorkspace(db, account);
+      return account;
+    });
     const maxAge = 7 * 86400;
-    setCookie(c, cookie, await seal(c.env, cookie, user.id, maxAge), { ...options, maxAge });
+    setCookie(c, cookie, await seal(c.env, cookie, admin ? 'bootstrap:' + user.id : user.id, maxAge), { ...options, maxAge });
     return c.redirect(next);
   });
   app.post('/auth/logout', (c) => {
@@ -341,7 +360,6 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
         'invalid_grant',
       );
       const user = found(await db.user(grant.user_id));
-      allowed(c.env, user.email);
       const client = found(await db.client(req.client_id));
       const access = await issue(
         db,

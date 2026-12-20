@@ -1,0 +1,124 @@
+import type { Ctx } from './auth.ts';
+import type { Principal, Store, User, Workspace } from './model.ts';
+import { primaryMembership } from './workspaces.ts';
+
+export type Activity = {
+  workspace_id?: string;
+  circle_id?: string;
+  tokenCircles?: string[];
+  commits?: number;
+  bytes_uploaded?: number;
+};
+
+async function record(db: Store, p: Principal | undefined, event: Activity, day: string) {
+  const agent = p?.agent;
+  if (!event.workspace_id && p) {
+    const ids = agent?.allowed_circle_ids ?? event.tokenCircles;
+    if (ids) {
+      const [first] = await db.query<{ workspace_id: string; id: string }>(
+        `SELECT c.workspace_id,c.id FROM circles c JOIN circle_members m ON m.circle_id=c.id
+         WHERE m.user_id=$1 AND c.id=ANY($2::uuid[]) ORDER BY c.slug LIMIT 1`,
+        [p.user.id, ids]);
+      if (first) {
+        event.workspace_id = first.workspace_id;
+        if (ids.length === 1) event.circle_id = first.id;
+      }
+    }
+    if (!agent && !event.workspace_id)
+      event.workspace_id = (await primaryMembership(db, p.user))?.id;
+  }
+  if (!event.workspace_id) return;
+  await db.query(
+    `INSERT INTO usage_daily(day,workspace_id,circle_id,user_id,token_id,agent_label,
+       api_calls,mcp_calls,commits,bytes_uploaded)
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+     ON CONFLICT(day,workspace_id,circle_id,user_id,token_id) DO UPDATE SET
+       agent_label=excluded.agent_label,
+       api_calls=usage_daily.api_calls+excluded.api_calls,
+       mcp_calls=usage_daily.mcp_calls+excluded.mcp_calls,
+       commits=usage_daily.commits+excluded.commits,
+       bytes_uploaded=usage_daily.bytes_uploaded+excluded.bytes_uploaded`,
+    [day, event.workspace_id, event.circle_id ?? '', p?.user.id ?? '', agent?.id ?? '',
+      agent?.label ?? '', agent ? 0 : 1, agent ? 1 : 0, event.commits ?? 0, event.bytes_uploaded ?? 0],
+  );
+}
+
+// Called only after the business transaction commits, including read-only MCP queries.
+export function scheduleUsage(c: Ctx, p?: Principal) {
+  const day = new Date().toISOString().slice(0, 10);
+  const task = Promise.resolve()
+    .then(() => c.var.db.transaction(db => record(db, p, c.var.usage, day)))
+    .catch(() => console.warn('Usage recording failed'));
+  try {
+    c.executionCtx.waitUntil(task);
+  } catch {
+    // Hono can also run without a Worker execution context.
+  }
+}
+
+async function relationSizes(db: Store, workspace: string) {
+  await db.query('SAVEPOINT storage_probe');
+  try {
+    const rows = await db.query<{ id: string; bytes: number }>(
+      `SELECT c.id,sum(pg_total_relation_size(t.oid))::float8 AS bytes
+       FROM circles c JOIN pg_namespace n ON n.nspname=c.schema_name
+       JOIN pg_class t ON t.relnamespace=n.oid AND t.relkind IN ('r','m','S')
+       WHERE c.workspace_id=$1 GROUP BY c.id`, [workspace]);
+    return new Map(rows.map(r => [r.id, r.bytes]));
+  } catch {
+    // PostgreSQL aborts the transaction on a missing/unsupported catalog function.
+    await db.query('ROLLBACK TO SAVEPOINT storage_probe');
+    return new Map<string, number>();
+  } finally {
+    await db.query('RELEASE SAVEPOINT storage_probe');
+  }
+}
+
+const sums = `coalesce(sum(api_calls),0)::float8 AS api_calls,
+  coalesce(sum(mcp_calls),0)::float8 AS mcp_calls,
+  coalesce(sum(commits),0)::float8 AS commits,
+  coalesce(sum(bytes_uploaded),0)::float8 AS bytes_uploaded`;
+
+export async function usageReport(db: Store, w: Workspace, user: User) {
+  const today = new Date().toISOString().slice(0, 10);
+  const since = new Date(Date.parse(today) - 29 * 86400000).toISOString().slice(0, 10);
+  const month = today.slice(0, 7) + '-01';
+  const window = [w.id, since, today];
+  const [totals_30d] = await db.query(
+    `SELECT ${sums} FROM usage_daily WHERE workspace_id=$1 AND day BETWEEN $2 AND $3`, window);
+  const [monthly] = await db.query(
+    `SELECT coalesce(sum(api_calls+mcp_calls),0)::float8 AS ops FROM usage_daily
+     WHERE workspace_id=$1 AND day BETWEEN $2 AND $3`, [w.id, month, today]);
+  const sizes = await relationSizes(db, w.id);
+  const rows = await db.query<{circle_id: string; s3_bytes: number; linked: string | null}>(
+    `SELECT c.id AS circle_id,c.name,c.slug,m.user_id AS linked,
+       coalesce((SELECT sum(size_bytes) FROM files WHERE circle_id=c.id AND status='ready'),0)::float8 AS s3_bytes,
+       ${sums}
+     FROM circles c LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$4
+     LEFT JOIN usage_daily d ON d.workspace_id=c.workspace_id AND d.circle_id=c.id::text
+       AND d.day BETWEEN $2 AND $3
+     WHERE c.workspace_id=$1 GROUP BY c.id,c.name,c.slug,m.user_id ORDER BY c.slug`,
+    [...window, user.id]);
+  let postgres_bytes = 0, s3_bytes = 0;
+  const by_circle = [];
+  for (const { linked, ...row } of rows) {
+    const bytes = sizes.get(row.circle_id) ?? 0;
+    postgres_bytes += bytes;
+    s3_bytes += row.s3_bytes;
+    if (w.role !== 'member' || linked)
+      by_circle.push({ ...row, postgres_bytes: bytes, storage_bytes: bytes + row.s3_bytes });
+  }
+  const by_agent = await db.query(
+    `SELECT u.email,d.token_id,d.agent_label,${sums},max(d.day)::text AS last_active_day
+     FROM usage_daily d LEFT JOIN users u ON u.id::text=d.user_id
+     WHERE d.workspace_id=$1 AND day BETWEEN $2 AND $3 AND d.token_id<>''
+       AND ($4::text<>'member' OR d.user_id=$5::text OR EXISTS (
+         SELECT 1 FROM circle_members m WHERE m.circle_id::text=d.circle_id AND m.user_id::text=$5))
+     GROUP BY u.email,d.token_id,d.agent_label ORDER BY last_active_day DESC,d.token_id`,
+    [...window, w.role, user.id]);
+  return {
+    plan: w.plan, storage_limit_bytes: w.storage_limit_bytes, monthly_ops_limit: w.monthly_ops_limit,
+    postgres_bytes, s3_bytes, storage_bytes: postgres_bytes + s3_bytes, totals_30d,
+    monthly_ops: monthly.ops, by_circle, by_agent,
+  };
+}
