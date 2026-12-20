@@ -1867,6 +1867,77 @@ dialog::backdrop {
   gap: 8px;
 }
 
+/* ---------- agent quick start ---------- */
+.quick-controls {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+}
+.quick-controls .field {
+  flex: 1 1 240px;
+  max-width: 380px;
+}
+.quick-controls select {
+  text-overflow: ellipsis;
+}
+.quick-controls .prompt-copy {
+  margin-left: auto;
+}
+.prompt-copy {
+  min-width: 132px;
+}
+.prompt-preview {
+  margin: 0;
+  max-height: calc(12 * 1.55em + 24px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--sunken);
+  color: var(--ink-2);
+  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+}
+.prompt-preview.expanded {
+  max-height: 70vh;
+}
+.prompt-preview:focus-visible {
+  outline-offset: 1px;
+}
+.quick-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.quick-foot small {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.quick-foot button {
+  flex: none;
+}
+.token-prompt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: -4px;
+}
+.token-prompt small {
+  font-size: 12.5px;
+}
+.prompt-fallback {
+  font-size: 12.5px;
+  background: var(--sunken);
+}
+
 /* ---------- toast ---------- */
 .toast {
   position: fixed;
@@ -2056,6 +2127,26 @@ dialog::backdrop {
   }
   .check label {
     min-height: 44px;
+  }
+  .quick-controls {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .quick-controls .field {
+    flex: none;
+    max-width: none;
+  }
+  .quick-controls .prompt-copy {
+    margin-left: 0;
+  }
+  .prompt-preview {
+    max-height: calc(10 * 1.55em + 24px);
+  }
+  .quick-foot {
+    flex-wrap: wrap;
+  }
+  .token-prompt {
+    align-items: stretch;
   }
   .gate-card {
     padding: 28px 20px 24px;
