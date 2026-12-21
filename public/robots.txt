@@ -1,2 +1,6 @@
 User-agent: *
+Allow: /llms.txt
+Allow: /agents.md
+Allow: /.well-known/mcp.json
+Allow: /sc-mcp.mjs
 Disallow: /

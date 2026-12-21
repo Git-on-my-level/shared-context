@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict';
+import { test } from './runner.ts';
+import { setup, origin } from './fixture.ts';
+import { publicTools } from '../src/discovery.ts';
+import { createApp } from '../src/app.ts';
+
+const docs = [
+  ['/llms.txt', 'text/plain; charset=utf-8'],
+  ['/agents.md', 'text/markdown; charset=utf-8'],
+  ['/.well-known/mcp.json', 'application/json; charset=utf-8'],
+] as const;
+
+test('discovery documents are public with the right type, caching and CORS', async () => {
+  const f = await setup();
+  for (const [path, type] of docs) {
+    const r = await f.request(path); // no cookie, no token
+    assert.equal(r.status, 200, path);
+    assert.equal(r.headers.get('content-type'), type, path);
+    assert.equal(r.headers.get('cache-control'), 'public, max-age=300', path);
+    assert.equal(r.headers.get('access-control-allow-origin'), '*', path);
+    assert.equal(r.headers.get('x-content-type-options'), 'nosniff', path);
+    assert.ok(!r.headers.has('set-cookie'), path);
+    assert.ok((await r.text()).includes(origin), path + ' should name the origin');
+    const pre = await f.request(path, { method: 'OPTIONS' });
+    assert.equal(pre.status, 204, path);
+    assert.equal(pre.headers.get('access-control-allow-origin'), '*');
+    const head = await f.request(path, { method: 'HEAD' });
+    assert.equal(head.status, 200, path);
+  }
+});
+
+test('llms.txt and agents.md cover connecting, tools, concurrency, files and freshness', async () => {
+  const f = await setup();
+  const llms = await (await f.request('/llms.txt')).text();
+  assert.ok(llms.startsWith('# Shared Context'));
+  for (const needle of [
+    origin + '/mcp', origin + '/sc-mcp.mjs', origin + '/agents.md', origin + '/.well-known/mcp.json',
+    'Bearer', 'single-use', ...publicTools.map((t) => t.name),
+  ]) assert.ok(llms.includes(needle), 'llms.txt missing ' + needle);
+  const agents = await (await f.request('/agents.md')).text();
+  for (const needle of [
+    origin + '/mcp', origin + '/sc-mcp.mjs', origin + '/api/tokens/exchange', 'expected_head',
+    'request_upload', 'finalize_upload', 'register', 'sha256', 'v_stale_queue', 'review_by',
+    ...publicTools.map((t) => t.name),
+  ]) assert.ok(agents.includes(needle), 'agents.md missing ' + needle);
+  assert.ok(!/<script|javascript:/i.test(agents + llms));
+});
+
+test('mcp.json is machine readable and lists exactly the tools the MCP server exposes', async () => {
+  const f = await setup();
+  const meta = await (await f.request('/.well-known/mcp.json')).json() as any;
+  assert.equal(meta.name, 'shared-context');
+  assert.equal(meta.mcp.endpoint, origin + '/mcp');
+  assert.equal(meta.mcp.transport, 'streamable-http');
+  assert.equal(meta.auth.type, 'bearer');
+  assert.equal(meta.docs.llms_txt, origin + '/llms.txt');
+  assert.equal(meta.docs.agents_md, origin + '/agents.md');
+  assert.equal(meta.stdio_bridge.url, origin + '/sc-mcp.mjs');
+  const live = await (await f.rpc(f.token.token, 'tools/list')).json();
+  const names = (live.result.tools as { name: string }[]).map((t) => t.name).sort();
+  assert.deepEqual(meta.tools.map((t: { name: string }) => t.name).sort(), names);
+});
+
+test('discovery origin follows APP_ORIGIN, then the request origin', async () => {
+  const f = await setup();
+  const custom = createApp(() => ({}) as never, () => ({}) as never);
+  const fallback = await custom.request('https://self.hosted.test/llms.txt', {}, { ASSETS: f.env.ASSETS } as never);
+  assert.equal(fallback.status, 200);
+  const text = await fallback.text();
+  assert.ok(text.includes('https://self.hosted.test/mcp'));
+  assert.ok(!text.includes(origin));
+  const trailing = await custom.request('https://x.test/.well-known/mcp.json', {}, { APP_ORIGIN: 'https://hub.example/', ASSETS: f.env.ASSETS } as never);
+  assert.equal(((await trailing.json()) as any).mcp.endpoint, 'https://hub.example/mcp');
+});
+
+test('discovery documents carry no secrets, user data or customer names', async () => {
+  const f = await setup();
+  const secrets = [f.env.SESSION_SECRET, f.token.token, f.token.token_prefix].filter((s): s is string => typeof s === 'string' && s.length > 8);
+  assert.ok(secrets.length >= 2);
+  for (const [path] of docs) {
+    const body = await (await f.request(path)).text();
+    for (const s of secrets) assert.ok(!body.includes(s), path + ' leaks a secret');
+    assert.ok(!/sc_[A-Za-z0-9]{10,}|scb_[A-Za-z0-9]{10,}/.test(body), path);
+    assert.ok(!body.includes('example.test'), path);
+    assert.ok(!/\b(omi|zhc|anx)\b/i.test(body), path);
+  }
+});

@@ -6,6 +6,7 @@ import { auth, type Bindings, type Env } from './auth.ts';
 import { mcp } from './mcp.ts';
 import { bootstrap, exchangePath } from './bootstrap.ts';
 import { radarRoutes } from './radar.ts';
+import { discovery } from './discovery.ts';
 import { csp, isJsonContentType } from './http.ts';
 import { Problem, check, type Database } from './model.ts';
 import { storage, type Storage } from './s3.ts';
@@ -114,6 +115,7 @@ export function createApp(
     response.headers.set('X-Content-Type-Options', 'nosniff');
     return response;
   });
+  discovery(app);
   app.get('/invite/:token', async (c) => {
     // Always serve the SPA index without forwarding the invite URL or session to ASSETS.
     const shell = await c.env.ASSETS.fetch(new Request(new URL('/', c.req.url)));
