@@ -1,7 +1,7 @@
 // Local-only S3 stand-in for `npm run dev:local`. It implements exactly the Storage
 // interface the Worker uses (presigned PUT and GET URLs plus a HEAD-style verify) and
 // serves those URLs under /__dev/s3/. Objects live in memory or in DEV_S3_DIR.
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { mediaType, ttl, upload, type Storage, type Upload } from '../src/s3.ts';
@@ -66,6 +66,10 @@ export function devStorage(origin: string, secret: string, dir?: string) {
       const existed = store.get(key) !== undefined;
       store.delete(key);
       return existed ? 204 : 404;
+    },
+    async sha256(key) {
+      const object = store.get(key);
+      return object ? createHash('sha256').update(object.body).digest('hex') : null;
     },
     async verify(key, file) {
       const object = store.get(key);

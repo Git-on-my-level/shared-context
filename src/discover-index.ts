@@ -10,6 +10,7 @@ type Circ = {
   head_commit_id: string | null;
   permissions: { write: boolean };
   tables?: Table[];
+  freshness?: { last_commit_at: string | null; stale_count: number | null; unregistered_files_count: number | null };
 };
 export type DiscoverValue = { detail: 'summary' | 'full'; circles: Circ[] };
 
@@ -31,6 +32,12 @@ export function discoverIndex(v: DiscoverValue) {
       c.workspace_slug + '/' + c.slug + ' role=' + c.role + ' write=' + c.permissions.write +
         ' allow_agent_ddl=' + c.allow_agent_ddl + ' head=' + (c.head_commit_id ?? 'none'),
     );
+    const f = c.freshness;
+    if (f)
+      out.push(
+        '  freshness: last_commit=' + (f.last_commit_at?.slice(0, 16) + 'Z' || 'none').replace('undefinedZ', 'none') +
+          ' stale=' + (f.stale_count ?? 'n/a') + ' unregistered_files=' + (f.unregistered_files_count ?? 'n/a'),
+      );
     const tables = c.tables ?? [];
     const base = tables.filter((t) => t.kind !== 'view');
     const views = tables.filter((t) => t.kind === 'view');

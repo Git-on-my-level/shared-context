@@ -60,7 +60,7 @@ test('circle creation seeds each template in one audited commit and lists templa
       { label: 'Agent', scopes: ['read', 'write'], allowed_circle_ids: [created.circle.id] }, 201);
     const found = (await f.call(token.token, 'discover', { circle: created.circle.slug })).circles[0];
     assert.equal(found.allow_agent_ddl, t.allow_agent_ddl);
-    assert.deepEqual(found.tables.map((x: { name: string }) => x.name).sort(), [...t.tables].sort());
+    assert.deepEqual(found.tables.filter((x: { kind: string }) => x.kind === 'table').map((x: { name: string }) => x.name).sort(), [...t.tables].sort());
     const log = await f.call(token.token, 'history', { circle: created.circle.slug, action: 'log' });
     assert.equal(log.commits.length, t.statements.length ? 1 : 0);
     if (t.statements.length) {
