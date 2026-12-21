@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createApp } from '../src/app.ts';
 import type { Env } from '../src/auth.ts';
 import { local } from './local.ts';
@@ -67,7 +69,14 @@ export function fixture() {
     S3_ACCESS_KEY_ID: '',
     S3_SECRET_ACCESS_KEY: '',
     ASSETS: {
-      fetch: async () => new Response('placeholder', { headers: { 'content-type': 'text/html; charset=utf-8' } }),
+      // Named files come from public/ as octet-stream (routes must set their own type); the SPA shell otherwise.
+      fetch: async (request: Request) => {
+        const file = new URL(request.url).pathname;
+        const path = join(import.meta.dirname, '..', 'public', file);
+        if (/^\/[\w.-]+$/.test(file) && existsSync(path))
+          return new Response(readFileSync(path), { headers: { 'content-type': 'application/octet-stream' } });
+        return new Response('placeholder', { headers: { 'content-type': 'text/html; charset=utf-8' } });
+      },
     },
   };
   const profile = { email: googleEmail, email_verified: true };

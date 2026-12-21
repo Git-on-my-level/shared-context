@@ -1,0 +1,347 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from './runner.ts';
+import { setup } from './fixture.ts';
+
+const root = join(import.meta.dirname, '..');
+const script = join(root, 'bin', 'sc-mcp.mjs');
+
+type Seen = { auth: string | undefined; session: string | undefined; accept: string | undefined; type: string | undefined; body: any };
+type Handler = (seen: Seen, res: import('node:http').ServerResponse) => void;
+
+async function mock(handler: Handler) {
+  const seen: Seen[] = [];
+  const server: Server = createServer(async (req: IncomingMessage, res) => {
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    const entry = {
+      auth: req.headers.authorization,
+      session: req.headers['mcp-session-id'] as string | undefined,
+      accept: req.headers.accept,
+      type: req.headers['content-type'],
+      body: JSON.parse(text),
+    };
+    assert.equal(req.url, '/mcp');
+    assert.equal(req.method, 'POST');
+    seen.push(entry);
+    handler(entry, res);
+  });
+  await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
+  const port = (server.address() as { port: number }).port;
+  return { seen, url: 'http://127.0.0.1:' + port, close: () => new Promise<void>((ok) => server.close(() => ok())) };
+}
+
+// Run the bridge as a real child process, feeding stdin lines and collecting stdout/stderr.
+async function run(args: string[], lines: string[], env: Record<string, string> = {}, opts: { delayMs?: number; between?: () => void } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'sc-mcp-home-'));
+  const child = spawn(process.execPath, [script, ...args], {
+    env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home, ...env.HOME_OVERRIDE ? { HOME: env.HOME_OVERRIDE } : {}, ...env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (d) => (stdout += d));
+  child.stderr.on('data', (d) => (stderr += d));
+  const done = new Promise<number | null>((ok) => child.on('close', ok));
+  for (const line of lines) {
+    child.stdin.write(line + '\n');
+    if (opts.delayMs) await new Promise((ok) => setTimeout(ok, opts.delayMs));
+    opts.between?.();
+  }
+  child.stdin.end();
+  const code = await done;
+  return { code, stdout, stderr, home, get out() {
+      return stdout.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    },
+  };
+}
+
+const tokenFile = (token: string, dir = mkdtempSync(join(tmpdir(), 'sc-mcp-tok-'))) => {
+  const path = join(dir, 'a.token');
+  writeFileSync(path, token);
+  return path;
+};
+const rpc = (id: number | string | undefined, method: string, params: unknown = {}) =>
+  JSON.stringify(id === undefined ? { jsonrpc: '2.0', method, params } : { jsonrpc: '2.0', id, method, params });
+const ok = (id: unknown, result: unknown = {}) => JSON.stringify({ jsonrpc: '2.0', id, result });
+
+test('sc-mcp is an executable ESM script with --help and --version', async () => {
+  assert.ok(statSync(script).mode & 0o111, 'bin/sc-mcp.mjs must be executable');
+  assert.equal(readFileSync(script, 'utf8').split('\n')[0], '#!/usr/bin/env node');
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  assert.equal(pkg.bin['sc-mcp'], './bin/sc-mcp.mjs');
+  const version = await run(['--version'], []);
+  assert.match(version.stdout, /^\d+\.\d+\.\d+\n$/);
+  const help = await run(['--help'], []);
+  assert.match(help.stdout, /--workspace <handle>/);
+  assert.equal(help.stderr, '');
+  const bad = await run(['--nope'], []);
+  assert.equal(bad.code, 2);
+  assert.equal(bad.stdout, '');
+  assert.match(bad.stderr, /Unknown option/);
+});
+
+test('the script has no dependencies beyond Node built-ins', async () => {
+  const imports = [...readFileSync(script, 'utf8').matchAll(/^import .* from '([^']+)'/gm)].map((m) => m[1]);
+  assert.ok(imports.length > 0);
+  for (const name of imports) assert.match(name, /^node:/);
+});
+
+test('token precedence: token file, env file, workspace, env workspace, env token, default file', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'sc-mcp-home-'));
+  mkdirSync(join(home, '.config', 'shared-context'), { recursive: true });
+  const dir = join(home, '.config', 'shared-context');
+  writeFileSync(join(dir, 'token'), 'default-token\n');
+  writeFileSync(join(dir, 'team.token'), '  team-token \r\n');
+  writeFileSync(join(dir, 'envws.token'), 'env-workspace-token');
+  const flagFile = tokenFile('flag-file-token\n');
+  const envFile = tokenFile('env-file-token');
+  const server = await mock((_s, res) => res.writeHead(200, { 'content-type': 'application/json' }).end(ok(1)));
+  try {
+    const call = async (args: string[], env: Record<string, string>) => {
+      server.seen.length = 0;
+      const result = await run(['--url', server.url, ...args], [rpc(1, 'ping')], { HOME_OVERRIDE: home, ...env });
+      assert.equal(result.out.length, 1, result.stderr);
+      return server.seen[0]?.auth;
+    };
+    const all = { SHARED_CONTEXT_TOKEN_FILE: envFile, SHARED_CONTEXT_WORKSPACE: 'envws', SHARED_CONTEXT_TOKEN: 'env-token' };
+    assert.equal(await call(['--token-file', flagFile, '--workspace', 'team'], all), 'Bearer flag-file-token');
+    assert.equal(await call(['--workspace', 'team'], all), 'Bearer env-file-token');
+    const { SHARED_CONTEXT_TOKEN_FILE: _f, ...noFile } = all;
+    assert.equal(await call(['--workspace', 'team'], noFile), 'Bearer team-token');
+    assert.equal(await call([], noFile), 'Bearer env-workspace-token');
+    assert.equal(await call([], { SHARED_CONTEXT_TOKEN: ' env-token \n' }), 'Bearer env-token');
+    assert.equal(await call([], {}), 'Bearer default-token');
+    const tilde = await call(['--token-file', '~/.config/shared-context/team.token'], {});
+    assert.equal(tilde, 'Bearer team-token');
+  } finally {
+    await server.close();
+  }
+});
+
+test('a missing token and a bad workspace handle fail cleanly without touching stdout', async () => {
+  const server = await mock((_s, res) => res.writeHead(200).end());
+  try {
+    const missing = await run(['--url', server.url], [rpc(7, 'tools/list'), rpc(undefined, 'notifications/initialized')]);
+    assert.equal(missing.code, 0);
+    assert.equal(missing.out.length, 1);
+    assert.equal(missing.out[0].id, 7);
+    assert.equal(missing.out[0].error.code, -32001);
+    assert.match(missing.out[0].error.message, /No token found/);
+    assert.match(missing.stderr, /No token found/);
+    assert.equal(server.seen.length, 0);
+    const bad = await run(['--url', server.url, '--workspace', '../etc/passwd'], [rpc(1, 'ping')]);
+    assert.equal(bad.code, 2);
+    assert.equal(bad.stdout, '');
+    assert.match(bad.stderr, /Invalid workspace handle/);
+  } finally {
+    await server.close();
+  }
+});
+
+test('url handling: bare origin, trailing slash and full /mcp all reach /mcp', async () => {
+  const server = await mock((_s, res) => res.writeHead(200, { 'content-type': 'application/json' }).end(ok(1)));
+  try {
+    const file = tokenFile('t');
+    for (const url of [server.url, server.url + '/', server.url + '/mcp', server.url + '/mcp/']) {
+      const result = await run(['--url', url, '--token-file', file], [rpc(1, 'ping')]);
+      assert.equal(result.out.length, 1, result.stderr);
+    }
+    const viaEnv = await run(['--token-file', file], [rpc(1, 'ping')], { SHARED_CONTEXT_URL: server.url });
+    assert.equal(viaEnv.out.length, 1);
+    assert.equal(server.seen.length, 5);
+  } finally {
+    await server.close();
+  }
+});
+
+test('stdio round trip: JSON, SSE, 202 notifications, batches, blank lines and session forwarding', async () => {
+  const server = await mock((seen, res) => {
+    const { method, id } = seen.body;
+    if (method === 'initialize')
+      return void res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'sess-1' }).end(ok(id, { protocolVersion: '2025-06-18' }));
+    if (method === 'notifications/initialized') return void res.writeHead(202).end();
+    if (method === 'tools/list') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('event: message\ndata: ' + JSON.stringify({ jsonrpc: '2.0', method: 'notifications/message', params: { n: 1 } }) + '\n\n');
+      res.write('event: message\r\ndata: {"jsonrpc":"2.0",\r\ndata: "id":' + JSON.stringify(id) + ',"result":{"tools":[]}}\r\n\r\n');
+      return void res.end();
+    }
+    if (method === 'tools/call') return void res.writeHead(200, { 'content-type': 'application/json' }).end(ok(id, { content: [{ type: 'text', text: 'multi\nline' }] }));
+    if (method === 'batch')
+      return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify([JSON.parse(ok(1)), JSON.parse(ok(2))]));
+    res.writeHead(204).end();
+  });
+  try {
+    const file = tokenFile('secret-token');
+    const result = await run(
+      ['--url', server.url, '--token-file', file],
+      [
+        rpc(1, 'initialize', { protocolVersion: '2025-06-18' }),
+        '',
+        '   ',
+        rpc(undefined, 'notifications/initialized'),
+        rpc(2, 'tools/list'),
+        rpc('abc', 'tools/call', { name: 'discover', arguments: {} }),
+        JSON.stringify([JSON.parse(rpc(1, 'batch')), JSON.parse(rpc(2, 'batch'))]).replace(/"batch"/g, '"x"'),
+        rpc(3, 'batch'),
+      ],
+    );
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stderr, '');
+    // One compact JSON object per line, nothing else on stdout.
+    for (const line of result.stdout.split('\n').filter(Boolean)) assert.ok(!line.includes('\n') && line.startsWith('{'));
+    const byId = (id: unknown) => result.out.find((m) => m.id === id && !m.method);
+    assert.equal(byId(1).result.protocolVersion, '2025-06-18');
+    assert.deepEqual(byId(2).result, { tools: [] });
+    assert.equal(byId('abc').result.content[0].text, 'multi\nline');
+    assert.ok(result.out.some((m) => m.method === 'notifications/message'), 'SSE notification passed through');
+    assert.equal(result.out.filter((m) => m.method === 'notifications/initialized').length, 0);
+    // The 202 produced no output; the 204 for an unknown id-bearing call becomes an error, not silence.
+    assert.equal(byId(3).error.code, -32000);
+    assert.match(byId(3).error.message, /without answering/);
+    const sent = server.seen.map((s) => s.body.method ?? 'batch');
+    assert.equal(sent.length, 6);
+    assert.equal(server.seen[0].session, undefined);
+    for (const s of server.seen.slice(1)) assert.equal(s.session, 'sess-1');
+    for (const s of server.seen) {
+      assert.equal(s.auth, 'Bearer secret-token');
+      assert.equal(s.type, 'application/json');
+      assert.equal(s.accept, 'application/json, text/event-stream');
+    }
+    assert.equal(result.stdout.includes('secret-token'), false);
+    assert.equal(result.stderr.includes('secret-token'), false);
+  } finally {
+    await server.close();
+  }
+});
+
+test('a rotated token file is picked up mid-session on a 401, then reused without further 401s', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sc-mcp-tok-'));
+  const file = tokenFile('old-token', dir);
+  let rotated = false;
+  const server = await mock((seen, res) => {
+    const valid = rotated ? 'Bearer new-token' : 'Bearer old-token';
+    if (seen.auth === valid) return void res.writeHead(200, { 'content-type': 'application/json' }).end(ok(seen.body.id));
+    res.writeHead(401, { 'content-type': 'application/json' }).end('{"error":"Unauthorized"}');
+  });
+  try {
+    const result = await run(['--url', server.url, '--token-file', file], [rpc(1, 'ping'), rpc(2, 'ping'), rpc(3, 'ping')], {}, {
+      delayMs: 300,
+      between: () => {
+        if (!rotated) {
+          rotated = true;
+          writeFileSync(file, 'new-token\n');
+        }
+      },
+    });
+    assert.deepEqual(result.out.map((m) => m.id), [1, 2, 3]);
+    assert.ok(result.out.every((m) => m.result), JSON.stringify(result.out));
+    assert.deepEqual(server.seen.map((s) => s.auth), ['Bearer old-token', 'Bearer old-token', 'Bearer new-token', 'Bearer new-token']);
+  } finally {
+    await server.close();
+  }
+});
+
+test('a 401 with an unchanged token file does not loop and returns a clear error', async () => {
+  const server = await mock((_s, res) => res.writeHead(401, { 'content-type': 'application/json' }).end('{"error":"Unauthorized"}'));
+  try {
+    const stuck = await run(['--url', server.url, '--token-file', tokenFile('stale-token')], [rpc(5, 'ping')]);
+    assert.equal(server.seen.length, 1);
+    assert.equal(stuck.out[0].id, 5);
+    assert.equal(stuck.out[0].error.code, -32000);
+    assert.match(stuck.out[0].error.message, /HTTP 401/);
+    assert.ok(!stuck.stdout.includes('stale-token') && !stuck.stderr.includes('stale-token'));
+  } finally {
+    await server.close();
+  }
+});
+
+test('401 with a rotated token file succeeds on the immediate retry', async () => {
+  const file = tokenFile('old-token');
+  let first = true;
+  const server = await mock((seen, res) => {
+    if (first) {
+      first = false;
+      writeFileSync(file, 'rotated-token');
+      return void res.writeHead(401).end('nope');
+    }
+    res.writeHead(200, { 'content-type': 'application/json' }).end(ok(seen.body.id, { auth: seen.auth === 'Bearer rotated-token' }));
+  });
+  try {
+    const result = await run(['--url', server.url, '--token-file', file], [rpc(1, 'ping')]);
+    assert.deepEqual(result.out, [{ jsonrpc: '2.0', id: 1, result: { auth: true } }]);
+    assert.deepEqual(server.seen.map((s) => s.auth), ['Bearer old-token', 'Bearer rotated-token']);
+  } finally {
+    await server.close();
+  }
+});
+
+test('malformed input and transport failures produce JSON-RPC errors and diagnostics on stderr only', async () => {
+  const file = tokenFile('t');
+  const down = await mock((_s, res) => res.writeHead(200).end());
+  const closedUrl = down.url;
+  await down.close();
+  const server = await mock((seen, res) => {
+    if (seen.body.method === 'boom') return void res.writeHead(500, { 'content-type': 'text/plain' }).end('internal'.repeat(200));
+    if (seen.body.method === 'rpc-error')
+      return void res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: seen.body.id, error: { code: -32602, message: 'bad params' } }));
+    res.writeHead(204).end();
+  });
+  try {
+    const garbage = await run(['--url', server.url, '--token-file', file], ['{not json', '42', rpc(1, 'boom'), rpc(2, 'rpc-error'), rpc(undefined, 'boom')]);
+    const byId = (id: unknown) => garbage.out.find((m) => m.id === id);
+    assert.equal(garbage.out.filter((m) => m.id === null).length, 2);
+    assert.equal(garbage.out.find((m) => m.id === null).error.code, -32700);
+    assert.equal(byId(1).error.code, -32000);
+    assert.match(byId(1).error.message, /HTTP 500/);
+    assert.ok(byId(1).error.message.length < 200, 'server body is never echoed to the client');
+    assert.deepEqual(byId(2).error, { code: -32602, message: 'bad params' });
+    assert.equal(garbage.out.length, 4, 'the failed notification produced no output');
+    assert.match(garbage.stderr, /malformed JSON/);
+    assert.match(garbage.stderr, /HTTP 500/);
+
+    const unreachable = await run(['--url', closedUrl, '--token-file', file], [rpc('x', 'ping')]);
+    assert.equal(unreachable.out[0].id, 'x');
+    assert.equal(unreachable.out[0].error.code, -32000);
+    assert.match(unreachable.out[0].error.message, /Could not reach/);
+    assert.match(unreachable.stderr, /Could not reach/);
+  } finally {
+    await server.close();
+  }
+});
+
+test('Worker serves /sc-mcp.mjs as JavaScript, identical to bin/sc-mcp.mjs, and the copy in public/ is in sync', async () => {
+  const bin = readFileSync(script, 'utf8');
+  assert.equal(readFileSync(join(root, 'public', 'sc-mcp.mjs'), 'utf8'), bin, 'run: npm run sync:sc-mcp');
+  const f = await setup();
+  const response = await f.request('/sc-mcp.mjs');
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'text/javascript; charset=utf-8');
+  assert.equal(response.headers.get('cache-control'), 'public, max-age=300');
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+  const body = await response.text();
+  assert.equal(body, bin);
+  assert.ok(body.startsWith('#!/usr/bin/env node'));
+  assert.ok(!body.includes('Bearer scb_'));
+  chmodSync(script, 0o755);
+});
+
+test('the quick-start prompt offers the sc-mcp stdio bridge next to direct HTTP', async () => {
+  const js = readFileSync(join(root, 'public', 'app.js'), 'utf8');
+  const start = js.indexOf('function buildPrompt(');
+  const buildPrompt = new Function(js.slice(start, js.indexOf('\n}\n', start) + 2) + '\nreturn buildPrompt;')() as (o: Record<string, unknown>) => string;
+  const base = { origin: 'https://hub.test', workspaceName: 'Acme', workspaceSlug: 'acme' };
+  const scoped = buildPrompt({ ...base, bootstrap: { code: 'scb_CODE', expires_at: null } });
+  assert.ok(scoped.includes('curl -fsSL https://hub.test/sc-mcp.mjs -o ~/.local/bin/sc-mcp && chmod +x ~/.local/bin/sc-mcp'));
+  assert.ok(scoped.includes('"command": "sc-mcp", "args": ["--url", "https://hub.test/mcp", "--workspace", "acme"]'));
+  assert.ok(scoped.includes('claude mcp add --transport http shared-context-acme https://hub.test/mcp'), 'direct HTTP stays');
+  const manual = buildPrompt({ ...base, token: 'sc_secret' });
+  assert.ok(manual.includes('"args": ["--url", "https://hub.test/mcp"]'));
+  assert.ok(manual.includes('(or SHARED_CONTEXT_TOKEN)'));
+  assert.ok(!scoped.includes('sc_secret') && !scoped.includes('sc-mcp --token'));
+});

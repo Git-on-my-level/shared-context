@@ -104,6 +104,16 @@ export function createApp(
       return c.json({ ok: false, db: 'error' }, 503);
     }
   });
+  // The stdio bridge is a plain static file; serve it as JavaScript so one curl installs it.
+  app.get('/sc-mcp.mjs', async (c) => {
+    const served = await c.env.ASSETS.fetch(c.req.raw);
+    if (!served.ok) return c.json({ error: 'Not found' }, 404);
+    const response = new Response(served.body, { status: 200 });
+    response.headers.set('Content-Type', 'text/javascript; charset=utf-8');
+    response.headers.set('Cache-Control', 'public, max-age=300');
+    response.headers.set('X-Content-Type-Options', 'nosniff');
+    return response;
+  });
   app.get('/invite/:token', async (c) => {
     // Always serve the SPA index without forwarding the invite URL or session to ASSETS.
     const shell = await c.env.ASSETS.fetch(new Request(new URL('/', c.req.url)));
