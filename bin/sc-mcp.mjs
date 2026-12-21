@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // sc-mcp: stdio bridge for a Shared Context MCP server (Streamable HTTP).
 // Zero dependencies. Needs Node 18+ (built-in fetch). Source: GET /sc-mcp.mjs on your hub.
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -77,10 +77,29 @@ function resolveToken(args, env, home = homedir()) {
   if (handle) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(handle) || handle.includes('..'))
       throw new Error('Invalid workspace handle: ' + handle);
-    return file(join(home, '.config', 'shared-context', handle + '.token'));
+    return { ...file(join(home, '.config', 'shared-context', handle + '.token')), handle, home };
   }
   if (env.SHARED_CONTEXT_TOKEN && env.SHARED_CONTEXT_TOKEN.trim()) return { value: env.SHARED_CONTEXT_TOKEN.trim() };
   return file(join(home, '.config', 'shared-context', 'token'));
+}
+
+/** Why a token file gave no token, so a missing file, an empty file and a --workspace/default mix-up read differently. */
+function whyNoToken(source) {
+  const file = source.file;
+  if (!existsSync(file)) {
+    const fallback = source.handle && join(source.home, '.config', 'shared-context', 'token');
+    const note = fallback && existsSync(fallback)
+      ? ' ' + fallback + ' exists, but --workspace ' + source.handle + ' only reads ' + file + ' (it never falls back to another token).'
+      : '';
+    return 'No token file at ' + file + '.' + note + ' Ask your human for a setup prompt, or pass --token-file.';
+  }
+  try {
+    if (!statSync(file).isFile()) return file + ' is not a file. Pass --token-file with a token file.';
+    readFileSync(file, 'utf8');
+  } catch {
+    return 'Cannot read ' + file + ' (permissions?). Check that this user can read it.';
+  }
+  return file + ' is empty. Ask your human for a setup prompt, or pass --token-file.';
 }
 
 function readTokenFile(path) {
@@ -111,7 +130,7 @@ function createBridge({ url, source, write, log, fetchImpl = fetch }) {
       throw new BridgeError(
         -32001,
         source.file
-          ? 'No token found in ' + source.file + '. Ask your human for a setup prompt, or pass --token-file.'
+          ? 'No token found. ' + whyNoToken(source)
           : 'No token set. Set SHARED_CONTEXT_TOKEN or pass --token-file.',
       );
   };
