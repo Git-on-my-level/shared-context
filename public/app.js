@@ -1806,8 +1806,9 @@ function circleShapeCard(c) {
 // One source for the quick-start prompt. circle = {name, slug} narrows to one circle;
 // circles = [{name, slug}] lists a token's circles; token replaces the placeholder.
 // bootstrap = {code, expires_at} swaps the token for a single-use setup code that the
-// agent exchanges once and stores at ~/.config/shared-context/token.
-function buildPrompt({ origin, workspaceName, circle = null, circles = [], token = null, bootstrap = null }) {
+// agent exchanges once and stores at ~/.config/shared-context/<workspace-slug>.token, so an
+// agent that joins several workspaces keeps one token file, env var and MCP entry for each.
+function buildPrompt({ origin, workspaceName, workspaceSlug = '', circle = null, circles = [], token = null, bootstrap = null }) {
   const one = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
   const url = origin + '/mcp';
   const label = (c) => one(c.name) + ' (' + c.slug + ')';
@@ -1816,7 +1817,11 @@ function buildPrompt({ origin, workspaceName, circle = null, circles = [], token
   else if (circles.length) where += ' — circles: ' + circles.map(label).join(', ');
   const args = circle ? '{"circle":"' + circle.slug + '"}' : '{}';
   const secret = token || '<YOUR_TOKEN>';
-  const file = '~/.config/shared-context/token';
+  const slug = String(workspaceSlug || '').toLowerCase().replace(/[^a-z0-9-]/g, '');
+  const scoped = bootstrap && slug;
+  const file = '~/.config/shared-context/' + (scoped ? slug + '.token' : 'token');
+  const envVar = scoped ? 'SHARED_CONTEXT_TOKEN_' + slug.toUpperCase().replace(/-/g, '_') : 'SHARED_CONTEXT_TOKEN';
+  const server = scoped ? 'shared-context-' + slug : 'shared-context';
   const expiry = bootstrap?.expires_at ? new Date(bootstrap.expires_at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'in 10 minutes';
   const connect = bootstrap
     ? [
@@ -1824,12 +1829,15 @@ function buildPrompt({ origin, workspaceName, circle = null, circles = [], token
         '- MCP endpoint: ' + url + ' (Streamable HTTP, JSON-RPC 2.0, POST only)',
         '- Run this once now. It trades a single-use setup code (expires ' + expiry + ') for your own token and saves it to ' + file + ' (mode 600). The code stops working after this.',
         '',
-        '  (umask 077 && mkdir -p ~/.config/shared-context && curl -fsS -X POST ' + origin + "/api/tokens/exchange -H 'Accept: text/plain' -H 'Content-Type: application/json' -H 'Authorization: Bearer " + bootstrap.code + "' -d '{}' -o " + file + ') && chmod 600 ' + file + " && echo 'Shared Context token saved'",
+        "- First set SC_AGENT_NAME to your own short name (for example the tool or bot you are: letters, digits, spaces, dashes). It labels your token in the human's Agents list. host is your machine name.",
+        '',
+        "  SC_AGENT_NAME='YOUR_AGENT_NAME'",
+        '  (umask 077 && mkdir -p ~/.config/shared-context && SC_HOST="$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)" && curl -fsS -X POST ' + origin + "/api/tokens/exchange -H 'Accept: text/plain' -H 'Content-Type: application/json' -H 'Authorization: Bearer " + bootstrap.code + "' -d \"{\\\"agent_name\\\":\\\"$SC_AGENT_NAME\\\",\\\"host\\\":\\\"$SC_HOST\\\"}\" -o " + file + ') && chmod 600 ' + file + " && echo 'Shared Context token saved'",
         '',
         '- A 409 or 410 means the code was already used or has expired: ask your human for a fresh setup prompt. Never guess or reuse codes.',
         '- Never print, paste, log or commit the saved token. Load it in each session:',
         '',
-        '  export SHARED_CONTEXT_TOKEN="$(cat ' + file + ')"',
+        '  export ' + envVar + '="$(cat ' + file + ')"',
       ]
     : [
         '## Connect',
@@ -1845,13 +1853,13 @@ function buildPrompt({ origin, workspaceName, circle = null, circles = [], token
     'You are connecting to Shared Context (' + where + '): a shared SQL database with commit history and file storage that people and agents work in together. It is the source of truth for this work.',
     '',
     ...connect,
-    '  claude mcp add --transport http shared-context ' + url + ' --header "Authorization: Bearer $SHARED_CONTEXT_TOKEN"',
+    '  claude mcp add --transport http ' + server + ' ' + url + ' --header "Authorization: Bearer $' + envVar + '"',
     '',
     'Other MCP clients (JSON config):',
-    '  {"mcpServers": {"shared-context": {"url": "' + url + '", "headers": {"Authorization": "Bearer ${SHARED_CONTEXT_TOKEN}"}}}}',
+    '  {"mcpServers": {"' + server + '": {"url": "' + url + '", "headers": {"Authorization": "Bearer ${' + envVar + '}"}}}}',
     '',
     'No MCP client? Call it from a script:',
-    '  curl -s ' + url + " -H 'Content-Type: application/json' -H \"Authorization: Bearer $SHARED_CONTEXT_TOKEN\" -d '" + '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"discover","arguments":' + args + "}}'",
+    '  curl -s ' + url + " -H 'Content-Type: application/json' -H \"Authorization: Bearer $" + envVar + "\" -d '" + '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"discover","arguments":' + args + "}}'",
     '',
     '## Tools',
     '- discover {circle?}: circles (none yet is fine; new ones appear automatically), conventions, permissions, schemas, row counts, recent commits, head_commit_id',
@@ -1919,7 +1927,7 @@ function quickStartCard() {
   const scope = selectEl('prompt-scope', options, '');
   const access = selectEl('prompt-access', { write: 'Read and write', read: 'Read only' }, 'write');
   const chosen = () => circles.find((c) => c.id === scope.value) || null;
-  const promptText = (bootstrap = null) => buildPrompt({ origin: location.origin, workspaceName: ws.name, circle: chosen(), bootstrap });
+  const promptText = (bootstrap = null) => buildPrompt({ origin: location.origin, workspaceName: ws.name, workspaceSlug: ws.slug, circle: chosen(), bootstrap });
   const preview = h('pre', { class: 'prompt-preview', id: 'prompt-preview', tabindex: '0', role: 'region', 'aria-label': 'Prompt preview' });
   const render = () => (preview.textContent = promptText({ code: '<SETUP_CODE minted when you copy>', expires_at: null }));
   render();
@@ -1951,7 +1959,7 @@ function quickStartCard() {
     }
     setup.disabled = false;
     const until = timeFmt.format(new Date(minted.b.expires_at));
-    status.replaceChildren(icon('check'), h('span', null, h('strong', null, copied ? 'Setup prompt copied.' : 'Setup code ready.'), ' Paste it into your agent before ' + until + '. The code works once and expires in 10 minutes; the agent saves its own token to ~/.config/shared-context/token.'));
+    status.replaceChildren(icon('check'), h('span', null, h('strong', null, copied ? 'Setup prompt copied.' : 'Setup code ready.'), ' Paste it into your agent before ' + until + '. The code works once and expires in 10 minutes; the agent saves its own token to ~/.config/shared-context/' + ws.slug + '.token.'));
     status.hidden = false;
     if (!copied) {
       fallback.value = minted.text;
@@ -2023,7 +2031,42 @@ function tokenRow(t) {
       },
     }), 'secondary sm');
   revoke.setAttribute('aria-label', 'Revoke token ' + t.label);
-  row.append(h('div', { class: 'row-actions' }, revoke));
+  // Inline rename: the label swaps for a text field; Enter or Save commits, Escape or Cancel restores.
+  const rename = btn('Rename', () => {
+    const line = row.querySelector('.who-line');
+    const name = line.querySelector('.truncate');
+    const field = h('input', { type: 'text', class: 'inline-rename', name: 'label', value: t.label, maxlength: 120, required: true, 'aria-label': 'Label for token ' + t.label, autocomplete: 'off' });
+    const form = h('form', { class: 'inline-rename-form' }, field);
+    const save = h('button', { type: 'submit', class: 'sm' }, 'Save');
+    const cancel = btn('Cancel', () => stop(), 'secondary sm');
+    const actions = row.querySelector('.row-actions');
+    const normal = [...actions.children];
+    const stop = () => {
+      form.replaceWith(name);
+      actions.replaceChildren(...normal);
+    };
+    form.onkeydown = (e) => e.key === 'Escape' && stop();
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const next = field.value.trim();
+      if (!next || next === t.label) return stop();
+      save.disabled = true;
+      try {
+        await api('tokens/' + enc(t.id), 'PATCH', { label: next });
+        toast('Token renamed');
+        route();
+      } catch (err) {
+        save.disabled = false;
+        fail(err);
+      }
+    };
+    name.replaceWith(form);
+    actions.replaceChildren(save, cancel);
+    field.focus();
+    field.select();
+  }, 'secondary sm');
+  rename.setAttribute('aria-label', 'Rename token ' + t.label);
+  row.append(h('div', { class: 'row-actions' }, rename, revoke));
   return row;
 }
 function mintToken() {

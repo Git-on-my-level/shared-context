@@ -1192,6 +1192,16 @@ select.compact {
   min-width: 0;
   font-weight: 520;
 }
+.inline-rename-form {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+.inline-rename {
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 8px;
+}
 .row-actions {
   display: flex;
   align-items: center;

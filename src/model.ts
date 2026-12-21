@@ -194,6 +194,7 @@ export interface Store {
   addToken(token: Token, hash: string): Promise<void>;
   tokens(user: string): Promise<Token[]>;
   revoke(user: string, id: string): Promise<string[] | undefined>;
+  rename(user: string, id: string, label: string): Promise<Token | undefined>;
   memberships(p: Principal): Promise<Circle[]>;
 }
 export interface Database {
@@ -211,5 +212,19 @@ export function agentLabel(raw: unknown) {
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 40)
+    .trim();
+}
+
+export const labelMax = 120;
+// Plain single-line text from an untrusted client: no control, bidi or markup characters, bounded length.
+export function cleanText(raw: unknown, max = labelMax) {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .normalize('NFKC')
+    .replace(/[\p{C}\p{Z}\u2066-\u2069]+/gu, ' ')
+    .replace(/[<>"`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max)
     .trim();
 }

@@ -8,7 +8,7 @@ import { write } from './engine.ts';
 import { seedSql, templateList, templateName, templates } from './templates.ts';
 import { z } from 'zod';
 import {
-  circleInput, check, email, found, id, inviteInput, membership, slug, tokenInput,
+  circleInput, check, cleanText, email, found, id, inviteInput, membership, slug, tokenInput,
   workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
@@ -281,6 +281,19 @@ export function api(app: Hono<Bindings>) {
       c.var.usage.workspace_id = token.workspace_id ?? undefined;
       return token;
     }, 201),
+  );
+  // Humans may tidy a token's label at any time; the secret and its scope never change.
+  app.patch(
+    '/api/tokens/:id',
+    route(async (c, db, p) => {
+      const input = z.strictObject({ label: z.string() }).parse(await c.req.json());
+      const label = cleanText(input.label);
+      check(label, 400, 'Label required');
+      const token = await db.rename(p.user.id, id.parse(c.req.param('id')), label);
+      check(token, 404, 'Token not found');
+      c.var.usage.tokenCircles = token.allowed_circle_ids;
+      return { token };
+    }),
   );
   app.delete(
     '/api/tokens/:id',
