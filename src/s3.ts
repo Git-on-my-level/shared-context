@@ -29,7 +29,7 @@ export interface Storage {
 // What a HEAD on the stored object showed, so a failed finalize can say exactly what differed.
 export type Verification = {
   ok: boolean;
-  reason: 'ok' | 'missing' | 'redirect' | 'size_mismatch' | 'mime_mismatch';
+  reason: 'ok' | 'missing' | 'denied' | 'storage_error' | 'redirect' | 'size_mismatch' | 'mime_mismatch';
   status: number;
   expected_size: number;
   actual_size: number | null;
@@ -123,14 +123,26 @@ export function storage(config: StorageConfig, clock = () => new Date(), send = 
     get: (key) => sign('GET', key),
     async verify(key, file) {
       // Workers reject redirect:'error' without a compat flag. 'manual' leaves a 3xx unfollowed, and r.ok is false for it.
-      const r = await send(await sign('HEAD', key), { method: 'HEAD', redirect: 'manual' });
+      // Cloudflare's cache treats .csv, .pdf, .bin, .xlsx and other static extensions as cacheable and rewrites a
+      // HEAD to a GET towards the origin, which the HEAD-signed URL rejects with 403. Keep the check off the cache.
+      const r = await send(await sign('HEAD', key), {
+        method: 'HEAD',
+        redirect: 'manual',
+        headers: { 'cache-control': 'no-cache' },
+        cf: { cacheTtl: -1, cacheEverything: false },
+      } as RequestInit);
       const length = r.headers.get('content-length');
-      const actual_size = length !== null && /^\d+$/.test(length) ? Number(length) : null;
-      const actual_mime = r.headers.get('content-type');
+      // On an error the headers describe the error body, not the object.
+      const actual_size = r.ok && length !== null && /^\d+$/.test(length) ? Number(length) : null;
+      const actual_mime = r.ok ? r.headers.get('content-type') : null;
       const reason: Verification['reason'] = r.status >= 300 && r.status < 400
         ? 'redirect'
-        : !r.ok
+        : r.status === 404
           ? 'missing'
+          : r.status === 401 || r.status === 403
+            ? 'denied'
+            : !r.ok
+              ? 'storage_error'
           : actual_size !== file.size_bytes
             ? 'size_mismatch'
             : mediaType(actual_mime) !== mediaType(file.mime_type)

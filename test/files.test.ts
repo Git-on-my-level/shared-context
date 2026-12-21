@@ -69,6 +69,21 @@ test('HEAD verification compares media types, ignoring parameters and case, and 
   });
   assert.equal((await head({ 'content-length': '9', 'content-type': 'text/csv' }).verify('k', csv)).reason, 'size_mismatch');
   assert.equal((await head({}, 404).verify('k', csv)).reason, 'missing');
+  // S3 answers 403 for an unreadable or absent key; the error body's length and type are not the object's.
+  const denied = await head({ 'content-length': '397', 'content-type': 'application/xml' }, 403).verify('k', csv);
+  assert.deepEqual([denied.reason, denied.status, denied.actual_size, denied.actual_mime], ['denied', 403, null, null]);
+  assert.equal((await head({}, 500).verify('k', csv)).reason, 'storage_error');
+});
+test('HEAD verification bypasses the Cloudflare cache, which would turn the HEAD for .csv/.pdf keys into a rejected GET', async () => {
+  let seen: RequestInit | undefined;
+  const signer = storage(config, undefined, async (_url, init) => {
+    seen = init;
+    return new Response(null, { headers: { 'content-length': '12', 'content-type': 'image/png' } });
+  });
+  assert.equal((await signer.verify('circles/c/i/a.csv', file)).ok, true);
+  assert.equal(seen?.method, 'HEAD');
+  assert.deepEqual((seen as { cf?: unknown }).cf, { cacheTtl: -1, cacheEverything: false });
+  assert.equal(new Headers(seen?.headers).get('cache-control'), 'no-cache');
 });
 test('MCP upload, uploader-bound HEAD verification, finalize once and download', async () => {
   const { a, run, call, objects, circle, api, login } = await setup();
