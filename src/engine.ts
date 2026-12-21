@@ -32,8 +32,8 @@ type Described = {
 export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' = 'full') {
   const tables = await q<Described>(
     `SELECT t.relname AS name,CASE t.relkind WHEN 'v' THEN 'view' ELSE 'table' END AS kind,
-    obj_description(t.oid,'pg_class') AS comment,
-    CASE WHEN t.relkind='v' AND t.relname<>'_commits' THEN pg_get_viewdef(t.oid,true) END AS definition,
+    coalesce(obj_description(t.oid,'pg_class'), CASE WHEN cp.id IS NOT NULL THEN 'Read-only cross-circle projection' END) AS comment,
+    CASE WHEN t.relkind='v' AND t.relname<>'_commits' AND cp.id IS NULL THEN pg_get_viewdef(t.oid,true) END AS definition,
     greatest(0,t.reltuples,coalesce(max(s.n_live_tup),0))::bigint::float8 AS approx_rows,
     json_agg(json_strip_nulls(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),
       'nullable',NOT a.attnotnull,'pk',coalesce(a.attnum=ANY(p.conkey),false),
@@ -42,9 +42,10 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
     JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
     LEFT JOIN pg_constraint p ON p.conrelid=t.oid AND p.contype='p'
     LEFT JOIN pg_stat_user_tables s ON s.relid=t.oid
+    LEFT JOIN public.circle_projections cp ON cp.target_circle_id=$2 AND cp.view_name=t.relname
     WHERE n.nspname=$1 AND t.relkind IN ('r','v')
-    GROUP BY t.oid,t.relname,t.relkind,t.reltuples ORDER BY t.relname`,
-    [c.schema_name],
+    GROUP BY t.oid,t.relname,t.relkind,t.reltuples,cp.id ORDER BY t.relname`,
+    [c.schema_name, c.id],
   );
   // reltuples stays 0/-1 until ANALYZE and n_live_tup can lag, so count small tables exactly.
   // _commits is a view over the circle's own history, so it is counted too. Other views have no cheap

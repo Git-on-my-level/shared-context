@@ -56,6 +56,21 @@ export function migrateTokenSeen(sql: DatabaseSync) {
       (_, name) => (have.has(name) ? '' : 'ALTER TABLE agent_tokens ADD COLUMN ' + name + ' text;')));
 }
 
+// Execute 006's table and indexes, translating only PostgreSQL syntax. Safe to repeat like the real file.
+export function migrateProjections(sql: DatabaseSync) {
+  sql.exec(readFileSync('migrations/006_projections.sql', 'utf8')
+    .replace(/SET LOCAL .*;/, '')
+    .replace(/REVOKE ALL .*;/g, '')
+    .replace(/REVOKE EXECUTE .*;/g, '')
+    .replace(/CREATE OR REPLACE FUNCTION[\s\S]*?\$\$;/g, '')
+    .replace(/DROP TRIGGER .*;/g, '')
+    .replace(/CREATE TRIGGER[\s\S]*?;/g, '')
+    .replace(/view_name ~ '[^']+' AND /g, '')
+    .replaceAll('DEFAULT gen_random_uuid()', 'DEFAULT (gen_random_uuid())')
+    .replaceAll('DEFAULT now()', 'DEFAULT (now())')
+    .replaceAll(/REFERENCES \w+/g, '$& (id)'));
+}
+
 export function local(legacy = false) {
   const sql = new DatabaseSync(':memory:');
   let seq = 0;
@@ -81,6 +96,7 @@ export function local(legacy = false) {
     migrateTemplates(sql);
     migrateWorkspaceTokens(sql);
     migrateTokenSeen(sql);
+  migrateProjections(sql);
   }
   const calls: string[] = [];
   let schema = '',
@@ -147,7 +163,13 @@ export function local(legacy = false) {
       s = 'BEGIN';
     }
     if (s.startsWith('SET LOCAL search_path = "')) schema = s.split('"')[1].replace(/^r_/, '');
-    if (/^(SET LOCAL|RESET ROLE|GRANT |REVOKE |SELECT pg_advisory)/.test(s)) return [];
+    if (/^(SET LOCAL|RESET ROLE|GRANT |REVOKE |SELECT pg_advisory|EXPLAIN |SELECT public\.sc_read_view|DROP VIEW IF EXISTS)/.test(s)) return [];
+    if (/^CREATE VIEW "c_/.test(s) && s.includes('security_barrier')) return [];
+    if (s.startsWith('SELECT 1 FROM pg_class c JOIN pg_namespace')) {
+      const targetSchema = String(params[0]);
+      const relName = String(params[1]);
+      return sql.prepare('SELECT 1 FROM "' + targetSchema + '".sqlite_schema WHERE name=?').all(relName);
+    }
     if (s.startsWith('SELECT public.sc_provision')) {
       sql.exec(`ATTACH DATABASE ':memory:' AS "${params[1]}"`);
       return [];
@@ -223,7 +245,7 @@ export function local(legacy = false) {
       .replaceAll(/=ANY\((\$\d+)::\w+\[\]\)/g, ' IN (SELECT value FROM json_each($1))')
       .replaceAll(/DEFAULT now \( \)/gi, 'DEFAULT (now())')
       .replaceAll(/::\w+/g, '')
-      .replace(/ FOR (NO KEY )?UPDATE/, '');
+      .replace(/ FOR (NO KEY )?(UPDATE|SHARE)/, '');
     if (s.includes('LIMIT $3') && params[2] === null) params[2] = -1;
     const args = params.map((v) =>
       typeof v === 'boolean' ? Number(v)

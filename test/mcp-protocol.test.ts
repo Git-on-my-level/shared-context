@@ -61,7 +61,7 @@ test('Streamable HTTP lifecycle negotiates versions, accepts notifications and a
   const list = await json(await f.rpc(f.token.token, 'tools/list'));
   assert.deepEqual(
     list.result.tools.map((tool: { name: string }) => tool.name),
-    ['discover', 'query', 'commit', 'history', 'files'],
+    ['discover', 'query', 'commit', 'history', 'files', 'projections'],
   );
   for (const tool of list.result.tools) {
     assert.equal(tool.inputSchema.type, 'object');

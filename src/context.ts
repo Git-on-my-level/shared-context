@@ -10,6 +10,7 @@ import {
   reaches,
   type FileRow,
   type FileAction,
+  type ProjectionAction,
   type Register,
   type history,
   type query,
@@ -18,6 +19,7 @@ import {
 import { fileKey, gone, HASH_MAX_BYTES, ttl, type Storage } from './s3.ts';
 import { freshness, registeredIds, registerSql, sweepExpiredPendingFiles } from './files.ts';
 import { describe, diff, log, read, write } from './engine.ts';
+import { createProjection, formatProjection, revokeProjection, type ProjectionDetailRow } from './projections.ts';
 import type { z } from 'zod';
 
 export function visible(c: Circle, agent?: Principal['agent']) {
@@ -237,8 +239,79 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
     if (registered.registered) usage.commits = 1;
     return { ...done, ...registered };
   }
+  async function projections(input: ProjectionAction) {
+    if (input.action === 'list') {
+      const scope = input.circle ? [select(input.circle)] : circles;
+      if (!scope.length) return { projections: [], untrusted_content: true };
+      const scopeIds = scope.map((c) => c.id);
+      const accessible = new Map(circles.map((c) => [c.id, c]));
+      const rows = await q<ProjectionDetailRow>(
+        `SELECT p.id,p.source_circle_id,p.target_circle_id,p.view_name,p.select_sql,
+          p.created_by_email,p.created_by_token_id,p.created_at,
+          s.slug AS source_slug,s.name AS source_name,s.schema_name AS source_schema,s.workspace_id AS source_workspace_id,
+          t.slug AS target_slug,t.name AS target_name,t.schema_name AS target_schema,t.workspace_id AS target_workspace_id
+         FROM circle_projections p
+         JOIN circles s ON s.id=p.source_circle_id
+         JOIN circles t ON t.id=p.target_circle_id
+         WHERE p.source_circle_id=ANY($1::uuid[]) OR p.target_circle_id=ANY($1::uuid[])
+         ORDER BY p.created_at DESC`,
+        [scopeIds],
+      );
+      const perspective = input.circle ? scope[0].id : undefined;
+      return {
+        projections: rows.map((row) => {
+          const src = accessible.get(row.source_circle_id);
+          const tgt = accessible.get(row.target_circle_id);
+          const canRevoke =
+            (!!src && src.role === 'owner' && visible(src, agent).permissions.write) ||
+            (!!tgt && tgt.role === 'owner' && visible(tgt, agent).permissions.write);
+          return formatProjection(row, {
+            perspectiveCircleId: perspective,
+            canSeeSource: !!src,
+            canReadSource: !!src,
+            canSeeTarget: !!tgt,
+            canRevoke,
+          });
+        }),
+        untrusted_content: true,
+      };
+    }
+    if (input.action === 'create') {
+      const source = select(input.source_circle, false);
+      const target = select(input.target_circle, true);
+      usage.workspace_id = target.workspace_id;
+      usage.circle_id = target.id;
+      const projection = await createProjection(q, source, target, p, input.view_name, input.select_sql);
+      return { projection, untrusted_content: true };
+    }
+    const [row] = await q<ProjectionDetailRow>(
+      `SELECT p.id,p.source_circle_id,p.target_circle_id,p.view_name,p.select_sql,
+        p.created_by_email,p.created_by_token_id,p.created_at,
+        s.slug AS source_slug,s.name AS source_name,s.schema_name AS source_schema,s.workspace_id AS source_workspace_id,
+        t.slug AS target_slug,t.name AS target_name,t.schema_name AS target_schema,t.workspace_id AS target_workspace_id
+       FROM circle_projections p
+       JOIN circles s ON s.id=p.source_circle_id
+       JOIN circles t ON t.id=p.target_circle_id
+       WHERE p.id=$1`,
+      [input.projection_id],
+    );
+    const proj = found(row);
+    const accessible = new Map(circles.map((c) => [c.id, c]));
+    const src = accessible.get(proj.source_circle_id);
+    const tgt = accessible.get(proj.target_circle_id);
+    const canRevoke =
+      (!!src && src.role === 'owner' && visible(src, agent).permissions.write) ||
+      (!!tgt && tgt.role === 'owner' && visible(tgt, agent).permissions.write);
+    check(canRevoke, 403, 'Owner write access to source or target circle required');
+    const chosen = src ?? tgt!;
+    usage.workspace_id = chosen.workspace_id;
+    usage.circle_id = chosen.id;
+    await revokeProjection(q, proj);
+    return { ok: true, id: proj.id };
+  }
   return {
     files,
+    projections,
     // Without a circle the default is a compact summary of every circle; naming one returns its full schema.
     async discover(key?: string, detail: 'summary' | 'full' = key ? 'full' : 'summary') {
       const result = [];

@@ -68,7 +68,7 @@ function mcp(dev: Dev, token: string) {
 test('dev:local boots with real migrations, local sign-in and seeded personas', async () => {
   const dev = await startDevServer({ port: 0, quiet: true });
   try {
-    assert.deepEqual(dev.applied, ['001_init.sql', '002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql', '004_workspace_tokens.sql', '005_token_seen.sql']);
+    assert.deepEqual(dev.applied, ['001_init.sql', '002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql', '004_workspace_tokens.sql', '005_token_seen.sql', '006_projections.sql']);
     assert.ok(dev.bootMs < 30000);
     const { rows } = await dev.pg.query<{ n: number }>(
       "SELECT count(*)::int AS n FROM pg_roles WHERE rolname='shared_context_sql_exec'",
@@ -111,7 +111,7 @@ test('dev:local persists Postgres and files across restarts', async () => {
     await dev.close();
     dev = await startDevServer({ port: 0, quiet: true, pgDir: join(dir, 'pg'), s3Dir: join(dir, 's3') });
     try {
-      assert.deepEqual(dev.applied, ['002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql', '004_workspace_tokens.sql', '005_token_seen.sql']);
+      assert.deepEqual(dev.applied, ['002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql', '004_workspace_tokens.sql', '005_token_seen.sql', '006_projections.sql']);
       assert.equal(dev.seeded, undefined);
       const { rows } = await dev.pg.query<{ n: number }>('SELECT count(*)::int AS n FROM circles');
       assert.equal(rows[0].n, 2);
@@ -137,7 +137,7 @@ test('agent flows over real HTTP: MCP tools, SQL history, files, usage and error
     const init = await agent.rpc('initialize', { protocolVersion: '2025-06-18' });
     assert.equal(init.body.result.protocolVersion, '2025-06-18');
     const tools = (await agent.rpc('tools/list')).body.result.tools.map((t: { name: string }) => t.name);
-    assert.deepEqual(tools, ['discover', 'query', 'commit', 'history', 'files']);
+    assert.deepEqual(tools, ['discover', 'query', 'commit', 'history', 'files', 'projections']);
     const found = await agent.call('discover', {});
     assert.deepEqual(found.circles.map((c: { slug: string }) => c.slug), ['family']);
     const first = await agent.call('commit', {

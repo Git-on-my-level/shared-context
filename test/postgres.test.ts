@@ -68,7 +68,7 @@ test('MCP discovery, handshake, query plan, statement boundaries and limits', as
   const list = (await json(await rpc(token.token, 'tools/list'))).result.tools;
   assert.deepEqual(
     list.map((t: { name: string }) => t.name),
-    ['discover', 'query', 'commit', 'history', 'files'],
+    ['discover', 'query', 'commit', 'history', 'files', 'projections'],
   );
   const result = await run('query', {
     sql: 'SELECT $1 AS x',

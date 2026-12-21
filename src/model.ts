@@ -143,6 +143,52 @@ export type FileAction =
   | { action: 'get_download_url' | 'delete'; circle?: string; file_id: string }
   | { action: 'finalize_upload'; circle?: string; file_id: string; sha256?: string; register?: Register; expected_head?: string | null; agent_label?: string }
   | { action: 'list'; circle?: string; status: 'ready' | 'pending' | 'all'; limit: number };
+export const viewName = z
+  .string()
+  .regex(/^[a-z][a-z0-9_]{0,62}$/, 'view_name must be lowercase letters, digits or underscores starting with a letter')
+  .refine((v) => v !== '_commits', 'view_name cannot be _commits');
+export const projectionInput = z.strictObject({
+  source_circle: z.string().min(1).max(63),
+  target_circle: z.string().min(1).max(63),
+  view_name: viewName,
+  select_sql: z.string().trim().min(1).max(50_000),
+});
+const projectionFields = {
+  list: ['circle'],
+  create: ['source_circle', 'target_circle', 'view_name', 'select_sql'],
+  revoke: ['projection_id'],
+} as const;
+const projectionRequired = new Set(['source_circle', 'target_circle', 'view_name', 'select_sql', 'projection_id']);
+export const projectionAction = z
+  .strictObject({
+    action: z.enum(['list', 'create', 'revoke']),
+    circle: z.string().min(1).max(63).optional(),
+    source_circle: z.string().min(1).max(63).optional(),
+    target_circle: z.string().min(1).max(63).optional(),
+    view_name: viewName.optional(),
+    select_sql: z.string().trim().min(1).max(50_000).optional(),
+    projection_id: id.optional(),
+  })
+  .superRefine((v, ctx) => {
+    const used: readonly string[] = projectionFields[v.action];
+    for (const f of used)
+      if (projectionRequired.has(f) && v[f as keyof typeof v] === undefined)
+        ctx.addIssue({ code: 'custom', path: [f], message: f + ' is required for ' + v.action });
+    for (const f of Object.keys(v))
+      if (f !== 'action' && v[f as keyof typeof v] !== undefined && !used.includes(f))
+        ctx.addIssue({ code: 'custom', path: [f], message: f + ' is not used by ' + v.action });
+  })
+  .transform((v): ProjectionAction =>
+    v.action === 'list'
+      ? { action: 'list', circle: v.circle }
+      : v.action === 'create'
+        ? { action: 'create', source_circle: v.source_circle!, target_circle: v.target_circle!, view_name: v.view_name!, select_sql: v.select_sql! }
+        : { action: 'revoke', projection_id: v.projection_id! },
+  );
+export type ProjectionAction =
+  | { action: 'list'; circle?: string }
+  | { action: 'create'; source_circle: string; target_circle: string; view_name: string; select_sql: string }
+  | { action: 'revoke'; projection_id: string };
 export const scopes = z
   .array(z.enum(['read', 'write']))
   .min(1)

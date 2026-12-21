@@ -10,6 +10,7 @@ export const publicTools = [
   { name: 'commit', summary: 'Apply one atomic SQL batch in a circle; pass expected_head to detect conflicts.' },
   { name: 'files', summary: 'Upload, list, download and delete S3-backed files for a circle (request_upload, PUT, finalize_upload).' },
   { name: 'history', summary: 'Read the commit log, diff, blame, or revert a commit.' },
+  { name: 'projections', summary: 'List, create or revoke zero-storage read-only cross-circle SQL views (security_barrier).' },
 ] as const;
 
 const description =
@@ -110,6 +111,10 @@ export function agentsMd(origin: string) {
     '3. `files` with `action: "finalize_upload"` and the `file_id`. Add `register: {title?, tags?, owned_by?, notes?}` (use `{}` for defaults) to save the circle\'s `files` row and a commit in the same call, and `sha256` (64 hex) to have files up to 10 MiB verified against storage. A mismatch is a 409.',
     '',
     'Other actions: `list` (shows which uploads are not yet registered), `get_download_url` and `delete`.',
+    '',
+    '### Cross-circle projections',
+    '',
+    '`projections` shares a zero-storage, read-only `security_barrier` view from one circle into another: `action: "create"` with `source_circle`, `target_circle`, `view_name` and `select_sql` (one SELECT with literal filters), `action: "list"` and `action: "revoke"` by `projection_id`. Target readers see only the projected view, never the source schema.',
     '',
     '## 4. Freshness convention',
     '',
