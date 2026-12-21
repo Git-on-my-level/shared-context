@@ -14,7 +14,8 @@ import {
   type query,
   type commit,
 } from './model.ts';
-import { fileKey, ttl, type Storage } from './s3.ts';
+import { fileKey, gone, ttl, type Storage } from './s3.ts';
+import { registeredIds, sweepExpiredPendingFiles } from './files.ts';
 import { describe, diff, log, read, write } from './engine.ts';
 import type { z } from 'zod';
 
@@ -35,6 +36,17 @@ function provenance({ id, name, slug, workspace_slug }: Circle, source_actor = '
 function slimProvenance({ id }: Circle) {
   return { source_actor: 'circle:' + id, untrusted_content: true };
 }
+type FileListRow = {
+  file_id: string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  status: string;
+  uploaded_by: string;
+  created_at: string | Date;
+  finalized_at: string | Date | null;
+};
+const iso = (v: string | Date) => new Date(v).toISOString();
 const fileFields = 'id,circle_id,s3_key,filename,mime_type,size_bytes::int,status,uploaded_by';
 
 export async function context(db: Store, p: Principal, s3: Storage, usage: Activity, labelHeader?: string | null) {
@@ -59,6 +71,7 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
       const id = crypto.randomUUID();
       const { filename, mime_type, size_bytes } = input;
       const key = fileKey(c.id, id, filename);
+      await sweepExpiredPendingFiles(q, s3, c.id);
       await q(
         'INSERT INTO files(id,circle_id,s3_key,filename,mime_type,size_bytes,uploaded_by) VALUES($1,$2,$3,$4,$5,$6,$7)',
         [id, c.id, key, filename, mime_type, size_bytes, actor],
@@ -75,6 +88,32 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
         expires_in: ttl,
       };
     }
+    if (input.action === 'list') {
+      const c = select(input.circle);
+      await sweepExpiredPendingFiles(q, s3, c.id);
+      const statuses = input.status === 'all' ? ['ready', 'pending'] : [input.status];
+      const rows = await q<FileListRow>(
+        `SELECT id AS file_id,filename,mime_type,size_bytes::int,status,uploaded_by,created_at,finalized_at
+          FROM files WHERE circle_id=$1 AND status=ANY($2::text[]) ORDER BY created_at DESC,id LIMIT $3`,
+        [c.id, statuses, input.limit],
+      );
+      const [{ total }] = await q<{ total: number }>(
+        'SELECT count(*)::int AS total FROM files WHERE circle_id=$1 AND status=ANY($2::text[])',
+        [c.id, statuses],
+      );
+      const registered = await registeredIds(q, c.schema_name, rows.map((r) => r.file_id));
+      return {
+        ...provenance(c),
+        status_filter: input.status,
+        files: rows.map((r) => ({
+          ...r,
+          created_at: iso(r.created_at),
+          finalized_at: r.finalized_at === null ? null : iso(r.finalized_at),
+          registered: registered ? registered.has(r.file_id) : null,
+        })),
+        total,
+      };
+    }
     const ids = input.circle ? [select(input.circle).id] : circles.map((c) => c.id);
     const f = found(
       (
@@ -85,7 +124,26 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
       )[0],
     );
     const { s3_key, id, ...info } = f;
-    const c = select(f.circle_id, input.action === 'finalize_upload');
+    const c = select(f.circle_id, input.action !== 'get_download_url');
+    if (input.action === 'delete') {
+      const status = await s3.delete(s3_key);
+      check(gone(status), 502, 'Storage delete failed (HTTP ' + status + ')');
+      await q('DELETE FROM files WHERE id=$1 AND circle_id=$2', [id, c.id]);
+      const registered = await registeredIds(q, c.schema_name, [id]);
+      return {
+        ...provenance(c, actor),
+        deleted: true,
+        file_id: id,
+        filename: f.filename,
+        status_was: f.status,
+        ...(registered?.has(id)
+          ? {
+              warning:
+                "Row with this file_id may still exist in the circle's files table; update its status or notes via commit if needed.",
+            }
+          : {}),
+      };
+    }
     const tagged = { ...info, file_id: id, ...provenance(c, f.uploaded_by) };
     if (input.action === 'get_download_url') {
       check(f.status === 'ready', 409, 'File is not ready');

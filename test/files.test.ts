@@ -166,13 +166,15 @@ test('files input schema is one flat object (no oneOf) and each action requires 
   assert.equal(schema.type, 'object');
   for (const key of ['oneOf', 'anyOf', 'allOf', 'not', 'enum'])
     assert.equal(key in schema, false, 'top-level ' + key);
-  assert.deepEqual(schema.properties.action.enum, ['request_upload', 'finalize_upload', 'get_download_url']);
-  assert.deepEqual(Object.keys(schema.properties).sort(), ['action', 'circle', 'file_id', 'filename', 'mime_type', 'size_bytes']);
+  assert.deepEqual(schema.properties.action.enum, ['request_upload', 'finalize_upload', 'get_download_url', 'list', 'delete']);
+  assert.deepEqual(Object.keys(schema.properties).sort(), ['action', 'circle', 'file_id', 'filename', 'limit', 'mime_type', 'size_bytes', 'status']);
   assert.deepEqual(schema.required, ['action']);
   const description: string = tools.find((t: { name: string }) => t.name === 'files').description;
   assert.match(description, /forwarding the returned headers object verbatim/);
   assert.match(description, /text\/csv/);
   assert.match(description, /text\/html is not allowed/);
+  assert.match(description, /Action list/);
+  assert.match(description, /Action delete/);
   const bad = async (args: Record<string, unknown>) => {
     const body = await (await rpc(token.token, 'tools/call', { name: 'files', arguments: args })).json();
     assert.equal(body.error?.code, -32602, JSON.stringify(args));
@@ -182,6 +184,10 @@ test('files input schema is one flat object (no oneOf) and each action requires 
   await bad({ action: 'finalize_upload' });
   await bad({ action: 'get_download_url', file_id: crypto.randomUUID(), filename: 'x.png' });
   await bad({ action: 'finalize_upload', file_id: 'nope' });
+  await bad({ action: 'delete' });
+  await bad({ action: 'delete', file_id: crypto.randomUUID(), limit: 5 });
+  await bad({ action: 'list', file_id: crypto.randomUUID() });
+  await bad({ action: 'request_upload', ...file, status: 'ready' });
   assert.equal((await run('files', { action: 'request_upload', ...file })).status, 'pending');
 });
 
@@ -195,7 +201,7 @@ test('commit accepts up to 250,000 characters of SQL', async () => {
   await run('commit', { message: 'too big', sql: 'SELECT ' + "'x'".repeat(1) + ' '.repeat(250_001) }, 400);
 });
 
-test('upload boundaries, MIME policy and unsupported delete actions fail before signing', async () => {
+test('upload boundaries, MIME policy and unsupported actions fail before signing', async () => {
   const { rpc, token, run } = await setup();
   for (const size_bytes of [1, 25 * 1024 * 1024]) {
     const accepted = await run('files', {
@@ -228,7 +234,7 @@ test('upload boundaries, MIME policy and unsupported delete actions fail before 
   }
   const deleted = await rpc(token.token, 'tools/call', {
     name: 'files',
-    arguments: { action: 'delete', file_id: crypto.randomUUID() },
+    arguments: { action: 'purge', file_id: crypto.randomUUID() },
   });
   assert.equal((await deleted.json()).error?.code, -32602);
 });

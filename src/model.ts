@@ -58,7 +58,12 @@ export type Workspace = {
 };
 const selector = { circle: z.string().min(1).max(63).optional() };
 const sql = z.string().trim().min(1).max(250_000);
-export const discover = z.strictObject({ ...selector, detail: z.enum(['summary', 'full']).optional() });
+// format "json" also puts the full JSON in content[0].text, for clients that show only text and ignore structuredContent.
+export const discover = z.strictObject({
+  ...selector,
+  detail: z.enum(['summary', 'full']).optional(),
+  format: z.enum(['index', 'json']).optional(),
+});
 export const query = z.strictObject({
   ...selector,
   circles: z.array(z.string().min(1).max(63)).min(1).max(100).optional(),
@@ -83,34 +88,45 @@ export const history = z.strictObject({
 });
 // One flat object (no top-level oneOf) because strict function-calling bridges reject unions; each action's
 // required fields are enforced by the superRefine below.
+const fileFields = {
+  request_upload: ['filename', 'mime_type', 'size_bytes'],
+  finalize_upload: ['file_id'],
+  get_download_url: ['file_id'],
+  delete: ['file_id'],
+  list: ['status', 'limit'],
+} as const;
+const required = new Set(['filename', 'mime_type', 'size_bytes', 'file_id']);
 export const fileAction = z
   .strictObject({
-    action: z.enum(['request_upload', 'finalize_upload', 'get_download_url']),
+    action: z.enum(['request_upload', 'finalize_upload', 'get_download_url', 'list', 'delete']),
     ...selector,
     filename: upload.shape.filename.optional(),
     mime_type: upload.shape.mime_type.optional(),
     size_bytes: upload.shape.size_bytes.optional(),
     file_id: id.optional(),
+    status: z.enum(['ready', 'pending', 'all']).optional(),
+    limit: z.int().min(1).max(200).optional(),
   })
   .superRefine((v, ctx) => {
-    const upload = v.action === 'request_upload';
-    const fields = upload ? ['filename', 'mime_type', 'size_bytes'] : ['file_id'];
-    const others = upload ? ['file_id'] : ['filename', 'mime_type', 'size_bytes'];
-    for (const f of fields)
-      if (v[f as keyof typeof v] === undefined)
+    const used: readonly string[] = fileFields[v.action];
+    for (const f of used)
+      if (required.has(f) && v[f as keyof typeof v] === undefined)
         ctx.addIssue({ code: 'custom', path: [f], message: f + ' is required for ' + v.action });
-    for (const f of others)
-      if (v[f as keyof typeof v] !== undefined)
+    for (const f of Object.keys(v))
+      if (f !== 'action' && f !== 'circle' && v[f as keyof typeof v] !== undefined && !used.includes(f))
         ctx.addIssue({ code: 'custom', path: [f], message: f + ' is not used by ' + v.action });
   })
   .transform((v): FileAction =>
     v.action === 'request_upload'
       ? { action: v.action, circle: v.circle, filename: v.filename!, mime_type: v.mime_type!, size_bytes: v.size_bytes! }
-      : { action: v.action, circle: v.circle, file_id: v.file_id! },
+      : v.action === 'list'
+        ? { action: v.action, circle: v.circle, status: v.status ?? 'ready', limit: v.limit ?? 50 }
+        : { action: v.action, circle: v.circle, file_id: v.file_id! },
   );
 export type FileAction =
   | ({ action: 'request_upload'; circle?: string } & Upload)
-  | { action: 'finalize_upload' | 'get_download_url'; circle?: string; file_id: string };
+  | { action: 'finalize_upload' | 'get_download_url' | 'delete'; circle?: string; file_id: string }
+  | { action: 'list'; circle?: string; status: 'ready' | 'pending' | 'all'; limit: number };
 export const scopes = z
   .array(z.enum(['read', 'write']))
   .min(1)
