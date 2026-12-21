@@ -49,7 +49,8 @@ test('path-style SigV4 signs canonical GET and PUT, including exact size and MIM
 });
 test('signed HEAD verifies remote metadata before finalize', async () => {
   const signer = storage(config, undefined, async (url, init) => {
-    assert.equal(init?.method, 'HEAD');
+    assert.equal(init?.method, 'GET');
+    assert.equal(new Headers(init?.headers).get('range'), 'bytes=0-0');
     assert.match(String(url), /X-Amz-Signature=/);
     return new Response(null, { headers: { 'content-length': '12', 'content-type': 'image/png' } });
   });
@@ -74,16 +75,21 @@ test('HEAD verification compares media types, ignoring parameters and case, and 
   assert.deepEqual([denied.reason, denied.status, denied.actual_size, denied.actual_mime], ['denied', 403, null, null]);
   assert.equal((await head({}, 500).verify('k', csv)).reason, 'storage_error');
 });
-test('HEAD verification bypasses the Cloudflare cache, which would turn the HEAD for .csv/.pdf keys into a rejected GET', async () => {
-  let seen: RequestInit | undefined;
-  const signer = storage(config, undefined, async (_url, init) => {
-    seen = init;
-    return new Response(null, { headers: { 'content-length': '12', 'content-type': 'image/png' } });
+test('verification uses a GET-signed one-byte range (HEAD to .csv/.pdf keys was rewritten to a GET by Cloudflare and rejected) and reads the size from Content-Range', async () => {
+  let url = '';
+  const signer = storage(config, undefined, async (u) => {
+    url = String(u);
+    return new Response('a', { status: 206, headers: { 'content-length': '1', 'content-range': 'bytes 0-0/12', 'content-type': 'image/png' } });
   });
-  assert.equal((await signer.verify('circles/c/i/a.csv', file)).ok, true);
-  assert.equal(seen?.method, 'HEAD');
-  assert.deepEqual((seen as { cf?: unknown }).cf, { cacheTtl: -1, cacheEverything: false });
-  assert.equal(new Headers(seen?.headers).get('cache-control'), 'no-cache');
+  const seen = await signer.verify('circles/c/i/a.csv', file);
+  assert.equal(seen.ok, true);
+  assert.equal(seen.actual_size, 12);
+  assert.match(url, /X-Amz-SignedHeaders=host(&|$)/, 'GET-signed, host only');
+  const wrong = storage(config, undefined, async () =>
+    new Response('a', { status: 206, headers: { 'content-length': '1', 'content-range': 'bytes 0-0/99', 'content-type': 'image/png' } }));
+  assert.deepEqual([(await wrong.verify('k', file)).reason, (await wrong.verify('k', file)).actual_size], ['size_mismatch', 99]);
+  const nobody = storage(config, undefined, async () => new Response('a', { status: 206, headers: { 'content-type': 'image/png' } }));
+  assert.equal((await nobody.verify('k', file)).reason, 'size_mismatch');
 });
 test('MCP upload, uploader-bound HEAD verification, finalize once and download', async () => {
   const { a, run, call, objects, circle, api, login } = await setup();
