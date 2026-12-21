@@ -114,12 +114,15 @@ test('PATCH /api/tokens/:id renames a live token for its owner only', async () =
   assert.equal(f.sql.prepare('SELECT label FROM agent_tokens WHERE id=?').get(out.token_id)?.label, 'Scout on the NAS');
 });
 
-// buildPrompt is a plain function inside the browser module; evaluate just that function.
+// Evaluate the prompt builder and its credential helper without loading the browser UI.
 function loadBuildPrompt() {
   const js = readFileSync('public/app.js', 'utf8');
-  const start = js.indexOf('function buildPrompt(');
-  const end = js.indexOf('\n}\n', start) + 2;
-  return new Function(js.slice(start, end) + '\nreturn buildPrompt;')() as (o: Record<string, unknown>) => string;
+  const source = ['setupCredentialSteps', 'buildPrompt'].map((name) => {
+    const start = js.indexOf('function ' + name + '(');
+    assert.ok(start >= 0, name + ' exists');
+    return js.slice(start, js.indexOf('\n}\n', start) + 2);
+  });
+  return new Function(source.join('\n') + '\nreturn buildPrompt;')() as (o: Record<string, unknown>) => string;
 }
 
 test('quick-start prompt saves to a workspace-scoped token path and self-names via the exchange body', async () => {
@@ -127,26 +130,16 @@ test('quick-start prompt saves to a workspace-scoped token path and self-names v
   const base = { origin: 'https://hub.test', workspaceName: 'Acme Research', workspaceSlug: 'acme-research' };
   const prompt = buildPrompt({ ...base, bootstrap: { code: 'scb_CODE', expires_at: null } });
   const file = '~/.config/shared-context/acme-research.token';
-  assert.ok(prompt.includes('-o ' + file + ')'), 'curl writes to the workspace-scoped file');
-  assert.ok(prompt.includes('chmod 600 ' + file));
-  assert.ok(prompt.includes('export SHARED_CONTEXT_TOKEN_ACME_RESEARCH="$(cat ' + file + ')"'));
+  assert.ok(prompt.includes('save the credential to ' + file + ' with mode 0600'));
   assert.ok(prompt.includes('claude mcp add --transport http shared-context-acme-research https://hub.test/mcp'));
-  assert.ok(prompt.includes('Bearer ${SHARED_CONTEXT_TOKEN_ACME_RESEARCH}'));
+  assert.ok(prompt.includes('"--workspace","acme-research"'));
   assert.ok(!prompt.includes('shared-context/token'), 'never the shared single-file path');
-  assert.ok(!/SHARED_CONTEXT_TOKEN[^_]/.test(prompt), 'only the workspace-scoped env var');
-  // Self-naming payload: agent_name from a shell var the agent sets, host from hostname.
-  assert.ok(prompt.includes("SC_AGENT_NAME='YOUR_AGENT_NAME'"));
-  assert.ok(prompt.includes('hostname -s 2>/dev/null || hostname'));
-  assert.ok(prompt.includes('-d "{\\"agent_name\\":\\"$SC_AGENT_NAME\\",\\"host\\":\\"$SC_HOST\\"}"'));
-  assert.ok(!prompt.includes("-d '{}'"));
+  assert.ok(prompt.includes('Send your agent_name and host if known in the JSON body, or send {}.'));
 
-  // A slug is reduced to safe characters; no slug or a manual token keeps the legacy names.
+  // A slug is reduced to safe characters, and an empty slug keeps the default path.
   assert.ok(buildPrompt({ ...base, workspaceSlug: 'a b;rm -rf', bootstrap: { code: 'c' } }).includes('/abrm-rf.token'));
   const legacy = buildPrompt({ ...base, workspaceSlug: '', bootstrap: { code: 'c' } });
   assert.ok(legacy.includes('~/.config/shared-context/token'));
-  const manual = buildPrompt({ ...base, token: 'sc_secret' });
-  assert.ok(manual.includes("export SHARED_CONTEXT_TOKEN='sc_secret'"));
-  assert.ok(!manual.includes('.token'));
 });
 
 test('agents tab renames in a modal that respects the strict CSP and iOS Safari quirks', async () => {

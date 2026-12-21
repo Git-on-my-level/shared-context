@@ -1921,70 +1921,51 @@ function workspaceHandle(slug, siblings = []) {
   const clash = siblings.some((other) => clean(other) !== own && (clean(other) === base || strip(other).base === base));
   return clash ? base + '-' + tail.slice(0, 6) : base;
 }
-// One source for the quick-start prompt. circle = {name, slug} narrows to one circle;
-// circles = [{name, slug}] lists a token's circles; token replaces the placeholder.
-// bootstrap = {code, expires_at} swaps the token for a single-use setup code that the
-// agent exchanges once and stores at ~/.config/shared-context/<handle>.token, so an agent
-// that joins several workspaces keeps one token file, env var and MCP entry for each.
-// workspaceSlug is the short handle from workspaceHandle(), not necessarily the raw slug.
-function buildPrompt({ origin, workspaceName, workspaceSlug = '', circle = null, circles = [], token = null, bootstrap = null }) {
+// The workspace handle keeps each durable file and bridge entry separate.
+function setupCredentialSteps({ origin, file, bootstrap, rotated = false }) {
+  const expiry = bootstrap.expires_at
+    ? 'at ' + new Date(bootstrap.expires_at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+    : 'in 10 minutes';
+  return [
+    '1. Detect your runtime. Prefer native MCP OAuth or a host-managed connector at ' + origin + '/mcp, or a host-provided SHARED_CONTEXT_TOKEN for this hub with the requested access. Verify the connection before using the code.',
+    rotated
+      ? '   If rotating a credential in a writable host secret store, exchange the code once and replace the old secret there. Reload the connector or environment so it stops using the revoked value.'
+      : '   If your host can securely store a new secret, you may exchange the code once and store the result as SHARED_CONTEXT_TOKEN for this connection.',
+    '2. If you have no managed option and your home persists across sessions, exchange the code once and save the credential to ' + file + ' with mode 0600. ' +
+      (rotated ? 'Replace the existing dedicated token file atomically and reload any client that cached it.' : 'Make the file private before writing the token.'),
+    '3. If your sandbox or container is ephemeral and has no durable secret store, warn your human now that this connection is session-only and will not survive a fresh turn or container reset. Point them to native MCP OAuth or a host-managed secret or connector for durable access. Keep the exchanged token only in memory or the current process environment.',
+    '',
+    'If a code exchange is needed, POST to ' + origin + '/api/tokens/exchange with Authorization: Bearer ' + bootstrap.code + ' and Content-Type: application/json. Send ' +
+      (rotated ? 'your host if known' : 'your agent_name and host if known') + ' in the JSON body, or send {}.',
+    'The 10-minute single-use code expires ' + expiry + '. Read the reply token privately and pass it to the selected credential destination without displaying the reply. On 409 or 410 ask your human for a fresh ' + (rotated ? 'rotation' : 'setup') + ' prompt. Never reuse a consumed code.',
+    'Never put a permanent credential in prompts, commits, logs, or circle file storage. Send it only to this hub as Authorization: Bearer via your connector, environment, or private token file.',
+  ];
+}
+
+function buildPrompt({ origin, workspaceName, workspaceSlug = '', circle = null, bootstrap }) {
   const one = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
   const url = origin + '/mcp';
-  const label = (c) => one(c.name) + ' (' + c.slug + ')';
-  let where = one(workspaceName);
-  if (circle) where += ' / circle ' + label(circle);
-  else if (circles.length) where += ' — circles: ' + circles.map(label).join(', ');
+  const where = one(workspaceName) + (circle ? ' / circle ' + one(circle.name) + ' (' + circle.slug + ')' : '');
   const args = circle ? '{"circle":"' + circle.slug + '"}' : '{}';
-  const secret = token || '<YOUR_TOKEN>';
   const slug = String(workspaceSlug || '').toLowerCase().replace(/[^a-z0-9-]/g, '');
-  const scoped = bootstrap && slug;
-  const file = '~/.config/shared-context/' + (scoped ? slug + '.token' : 'token');
-  const envVar = scoped ? 'SHARED_CONTEXT_TOKEN_' + slug.toUpperCase().replace(/-/g, '_') : 'SHARED_CONTEXT_TOKEN';
-  const server = scoped ? 'shared-context-' + slug : 'shared-context';
-  const bridgeArgs = ['--url', url].concat(scoped ? ['--workspace', slug] : []).map((v) => '"' + v + '"').join(', ');
-  const expiry = bootstrap?.expires_at ? new Date(bootstrap.expires_at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'in 10 minutes';
-  const connect = bootstrap
-    ? [
-        '## Connect (one-time setup)',
-        '- MCP endpoint: ' + url + ' (Streamable HTTP, JSON-RPC 2.0, POST only)',
-        '- Run this once now. It trades a single-use setup code (expires ' + expiry + ') for your own token and saves it to ' + file + ' (mode 600). The code stops working after this.',
-        '',
-        "- First set SC_AGENT_NAME to your own short name (for example the tool or bot you are: letters, digits, spaces, dashes). It labels your token in the human's Agents list. host is your machine name.",
-        '',
-        "  SC_AGENT_NAME='YOUR_AGENT_NAME'",
-        '  (umask 077 && mkdir -p ~/.config/shared-context && SC_HOST="$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)" && curl -fsS -X POST ' + origin + "/api/tokens/exchange -H 'Accept: text/plain' -H 'Content-Type: application/json' -H 'Authorization: Bearer " + bootstrap.code + "' -d \"{\\\"agent_name\\\":\\\"$SC_AGENT_NAME\\\",\\\"host\\\":\\\"$SC_HOST\\\"}\" -o " + file + ') && chmod 600 ' + file + " && echo 'Shared Context token saved'",
-        '',
-        '- A 409 or 410 means the code was already used or has expired: ask your human for a fresh setup prompt. Never guess or reuse codes.',
-        '- Never print, paste, log or commit the saved token. Load it in each session:',
-        '',
-        '  export ' + envVar + '="$(cat ' + file + ')"',
-      ]
-    : [
-        '## Connect',
-        '- MCP endpoint: ' + url + ' (Streamable HTTP, JSON-RPC 2.0, POST only)',
-        '- Auth: Authorization: Bearer $SHARED_CONTEXT_TOKEN, or OAuth if your client supports it (approves one circle for one hour).',
-        '- Keep the token in an env var, OS keychain or your agent’s secret settings. Never put it in git, logs or chat.',
-        '',
-        "  export SHARED_CONTEXT_TOKEN='" + secret + "'",
-      ];
+  const file = '~/.config/shared-context/' + (slug ? slug + '.token' : 'token');
+  const server = slug ? 'shared-context-' + slug : 'shared-context';
+  const bridgeArgs = JSON.stringify(['--url', url].concat(slug ? ['--workspace', slug] : []));
   return [
     '# Shared Context: agent quick start',
     '',
     'You are connecting to Shared Context (' + where + '): a shared SQL database with commit history and file storage that people and agents work in together. It is the source of truth for this work.',
     '',
-    ...connect,
-    '  claude mcp add --transport http ' + server + ' ' + url + ' --header "Authorization: Bearer $' + envVar + '"',
+    '## Connect to ' + url + ' (Streamable HTTP MCP)',
+    ...setupCredentialSteps({ origin, file, bootstrap }),
     '',
-    'Other MCP clients (JSON config):',
-    '  {"mcpServers": {"' + server + '": {"url": "' + url + '", "headers": {"Authorization": "Bearer ${' + envVar + '}"}}}}',
+    'Configure the MCP client using its secret reference or environment support. For native OAuth in Claude Code:',
+    '  claude mcp add --transport http ' + server + ' ' + url,
     '',
-    'Client only speaks stdio? Install the zero-dependency bridge once (needs Node 18+), then register it as the command:',
+    'For a stdio-only client, use the zero-dependency bridge (Node 18+). On a durable machine install it once:',
     '  mkdir -p ~/.local/bin && curl -fsSL ' + origin + '/sc-mcp.mjs -o ~/.local/bin/sc-mcp && chmod +x ~/.local/bin/sc-mcp',
-    '  {"mcpServers": {"' + server + '": {"command": "sc-mcp", "args": [' + bridgeArgs + ']}}}',
-    '  It reads your token file itself' + (scoped ? '' : ' (or SHARED_CONTEXT_TOKEN)') + ', so no env var or restart is needed after a token rotation.',
-    '',
-    'No MCP client? Call it from a script:',
-    '  curl -s ' + url + " -H 'Content-Type: application/json' -H \"Authorization: Bearer $" + envVar + "\" -d '" + '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"discover","arguments":' + args + "}}'",
+    '  {"mcpServers": {"' + server + '": {"command": "sc-mcp", "args": ' + bridgeArgs + '}}}',
+    '  The bridge reads SHARED_CONTEXT_TOKEN before the workspace token file. Give each MCP entry only its own credential. The bridge can pick up a rotated token file on a 401.',
     '',
     '## Tools',
     '- discover {circle?}: circles (none yet is fine; new ones appear automatically), conventions, permissions, schemas, row counts, recent commits, head_commit_id',
@@ -2027,35 +2008,19 @@ function buildPrompt({ origin, workspaceName, workspaceSlug = '', circle = null,
     'Confirm you can connect by calling discover and reply with the circle names and one-line summaries.',
   ].join('\n');
 }
-// The prompt that goes with Rotate: short, because the agent already has the house rules. Same single-use
-// code and exchange as the setup prompt, but the code swaps the secret of the token it already has,
-// so the agent's name, access and place in the Agents list stay as they were.
+// Rotate swaps the secret on the same token, so the agent retains its name and access.
 function buildReconnectPrompt({ origin, workspaceName, workspaceSlug = '', bootstrap }) {
   const one = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
   const slug = String(workspaceSlug || '').toLowerCase().replace(/[^a-z0-9-]/g, '');
   const file = '~/.config/shared-context/' + (slug ? slug + '.token' : 'token');
-  const envVar = slug ? 'SHARED_CONTEXT_TOKEN_' + slug.toUpperCase().replace(/-/g, '_') : 'SHARED_CONTEXT_TOKEN';
-  const expiry = new Date(bootstrap.expires_at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
   return [
-    '# Shared Context: replace your saved token',
+    '# Shared Context: reconnect your agent',
     '',
-    'Your human rotated your Shared Context token for ' + one(workspaceName) + ' (' + origin + '/mcp). The old token no longer works, so a 401 from this hub is expected until you finish this. Your name and access are unchanged.',
+    'Your human rotated your Shared Context token for ' + one(workspaceName) + ' (' + origin + '/mcp). The previous token is revoked. Your name and access are unchanged.',
     '',
-    '## Replace it (one time)',
-    '- Run this once now. It trades a single-use setup code (expires ' + expiry + ') for your new token and overwrites the saved token file (mode 600). The code stops working after this.',
-    '- If you keep your Shared Context token in a different file for this hub, change ' + file + ' below to that file. Do not create a second copy.',
+    ...setupCredentialSteps({ origin, file, bootstrap, rotated: true }),
     '',
-    '  (umask 077 && mkdir -p ~/.config/shared-context && SC_HOST="$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)" && curl -fsS -X POST ' + origin + "/api/tokens/exchange -H 'Accept: text/plain' -H 'Content-Type: application/json' -H 'Authorization: Bearer " + bootstrap.code + "' -d \"{\\\"host\\\":\\\"$SC_HOST\\\"}\" -o " + file + '.new && chmod 600 ' + file + '.new && mv ' + file + '.new ' + file + " && echo 'Shared Context token replaced')",
-    '',
-    '- A 409 or 410 means the code was already used or has expired: ask your human to rotate again. Never guess or reuse codes.',
-    '- Never print, paste, log or commit the token. Load it in each session:',
-    '',
-    '  export ' + envVar + '="$(cat ' + file + ')"',
-    '',
-    '## Then',
-    '- Remove the old token from anywhere else you stored it (shell profile, MCP client settings, secret manager) and point those at the new file or value.',
-    '- Restart or reload your MCP client if it cached the old token.',
-    '- Confirm by calling discover and reply with one line.',
+    'Use the existing private token path if it differs. Clear a stale SHARED_CONTEXT_TOKEN override if you switch to a file. Confirm by calling discover and reply with one line.',
   ].join('\n');
 }
 // Copy text that is still being produced. ClipboardItem keeps the user gesture alive in
@@ -2150,7 +2115,7 @@ function quickStartCard() {
   return h(
     'section',
     { class: 'card quick-start' },
-    cardHead('Connect an agent', { sub: 'One prompt connects it, saves its own token and teaches it the house rules.' }),
+    cardHead('Connect an agent', { sub: 'One prompt lets your agent choose how to connect and learn the workspace rules.' }),
     h('div', { class: 'quick-row' }, field('Access to', scope), access, h('div', { class: 'quick-action' }, setup)),
     note,
     fallback,
@@ -2165,7 +2130,7 @@ async function viewAgents(seq) {
   const endpoint = h(
     'section',
     { class: 'card' },
-    cardHead('MCP endpoint', { sub: 'For clients that sign in with OAuth or take a token by hand' }),
+    cardHead('MCP endpoint', { sub: 'Use native MCP OAuth or a host-managed connector for access across sessions' }),
     copyField(location.origin + '/mcp', 'MCP endpoint URL'),
   );
   mount(seq, head, quickStartCard(), tokensCard, endpoint);
@@ -2359,8 +2324,7 @@ function grantFields(preset) {
 }
 
 function mintToken() {
-  const ws = state.ws;
-  const { circles, kind, picker, sync, grant: readGrant } = grantFields(null);
+  const { kind, picker, sync, grant: readGrant } = grantFields(null);
   const expires = selectEl('expires', { '': 'Never', 7: 'In 7 days', 30: 'In 30 days', 90: 'In 90 days' }, '');
   openModal({
     title: 'New token',
@@ -2373,7 +2337,7 @@ function mintToken() {
     ],
     footer: footer('Cancel', 'Create token'),
     onSubmit: async (data) => {
-      const { allowed, body: reach } = readGrant(data);
+      const { body: reach } = readGrant(data);
       const days = Number(data.get('expires')) || 0;
       const { token } = await api('tokens', 'POST', {
         label: data.get('label').trim(),
@@ -2382,46 +2346,19 @@ function mintToken() {
         expires_at: days ? new Date(Date.now() + days * 86400000).toISOString() : null,
       });
       modalBusy = false;
-      // The secret lives only in this closure and the modal DOM; both are dropped on close.
-      let secret = token;
-      const picked = allowed.map((id) => circles.find((c) => c.id === id)).filter(Boolean);
-      const tokenPrompt = () =>
-        secret
-          ? buildPrompt({
-              origin: location.origin,
-              workspaceName: ws.name,
-              circle: picked.length === 1 ? picked[0] : null,
-              circles: picked.length > 1 ? picked : [],
-              token: secret,
-            })
-          : '';
-      const fallback = h('textarea', { class: 'mono prompt-fallback', rows: 6, readOnly: true, hidden: true, 'aria-label': 'Prompt with token', spellcheck: 'false' });
-      const [promptBtn, live] = copyButton('Copy as agent prompt', tokenPrompt, {
-        announce: 'Prompt with token copied to clipboard',
-        onFail: () => {
-          fallback.value = tokenPrompt();
-          fallback.hidden = false;
-          fallback.focus();
-          fallback.select();
-        },
-      });
       openModal({
         title: 'Token created',
         size: 'md',
         body: [
           h('p', { class: 'modal-text' }, 'Copy it now. You won’t be able to see it again.'),
           copyField(token, 'Token secret', { primary: true }),
-          h('div', { class: 'token-prompt' }, promptBtn, live, fallback),
         ],
         footer: [h('button', { type: 'submit' }, 'Done')],
         onSubmit: async () => {
           modalBusy = false;
           closeModal();
         },
-        onClose: () => {
-          secret = null;
-          route();
-        },
+        onClose: route,
       });
       dialog.querySelector('.copy-btn').focus();
     },

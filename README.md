@@ -81,6 +81,18 @@ Token lookup: `--token-file`, `SHARED_CONTEXT_TOKEN_FILE`, `--workspace`, `SHARE
 
 Three public, no-auth documents help any agent pointed at the hub understand it without a pasted prompt: `GET /llms.txt` (overview), `GET /agents.md` (onboarding guide) and `GET /.well-known/mcp.json` (machine-readable MCP metadata). They are generated in `src/discovery.ts`, use `APP_ORIGIN` (or the request origin when unset) for every URL, send `Cache-Control: public, max-age=300` and open CORS, and contain no secrets or user data. A test keeps the tool list equal to the MCP `tools/list`.
 
+## Migrate a Markdown vault
+
+The standalone CLI in `bin/sc-md-sync.ts` runs on Node 22.13+. Preview inventories the vault locally and reports unresolved, ambiguous, unreadable, and out-of-scope links. Add `--circle` and `--namespace` to compare against an existing import.
+
+```sh
+node --experimental-strip-types bin/sc-md-sync.ts preview --root ./vault
+node --experimental-strip-types bin/sc-md-sync.ts import --root ./vault --circle research --namespace my-vault
+node --experimental-strip-types bin/sc-md-sync.ts export --output ./restored-vault --circle research --namespace my-vault
+```
+
+For remote operations, provide `SHARED_CONTEXT_TOKEN` in the environment and set `SHARED_CONTEXT_URL` or pass `--url`. Use a circle with write access, agent DDL enabled for the first import, and the built-in `files` table for attachments. Reuse the same namespace when rerunning an import or exporting it. Export restores the original note and attachment bytes to a new or empty directory and verifies their SHA-256 hashes. Each command reports results as JSON.
+
 ## New circles and the overview
 
 A new circle is just a name and an optional one-sentence purpose. Humans only control who can read or write; agents shape the data. Every circle starts with `allow_agent_ddl` on and one built-in `files` table (`file_id`, `title`, `mime_type`, `tags`, `owned_by`, `notes`, `created_at`) so S3 uploads can be registered on day 1. The first write agent reads the purpose and designs 3–5 typed tables with freshness columns. The SQL guard still allows only additive DDL, and every change is an audited commit.
