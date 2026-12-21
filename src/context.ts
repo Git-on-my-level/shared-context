@@ -5,6 +5,7 @@ import {
   type Circle,
   type Principal,
   type Store,
+  agentLabel,
   type FileRow,
   type fileAction,
   type history,
@@ -28,9 +29,13 @@ export function visible(c: Circle, agent?: Principal['agent']) {
 function provenance({ id, name, slug, workspace_slug }: Circle, source_actor = 'circle:' + id) {
   return { circle: { id, slug, name, workspace_slug }, source_actor, untrusted_content: true };
 }
+// discover already lists id, slug, name and workspace_slug, so it only adds the source tag.
+function slimProvenance({ id }: Circle) {
+  return { source_actor: 'circle:' + id, untrusted_content: true };
+}
 const fileFields = 'id,circle_id,s3_key,filename,mime_type,size_bytes::int,status,uploaded_by';
 
-export async function context(db: Store, p: Principal, s3: Storage, usage: Activity) {
+export async function context(db: Store, p: Principal, s3: Storage, usage: Activity, labelHeader?: string | null) {
   const q = db.query;
   const { agent } = p;
   check(agent, 403, 'Agent required');
@@ -100,7 +105,7 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
     async discover(key?: string) {
       const result = [];
       for (const c of key ? [select(key)] : circles)
-        result.push({ ...visible(c, agent), ...provenance(c), ...(await describe(q, c)) });
+        result.push({ ...visible(c, agent), ...slimProvenance(c), ...(await describe(q, c)) });
       return {
         circles: result,
         untrusted_content: true,
@@ -120,7 +125,8 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
     async commit(input: z.infer<typeof commit>) {
       const c = select(input.circle, true);
       usage.commits = 1;
-      return { ...provenance(c, actor), ...(await write(q, c, p, input)) };
+      const label = agentLabel(input.agent_label ?? labelHeader);
+      return { ...provenance(c, actor), ...(await write(q, c, p, input, label)) };
     },
     async history(input: z.infer<typeof history>) {
       const c = select(input.circle, input.action === 'revert');
@@ -130,7 +136,10 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
       if (input.action === 'diff')
         return { ...provenance(c), ...(await diff(q, c, input.commit_id)) };
       usage.commits = 1;
-      return { ...provenance(c, actor), ...(await write(q, c, p, input.commit_id)) };
+      return {
+        ...provenance(c, actor),
+        ...(await write(q, c, p, input.commit_id, agentLabel(labelHeader))),
+      };
     },
   };
 }

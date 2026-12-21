@@ -40,7 +40,7 @@ const tools = [
   ),
   tool(
     'commit',
-    'Apply one atomic SQL batch in a circle. Use expected_head to detect conflicts. Every table needs a PRIMARY KEY. Additive DDL and row changes only; DDL only where discover shows allow_agent_ddl: true.',
+    'Apply one atomic SQL batch in a circle. Use expected_head to detect conflicts. Every table needs a PRIMARY KEY. Additive DDL and row changes only; DDL only where discover shows allow_agent_ddl: true. Optional agent_label (or X-Agent-Label header) names the bot on a shared token in _commits.',
     commit,
     (h, s) => h.commit(s),
   ),
@@ -149,7 +149,7 @@ export function mcp(app: Hono<Bindings>) {
           case 'tools/call': {
             const t = tools.find((t) => t.definition.name === params.name);
             if (!t) return failure(id, -32602, 'Unknown tool');
-            return t.call(id, await context(db, p, c.var.s3, c.var.usage), params.arguments ?? {});
+            return t.call(id, await context(db, p, c.var.s3, c.var.usage, c.req.header('x-agent-label')), params.arguments ?? {});
           }
           default:
             return failure(id, -32601, 'Method not found');

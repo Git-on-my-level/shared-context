@@ -16,21 +16,62 @@ const shared = 'shared_context_sql_exec';
 const summary =
   'id,parent_commit_id,author_email,author_agent_label,message,tables_touched,row_changes_count,truncated,reverts_commit_id,created_at';
 
+const EXACT_ROWS_LIMIT = 1000;
+const commitsComment =
+  'Read-only commit history (use the history tool). Columns: ' + summary.replaceAll(',', ', ');
+type Described = {
+  name: string;
+  kind: string;
+  approx_rows: number;
+  columns: unknown[];
+  comment: string | null;
+};
 export async function describe(q: Query, c: Circle) {
-  const tables = await q(
+  const tables = await q<Described>(
     `SELECT t.relname AS name,CASE t.relkind WHEN 'v' THEN 'view' ELSE 'table' END AS kind,
     obj_description(t.oid,'pg_class') AS comment,
-    greatest(0,t.reltuples)::bigint::float8 AS approx_rows,
-    json_agg(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),
+    greatest(0,t.reltuples,coalesce(max(s.n_live_tup),0))::bigint::float8 AS approx_rows,
+    json_agg(json_strip_nulls(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),
       'nullable',NOT a.attnotnull,'pk',coalesce(a.attnum=ANY(p.conkey),false),
-      'comment',col_description(t.oid,a.attnum)) ORDER BY a.attnum) AS columns
+      'comment',col_description(t.oid,a.attnum))) ORDER BY a.attnum) AS columns
     FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
     JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
     LEFT JOIN pg_constraint p ON p.conrelid=t.oid AND p.contype='p'
+    LEFT JOIN pg_stat_user_tables s ON s.relid=t.oid
     WHERE n.nspname=$1 AND t.relkind IN ('r','v')
     GROUP BY t.oid,t.relname,t.relkind,t.reltuples ORDER BY t.relname`,
     [c.schema_name],
   );
+  // reltuples stays 0/-1 until ANALYZE and n_live_tup can lag, so count small tables exactly.
+  const small = tables.filter(
+    (t) => t.kind === 'table' && Number(t.approx_rows) <= EXACT_ROWS_LIMIT,
+  );
+  if (small.length) {
+    await q('SAVEPOINT describe_counts');
+    try {
+      await q("SET LOCAL statement_timeout = '1500ms'");
+      const rows = await q<{ i: number; n: number }>(
+        small
+          .map(
+            (t, i) =>
+              'SELECT ' + i + ' AS i,count(*)::float8 AS n FROM (SELECT 1 FROM ' +
+              quote(c.schema_name) + '.' + quote(t.name) + ' LIMIT ' + (EXACT_ROWS_LIMIT + 1) + ') AS x',
+          )
+          .join(' UNION ALL '),
+      );
+      for (const r of rows) small[Number(r.i)].approx_rows = Number(r.n);
+    } catch {
+      await q('ROLLBACK TO SAVEPOINT describe_counts');
+    } finally {
+      await q('RELEASE SAVEPOINT describe_counts');
+    }
+  }
+  for (const t of tables)
+    if (t.name === '_commits') {
+      // The view's shape is fixed, so describe it once in a comment instead of 10 column objects.
+      t.columns = [];
+      t.comment = commitsComment;
+    }
   return { tables, commits: await log(q, c, { action: 'log', limit: 5 }) };
 }
 async function enter(q: Query, role: string, schema: string) {
@@ -179,6 +220,7 @@ export async function write(
   c: Circle,
   p: Principal,
   input: z.infer<typeof commit> | string,
+  attribution = '',
 ) {
   const target = typeof input === 'string' ? input : null;
   const locked = found(
@@ -220,7 +262,7 @@ export async function write(
       head,
       p.user.id,
       p.user.email,
-      p.agent?.label ?? null,
+      p.agent ? p.agent.label + (attribution ? ' (' + attribution + ')' : '') : null,
       message,
       typeof input === 'string' ? statements.map((s) => s.sql).join(';\n') : input.sql,
       target,

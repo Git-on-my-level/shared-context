@@ -110,7 +110,8 @@ export function storage(config: StorageConfig, clock = () => new Date(), send = 
       ),
     get: (key) => sign('GET', key),
     async verify(key, file) {
-      const r = await send(await sign('HEAD', key), { method: 'HEAD', redirect: 'error' });
+      // Workers reject redirect:'error' without a compat flag. 'manual' leaves a 3xx unfollowed, and r.ok is false for it.
+      const r = await send(await sign('HEAD', key), { method: 'HEAD', redirect: 'manual' });
       return (
         r.ok &&
         r.headers.get('content-length') === String(file.size_bytes) &&

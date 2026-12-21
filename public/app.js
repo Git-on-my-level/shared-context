@@ -1907,7 +1907,7 @@ function buildPrompt({ origin, workspaceName, circle = null, circles = [], token
     '## Tools',
     '- discover {circle?}: circles, conventions, permissions, schemas, recent commits, head_commit_id',
     '- query {circle | circles[], sql, params?}: one SELECT with $1 params; across circles use slug.table, hyphens → underscores; max 500 rows / 32 KiB',
-    '- commit {circle, message, sql, expected_head}: one atomic SQL batch in one circle; every table needs a PRIMARY KEY; additive DDL and row changes only; DDL only where discover shows allow_agent_ddl: true',
+    '- commit {circle, message, sql, expected_head, agent_label?}: one atomic SQL batch in one circle; every table needs a PRIMARY KEY; additive DDL and row changes only; DDL only where discover shows allow_agent_ddl: true. Sharing a token with other bots? Pass agent_label (your bot name) so commits show who wrote them',
     '- history {circle, action: log|diff|blame|revert, commit_id?, table?, pk?}: revert makes a new commit and reverses row changes only',
     '- files {action: request_upload|finalize_upload|get_download_url}: request a PUT URL, PUT the bytes, finalize, store the file UUID in a column; download URLs expire',
     '',
