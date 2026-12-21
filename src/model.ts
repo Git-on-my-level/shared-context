@@ -90,7 +90,7 @@ export const history = z.strictObject({
 // required fields are enforced by the superRefine below.
 const fileFields = {
   request_upload: ['filename', 'mime_type', 'size_bytes'],
-  finalize_upload: ['file_id', 'sha256', 'register'],
+  finalize_upload: ['file_id', 'sha256', 'register', 'expected_head', 'agent_label'],
   get_download_url: ['file_id'],
   delete: ['file_id'],
   list: ['status', 'limit'],
@@ -115,6 +115,8 @@ export const fileAction = z
     file_id: id.optional(),
     sha256: z.string().regex(/^[0-9a-fA-F]{64}$/, 'sha256 must be 64 hex characters').optional(),
     register: register.optional(),
+    expected_head: id.nullable().optional(),
+    agent_label: z.string().max(200).optional(),
     status: z.enum(['ready', 'pending', 'all']).optional(),
     limit: z.int().min(1).max(200).optional(),
   })
@@ -133,13 +135,13 @@ export const fileAction = z
       : v.action === 'list'
         ? { action: v.action, circle: v.circle, status: v.status ?? 'ready', limit: v.limit ?? 50 }
         : v.action === 'finalize_upload'
-          ? { action: v.action, circle: v.circle, file_id: v.file_id!, sha256: v.sha256?.toLowerCase(), register: v.register }
+          ? { action: v.action, circle: v.circle, file_id: v.file_id!, sha256: v.sha256?.toLowerCase(), register: v.register, expected_head: v.expected_head, agent_label: v.agent_label }
           : { action: v.action, circle: v.circle, file_id: v.file_id! },
   );
 export type FileAction =
   | ({ action: 'request_upload'; circle?: string } & Upload)
   | { action: 'get_download_url' | 'delete'; circle?: string; file_id: string }
-  | { action: 'finalize_upload'; circle?: string; file_id: string; sha256?: string; register?: Register }
+  | { action: 'finalize_upload'; circle?: string; file_id: string; sha256?: string; register?: Register; expected_head?: string | null; agent_label?: string }
   | { action: 'list'; circle?: string; status: 'ready' | 'pending' | 'all'; limit: number };
 export const scopes = z
   .array(z.enum(['read', 'write']))
@@ -212,6 +214,7 @@ export type FileRow = Upload & {
   s3_key: string;
   status: 'pending' | 'ready';
   uploaded_by: string;
+  sha256: string | null;
 };
 export type Query = <T = Record<string, unknown>>(sql: string, params?: unknown[]) => Promise<T[]>;
 // Self-reported by an agent's machine and client. Display text only, never used for access.

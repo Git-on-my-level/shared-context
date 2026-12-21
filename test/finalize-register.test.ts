@@ -48,8 +48,13 @@ test('finalize_upload with register saves the files row and a commit in one call
   const list = await docs.run('files', { action: 'list' });
   assert.equal(list.files[0].registered, true);
   // Registering again (same id) is an upsert, not a duplicate; omitted fields keep their value.
-  const again = await docs.run('files', { action: 'finalize_upload', file_id: id, register: {} }, 409);
-  assert.match(JSON.stringify(again), /Already finalized/);
+  const again = await docs.run('files', { action: 'finalize_upload', file_id: id, register: { notes: 'second' } });
+  assert.equal(again.registered, true);
+  assert.equal(again.sha256, done.sha256);
+  const rows = (await docs.run('query', { sql: 'SELECT title,notes FROM files' })).rows;
+  assert.deepEqual(rows, [{ title: "Ops; 'plan' \\ v1", notes: 'second' }]);
+  // Finalizing again without register is still an error.
+  await docs.run('files', { action: 'finalize_upload', file_id: id }, 409);
 });
 
 test('register {} uses the filename as title; omitting register keeps the old response', async () => {
@@ -58,7 +63,7 @@ test('register {} uses the filename as title; omitting register keeps the old re
   const a = await t.put(docs, 'one.csv');
   const b = await t.put(docs, 'two.csv');
   const plain = await docs.run('files', { action: 'finalize_upload', file_id: a.id });
-  assert.equal('registered' in plain, false);
+  assert.equal(plain.registered, false);
   assert.equal('commit_id' in plain, false);
   const reg = await docs.run('files', { action: 'finalize_upload', file_id: b.id, register: {} });
   assert.equal(reg.registered, true, JSON.stringify(reg));
@@ -73,7 +78,7 @@ test('a failed registration still finalizes the upload and says why', async () =
   const done = await blank.run('files', { action: 'finalize_upload', file_id: id, register: { title: 'x' } });
   assert.equal(done.status, 'ready');
   assert.equal(done.registered, false);
-  assert.ok(done.register_error);
+  assert.match(done.register_error, /^the circle files table rejected the row: .+/);
   assert.equal('commit_id' in done, false);
   assert.equal((await blank.run('files', { action: 'list' })).files[0].status, 'ready');
 });
@@ -152,4 +157,43 @@ test('discover reports freshness per circle in structuredContent and the text in
   assert.match(rpc.result.content[0].text, /\n {2}freshness: last_commit=\d{4}-\d\d-\d\dT\d\d:\d\dZ stale=2 unregistered_files=0\n/);
   const text = (await (await t.rpc(blank.rw.token, 'tools/call', { name: 'discover', arguments: {} })).json()).result.content[0].text;
   assert.match(text, /freshness: last_commit=none stale=n\/a unregistered_files=n\/a/);
+});
+
+test('register honors expected_head and agent_label like commit, and a head conflict can be retried', async () => {
+  const t = await circles();
+  const docs = await t.mk('docs', 'starter');
+  const a = await t.put(docs, 'a.csv');
+  const head = (await docs.run('discover')).circles[0].head_commit_id;
+  const ok = await docs.run('files', {
+    action: 'finalize_upload', file_id: a.id, register: {}, expected_head: head, agent_label: 'astra-bot',
+  });
+  assert.equal(ok.registered, true);
+  const log = await docs.run('history', { action: 'log', limit: 1 });
+  assert.match(log.commits[0].author_agent_label, /\(astra-bot\)$/);
+  // A stale head: the upload stays finalized, registration reports the conflict, and a retry with the new head works.
+  const b = await t.put(docs, 'b.csv');
+  const stale = await docs.run('files', { action: 'finalize_upload', file_id: b.id, register: {}, expected_head: head });
+  assert.equal(stale.status, 'ready');
+  assert.equal(stale.registered, false);
+  assert.equal(stale.register_code, 'head_conflict');
+  assert.equal(stale.head_commit_id, ok.commit_id);
+  assert.equal((await docs.run('query', { sql: 'SELECT count(*) AS n FROM files' })).rows[0].n, 1);
+  const retry = await docs.run('files', { action: 'finalize_upload', file_id: b.id, register: {}, expected_head: stale.head_commit_id });
+  assert.equal(retry.registered, true);
+  assert.equal((await docs.run('query', { sql: 'SELECT count(*) AS n FROM files' })).rows[0].n, 2);
+});
+
+test('legacy finalize reports whether the file is already registered; bad arguments name the field', async () => {
+  const t = await circles();
+  const docs = await t.mk('docs', 'starter');
+  const blank = await t.mk('blank', 'blank');
+  const a = await t.put(docs);
+  assert.equal((await docs.run('files', { action: 'finalize_upload', file_id: a.id })).registered, false);
+  const b = await t.put(blank);
+  assert.equal((await blank.run('files', { action: 'finalize_upload', file_id: b.id })).registered, null);
+  const body = await (await t.rpc(docs.rw.token, 'tools/call', { name: 'files', arguments: { circle: 'docs', action: 'list', bogus_field: 1 } })).json();
+  assert.equal(body.error.code, -32602);
+  assert.match(body.error.message, /^Invalid arguments: .*bogus_field/);
+  const wrongType = await (await t.rpc(docs.rw.token, 'tools/call', { name: 'files', arguments: { circle: 'docs', action: 'list', limit: 'many' } })).json();
+  assert.match(wrongType.error.message, /limit/);
 });
