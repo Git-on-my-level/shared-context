@@ -256,7 +256,11 @@ export async function write(
     input.expected_head !== undefined &&
     input.expected_head !== head
   )
-    throw new Problem(409, 'Head changed. Review history and retry.', { head_commit_id: head });
+    throw new Problem(409, 'Head changed. Review history and retry.', {
+      code: 'head_conflict',
+      head_commit_id: head,
+      expected_head: input.expected_head,
+    });
   const { message, statements }: { message: string; statements: Statement[] } =
     typeof input === 'string'
       ? await revertPlan(q, c, input)

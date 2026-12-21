@@ -345,3 +345,25 @@ test('the quick-start prompt offers the sc-mcp stdio bridge next to direct HTTP'
   assert.ok(manual.includes('(or SHARED_CONTEXT_TOKEN)'));
   assert.ok(!scoped.includes('sc_secret') && !scoped.includes('sc-mcp --token'));
 });
+
+test('a missing token says why: no file, an unused default token, an empty file', async () => {
+  const server = await mock((_s, res) => res.writeHead(200).end());
+  try {
+    const home = mkdtempSync(join(tmpdir(), 'sc-mcp-home2-'));
+    const dir = join(home, '.config', 'shared-context');
+    mkdirSync(dir, { recursive: true });
+    const message = async (args: string[]) =>
+      (await run(['--url', server.url, ...args], [rpc(1, 'tools/list')], { HOME_OVERRIDE: home })).out[0].error.message as string;
+
+    assert.match(await message(['--workspace', 'omi']), /No token file at .*omi\.token\. Ask your human/);
+    writeFileSync(join(dir, 'token'), 'default-token');
+    const mixed = await message(['--workspace', 'omi']);
+    assert.match(mixed, /shared-context\/token exists, but --workspace omi only reads .*omi\.token \(it never falls back/);
+    assert.doesNotMatch(mixed, /default-token/);
+    writeFileSync(join(dir, 'omi.token'), '  \n');
+    assert.match(await message(['--workspace', 'omi']), /omi\.token is empty/);
+    assert.equal(server.seen.length, 0);
+  } finally {
+    await server.close();
+  }
+});
