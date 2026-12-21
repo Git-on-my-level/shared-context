@@ -189,6 +189,14 @@ export function api(app: Hono<Bindings>) {
   }));
   app.get(scope + '/usage', scoped((_, db, p, w) => usageReport(db, w, p.user), false));
   app.get(scope + '/usage/daily', scoped((_, db, _p, w) => usageDaily(db, w), false));
+  // The Agents page for one workspace: the caller's tokens that reach it, either a workspace-wide
+  // grant for this workspace or a circle grant that includes at least one of its circles.
+  app.get(scope + '/tokens', scoped(async (_, db, p, w) => {
+    const ids = new Set((await db.query<{ id: string }>('SELECT id FROM circles WHERE workspace_id=$1', [w.id])).map(r => r.id));
+    const tokens = (await db.tokens(p.user.id)).filter(t =>
+      t.workspace_id ? t.workspace_id === w.id : t.allowed_circle_ids.some(id => ids.has(id)));
+    return { tokens };
+  }, false));
   app.get(scope + '/circles', scoped(async (_, db, p, w) =>
     ({ circles: await listCircles(db, p, w.id) }), false));
   app.post(scope + '/circles', route(createCircle, 201));
