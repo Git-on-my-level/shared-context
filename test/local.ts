@@ -38,6 +38,15 @@ export function migrateTemplates(sql: DatabaseSync) {
     .replaceAll(/REFERENCES \w+/g, '$& (id)'));
 }
 
+// Execute 004's column, translating only PostgreSQL syntax. Safe to repeat like the real file.
+export function migrateWorkspaceTokens(sql: DatabaseSync) {
+  const added = sql.prepare("SELECT 1 FROM pragma_table_info('agent_tokens') WHERE name='workspace_id'").get();
+  sql.exec(readFileSync('migrations/004_workspace_tokens.sql', 'utf8')
+    .replace(/SET LOCAL .*;/, '')
+    .replace(/ALTER TABLE agent_tokens ADD COLUMN IF NOT EXISTS (.*) REFERENCES .*;/,
+      added ? '' : 'ALTER TABLE agent_tokens ADD COLUMN $1;'));
+}
+
 export function local(legacy = false) {
   const sql = new DatabaseSync(':memory:');
   let seq = 0;
@@ -61,6 +70,7 @@ export function local(legacy = false) {
   if (!legacy) {
     migrateWorkspaces(sql);
     migrateTemplates(sql);
+    migrateWorkspaceTokens(sql);
   }
   const calls: string[] = [];
   let schema = '',

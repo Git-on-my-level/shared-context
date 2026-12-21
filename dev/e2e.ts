@@ -153,17 +153,17 @@ await step('workspace switcher: keyboard menu, create workspace, persistence acr
 });
 
 // ---------- circles ----------
-await step('circle creation, then editing name and conventions', async () => {
+await step('circle creation, then editing name and purpose', async () => {
   await owner.getByRole('button', { name: 'New circle' }).first().click();
   await owner.getByLabel('Circle name').fill('Recipes');
-  await owner.getByLabel('Conventions for agents').fill('One row per dish.');
+  await owner.getByLabel('Purpose (optional)').fill('One row per dish.');
   await owner.getByRole('button', { name: 'Create circle' }).click();
   await owner.waitForURL(/#\/dev\/circle\/recipes$/);
   await owner.getByRole('heading', { level: 1, name: 'Recipes' }).waitFor();
   await owner.getByText('One row per dish.').waitFor();
   await owner.getByRole('button', { name: 'Edit' }).click();
   await owner.getByLabel('Circle name').fill('Family recipes');
-  await owner.getByLabel('Conventions for agents').fill('One row per dish. Metric units.');
+  await owner.getByLabel('Purpose (optional)').fill('One row per dish. Metric units.');
   await owner.getByRole('button', { name: 'Save changes' }).click();
   await owner.getByRole('heading', { level: 1, name: 'Family recipes' }).waitFor();
   await owner.getByText('Metric units.').waitFor();

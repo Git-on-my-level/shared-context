@@ -39,7 +39,7 @@ The callback checks the email and revalidates under a row lock. Account creation
 | `/api/tokens/:id` | DELETE revoke |
 | `/api/bootstrap-tokens` | POST mint a 10-minute single-use `scb_` setup code with the same grant as a token |
 | `/api/tokens/exchange` | POST with `Authorization: Bearer scb_…` or `{bootstrap_token}`, no session; returns a new `sc_` token once |
-| `/api/circle-templates` | GET starter templates |
+| `/api/circle-templates` | GET circle templates (API-only; the app creates `starter` circles) |
 | `/api/workspaces/:slug/radar` | GET footprint, momentum, freshness and recent commits |
 | `/api/circles/:slug/summary` | GET the same metrics for one circle the caller belongs to |
 

@@ -25,7 +25,7 @@ async function world() {
   const f = fixture();
   const a = f.api(await f.login());
   const ws = (await a('/workspaces')).workspaces[0];
-  const notes = (await a('/circles', 'POST', { name: 'Notes', slug: 'notes' }, 201)).circle;
+  const notes = (await a('/circles', 'POST', { name: 'Notes', slug: 'notes', template: 'core' }, 201)).circle;
   const archive = (await a('/circles', 'POST', { name: 'Archive', slug: 'archive', template: 'blank' }, 201)).circle;
   const token = await a('/tokens', 'POST',
     { label: 'Agent', scopes: ['read', 'write'], allowed_circle_ids: [notes.id, archive.id] }, 201);

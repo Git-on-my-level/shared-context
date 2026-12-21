@@ -99,6 +99,14 @@ export async function authorizeGrant(db: Store, p: Principal, input: TokenInput)
     'Expiration must be in the future',
   );
   const circles = await db.memberships(p);
+  if (input.workspace_id) {
+    const member = await db.query(
+      'SELECT 1 FROM workspace_members WHERE workspace_id=$1 AND user_id=$2',
+      [input.workspace_id, p.user.id],
+    );
+    check(member.length, 403, 'Workspace access required');
+    return circles.filter((c) => c.workspace_id === input.workspace_id);
+  }
   check(
     input.allowed_circle_ids.every((id) => circles.some((c) => c.id === id)),
     403,
@@ -384,6 +392,7 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
           label: client.name,
           scopes: grant.scopes,
           allowed_circle_ids: [grant.circle_id],
+          workspace_id: null,
           expires_at: future(3600),
         },
       );

@@ -14,7 +14,7 @@ const WS_ROLE_HINT = {
 };
 const CIRCLE_ROLES = { owner: 'Owner', editor: 'Editor', reader: 'Reader' };
 const CIRCLE_ROLE_HINT = {
-  owner: 'Manages members and conventions',
+  owner: 'Manages members and settings',
   editor: 'Reads and commits changes',
   reader: 'Reads data and history',
 };
@@ -844,7 +844,7 @@ async function viewCircles(seq) {
           'a',
           { class: 'circle-card', href: href('circle', c.slug) },
           h('div', { class: 'card-top' }, h('span', { class: 'circle-badge ' + hue(c.slug), 'aria-hidden': 'true' }, initials(c.name)), h('span', { class: 'card-title' }, h('strong', { class: 'truncate' }, c.name), h('small', { class: 'mono truncate' }, c.slug))),
-          h('p', { class: 'card-desc' }, c.description || (c.role ? 'No conventions yet.' : 'Join to see conventions and data.')),
+          h('p', { class: 'card-desc' }, c.description || (c.role ? 'No purpose yet.' : 'Join to see this circle’s data.')),
           meta,
         ),
       ),
@@ -854,67 +854,17 @@ async function viewCircles(seq) {
 }
 
 /* Circle create / edit */
-const TEMPLATE_FALLBACK = [{ name: 'blank', label: 'Blank', summary: 'Empty schema. Agents may create their own tables.', tables: [], views: [], allow_agent_ddl: true, description: '' }];
-async function circleTemplates() {
-  if (!state.templates) state.templates = (await api('circle-templates')).templates;
-  return state.templates;
-}
-function ddlToggle(checked) {
-  const box = h('input', { type: 'checkbox', name: 'allow_agent_ddl', id: 'allow-ddl', checked });
-  const wrap = h(
-    'div',
-    { class: 'check toggle-row' },
-    box,
-    h('label', { for: 'allow-ddl' }, h('span', null, 'Agents can change the schema'), h('small', null, 'Off keeps agents to row changes in the existing tables. Turn on only when a new table or column is truly needed.')),
-  );
-  return { box, wrap };
-}
 async function editCircle(circle) {
-  let templates = [];
-  if (!circle) {
-    try {
-      templates = await circleTemplates();
-    } catch (e) {
-      if (e?.status === 401) return;
-      templates = TEMPLATE_FALLBACK;
-    }
-  }
   const body = [];
-  let nameField;
   if (circle) {
-    nameField = field('Circle name', input('name', { required: true, maxlength: 80, value: circle.name, autofocus: true }));
-    body.push(nameField);
+    body.push(field('Circle name', input('name', { required: true, maxlength: 80, value: circle.name, autofocus: true })));
   } else {
     const pair = slugPair('Circle name', 'Japan trip', '/');
     body.push(pair.nameField, pair.slugField);
   }
-  const desc = h('textarea', { name: 'description', maxlength: 4000, rows: 5, placeholder: 'e.g. One row per guest. Dates in ISO 8601. Never delete — mark cancelled.' });
+  const desc = h('textarea', { name: 'description', maxlength: 4000, rows: 3, placeholder: 'e.g. Omi product facts and metrics. Tasks stay in anx.' });
   desc.value = circle?.description || '';
-  const ddl = ddlToggle(circle ? !!circle.allow_agent_ddl : false);
-  if (!circle) {
-    // Template picker: prefill conventions and the schema lock until the person edits them.
-    let descTouched = false;
-    let ddlTouched = false;
-    desc.addEventListener('input', () => (descTouched = true));
-    ddl.box.addEventListener('change', () => (ddlTouched = true));
-    const apply = (t) => {
-      if (!descTouched) desc.value = t.description;
-      if (!ddlTouched) ddl.box.checked = t.allow_agent_ddl;
-    };
-    const list = h('div', { class: 'template-list', role: 'radiogroup', 'aria-label': 'Starter template' });
-    const initial = templates.find((t) => t.name === 'core') || templates[0];
-    for (const t of templates) {
-      const id = 'tpl-' + t.name;
-      const radio = h('input', { type: 'radio', name: 'template', value: t.name, id, checked: t === initial });
-      radio.addEventListener('change', () => apply(t));
-      const shape = t.tables.length ? t.tables.join(', ') : 'No tables';
-      list.append(h('div', { class: 'template-option' }, radio, h('label', { for: id }, h('strong', null, t.label, t.name === 'core' ? h('span', { class: 'pill accent' }, 'Recommended') : null), h('small', null, t.summary), h('small', { class: 'mono truncate', title: shape }, shape))));
-    }
-    if (initial) apply(initial);
-    body.push(h('fieldset', { class: 'field group' }, h('legend', null, 'Start from'), list));
-  }
-  body.push(field('Conventions for agents', desc, 'Agents read this before every change.'));
-  body.push(h('fieldset', { class: 'field group' }, h('legend', null, 'Schema'), ddl.wrap));
+  body.push(field('Purpose (optional)', desc, 'What lives here, in a sentence or two. Agents read this to decide how to organize it.'));
   if (!circle) body.unshift(h('div', { class: 'context-chip' }, h('span', { class: 'ws-avatar xs ' + hue(state.ws.name), 'aria-hidden': 'true' }, initials(state.ws.name)), h('span', { class: 'truncate' }, 'In ' + state.ws.name)));
   openModal({
     title: circle ? 'Circle settings' : 'New circle',
@@ -922,12 +872,11 @@ async function editCircle(circle) {
     body,
     footer: footer('Cancel', circle ? 'Save changes' : 'Create circle'),
     onSubmit: async (data) => {
-      const payload = { name: data.get('name').trim(), description: data.get('description'), allow_agent_ddl: data.get('allow_agent_ddl') === 'on' };
+      const payload = { name: data.get('name').trim(), description: data.get('description') };
       if (circle) {
         await api('circles/' + enc(circle.slug), 'PATCH', payload);
       } else {
         if (data.get('slug')) payload.slug = data.get('slug');
-        if (data.get('template')) payload.template = data.get('template');
         const res = await api('workspaces/' + enc(state.ws.slug) + '/circles', 'POST', payload);
         state.ws.circles_count++;
         circle = res.circle;
@@ -960,7 +909,7 @@ async function viewCircle(seq, r) {
   if (manage) actions.push(h('button', { type: 'button', onclick: () => addCircleMember(c) }, icon('plus'), 'Add member'));
   const head = page(c.name, {
     eyebrow: back,
-    subtitle: h('span', { class: 'meta-line' }, h('span', { class: 'mono' }, c.slug), c.role ? pill(CIRCLE_ROLES[c.role], c.role === 'owner' ? 'accent' : '') : pill('Workspace admin', 'outline'), c.allow_agent_ddl === false ? h('span', { class: 'pill outline', title: 'Agents can change rows but not tables. Change it in Settings.' }, icon('lock'), 'Schema locked') : null),
+    subtitle: h('span', { class: 'meta-line' }, h('span', { class: 'mono' }, c.slug), c.role ? pill(CIRCLE_ROLES[c.role], c.role === 'owner' ? 'accent' : '') : pill('Workspace admin', 'outline')),
     actions,
   });
   const body = h('div', { class: 'circle-detail' });
@@ -987,7 +936,7 @@ async function viewCircle(seq, r) {
     );
   }
   body.append(
-    h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, 'Conventions')), c.description ? h('p', { class: 'prose' }, c.description) : h('p', { class: 'muted' }, manage ? 'No conventions yet. Add a few lines so agents keep the data consistent.' : 'No conventions yet.')),
+    h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, 'Purpose')), c.description ? h('p', { class: 'prose' }, c.description) : h('p', { class: 'muted' }, manage ? 'No purpose yet. Add a sentence or two so agents know what belongs here.' : 'No purpose yet.')),
   );
   if (c.role) body.append(circleShapeCard(c));
   const membersCard = h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, 'Members'), c.members_count != null ? h('span', { class: 'count' }, nf.format(c.members_count)) : null), skeleton(3));
@@ -1905,16 +1854,28 @@ function buildPrompt({ origin, workspaceName, circle = null, circles = [], token
     '  curl -s ' + url + " -H 'Content-Type: application/json' -H \"Authorization: Bearer $SHARED_CONTEXT_TOKEN\" -d '" + '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"discover","arguments":' + args + "}}'",
     '',
     '## Tools',
-    '- discover {circle?}: circles, conventions, permissions, schemas, recent commits, head_commit_id',
+    '- discover {circle?}: circles (none yet is fine; new ones appear automatically), conventions, permissions, schemas, row counts, recent commits, head_commit_id',
     '- query {circle | circles[], sql, params?}: one SELECT with $1 params; across circles use slug.table, hyphens → underscores; max 500 rows / 32 KiB',
-    '- commit {circle, message, sql, expected_head, agent_label?}: one atomic SQL batch in one circle; every table needs a PRIMARY KEY; additive DDL and row changes only; DDL only where discover shows allow_agent_ddl: true. Sharing a token with other bots? Pass agent_label (your bot name) so commits show who wrote them',
+    '- commit {circle, message, sql, expected_head, agent_label?}: one atomic SQL batch in one circle; see SQL guardrails below. Sharing a token with other bots? Pass agent_label (your bot name) so commits show who wrote them',
     '- history {circle, action: log|diff|blame|revert, commit_id?, table?, pk?}: revert makes a new commit and reverses row changes only',
-    '- files {action: request_upload|finalize_upload|get_download_url}: request a PUT URL, PUT the bytes, finalize, store the file UUID in a column; download URLs expire',
+    '- files {action: request_upload|finalize_upload|get_download_url}: request a PUT URL, PUT the bytes, finalize; download URLs expire. Then register the file_id in the circle’s built-in files table (see below)',
+    '',
+    '## How circles work',
+    '- A circle is one isolated Postgres schema plus S3 file space for one domain, with its own members and history. You only see circles your token allows; humans control read or write access.',
+    '- Every circle starts with a built-in files table (file_id, title, mime_type, tags, owned_by, notes, created_at). Upload bytes with files (request_upload → PUT → finalize_upload), then commit a row to files with that file_id so S3 files are findable.',
+    '- A circle with only the files table is ready to shape. Read its purpose in discover, then design 3–5 clean typed tables (not one giant blob table, not 15 micro-tables) with freshness columns (updated_at, verified_at, review_by) and, if useful, a v_stale_queue view of overdue rows. The human radar shows what is growing versus stale, so keep rows current.',
+    '- Once tables exist, extend them instead of adding more. Put a short note about each table’s meaning in the circle purpose or a commit message.',
+    '',
+    '## SQL guardrails',
+    '- Every table needs a PRIMARY KEY. Additive DDL and row changes only: no DROP or TRUNCATE; add columns instead of renaming.',
+    '- No REFERENCES (foreign keys). Store the other row’s key as plain text or uuid.',
+    '- Avoid reserved or blocked names: use owned_by, not owner.',
+    '- DDL works where discover shows allow_agent_ddl: true (the default for new circles). If a statement is rejected, read the error and adjust; nothing was written.',
     '',
     '## First run',
     '1. Call discover' + (circle ? ' ' + args : '') + '.',
     '2. Read the conventions, your permissions, the schemas and head_commit_id.',
-    '3. List existing tables and files before proposing anything new.',
+    '3. List existing tables and files before proposing anything new. If discover shows no circles yet, tell your human; circles they create in this workspace show up on your next discover with the same token.',
     '',
     '## Working rules',
     '- Query live for every task. Don’t keep local copies; they go stale. If you must cache, keep only head_commit_id and a timestamp, and re-check.',
@@ -1965,16 +1926,17 @@ function quickStartCard() {
   scope.onchange = render;
   const status = h('div', { class: 'callout ok setup-status', role: 'status', 'aria-live': 'polite', hidden: true });
   const fallback = h('textarea', { class: 'mono prompt-fallback', rows: 6, readOnly: true, hidden: true, 'aria-label': 'Setup prompt', spellcheck: 'false' });
-  const setup = h('button', { type: 'button', class: 'copy-btn prompt-copy', disabled: !circles.length }, icon('copy'), h('span', null, 'Copy setup prompt'));
+  const setup = h('button', { type: 'button', class: 'copy-btn prompt-copy' }, icon('copy'), h('span', null, 'Copy setup prompt'));
   setup.onclick = async () => {
-    const picked = chosen() ? [chosen()] : circles.slice(0, 100);
+    // A whole-workspace grant has no circle list, so it also reaches circles created later.
     setup.disabled = true;
     status.hidden = true;
     fallback.hidden = true;
     const pending = api('bootstrap-tokens', 'POST', {
       label: 'Quick start · ' + (chosen()?.name || ws.name),
       scopes: access.value === 'read' ? ['read'] : ['read', 'write'],
-      allowed_circle_ids: picked.map((c) => c.id),
+      allowed_circle_ids: chosen() ? [chosen().id] : [],
+      workspace_id: chosen() ? null : ws.id,
       expires_at: null,
     }).then((b) => ({ b, text: promptText({ code: b.bootstrap_token, expires_at: b.expires_at }) }));
     pending.catch(() => {});
@@ -2015,7 +1977,7 @@ function quickStartCard() {
     status,
     fallback,
     preview,
-    h('div', { class: 'quick-foot' }, h('small', null, circles.length ? '' : 'Join or create a circle in this workspace to mint a setup code.'), toggle),
+    h('div', { class: 'quick-foot' }, h('small', null, circles.length ? '' : 'No circles yet. The agent connects now and sees each circle you create here.'), toggle),
   );
 }
 
@@ -2040,7 +2002,7 @@ async function viewAgents(seq) {
   tokensCard.querySelector('.card-head').append(h('span', { class: 'count' }, nf.format(live.length)));
 }
 function tokenRow(t) {
-  const names = t.allowed_circle_ids.map((id) => state.circles.find((c) => c.id === id)?.name || 'Access removed');
+  const names = t.workspace_id ? ['Whole workspace — ' + (state.workspaces.find((w) => w.id === t.workspace_id)?.name || 'workspace')] : t.allowed_circle_ids.map((id) => state.circles.find((c) => c.id === id)?.name || 'Access removed');
   const expired = t.expires_at && Date.parse(t.expires_at) < Date.now();
   const meta = [t.scopes.includes('write') ? 'Read & write' : 'Read only', names.join(', '), t.expires_at ? (expired ? 'Expired' : 'Expires ' + relFuture(t.expires_at)) : 'No expiry'];
   if (t.last_used_at) meta.push('used ' + date(t.last_used_at));

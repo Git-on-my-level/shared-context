@@ -2,7 +2,7 @@ import type { Hono } from 'hono';
 import { authorizeGrant, human, issue, type Bindings } from './auth.ts';
 import { hash, random } from './crypto.ts';
 import { scheduleUsage } from './usage.ts';
-import { Problem, check, tokenInput, type Token } from './model.ts';
+import { Problem, check, reaches, tokenInput, type Token } from './model.ts';
 
 // Single-use setup codes. A human mints a 10-minute scb_ code; an agent's
 // machine exchanges it once for a real sc_ bearer token, so the long-lived
@@ -11,7 +11,7 @@ export const BOOTSTRAP_TTL_SECONDS = 600;
 export const exchangePath = '/api/tokens/exchange';
 const pattern = /^scb_[\w-]{43}$/;
 
-type Row = Pick<Token, 'label' | 'scopes' | 'allowed_circle_ids'> & {
+type Row = Pick<Token, 'label' | 'scopes' | 'allowed_circle_ids' | 'workspace_id'> & {
   id: string;
   user_id: string;
   token_expires_at: string | null;
@@ -48,7 +48,7 @@ export function bootstrap(app: Hono<Bindings>) {
           id,
           await hash(code),
           p.user.id,
-          circles[0]?.workspace_id ?? null,
+          input.workspace_id ?? circles[0]?.workspace_id ?? null,
           input.label,
           input.allowed_circle_ids,
           input.scopes,
@@ -57,6 +57,7 @@ export function bootstrap(app: Hono<Bindings>) {
         ],
       );
       c.var.usage.tokenCircles = input.allowed_circle_ids;
+      c.var.usage.workspace_id = input.workspace_id ?? undefined;
       return {
         p,
         result: {
@@ -85,7 +86,7 @@ export function bootstrap(app: Hono<Bindings>) {
       const [row] = await db.query<Row>(
         `UPDATE bootstrap_tokens SET used_at=now()
          WHERE token_hash=$1 AND used_at IS NULL AND expires_at>now()
-         RETURNING id,user_id,label,allowed_circle_ids,scopes,token_expires_at`,
+         RETURNING id,user_id,label,allowed_circle_ids,workspace_id,scopes,token_expires_at`,
         [digest],
       );
       if (!row) {
@@ -105,14 +106,16 @@ export function bootstrap(app: Hono<Bindings>) {
         label: row.label,
         scopes: row.scopes,
         allowed_circle_ids: row.allowed_circle_ids,
+        workspace_id: row.workspace_id,
         expires_at:
           row.token_expires_at == null ? null : new Date(row.token_expires_at).toISOString(),
       });
       await db.query('UPDATE bootstrap_tokens SET agent_token_id=$1 WHERE id=$2', [token.id, row.id]);
       const circles = (await db.memberships(p))
-        .filter((x) => token.allowed_circle_ids.includes(x.id))
+        .filter((x) => reaches(token, x))
         .map(({ id, slug, name, workspace_slug }) => ({ id, slug, name, workspace_slug }));
       c.var.usage.tokenCircles = token.allowed_circle_ids;
+      c.var.usage.workspace_id = token.workspace_id ?? undefined;
       return {
         p,
         result: {

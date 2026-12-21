@@ -33,7 +33,7 @@ export function postgres(open: () => SqlConnection): Database {
 }
 
 const tokenFields =
-  'id,user_id,label,token_prefix,allowed_circle_ids,scopes,expires_at,revoked_at,last_used_at,created_at';
+  'id,user_id,label,token_prefix,allowed_circle_ids,workspace_id,scopes,expires_at,revoked_at,last_used_at,created_at';
 function store(query: Query, readOnly: boolean): Store {
   async function one<T>(sql: string, params: unknown[]): Promise<T | undefined> {
     return (await query<T>(sql, params))[0];
@@ -107,14 +107,15 @@ function store(query: Query, readOnly: boolean): Store {
       ),
     async addToken(t, hash) {
       await query(
-        `INSERT INTO agent_tokens(id,user_id,label,token_prefix,allowed_circle_ids,scopes,expires_at,token_hash)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+        `INSERT INTO agent_tokens(id,user_id,label,token_prefix,allowed_circle_ids,workspace_id,scopes,expires_at,token_hash)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
         [
           t.id,
           t.user_id,
           t.label,
           t.token_prefix,
           t.allowed_circle_ids,
+          t.workspace_id,
           t.scopes,
           t.expires_at,
           hash,
