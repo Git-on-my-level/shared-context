@@ -8,12 +8,14 @@ import { z } from 'zod';
 import { base64, bytes, digest, hash, hmac, hmacKey, random } from './crypto.ts';
 import {
   check,
+  cleanText,
   found,
   id,
   Problem,
   scopes,
   type Principal,
   type Database,
+  type Seen,
   type Store,
   type Token,
   type TokenInput,
@@ -78,9 +80,18 @@ export async function human(c: Ctx, db: Store): Promise<Principal> {
     check(bootstrap(c.env, user.email), 403, 'Sign in again');
   return { user };
 }
-export async function bearer(c: Ctx, db: Store): Promise<Principal> {
+// What an agent says about itself, shown beside its token so a human can tell which machine holds it.
+// The host comes from the X-Agent-Host header; the client from an MCP initialize clientInfo.
+export function seenBy(c: Ctx, clientInfo?: unknown): Seen {
+  const host = cleanText(c.req.header('x-agent-host'), 60);
+  const info = clientInfo && typeof clientInfo === 'object' ? (clientInfo as Record<string, unknown>) : {};
+  const name = cleanText(info.name, 40);
+  const version = cleanText(info.version, 20);
+  return { host: host || undefined, client: name ? (version ? name + ' ' + version : name) : undefined };
+}
+export async function bearer(c: Ctx, db: Store, clientInfo?: unknown): Promise<Principal> {
   const value = c.req.header('authorization')?.match(/^Bearer (sc_[\w-]{43})$/i)?.[1];
-  const agent = value && (await db.authenticate(await hash(value)));
+  const agent = value && (await db.authenticate(await hash(value), seenBy(c, clientInfo)));
   check(
     agent && !agent.revoked_at && (!agent.expires_at || Date.parse(agent.expires_at) > Date.now()),
     401,
@@ -123,6 +134,8 @@ export async function issue(db: Store, p: Principal, input: TokenInput) {
     token_prefix: token.slice(0, 11),
     user_id: p.user.id,
     last_used_at: null,
+    last_host: null,
+    last_client: null,
     revoked_at: null,
     created_at: future(0),
   };

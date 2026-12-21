@@ -2112,6 +2112,8 @@ function tokenRow(t) {
   const expired = t.expires_at && Date.parse(t.expires_at) < Date.now();
   const meta = [tokenScope(t), t.scopes.includes('write') ? ACCESS.write : ACCESS.read];
   meta.push(t.last_used_at ? 'Used ' + relTime(t.last_used_at) : 'Not used yet');
+  const seen = [t.last_host && 'on ' + t.last_host, t.last_client && 'via ' + t.last_client].filter(Boolean).join(' ');
+  if (seen) meta.push(seen);
   if (t.expires_at) meta.push(expired ? 'Expired' : 'Expires ' + relFuture(t.expires_at));
   const row = h(
     'li',
@@ -2175,23 +2177,68 @@ function tokenRow(t) {
     field.select();
   }, 'secondary sm');
   rename.setAttribute('aria-label', 'Rename token ' + t.label);
-  row.append(h('div', { class: 'row-actions' }, rename, revoke));
+  const access = btn('Edit access', () => editAccess(t), 'secondary sm');
+  access.setAttribute('aria-label', 'Edit access for token ' + t.label);
+  row.append(h('div', { class: 'row-actions' }, access, rename, revoke));
   return row;
 }
+// Change what a token can reach or do without minting a new secret: the agent keeps its file.
+function editAccess(t) {
+  const { kind, picker, sync, grant } = grantFields(t);
+  openModal({
+    title: 'Edit access for ' + t.label,
+    size: 'md',
+    body: [
+      h('p', { class: 'modal-text' }, 'The token and its expiry stay the same. The change applies to the agent’s next request.'),
+      kind,
+      picker,
+      choiceField('Permission', 'scope', { read: 'Read only', write: 'Read & write' }, t.scopes.includes('write') ? 'write' : 'read'),
+    ],
+    footer: footer('Cancel', 'Save access'),
+    onSubmit: async (data) => {
+      await api('tokens/' + enc(t.id), 'PATCH', {
+        ...grant(data).body,
+        scopes: data.get('scope') === 'read' ? ['read'] : ['read', 'write'],
+      });
+      modalBusy = false;
+      closeModal();
+      toast('Access updated');
+      route();
+    },
+  });
+  sync();
+}
+
 // Manual tokens for agents that take a bearer token by hand. Same grant model as the quick start:
 // the whole workspace, or a hand-picked set of its circles.
-function mintToken() {
+// The reach controls shared by New token and Edit access: the whole workspace, or hand-picked circles.
+function grantFields(preset) {
   const ws = state.ws;
   const circles = state.circles.filter((c) => c.workspace_slug === ws.slug && c.role).sort((a, b) => a.name.localeCompare(b.name));
-  const kind = choiceField('Access to', 'kind', { workspace: 'Entire workspace', circles: 'Specific circles' }, 'workspace');
+  const kind = choiceField('Access to', 'kind', { workspace: 'Entire workspace', circles: 'Specific circles' }, preset && !preset.workspace_id ? 'circles' : 'workspace');
   const list = h('div', { class: 'check-list' });
   for (const c of circles) {
     const id = 'tc-' + c.id;
-    list.append(h('div', { class: 'check' }, h('input', { type: 'checkbox', name: 'circles', value: c.id, id }), h('label', { for: id }, h('span', { class: 'dot ' + hue(c.slug), 'aria-hidden': 'true' }), h('span', { class: 'truncate' }, c.name), h('small', null, CIRCLE_ROLES[c.role]))));
+    const box = h('input', { type: 'checkbox', name: 'circles', value: c.id, id });
+    if (preset && preset.allowed_circle_ids.includes(c.id)) box.checked = true;
+    list.append(h('div', { class: 'check' }, box, h('label', { for: id }, h('span', { class: 'dot ' + hue(c.slug), 'aria-hidden': 'true' }), h('span', { class: 'truncate' }, c.name), h('small', null, CIRCLE_ROLES[c.role]))));
   }
   const picker = circles.length ? h('fieldset', { class: 'field group' }, h('legend', { class: 'sr-only' }, 'Circles'), list) : h('p', { class: 'note' }, 'You are not in any circle here yet.');
   const sync = () => (picker.hidden = kind.querySelector('input:checked').value !== 'circles');
   kind.onchange = sync;
+  // Reads the form back into the grant the API takes: whole workspace or the checked circles.
+  const grant = (data) => {
+    const whole = data.get('kind') === 'workspace';
+    const allowed = whole ? [] : data.getAll('circles');
+    if (!whole && !allowed.length) throw new ApiError(400, 'Pick at least one circle');
+    return { whole, allowed, body: { allowed_circle_ids: allowed, workspace_id: whole ? ws.id : null } };
+  };
+  return { circles, kind, picker, sync, grant };
+}
+
+function mintToken() {
+  const ws = state.ws;
+  const { circles, kind, picker, sync, grant: readGrant } = grantFields(null);
   const expires = selectEl('expires', { '': 'Never', 7: 'In 7 days', 30: 'In 30 days', 90: 'In 90 days' }, '');
   openModal({
     title: 'New token',
@@ -2204,14 +2251,11 @@ function mintToken() {
     ],
     footer: footer('Cancel', 'Create token'),
     onSubmit: async (data) => {
-      const whole = data.get('kind') === 'workspace';
-      const allowed = whole ? [] : data.getAll('circles');
-      if (!whole && !allowed.length) throw new ApiError(400, 'Pick at least one circle');
+      const { allowed, body: reach } = readGrant(data);
       const days = Number(data.get('expires')) || 0;
       const { token } = await api('tokens', 'POST', {
         label: data.get('label').trim(),
-        allowed_circle_ids: allowed,
-        workspace_id: whole ? ws.id : null,
+        ...reach,
         scopes: data.get('scope') === 'read' ? ['read'] : ['read', 'write'],
         expires_at: days ? new Date(Date.now() + days * 86400000).toISOString() : null,
       });

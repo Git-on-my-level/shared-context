@@ -132,7 +132,7 @@ export function mcp(app: Hono<Bindings>) {
       request = valid.success ? valid.data : undefined;
       const readOnly = request?.method === 'tools/call' && request.params?.name === 'query';
       const response = await c.var.db.transaction(async (db) => {
-        const p = await bearer(c, db);
+        const p = await bearer(c, db, request?.method === 'initialize' ? request.params?.clientInfo : undefined);
         principal = p;
         if (body === undefined) return failure(null, -32700, 'Parse error');
         if (!request)

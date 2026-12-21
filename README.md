@@ -16,6 +16,7 @@ psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/001_init.sq
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/002_workspaces_invites_usage.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/003_templates_radar_bootstrap.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/004_workspace_tokens.sql
+psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/005_token_seen.sql
 ```
 
 Migration 003 is re-runnable. It adds `circles.allow_agent_ddl` (existing circles keep `true`), the `bootstrap_tokens` table and a radar index. Migration 004 is additive and re-runnable: it adds nullable `agent_tokens.workspace_id` for workspace-wide tokens.

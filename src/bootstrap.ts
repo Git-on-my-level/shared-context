@@ -143,6 +143,12 @@ export function bootstrap(app: Hono<Bindings>) {
           row.token_expires_at == null ? null : new Date(row.token_expires_at).toISOString(),
       });
       await db.query('UPDATE bootstrap_tokens SET agent_token_id=$1 WHERE id=$2', [token.id, row.id]);
+      // Show the machine in the Agents list right away, before the token's first request.
+      const host = field(body, 'host');
+      if (host) {
+        await db.query('UPDATE agent_tokens SET last_host=$1 WHERE id=$2', [host, token.id]);
+        token.last_host = host;
+      }
       const circles = (await db.memberships(p))
         .filter((x) => reaches(token, x))
         .map(({ id, slug, name, workspace_slug }) => ({ id, slug, name, workspace_slug }));

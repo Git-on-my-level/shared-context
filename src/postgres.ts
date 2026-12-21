@@ -33,7 +33,7 @@ export function postgres(open: () => SqlConnection): Database {
 }
 
 const tokenFields =
-  'id,user_id,label,token_prefix,allowed_circle_ids,workspace_id,scopes,expires_at,revoked_at,last_used_at,created_at';
+  'id,user_id,label,token_prefix,allowed_circle_ids,workspace_id,scopes,expires_at,revoked_at,last_used_at,last_host,last_client,created_at';
 function store(query: Query, readOnly: boolean): Store {
   async function one<T>(sql: string, params: unknown[]): Promise<T | undefined> {
     return (await query<T>(sql, params))[0];
@@ -65,14 +65,14 @@ function store(query: Query, readOnly: boolean): Store {
       return user;
     },
     user: (id) => one<User>('SELECT id,email,display_name,avatar_url FROM users WHERE id=$1', [id]),
-    authenticate: (hash) =>
+    authenticate: (hash, seen) =>
       one<Token>(
         readOnly
           ? `SELECT ${tokenFields} FROM agent_tokens
       WHERE token_hash=$1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>now())`
-          : `UPDATE agent_tokens SET last_used_at=now()
+          : `UPDATE agent_tokens SET last_used_at=now(),last_host=COALESCE($2,last_host),last_client=COALESCE($3,last_client)
       WHERE token_hash=$1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>now()) RETURNING ${tokenFields}`,
-        [hash],
+        readOnly ? [hash] : [hash, seen?.host ?? null, seen?.client ?? null],
       ),
     async register(c) {
       await query('INSERT INTO oauth_clients(id,name,redirect_uris) VALUES($1,$2,$3)', [
@@ -140,6 +140,12 @@ function store(query: Query, readOnly: boolean): Store {
         `UPDATE agent_tokens SET label=$3 WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL
          RETURNING ${tokenFields}`,
         [user, id, label],
+      ),
+    regrant: (user, id, g) =>
+      one<Token>(
+        `UPDATE agent_tokens SET scopes=$3,allowed_circle_ids=$4,workspace_id=$5 WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL
+         RETURNING ${tokenFields}`,
+        [user, id, g.scopes, g.allowed_circle_ids, g.workspace_id],
       ),
     async memberships(p) {
       return query<Circle>(
