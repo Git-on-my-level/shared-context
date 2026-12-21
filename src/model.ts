@@ -90,12 +90,21 @@ export const history = z.strictObject({
 // required fields are enforced by the superRefine below.
 const fileFields = {
   request_upload: ['filename', 'mime_type', 'size_bytes'],
-  finalize_upload: ['file_id'],
+  finalize_upload: ['file_id', 'sha256', 'register'],
   get_download_url: ['file_id'],
   delete: ['file_id'],
   list: ['status', 'limit'],
 } as const;
 const required = new Set(['filename', 'mime_type', 'size_bytes', 'file_id']);
+const plain = (max: number) => z.string().transform((s) => cleanText(s, max)).pipe(z.string().min(1));
+// What finalize_upload writes into the circle's built-in files table. {} registers with the filename as title.
+export const register = z.strictObject({
+  title: plain(200).optional(),
+  tags: z.array(plain(40)).max(20).optional(),
+  owned_by: plain(120).optional(),
+  notes: z.string().max(2000).optional(),
+});
+export type Register = z.infer<typeof register>;
 export const fileAction = z
   .strictObject({
     action: z.enum(['request_upload', 'finalize_upload', 'get_download_url', 'list', 'delete']),
@@ -104,6 +113,8 @@ export const fileAction = z
     mime_type: upload.shape.mime_type.optional(),
     size_bytes: upload.shape.size_bytes.optional(),
     file_id: id.optional(),
+    sha256: z.string().regex(/^[0-9a-fA-F]{64}$/, 'sha256 must be 64 hex characters').optional(),
+    register: register.optional(),
     status: z.enum(['ready', 'pending', 'all']).optional(),
     limit: z.int().min(1).max(200).optional(),
   })
@@ -121,11 +132,14 @@ export const fileAction = z
       ? { action: v.action, circle: v.circle, filename: v.filename!, mime_type: v.mime_type!, size_bytes: v.size_bytes! }
       : v.action === 'list'
         ? { action: v.action, circle: v.circle, status: v.status ?? 'ready', limit: v.limit ?? 50 }
-        : { action: v.action, circle: v.circle, file_id: v.file_id! },
+        : v.action === 'finalize_upload'
+          ? { action: v.action, circle: v.circle, file_id: v.file_id!, sha256: v.sha256?.toLowerCase(), register: v.register }
+          : { action: v.action, circle: v.circle, file_id: v.file_id! },
   );
 export type FileAction =
   | ({ action: 'request_upload'; circle?: string } & Upload)
-  | { action: 'finalize_upload' | 'get_download_url' | 'delete'; circle?: string; file_id: string }
+  | { action: 'get_download_url' | 'delete'; circle?: string; file_id: string }
+  | { action: 'finalize_upload'; circle?: string; file_id: string; sha256?: string; register?: Register }
   | { action: 'list'; circle?: string; status: 'ready' | 'pending' | 'all'; limit: number };
 export const scopes = z
   .array(z.enum(['read', 'write']))

@@ -164,7 +164,11 @@ export function local(legacy = false) {
     if (s.includes('pg_total_relation_size')) return [];
     if (s.startsWith('SELECT t.relname')) {
       schema = String(params[0]);
-      return instrument();
+      const views = sql.prepare("SELECT name FROM " + schema + ".sqlite_schema WHERE type='view'").all();
+      return [
+        ...instrument().map((t) => ({ ...t, kind: 'table' })),
+        ...views.map(({ name }) => ({ name, kind: 'view', columns: [] })),
+      ];
     }
     const read = s.startsWith('SELECT CASE WHEN sum');
     if (read) s = s.split('FROM (')[2].split(') AS r LIMIT')[0];
@@ -212,7 +216,7 @@ export function local(legacy = false) {
     ) {
       s = s
         .replaceAll('"r_c_', '"c_')
-        .replace(/\b(FROM|INTO|TABLE|UPDATE) (?!"c_)/gi, '$1 ' + schema + '.');
+        .replace(/(?<!\bDO )\b(FROM|INTO|TABLE|UPDATE) (?!"c_)/gi, '$1 ' + schema + '.');
     }
     const raw = s.includes('pk::text');
     s = s

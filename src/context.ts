@@ -10,12 +10,13 @@ import {
   reaches,
   type FileRow,
   type FileAction,
+  type Register,
   type history,
   type query,
   type commit,
 } from './model.ts';
-import { fileKey, gone, ttl, type Storage } from './s3.ts';
-import { registeredIds, sweepExpiredPendingFiles } from './files.ts';
+import { fileKey, gone, HASH_MAX_BYTES, ttl, type Storage } from './s3.ts';
+import { freshness, registeredIds, registerSql, sweepExpiredPendingFiles } from './files.ts';
 import { describe, diff, log, read, write } from './engine.ts';
 import type { z } from 'zod';
 
@@ -45,6 +46,7 @@ type FileListRow = {
   uploaded_by: string;
   created_at: string | Date;
   finalized_at: string | Date | null;
+  sha256: string | null;
 };
 const iso = (v: string | Date) => new Date(v).toISOString();
 const fileFields = 'id,circle_id,s3_key,filename,mime_type,size_bytes::int,status,uploaded_by';
@@ -64,6 +66,23 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
     usage.workspace_id ??= c.workspace_id;
     usage.circle_id ??= c.id;
     return c;
+  }
+  async function probeRegister(c: Circle, file: { id: string; filename: string; mime_type: string }, r: Register) {
+    try {
+      await q('SAVEPOINT register_file');
+      try {
+        const done = await write(q, c, p, { circle: c.id, message: 'Register file ' + file.filename, sql: registerSql(file, r), agent_label: undefined }, agentLabel(labelHeader));
+        await q('RELEASE SAVEPOINT register_file');
+        return { registered: true as const, commit_id: done.commit_id as string };
+      } catch (error) {
+        await q('ROLLBACK TO SAVEPOINT register_file').catch(() => undefined);
+        await q('RELEASE SAVEPOINT register_file').catch(() => undefined);
+        throw error;
+      }
+    } catch (error) {
+      const why = error instanceof Problem ? error.message : 'the circle files table is missing or incompatible';
+      return { registered: false as const, register_error: why.slice(0, 300) };
+    }
   }
   async function files(input: FileAction) {
     if (input.action === 'request_upload') {
@@ -93,7 +112,7 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
       await sweepExpiredPendingFiles(q, s3, c.id);
       const statuses = input.status === 'all' ? ['ready', 'pending'] : [input.status];
       const rows = await q<FileListRow>(
-        `SELECT id AS file_id,filename,mime_type,size_bytes::int,status,uploaded_by,created_at,finalized_at
+        `SELECT id AS file_id,filename,mime_type,size_bytes::int,status,uploaded_by,sha256,created_at,finalized_at
           FROM files WHERE circle_id=$1 AND status=ANY($2::text[]) ORDER BY created_at DESC,id LIMIT $3`,
         [c.id, statuses, input.limit],
       );
@@ -149,6 +168,7 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
       check(f.status === 'ready', 409, 'File is not ready');
       return { ...tagged, download_url: await s3.get(s3_key), expires_in: ttl };
     }
+    check(input.action === 'finalize_upload', 400, 'Unsupported action');
     check(f.uploaded_by === actor, 403, 'Only the uploader can finalize');
     check(f.status === 'pending', 409, 'Already finalized');
     const seen = await s3.verify(s3_key, f);
@@ -161,13 +181,38 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
         actual_mime: seen.actual_mime,
         storage_status: seen.status,
       });
+    check(
+      !input.sha256 || f.size_bytes <= HASH_MAX_BYTES,
+      400,
+      'sha256 can only be verified for files up to ' + HASH_MAX_BYTES / 1024 / 1024 + ' MiB; omit it for larger files',
+    );
+    // Files up to the cap are hashed from storage, so a stored sha256 is always verified, never just declared.
+    let sha256: string | null = null;
+    if (f.size_bytes <= HASH_MAX_BYTES) {
+      sha256 = await s3.sha256(s3_key);
+      if (input.sha256) {
+        check(sha256, 502, 'Could not read the upload to verify sha256; retry finalize_upload');
+        if (sha256 !== input.sha256)
+          throw new Problem(409, 'sha256 does not match the uploaded bytes', {
+            code: 'sha256_mismatch',
+            expected_sha256: input.sha256,
+            actual_sha256: sha256,
+          });
+      }
+    }
     const updated = await q(
-      "UPDATE files SET status='ready', finalized_at=now() WHERE id=$1 AND status='pending' RETURNING id",
-      [id],
+      "UPDATE files SET status='ready', finalized_at=now(), sha256=$2 WHERE id=$1 AND status='pending' RETURNING id",
+      [id, sha256],
     );
     check(updated.length, 409, 'Already finalized');
     usage.bytes_uploaded = f.size_bytes;
-    return { ...tagged, status: 'ready' };
+    const done = { ...tagged, status: 'ready', sha256 };
+    if (!input.register) return done;
+    // The upload stays finalized even if registering fails (for example the circle has no files table),
+    // so the caller can fix the table and register with a normal commit.
+    const registered = await probeRegister(c, { id, filename: f.filename, mime_type: f.mime_type }, input.register);
+    if (registered.registered) usage.commits = 1;
+    return { ...done, ...registered };
   }
   return {
     files,
@@ -175,7 +220,15 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
     async discover(key?: string, detail: 'summary' | 'full' = key ? 'full' : 'summary') {
       const result = [];
       for (const c of key ? [select(key)] : circles)
-        result.push({ ...visible(c, agent), ...slimProvenance(c), ...(await describe(q, c, detail)) });
+      {
+        const d = await describe(q, c, detail);
+        result.push({
+          ...visible(c, agent),
+          ...slimProvenance(c),
+          ...d,
+          freshness: await freshness(q, c, d.tables),
+        });
+      }
       return {
         detail,
         circles: result,

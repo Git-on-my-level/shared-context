@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { createApp } from '../src/app.ts';
 import type { Env } from '../src/auth.ts';
 import { local } from './local.ts';
+import { hex } from '../src/crypto.ts';
 import { mediaType, type Storage } from '../src/s3.ts';
 
 export const origin = 'https://hub.test';
@@ -17,6 +18,8 @@ export async function json(r: Response, status = 200) {
 export function fixture() {
   const { db, calls, sql } = local();
   const objects = new Map<string, number>();
+  // Optional real bytes per key, only needed by tests that check sha256.
+  const contents = new Map<string, Uint8Array<ArrayBuffer>>();
   // Content-Type the store reports per key; defaults to what the upload declared.
   const mimes = new Map<string, string>();
   // Keys the Worker asked the store to delete, and the HTTP status the store answers with.
@@ -33,6 +36,10 @@ export function fixture() {
     },
     async put(key) {
       return 'https://storage.test/put/' + key;
+    },
+    async sha256(key) {
+      const body = contents.get(key);
+      return body ? hex(new Uint8Array(await crypto.subtle.digest('SHA-256', body))) : null;
     },
     async verify(key, file) {
       const actual_size = objects.get(key) ?? null;
@@ -158,7 +165,7 @@ export function fixture() {
     } else assert.deepEqual(JSON.parse(content[0].text), structuredContent);
     return structuredContent;
   };
-  return { request, login, api, rpc, call, db, objects, mimes, deleted, deleteStatus, profile, env, calls, sql };
+  return { request, login, api, rpc, call, db, objects, contents, mimes, deleted, deleteStatus, profile, env, calls, sql };
 }
 export async function setup() {
   const f = fixture();

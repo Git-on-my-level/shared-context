@@ -27,6 +27,8 @@ export interface Storage {
   /** Deletes the object and returns the store's HTTP status. 200, 204 and 404 all mean it is gone. */
   delete(key: string): Promise<number>;
   verify(key: string, file: Upload): Promise<Verification>;
+  /** SHA-256 (lowercase hex) of the stored object, or null when it cannot be read. Only call for small objects. */
+  sha256(key: string): Promise<string | null>;
 }
 // What a HEAD on the stored object showed, so a failed finalize can say exactly what differed.
 export type Verification = {
@@ -54,6 +56,8 @@ export const fileKey = (circle: string, id: string, name: string) =>
 const encode = (s: string) =>
   encodeURIComponent(s).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
 export const ttl = 300;
+// Largest file the Worker hashes in memory when finalizing.
+export const HASH_MAX_BYTES = 10 * 1024 * 1024;
 // A DELETE on an object that is already gone is still a clean delete.
 export const gone = (status: number) => status === 200 || status === 204 || status === 404;
 
@@ -129,6 +133,18 @@ export function storage(config: StorageConfig, clock = () => new Date(), send = 
       const r = await send(await sign('DELETE', key), { method: 'DELETE', redirect: 'manual' });
       void r.body?.cancel().catch(() => undefined);
       return r.status;
+    },
+    async sha256(key) {
+      try {
+        const r = await send(await sign('GET', key), { method: 'GET', redirect: 'manual' });
+        if (!r.ok) {
+          void r.body?.cancel().catch(() => undefined);
+          return null;
+        }
+        return hex(new Uint8Array(await crypto.subtle.digest('SHA-256', await r.arrayBuffer())));
+      } catch {
+        return null;
+      }
     },
     async verify(key, file) {
       // Workers reject redirect:'error' without a compat flag. 'manual' leaves a 3xx unfollowed, and r.ok is false for it.
