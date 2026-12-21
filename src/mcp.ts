@@ -6,7 +6,7 @@ import { bytes } from './crypto.ts';
 import { isJsonContentType } from './http.ts';
 import { context, type Hub } from './context.ts';
 import { discoverIndex } from './discover-index.ts';
-import { Problem, check, discover, query, commit, history, fileAction } from './model.ts';
+import { Problem, check, discover, query, commit, history, fileAction, projectionAction } from './model.ts';
 
 function tool<T extends z.ZodType, R>(
   name: string,
@@ -64,6 +64,12 @@ const tools = [
     'Store file bytes in the circle\'s S3 space. Flow: action request_upload (needs filename, mime_type, size_bytes up to 25 MiB), then HTTP PUT exactly size_bytes of raw body to upload_url forwarding the returned headers object verbatim (it carries the signed Content-Type), then action finalize_upload with file_id (a 409 reports reason, expected_size, actual_size, expected_mime and actual_mime). finalize_upload also takes optional register {title?, tags?, owned_by?, notes?} (use {} for defaults, title = filename) plus optional expected_head and agent_label (same meaning as commit) to upsert the row into the circle\'s built-in files table in the same call (returns registered: true and commit_id; without register the result says whether the file_id is already in that table; if the table is missing or incompatible the upload still finalizes and registered: false carries register_error, and on a head conflict register_code head_conflict with head_commit_id; call finalize_upload again with register and the new expected_head to retry just the registration), and optional sha256 (64 hex; files up to 10 MiB are hashed from storage and a mismatch is a 409 sha256_mismatch; the verified sha256 is returned and listed). Or use action action get_download_url with file_id for a temporary link. Action list (read access; optional status ready|pending|all, default ready, and limit up to 200, default 50) returns the circle\'s files with a registered flag showing whether each file_id is in the circle\'s files table, so you can spot unregistered uploads. Action delete (write access, needs file_id) removes the stored object and its upload record; if the file_id is still in the circle\'s files table the result carries a warning and you should update that row with a commit. Uploads left pending for over 2 hours are cleaned up automatically. Allowed mime_type: image/jpeg, image/png, image/gif, image/webp, image/heic, image/heif, application/pdf, application/json, application/octet-stream, text/plain, text/csv, text/markdown, audio/mpeg, audio/mp4, audio/wav, video/mp4. text/html is not allowed (XSS safety); upload HTML as text/plain or application/octet-stream. Unless you passed register, register the returned file_id in the circle\'s built-in files table (file_id, title, mime_type, tags, owned_by, notes) with a commit so people can find it.',
     fileAction,
     (h, s) => h.files(s),
+  ),
+  tool(
+    'projections',
+    'Share a zero-storage, read-only SQL view from one circle into another (Postgres security_barrier view). Actions: list (optional circle slug/ID), create (source_circle, target_circle, view_name, select_sql — requires read access on source_circle, write access and allow_agent_ddl on target_circle; select_sql is a single SELECT without $1 parameters), revoke (projection_id — requires owner write access on either source_circle or target_circle). Target circle readers see only the projected columns and filtered rows, never the source circle schema or underlying tables.',
+    projectionAction,
+    (h, s) => h.projections(s),
   ),
 ];
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26'];

@@ -964,6 +964,9 @@ async function viewCircle(seq, r) {
     );
   }
   if (c.role) body.append(circleShapeCard(c));
+  const projectionsSlot = h('div', { class: 'projections-slot' });
+  body.append(projectionsSlot);
+  loadCircleProjections(c, projectionsSlot, seq);
   const add = manage ? [h('button', { type: 'button', class: 'secondary sm', onclick: () => addCircleMember(c) }, icon('plus'), 'Add member')] : [];
   const membersCard = h('section', { class: 'card flush' }, cardHead('Members', { pad: true, count: c.members_count, actions: c.role ? add : [] }), skeleton(2, 'flat'));
   body.append(membersCard);
@@ -978,6 +981,56 @@ async function viewCircle(seq, r) {
   const list = h('ul', { class: 'rows' });
   for (const m of members) list.append(circleMemberRow(m, path, manage, c));
   membersCard.querySelector('.skeleton').replaceWith(list);
+}
+
+function loadCircleProjections(circle, slot, seq) {
+  api('circles/' + enc(circle.slug) + '/projections')
+    .then(({ projections }) => {
+      if (!current(seq) || !slot.isConnected || !projections.length) return;
+      const list = h('ul', { class: 'rows' });
+      for (const proj of projections) {
+        const outgoing = proj.direction === 'outgoing';
+        const peer = outgoing ? proj.target_circle : proj.source_circle;
+        const peerEl = peer?.slug
+          ? h('a', { href: href('circle', peer.slug) }, peer.name)
+          : h('span', null, peer?.name || 'Another circle');
+        const info = h(
+          'div',
+          { class: 'who-text' },
+          h(
+            'span',
+            { class: 'who-line' },
+            pill(outgoing ? 'Shared to' : 'Shared from', outgoing ? 'accent' : 'outline'),
+            h('span', { class: 'mono truncate', title: proj.view_name }, proj.view_name),
+          ),
+          h('small', null, outgoing ? 'To ' : 'From ', peerEl, ' · Shared ', date(proj.created_at)),
+        );
+        const row = h('li', { class: 'row' }, info);
+        if (proj.can_revoke) {
+          row.append(
+            btn(
+              'Revoke',
+              () =>
+                confirmModal({
+                  title: 'Revoke shared view?',
+                  text: 'This drops the read-only view "' + proj.view_name + '" immediately. No source data is deleted.',
+                  action: 'Revoke view',
+                  danger: true,
+                  work: async () => {
+                    await api('projections/' + enc(proj.id), 'DELETE');
+                    toast('Shared view revoked');
+                    route();
+                  },
+                }),
+              'ghost danger sm',
+            ),
+          );
+        }
+        list.append(row);
+      }
+      slot.replaceChildren(h('section', { class: 'card flush' }, cardHead('Shared views', { pad: true, count: projections.length }), list));
+    })
+    .catch(() => {});
 }
 
 function circleMemberRow(m, path, manage, circle) {

@@ -5,10 +5,11 @@ import { createInvite, listInvites, preview, redeem } from './invites.ts';
 import { createWorkspace, freeSlug, makeSlug, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
 import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
 import { write } from './engine.ts';
+import { createProjection, formatProjection, revokeProjection, type ProjectionDetailRow } from './projections.ts';
 import { seedSql, templateList, templateName, templates } from './templates.ts';
 import { z } from 'zod';
 import {
-  circleInput, check, cleanText, email, found, id, inviteInput, membership, slug, tokenInput,
+  circleInput, check, cleanText, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput,
   scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
@@ -218,6 +219,117 @@ export function api(app: Hono<Bindings>) {
         [input.name ?? null, input.description ?? null, id, input.allow_agent_ddl ?? null],
       );
       return { circle: found((await listCircles(db, p)).find(x => x.id === id)) };
+    }),
+  );
+  app.get(
+    '/api/circles/:slug/projections',
+    route(async (c, db, p) => {
+      const key = c.req.param('slug') ?? '';
+      check(key.length >= 1 && key.length <= 63, 400, 'Invalid circle');
+      const target = found(
+        (
+          await db.query<{ id: string; workspace_id: string; role: string | null; admin: string | null }>(
+            `SELECT c.id,c.workspace_id,m.role,w.role AS admin FROM circles c
+              LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$2
+              LEFT JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
+                AND w.role IN ('owner','admin')
+              WHERE (c.slug=$1 OR c.id::text=$1) AND (m.user_id IS NOT NULL OR w.user_id IS NOT NULL)`,
+            [key, p.user.id],
+          )
+        )[0],
+      );
+      c.var.usage.workspace_id = target.workspace_id;
+      c.var.usage.circle_id = target.id;
+      const rows = await db.query<ProjectionDetailRow>(
+        `SELECT p.id,p.source_circle_id,p.target_circle_id,p.view_name,p.select_sql,
+          p.created_by_email,p.created_by_token_id,p.created_at,
+          s.slug AS source_slug,s.name AS source_name,s.schema_name AS source_schema,s.workspace_id AS source_workspace_id,
+          t.slug AS target_slug,t.name AS target_name,t.schema_name AS target_schema,t.workspace_id AS target_workspace_id
+         FROM circle_projections p
+         JOIN circles s ON s.id=p.source_circle_id
+         JOIN circles t ON t.id=p.target_circle_id
+         WHERE p.source_circle_id=$1 OR p.target_circle_id=$1
+         ORDER BY p.created_at DESC`,
+        [target.id],
+      );
+      const mine = new Map((await db.memberships(p)).map((m) => [m.id, m]));
+      const adminWs = new Set(
+        (
+          await db.query<{ workspace_id: string }>(
+            "SELECT workspace_id FROM workspace_members WHERE user_id=$1 AND role IN ('owner','admin')",
+            [p.user.id],
+          )
+        ).map((w) => w.workspace_id),
+      );
+      return {
+        projections: rows.map((row) => {
+          const src = mine.get(row.source_circle_id);
+          const tgt = mine.get(row.target_circle_id);
+          const srcAdmin = adminWs.has(row.source_workspace_id);
+          const tgtAdmin = adminWs.has(row.target_workspace_id);
+          return formatProjection(row, {
+            perspectiveCircleId: target.id,
+            canSeeSource: !!src || srcAdmin,
+            canReadSource: !!src,
+            canSeeTarget: !!tgt || tgtAdmin,
+            canRevoke: src?.role === 'owner' || srcAdmin || tgt?.role === 'owner' || tgtAdmin,
+          });
+        }),
+      };
+    }),
+  );
+  app.post(
+    '/api/projections',
+    route(async (c, db, p) => {
+      const input = projectionInput.parse(await c.req.json());
+      const mine = await db.memberships(p);
+      const source = found(mine.find((x) => x.slug === input.source_circle || x.id === input.source_circle));
+      const target = found(mine.find((x) => x.slug === input.target_circle || x.id === input.target_circle));
+      check(target.role === 'owner' || target.role === 'editor', 403, 'Write access to target circle required');
+      c.var.usage.workspace_id = target.workspace_id;
+      c.var.usage.circle_id = target.id;
+      const projection = await createProjection(db.query, source, target, p, input.view_name, input.select_sql);
+      return { projection };
+    }, 201),
+  );
+  app.delete(
+    '/api/projections/:id',
+    route(async (c, db, p) => {
+      const projId = id.parse(c.req.param('id'));
+      const proj = found(
+        (
+          await db.query<ProjectionDetailRow>(
+            `SELECT p.id,p.source_circle_id,p.target_circle_id,p.view_name,p.select_sql,
+              p.created_by_email,p.created_by_token_id,p.created_at,
+              s.slug AS source_slug,s.name AS source_name,s.schema_name AS source_schema,s.workspace_id AS source_workspace_id,
+              t.slug AS target_slug,t.name AS target_name,t.schema_name AS target_schema,t.workspace_id AS target_workspace_id
+             FROM circle_projections p
+             JOIN circles s ON s.id=p.source_circle_id
+             JOIN circles t ON t.id=p.target_circle_id
+             WHERE p.id=$1`,
+            [projId],
+          )
+        )[0],
+      );
+      const mine = new Map((await db.memberships(p)).map((m) => [m.id, m]));
+      const adminWs = new Set(
+        (
+          await db.query<{ workspace_id: string }>(
+            "SELECT workspace_id FROM workspace_members WHERE user_id=$1 AND role IN ('owner','admin')",
+            [p.user.id],
+          )
+        ).map((w) => w.workspace_id),
+      );
+      const canRevoke =
+        mine.get(proj.source_circle_id)?.role === 'owner' ||
+        adminWs.has(proj.source_workspace_id) ||
+        mine.get(proj.target_circle_id)?.role === 'owner' ||
+        adminWs.has(proj.target_workspace_id);
+      check(canRevoke, 403, 'Circle owner or workspace admin required');
+      c.var.usage.workspace_id = proj.source_workspace_id;
+      c.var.usage.circle_id = proj.source_circle_id;
+      await revokeProjection(db.query, proj);
+      return { ok: true };
     }),
   );
   const path = '/api/circles/:slug/members';
