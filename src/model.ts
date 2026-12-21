@@ -172,6 +172,8 @@ export type Token = TokenInput & {
   token_prefix: string;
   revoked_at: string | null;
   last_used_at: string | null;
+  last_host: string | null;
+  last_client: string | null;
   created_at: string;
 };
 export type Principal = { user: User; agent?: Token };
@@ -198,11 +200,14 @@ export type FileRow = Upload & {
   uploaded_by: string;
 };
 export type Query = <T = Record<string, unknown>>(sql: string, params?: unknown[]) => Promise<T[]>;
+// Self-reported by an agent's machine and client. Display text only, never used for access.
+export type Seen = { host?: string; client?: string };
+export type Grant = Pick<Token, 'scopes' | 'allowed_circle_ids' | 'workspace_id'>;
 export interface Store {
   query: Query;
   login(profile: Omit<User, 'id'>, admitted: boolean): Promise<User>;
   user(id: string): Promise<User | undefined>;
-  authenticate(hash: string): Promise<Token | undefined>;
+  authenticate(hash: string, seen?: Seen): Promise<Token | undefined>;
   register(c: ClientInfo): Promise<void>;
   client(id: string): Promise<ClientInfo | undefined>;
   grant(hash: string, code: Code): Promise<void>;
@@ -211,6 +216,7 @@ export interface Store {
   tokens(user: string): Promise<Token[]>;
   revoke(user: string, id: string): Promise<string[] | undefined>;
   rename(user: string, id: string, label: string): Promise<Token | undefined>;
+  regrant(user: string, id: string, grant: Grant): Promise<Token | undefined>;
   memberships(p: Principal): Promise<Circle[]>;
 }
 export interface Database {

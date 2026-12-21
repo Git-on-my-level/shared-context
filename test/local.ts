@@ -47,6 +47,15 @@ export function migrateWorkspaceTokens(sql: DatabaseSync) {
       added ? '' : 'ALTER TABLE agent_tokens ADD COLUMN $1;'));
 }
 
+// Execute 005's columns, translating only PostgreSQL syntax. Safe to repeat like the real file.
+export function migrateTokenSeen(sql: DatabaseSync) {
+  const have = new Set(sql.prepare("SELECT name FROM pragma_table_info('agent_tokens')").all().map((r) => r.name));
+  sql.exec(readFileSync('migrations/005_token_seen.sql', 'utf8')
+    .replace(/SET LOCAL .*;/, '')
+    .replace(/ALTER TABLE agent_tokens ADD COLUMN IF NOT EXISTS (\w+) .*;/g,
+      (_, name) => (have.has(name) ? '' : 'ALTER TABLE agent_tokens ADD COLUMN ' + name + ' text;')));
+}
+
 export function local(legacy = false) {
   const sql = new DatabaseSync(':memory:');
   let seq = 0;
@@ -71,6 +80,7 @@ export function local(legacy = false) {
     migrateWorkspaces(sql);
     migrateTemplates(sql);
     migrateWorkspaceTokens(sql);
+    migrateTokenSeen(sql);
   }
   const calls: string[] = [];
   let schema = '',

@@ -1,5 +1,5 @@
 import type { Hono } from 'hono';
-import { human, issue, type Bindings, type Ctx } from './auth.ts';
+import { authorizeGrant, human, issue, type Bindings, type Ctx } from './auth.ts';
 import { visible } from './context.ts';
 import { createInvite, listInvites, preview, redeem } from './invites.ts';
 import { createWorkspace, freeSlug, makeSlug, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
@@ -9,7 +9,7 @@ import { seedSql, templateList, templateName, templates } from './templates.ts';
 import { z } from 'zod';
 import {
   circleInput, check, cleanText, email, found, id, inviteInput, membership, slug, tokenInput,
-  workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
+  scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
 type Operation = (c: Ctx, db: Store, p: Principal) => Promise<unknown>;
@@ -290,16 +290,44 @@ export function api(app: Hono<Bindings>) {
       return token;
     }, 201),
   );
-  // Humans may tidy a token's label at any time; the secret and its scope never change.
+  // Humans may rename a token or change its access in place (read vs write, whole workspace vs chosen
+  // circles) without minting a new secret. The secret and its expiry never change. To change reach, send
+  // workspace_id (whole workspace) or allowed_circle_ids (specific circles); the other side is cleared.
   app.patch(
     '/api/tokens/:id',
     route(async (c, db, p) => {
-      const input = z.strictObject({ label: z.string() }).parse(await c.req.json());
-      const label = cleanText(input.label);
-      check(label, 400, 'Label required');
-      const token = await db.rename(p.user.id, id.parse(c.req.param('id')), label);
+      const input = z
+        .strictObject({
+          label: z.string().optional(),
+          scopes: scopes.optional(),
+          workspace_id: id.nullable().optional(),
+          allowed_circle_ids: z.array(id).max(100).optional(),
+        })
+        .refine((v) => Object.keys(v).length > 0, 'Nothing to change')
+        .parse(await c.req.json());
+      const tokenId = id.parse(c.req.param('id'));
+      let token = (await db.tokens(p.user.id)).find((t) => t.id === tokenId && !t.revoked_at);
       check(token, 404, 'Token not found');
+      if (input.label !== undefined) {
+        const label = cleanText(input.label);
+        check(label, 400, 'Label required');
+        token = await db.rename(p.user.id, tokenId, label);
+        check(token, 404, 'Token not found');
+      }
+      const reach = input.workspace_id !== undefined || input.allowed_circle_ids !== undefined;
+      if (input.scopes || reach) {
+        const grant = {
+          scopes: input.scopes ?? token.scopes,
+          workspace_id: reach ? (input.workspace_id ?? null) : token.workspace_id,
+          allowed_circle_ids: reach ? (input.allowed_circle_ids ?? []) : token.allowed_circle_ids,
+        };
+        check((grant.workspace_id === null) === (grant.allowed_circle_ids.length > 0), 400, 'Select circles or a whole workspace, not both');
+        await authorizeGrant(db, p, { ...grant, label: token.label, expires_at: null });
+        token = await db.regrant(p.user.id, tokenId, grant);
+        check(token, 404, 'Token not found');
+      }
       c.var.usage.tokenCircles = token.allowed_circle_ids;
+      c.var.usage.workspace_id = token.workspace_id ?? undefined;
       return { token };
     }),
   );

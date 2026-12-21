@@ -2,12 +2,21 @@
 // sc-mcp: stdio bridge for a Shared Context MCP server (Streamable HTTP).
 // Zero dependencies. Needs Node 18+ (built-in fetch). Source: GET /sc-mcp.mjs on your hub.
 import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const VERSION = '1.0.0';
 const DEFAULT_URL = 'https://ctx.scalingforever.com/mcp';
+
+// A short, header-safe machine name (env SHARED_CONTEXT_HOST overrides), or '' when unknown.
+function machineName() {
+  let name = '';
+  try {
+    name = process.env.SHARED_CONTEXT_HOST || hostname();
+  } catch {}
+  return name.split('.')[0].replace(/[^\x20-\x7e]/g, '').trim().slice(0, 60);
+}
 
 const HELP = [
   'sc-mcp ' + VERSION + ' - stdio bridge for a Shared Context MCP server',
@@ -107,6 +116,8 @@ function createBridge({ url, source, write, log, fetchImpl = fetch }) {
       );
   };
 
+  const machine = machineName();
+
   const post = (body) =>
     fetchImpl(url, {
       method: 'POST',
@@ -115,6 +126,8 @@ function createBridge({ url, source, write, log, fetchImpl = fetch }) {
         Accept: 'application/json, text/event-stream',
         Authorization: 'Bearer ' + token,
         'User-Agent': 'sc-mcp/' + VERSION,
+        // Lets the human's Agents list show which machine holds this token (display only).
+        ...(machine ? { 'X-Agent-Host': machine } : {}),
         ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
       },
       body,
