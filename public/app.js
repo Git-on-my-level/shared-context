@@ -1887,6 +1887,7 @@ function buildPrompt({ origin, workspaceName, workspaceSlug = '', circle = null,
   const file = '~/.config/shared-context/' + (scoped ? slug + '.token' : 'token');
   const envVar = scoped ? 'SHARED_CONTEXT_TOKEN_' + slug.toUpperCase().replace(/-/g, '_') : 'SHARED_CONTEXT_TOKEN';
   const server = scoped ? 'shared-context-' + slug : 'shared-context';
+  const bridgeArgs = ['--url', url].concat(scoped ? ['--workspace', slug] : []).map((v) => '"' + v + '"').join(', ');
   const expiry = bootstrap?.expires_at ? new Date(bootstrap.expires_at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'in 10 minutes';
   const connect = bootstrap
     ? [
@@ -1922,6 +1923,11 @@ function buildPrompt({ origin, workspaceName, workspaceSlug = '', circle = null,
     '',
     'Other MCP clients (JSON config):',
     '  {"mcpServers": {"' + server + '": {"url": "' + url + '", "headers": {"Authorization": "Bearer ${' + envVar + '}"}}}}',
+    '',
+    'Client only speaks stdio? Install the zero-dependency bridge once (needs Node 18+), then register it as the command:',
+    '  mkdir -p ~/.local/bin && curl -fsSL ' + origin + '/sc-mcp.mjs -o ~/.local/bin/sc-mcp && chmod +x ~/.local/bin/sc-mcp',
+    '  {"mcpServers": {"' + server + '": {"command": "sc-mcp", "args": [' + bridgeArgs + ']}}}',
+    '  It reads your token file itself' + (scoped ? '' : ' (or SHARED_CONTEXT_TOKEN)') + ', so no env var or restart is needed after a token rotation.',
     '',
     'No MCP client? Call it from a script:',
     '  curl -s ' + url + " -H 'Content-Type: application/json' -H \"Authorization: Bearer $" + envVar + "\" -d '" + '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"discover","arguments":' + args + "}}'",

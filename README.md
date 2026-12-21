@@ -65,6 +65,17 @@ In **Connect an Agent**, copy the MCP URL. OAuth clients register at `/oauth/reg
 
 **Copy setup prompt** mints a single-use `scb_…` setup code that expires in 10 minutes (`POST /api/bootstrap-tokens`) and copies a prompt with a one-line `curl` to `POST /api/tokens/exchange`. The agent's machine trades the code once for its own `sc_…` token and writes it to `~/.config/shared-context/<workspace-slug>.token` with mode 600, so the long-lived secret never appears in a chat transcript (joining a second workspace never overwrites the first; the prompt also scopes the env var and MCP server name per workspace). The exchange body may name the agent: `agent_name` (or `name`), `host`, `client`, or a ready-made `label` (all optional, trimmed, control characters stripped, 120 characters max); the resolved name appears in the Agents list and humans can rename it inline (`PATCH /api/tokens/:id`). A used code returns 409 and an expired one 410. After a manual **Mint token**, **Copy prompt with this token** still copies the prompt with the secret filled in. Secrets are never stored, only hashes.
 
+### Stdio clients: `sc-mcp`
+
+Clients that only launch a local command can use the zero-dependency bridge (Node 18+). The hub serves it at `/sc-mcp.mjs`; the source is `bin/sc-mcp.mjs` and `public/sc-mcp.mjs` is a copy kept in sync by `npm run sync:sc-mcp` (a test fails if they differ).
+
+```sh
+mkdir -p ~/.local/bin && curl -fsSL https://<hub>/sc-mcp.mjs -o ~/.local/bin/sc-mcp && chmod +x ~/.local/bin/sc-mcp
+sc-mcp --url https://<hub>/mcp --workspace <handle>   # reads ~/.config/shared-context/<handle>.token
+```
+
+Token lookup: `--token-file`, `SHARED_CONTEXT_TOKEN_FILE`, `--workspace`, `SHARED_CONTEXT_WORKSPACE`, `SHARED_CONTEXT_TOKEN`, then `~/.config/shared-context/token`. The URL comes from `--url`, then `SHARED_CONTEXT_URL`. A 401 re-reads the token file once, so rotated tokens need no restart. Diagnostics go to stderr only; stdout carries JSON-RPC.
+
 ## New circles and the overview
 
 A new circle is just a name and an optional one-sentence purpose. Humans only control who can read or write; agents shape the data. Every circle starts with `allow_agent_ddl` on and one built-in `files` table (`file_id`, `title`, `mime_type`, `tags`, `owned_by`, `notes`, `created_at`) so S3 uploads can be registered on day 1. The first write agent reads the purpose and designs 3–5 typed tables with freshness columns. The SQL guard still allows only additive DDL, and every change is an audited commit.

@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "sc-mcp": "./bin/sc-mcp.mjs"
+  },
   "engines": {
     "node": ">=22.13"
   },
@@ -13,7 +16,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:node": "SHARED_CONTEXT_NODE_TEST=1 node --experimental-strip-types --test --test-isolation=none test/*.test.ts",
-    "e2e:local": "node --experimental-strip-types --disable-warning=ExperimentalWarning dev/e2e.ts"
+    "e2e:local": "node --experimental-strip-types --disable-warning=ExperimentalWarning dev/e2e.ts",
+    "sync:sc-mcp": "cp bin/sc-mcp.mjs public/sc-mcp.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.0.2",
