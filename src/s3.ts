@@ -54,7 +54,7 @@ const encode = (s: string) =>
 export const ttl = 300;
 
 export function storage(config: StorageConfig, clock = () => new Date(), send = fetch): Storage {
-  async function sign(method: 'GET' | 'PUT' | 'HEAD', key: string, file?: Upload) {
+  async function sign(method: 'GET' | 'PUT', key: string, file?: Upload) {
     const url = new URL(config.S3_ENDPOINT);
     if (
       url.protocol !== 'https:' ||
@@ -123,15 +123,16 @@ export function storage(config: StorageConfig, clock = () => new Date(), send = 
     get: (key) => sign('GET', key),
     async verify(key, file) {
       // Workers reject redirect:'error' without a compat flag. 'manual' leaves a 3xx unfollowed, and r.ok is false for it.
-      // Cloudflare's cache treats .csv, .pdf, .bin, .xlsx and other static extensions as cacheable and rewrites a
-      // HEAD to a GET towards the origin, which the HEAD-signed URL rejects with 403. Keep the check off the cache.
-      const r = await send(await sign('HEAD', key), {
-        method: 'HEAD',
+      // A one-byte ranged GET instead of HEAD: Cloudflare turns a HEAD for cacheable static extensions (.csv, .pdf,
+      // .bin, .xlsx...) into a GET towards the origin, which the HEAD-signed URL rejects with 403, while a GET-signed
+      // URL is correct whichever way the request is forwarded. Content-Range carries the object's total size.
+      const r = await send(await sign('GET', key), {
+        method: 'GET',
         redirect: 'manual',
-        headers: { 'cache-control': 'no-cache' },
-        cf: { cacheTtl: -1, cacheEverything: false },
-      } as RequestInit);
-      const length = r.headers.get('content-length');
+        headers: { range: 'bytes=0-0' },
+      });
+      void r.body?.cancel().catch(() => undefined);
+      const length = r.status === 206 ? (r.headers.get('content-range')?.match(/^bytes \d+-\d+\/(\d+)$/)?.[1] ?? null) : r.headers.get('content-length');
       // On an error the headers describe the error body, not the object.
       const actual_size = r.ok && length !== null && /^\d+$/.test(length) ? Number(length) : null;
       const actual_mime = r.ok ? r.headers.get('content-type') : null;
