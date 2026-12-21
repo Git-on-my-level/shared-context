@@ -374,8 +374,16 @@ select.compact {
   left: 15%;
   top: 30%;
 }
+/* Pseudo-elements are not matched by the `*` reset, so the rings use content-box:
+   their border is added outside the 40% size, which pushes the pair down and right
+   by one border width. Pull them back by that amount. */
+.mark::before,
 .mark::after {
-  left: 45%;
+  left: calc(15% - 1.6px);
+  top: calc(30% - 1.6px);
+}
+.mark::after {
+  left: calc(45% - 1.6px);
   opacity: 0.7;
 }
 .mark-lg {
@@ -386,6 +394,11 @@ select.compact {
 .mark-lg::before,
 .mark-lg::after {
   border-width: 2px;
+  left: calc(15% - 2px);
+  top: calc(30% - 2px);
+}
+.mark-lg::after {
+  left: calc(45% - 2px);
 }
 .gate {
   min-height: 100dvh;
