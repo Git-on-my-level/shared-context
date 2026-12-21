@@ -149,9 +149,18 @@ test('quick-start prompt saves to a workspace-scoped token path and self-names v
   assert.ok(!manual.includes('.token'));
 });
 
-test('agents tab offers an inline rename that respects the strict CSP', async () => {
+test('agents tab renames in a modal that respects the strict CSP and iOS Safari quirks', async () => {
   const js = readFileSync('public/app.js', 'utf8');
+  const css = readFileSync('public/app.css', 'utf8');
   assert.match(js, /'tokens\/' \+ enc\(t\.id\), 'PATCH'/);
-  assert.match(js, /btn\('Rename'/);
+  assert.match(js, /btn\('Rename', \(\) => renameToken\(t\)/);
+  assert.match(js, /title: 'Rename agent'/);
   assert.doesNotMatch(js, /\.setAttribute\(\s*['"]style['"]|\.innerHTML\s*=/);
+  // No submit button detached from its form (fragile on iOS Safari) and no leftover inline-rename code.
+  assert.doesNotMatch(js, /setAttribute\(\s*['"]form['"]/);
+  assert.doesNotMatch(js + css, /inline-rename|token-row\.editing/);
+  // Only a failed clipboard write or a mouse may pre-select text; a tap must not raise the iOS callout bar.
+  assert.match(js, /\(pointer: fine\)'\)\.matches && input\.select\(\)/);
+  // Every field is 16px on phones and touch devices so iOS Safari never zooms on focus.
+  assert.match(css, /@media \(max-width: 760px\), \(pointer: coarse\) \{[^@]*\.copy-field input,[^@]*\.prompt-fallback \{\s*font-size: 16px;/);
 });

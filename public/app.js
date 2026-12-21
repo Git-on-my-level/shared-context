@@ -231,7 +231,8 @@ async function copyText(value) {
 }
 function copyField(value, label, { primary = false, onCopied } = {}) {
   const input = h('input', { class: 'mono', value, readOnly: true, 'aria-label': label, spellcheck: 'false' });
-  input.onfocus = () => input.select();
+  // A tap on iOS would pop the Cut/Copy/Paste bar over the Copy button, so only select on focus with a mouse.
+  input.onfocus = () => matchMedia('(pointer: fine)').matches && input.select();
   const text = h('span', null, 'Copy');
   const b = h('button', { type: 'button', class: primary ? 'copy-btn' : 'secondary copy-btn' }, icon('copy'), text);
   b.onclick = async () => {
@@ -2137,50 +2138,33 @@ function tokenRow(t) {
       },
     }), 'secondary sm');
   revoke.setAttribute('aria-label', 'Revoke token ' + t.label);
-  // Inline rename: the label swaps for a text field; Enter or Save commits, Escape or Cancel restores.
-  const rename = btn('Rename', () => {
-    const line = row.querySelector('.who-line');
-    const name = line.querySelector('.truncate');
-    const field = h('input', { type: 'text', class: 'inline-rename', name: 'label', value: t.label, maxlength: 120, required: true, 'aria-label': 'Label for token ' + t.label, autocomplete: 'off' });
-    const form = h('form', { class: 'inline-rename-form' }, field);
-    const save = h('button', { type: 'submit', class: 'sm' }, 'Save');
-    save.setAttribute('form', 'rename-' + t.id);
-    form.id = 'rename-' + t.id;
-    const cancel = btn('Cancel', () => stop(), 'secondary sm');
-    const actions = row.querySelector('.row-actions');
-    const normal = [...actions.children];
-    const stop = () => {
-      form.replaceWith(name);
-      actions.replaceChildren(...normal);
-      row.classList.remove('editing');
-      rename.focus();
-    };
-    form.onkeydown = (e) => e.key === 'Escape' && stop();
-    form.onsubmit = async (e) => {
-      e.preventDefault();
-      const next = field.value.trim();
-      if (!next || next === t.label) return stop();
-      save.disabled = true;
-      try {
-        await api('tokens/' + enc(t.id), 'PATCH', { label: next });
-        toast('Renamed to ' + next);
-        route();
-      } catch (err) {
-        save.disabled = false;
-        fail(err);
-      }
-    };
-    name.replaceWith(form);
-    actions.replaceChildren(cancel, save);
-    row.classList.add('editing');
-    field.focus();
-    field.select();
-  }, 'secondary sm');
+  const rename = btn('Rename', () => renameToken(t), 'secondary sm');
   rename.setAttribute('aria-label', 'Rename token ' + t.label);
   const access = btn('Edit access', () => editAccess(t), 'secondary sm');
   access.setAttribute('aria-label', 'Edit access for token ' + t.label);
   row.append(h('div', { class: 'row-actions' }, access, rename, revoke));
   return row;
+}
+// Rename in a modal, like Rename workspace: a real form with Cancel and Save inside it, a 16px field so
+// iOS never zooms, and no pre-selected text (that pops the Cut/Copy/Paste bar over the buttons).
+function renameToken(t) {
+  const label = input('label', { required: true, maxlength: 120, value: t.label, autofocus: true, autocomplete: 'off' });
+  openModal({
+    title: 'Rename agent',
+    size: 'sm',
+    body: field('Name', label),
+    footer: footer('Cancel', 'Save'),
+    onSubmit: async (data) => {
+      const next = data.get('label').trim();
+      if (next && next !== t.label) {
+        await api('tokens/' + enc(t.id), 'PATCH', { label: next });
+        toast('Renamed to ' + next);
+        route();
+      }
+      modalBusy = false;
+      closeModal();
+    },
+  });
 }
 // Change what a token can reach or do without minting a new secret: the agent keeps its file.
 function editAccess(t) {

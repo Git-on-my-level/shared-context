@@ -1295,16 +1295,6 @@ select.compact {
   min-width: 0;
   font-weight: 520;
 }
-.inline-rename-form {
-  flex: 1;
-  min-width: 0;
-  margin: 0;
-}
-.inline-rename {
-  width: 100%;
-  min-height: 32px;
-  padding: 4px 8px;
-}
 .row-actions {
   display: flex;
   align-items: center;
@@ -2186,9 +2176,6 @@ dialog::backdrop {
   width: 14px;
   height: 14px;
 }
-.token-row.editing .who {
-  flex: 1 1 auto;
-}
 
 /* ---------- toast ---------- */
 .toast {
@@ -2231,15 +2218,9 @@ dialog::backdrop {
     --control: 44px;
     font-size: 15px;
   }
-  input,
-  select,
-  textarea {
-    font-size: 16px;
-  }
   select.compact {
     min-height: 44px;
     min-width: 0;
-    font-size: 14px;
   }
   button.sm {
     min-height: 44px;
@@ -2886,5 +2867,18 @@ summary.tree-row:focus-visible {
   .fresh-dot {
     fill: Highlight;
     background: Highlight;
+  }
+}
+
+/* iOS Safari zooms the page when a field under 16px is focused. Phones and any touch device
+   (iPads are wider than 760px) get 16px on every field, including the smaller ones set above. */
+@media (max-width: 760px), (pointer: coarse) {
+  input,
+  select,
+  textarea,
+  select.compact,
+  .copy-field input,
+  .prompt-fallback {
+    font-size: 16px;
   }
 }
