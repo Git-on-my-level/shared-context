@@ -49,7 +49,7 @@ type FileListRow = {
   sha256: string | null;
 };
 const iso = (v: string | Date) => new Date(v).toISOString();
-const fileFields = 'id,circle_id,s3_key,filename,mime_type,size_bytes::int,status,uploaded_by';
+const fileFields = 'id,circle_id,s3_key,filename,mime_type,size_bytes::int,status,uploaded_by,sha256';
 
 export async function context(db: Store, p: Principal, s3: Storage, usage: Activity, labelHeader?: string | null) {
   const q = db.query;
@@ -67,11 +67,18 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
     usage.circle_id ??= c.id;
     return c;
   }
-  async function probeRegister(c: Circle, file: { id: string; filename: string; mime_type: string }, r: Register) {
+  async function probeRegister(
+    c: Circle,
+    file: { id: string; filename: string; mime_type: string },
+    r: Register,
+    commitControls: { expected_head?: string | null; agent_label?: string } = {},
+  ) {
     try {
       await q('SAVEPOINT register_file');
       try {
-        const done = await write(q, c, p, { circle: c.id, message: 'Register file ' + file.filename, sql: registerSql(file, r), agent_label: undefined }, agentLabel(labelHeader));
+        const done = await write(q, c, p, { circle: c.id, message: 'Register file ' + file.filename, sql: registerSql(file, r), expected_head: commitControls.expected_head },
+          agentLabel(commitControls.agent_label ?? labelHeader),
+        );
         await q('RELEASE SAVEPOINT register_file');
         return { registered: true as const, commit_id: done.commit_id as string };
       } catch (error) {
@@ -80,8 +87,17 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
         throw error;
       }
     } catch (error) {
-      const why = error instanceof Problem ? error.message : 'the circle files table is missing or incompatible';
-      return { registered: false as const, register_error: why.slice(0, 300) };
+      const code = error instanceof Problem ? error.details.code : undefined;
+      const head = error instanceof Problem ? error.details.head_commit_id : undefined;
+      const why = error instanceof Problem
+        ? error.message
+        : 'the circle files table rejected the row: ' + (error instanceof Error ? error.message : 'unknown error');
+      return {
+        registered: false as const,
+        register_error: why.slice(0, 300),
+        ...(typeof code === 'string' ? { register_code: code } : {}),
+        ...(typeof head === 'string' || head === null ? { head_commit_id: head } : {}),
+      };
     }
   }
   async function files(input: FileAction) {
@@ -170,6 +186,13 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
     }
     check(input.action === 'finalize_upload', 400, 'Unsupported action');
     check(f.uploaded_by === actor, 403, 'Only the uploader can finalize');
+    const controls = { expected_head: input.expected_head, agent_label: input.agent_label };
+    if (f.status === 'ready' && input.register) {
+      // A retry after a failed registration (for example a head conflict): the bytes are already verified, so only register.
+      const again = await probeRegister(c, { id, filename: f.filename, mime_type: f.mime_type }, input.register, controls);
+      if (again.registered) usage.commits = 1;
+      return { ...tagged, status: 'ready', sha256: f.sha256, ...again };
+    }
     check(f.status === 'pending', 409, 'Already finalized');
     const seen = await s3.verify(s3_key, f);
     if (!seen.ok)
@@ -207,10 +230,10 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
     check(updated.length, 409, 'Already finalized');
     usage.bytes_uploaded = f.size_bytes;
     const done = { ...tagged, status: 'ready', sha256 };
-    if (!input.register) return done;
+    if (!input.register) return { ...done, registered: (await registeredIds(q, c.schema_name, [id]))?.has(id) ?? null };
     // The upload stays finalized even if registering fails (for example the circle has no files table),
     // so the caller can fix the table and register with a normal commit.
-    const registered = await probeRegister(c, { id, filename: f.filename, mime_type: f.mime_type }, input.register);
+    const registered = await probeRegister(c, { id, filename: f.filename, mime_type: f.mime_type }, input.register, controls);
     if (registered.registered) usage.commits = 1;
     return { ...done, ...registered };
   }
