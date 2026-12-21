@@ -97,7 +97,7 @@ Call `discover` first. Use each circle's conventions, permissions, schema and `h
 | `query` | Run one read-only SELECT. Bind values as `$1`, `$2` in `params`. Use a stable sort and keyset pagination when `truncated` is true. |
 | `commit` | Supply a message and a single-circle SQL batch. Pass `expected_head` from discovery. A stale head returns a tool error with status 409 and the current head. Bots that share one token can pass `agent_label` (or an `X-Agent-Label` header) so `_commits` shows e.g. `Quick start · Personal (zhc-meta)`. |
 | `history` | Use `log`, `diff`, `blame` or `revert`. A revert makes a new commit. Only recorded row changes can be reversed. |
-| `files` | Request an upload, PUT the bytes, finalize and save the returned file UUID in a column of your choice. Request a fresh download URL when needed. |
+| `files` | Request an upload, PUT the bytes, then finalize. `finalize_upload` can also take `register: {title?, tags?, owned_by?, notes?}` to save the circle's `files` row and a commit in the same call, and an optional `sha256` (verified for files up to 10 MiB; the stored hash is returned and listed). List, delete, or request a fresh download URL when needed. |
 
 Example arguments for the first `commit` in a new circle follow.
 
