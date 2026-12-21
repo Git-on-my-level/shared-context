@@ -6,6 +6,9 @@ compatibility_flags = ["nodejs_compat"]
 # keep_vars stops a plain `wrangler deploy` from deleting dashboard-managed vars it does not name.
 keep_vars = true
 
+[observability]
+enabled = true
+
 [assets]
 directory = "./public"
 binding = "ASSETS"

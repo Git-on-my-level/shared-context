@@ -62,7 +62,7 @@ In **Connect an Agent**, copy the MCP URL. OAuth clients register at `/oauth/reg
 
 **Agent quick start** on the same tab copies a ready-made prompt for agents that run on their own machine (Claude Code, Codex, OpenCode, Devin and similar). It covers connecting, calling `discover` first, and the working rules. Scope it to the whole workspace or one circle and pick read or read/write.
 
-**Copy setup prompt** mints a single-use `scb_…` setup code that expires in 10 minutes (`POST /api/bootstrap-tokens`) and copies a prompt with a one-line `curl` to `POST /api/tokens/exchange`. The agent's machine trades the code once for its own `sc_…` token and writes it to `~/.config/shared-context/token` with mode 600, so the long-lived secret never appears in a chat transcript. A used code returns 409 and an expired one 410. **Copy without token** keeps the `<YOUR_TOKEN>` placeholder. After a manual **Mint token**, **Copy prompt with this token** still copies the prompt with the secret filled in. Secrets are never stored, only hashes.
+**Copy setup prompt** mints a single-use `scb_…` setup code that expires in 10 minutes (`POST /api/bootstrap-tokens`) and copies a prompt with a one-line `curl` to `POST /api/tokens/exchange`. The agent's machine trades the code once for its own `sc_…` token and writes it to `~/.config/shared-context/token` with mode 600, so the long-lived secret never appears in a chat transcript. A used code returns 409 and an expired one 410. After a manual **Mint token**, **Copy prompt with this token** still copies the prompt with the secret filled in. Secrets are never stored, only hashes.
 
 ## Starter templates and the overview
 

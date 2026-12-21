@@ -1999,16 +1999,6 @@ function quickStartCard() {
       toast('Press Ctrl+C or ⌘C to copy', 'error');
     } else toast('Setup prompt copied · expires ' + until);
   };
-  const [plain, live] = copyButton('Copy without token', () => promptText(), {
-    cls: 'prompt-copy',
-    announce: 'Prompt copied to clipboard',
-    onFail: () => {
-      fallback.value = promptText();
-      fallback.hidden = false;
-      fallback.focus();
-      fallback.select();
-    },
-  });
   const toggle = h('button', { type: 'button', class: 'secondary sm', 'aria-expanded': 'false', 'aria-controls': 'prompt-preview' }, 'Expand');
   toggle.onclick = () => {
     const open = preview.classList.toggle('expanded');
@@ -2020,12 +2010,12 @@ function quickStartCard() {
     { class: 'card quick-start' },
     h('div', { class: 'card-head' }, h('h2', null, 'Agent quick start')),
     h('p', { class: 'muted' }, 'Paste this into any agent. It connects, orients and follows the house rules.'),
-    h('div', { class: 'quick-controls' }, field('Scope', scope), field('Access', access), h('div', { class: 'quick-buttons' }, setup, plain, live)),
+    h('div', { class: 'quick-controls' }, field('Scope', scope), field('Access', access), h('div', { class: 'quick-buttons' }, setup)),
     h('p', { class: 'setup-note' }, icon('clock'), h('span', null, h('strong', null, 'Copy setup prompt'), ' mints a single-use setup code that expires in 10 minutes. The agent trades it for its own token, so no long-lived secret lands in the chat.')),
     status,
     fallback,
     preview,
-    h('div', { class: 'quick-foot' }, h('small', null, circles.length ? 'Copy without token leaves <YOUR_TOKEN> to fill in from + Mint token.' : 'Join or create a circle in this workspace to mint a setup code.'), toggle),
+    h('div', { class: 'quick-foot' }, h('small', null, circles.length ? '' : 'Join or create a circle in this workspace to mint a setup code.'), toggle),
   );
 }
 

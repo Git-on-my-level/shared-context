@@ -183,6 +183,8 @@ export function mcp(app: Hono<Bindings>) {
           ),
         );
       }
+      // Log name and message only (never the request) so Workers observability can explain a 500.
+      console.error('MCP internal error', e instanceof Error ? e.name + ': ' + e.message.slice(0, 300) : typeof e);
       return c.json(failure(id, -32603, 'Internal error'), 500);
     }
   });
