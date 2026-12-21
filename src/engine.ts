@@ -22,14 +22,18 @@ const commitsComment =
 type Described = {
   name: string;
   kind: string;
-  approx_rows: number;
+  approx_rows: number | null;
+  definition?: string | null;
   columns: unknown[];
   comment: string | null;
 };
-export async function describe(q: Query, c: Circle) {
+// summary: table and view names, kinds and row counts only, small enough to list every circle on turn 1.
+// full: adds columns, view definitions and comments, plus the five latest commits.
+export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' = 'full') {
   const tables = await q<Described>(
     `SELECT t.relname AS name,CASE t.relkind WHEN 'v' THEN 'view' ELSE 'table' END AS kind,
     obj_description(t.oid,'pg_class') AS comment,
+    CASE WHEN t.relkind='v' AND t.relname<>'_commits' THEN pg_get_viewdef(t.oid,true) END AS definition,
     greatest(0,t.reltuples,coalesce(max(s.n_live_tup),0))::bigint::float8 AS approx_rows,
     json_agg(json_strip_nulls(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),
       'nullable',NOT a.attnotnull,'pk',coalesce(a.attnum=ANY(p.conkey),false),
@@ -43,8 +47,11 @@ export async function describe(q: Query, c: Circle) {
     [c.schema_name],
   );
   // reltuples stays 0/-1 until ANALYZE and n_live_tup can lag, so count small tables exactly.
+  // _commits is a view over the circle's own history, so it is counted too. Other views have no cheap
+  // row estimate (reltuples is always 0 for them), so they report null rather than a misleading 0.
+  for (const t of tables) if (t.kind === 'view' && t.name !== '_commits') t.approx_rows = null;
   const small = tables.filter(
-    (t) => t.kind === 'table' && Number(t.approx_rows) <= EXACT_ROWS_LIMIT,
+    (t) => (t.kind === 'table' || t.name === '_commits') && Number(t.approx_rows) <= EXACT_ROWS_LIMIT,
   );
   if (small.length) {
     await q('SAVEPOINT describe_counts');
@@ -72,6 +79,12 @@ export async function describe(q: Query, c: Circle) {
       t.columns = [];
       t.comment = commitsComment;
     }
+  if (detail === 'summary')
+    return { tables: tables.map(({ name, kind, approx_rows }) => ({ name, kind, approx_rows })) };
+  // pg_get_viewdef qualifies names with the internal schema; agents query with search_path set to it.
+  for (const t of tables)
+    if (t.definition == null) delete t.definition;
+    else t.definition = t.definition.replaceAll(quote(c.schema_name) + '.', '').replaceAll(c.schema_name + '.', '').trim();
   return { tables, commits: await log(q, c, { action: 'log', limit: 5 }) };
 }
 async function enter(q: Query, role: string, schema: string) {

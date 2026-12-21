@@ -95,7 +95,7 @@ test('new circles start with agent DDL on and the files table; circles set to fa
   const info = (await a('/circles')).circles.find((c: { id: string }) => c.id === circle.id);
   assert.equal(info.allow_agent_ddl, true);
   const token = await a('/tokens', 'POST', { label: 'Agent', scopes: ['read', 'write'], allowed_circle_ids: [circle.id] }, 201);
-  const found = (await f.call(token.token, 'discover')).circles[0];
+  const found = (await f.call(token.token, 'discover', { detail: 'full' })).circles[0];
   assert.deepEqual(found.tables.map((t: { name: string }) => t.name), ['files']);
   assert.deepEqual(found.tables[0].columns.map((c: { name: string }) => c.name),
     ['file_id', 'title', 'mime_type', 'tags', 'owned_by', 'notes', 'created_at']);

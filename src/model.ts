@@ -57,8 +57,8 @@ export type Workspace = {
   circles_count: number;
 };
 const selector = { circle: z.string().min(1).max(63).optional() };
-const sql = z.string().trim().min(1).max(100000);
-export const discover = z.strictObject(selector);
+const sql = z.string().trim().min(1).max(250_000);
+export const discover = z.strictObject({ ...selector, detail: z.enum(['summary', 'full']).optional() });
 export const query = z.strictObject({
   ...selector,
   circles: z.array(z.string().min(1).max(63)).min(1).max(100).optional(),
@@ -81,14 +81,36 @@ export const history = z.strictObject({
   author: z.string().max(254).optional(),
   limit: z.int().min(1).max(500).optional(),
 });
-export const fileAction = z.discriminatedUnion('action', [
-  upload.extend({ action: z.literal('request_upload'), ...selector }),
-  z.strictObject({
-    action: z.enum(['finalize_upload', 'get_download_url']),
-    file_id: id,
+// One flat object (no top-level oneOf) because strict function-calling bridges reject unions; each action's
+// required fields are enforced by the superRefine below.
+export const fileAction = z
+  .strictObject({
+    action: z.enum(['request_upload', 'finalize_upload', 'get_download_url']),
     ...selector,
-  }),
-]);
+    filename: upload.shape.filename.optional(),
+    mime_type: upload.shape.mime_type.optional(),
+    size_bytes: upload.shape.size_bytes.optional(),
+    file_id: id.optional(),
+  })
+  .superRefine((v, ctx) => {
+    const upload = v.action === 'request_upload';
+    const fields = upload ? ['filename', 'mime_type', 'size_bytes'] : ['file_id'];
+    const others = upload ? ['file_id'] : ['filename', 'mime_type', 'size_bytes'];
+    for (const f of fields)
+      if (v[f as keyof typeof v] === undefined)
+        ctx.addIssue({ code: 'custom', path: [f], message: f + ' is required for ' + v.action });
+    for (const f of others)
+      if (v[f as keyof typeof v] !== undefined)
+        ctx.addIssue({ code: 'custom', path: [f], message: f + ' is not used by ' + v.action });
+  })
+  .transform((v): FileAction =>
+    v.action === 'request_upload'
+      ? { action: v.action, circle: v.circle, filename: v.filename!, mime_type: v.mime_type!, size_bytes: v.size_bytes! }
+      : { action: v.action, circle: v.circle, file_id: v.file_id! },
+  );
+export type FileAction =
+  | ({ action: 'request_upload'; circle?: string } & Upload)
+  | { action: 'finalize_upload' | 'get_download_url'; circle?: string; file_id: string };
 export const scopes = z
   .array(z.enum(['read', 'write']))
   .min(1)
