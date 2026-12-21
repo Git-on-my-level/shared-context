@@ -147,6 +147,12 @@ function store(query: Query, readOnly: boolean): Store {
          RETURNING ${tokenFields}`,
         [user, id, g.scopes, g.allowed_circle_ids, g.workspace_id],
       ),
+    rekey: (user, id, hash, prefix) =>
+      one<Token>(
+        `UPDATE agent_tokens SET token_hash=$3,token_prefix=COALESCE($4,token_prefix)
+         WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL RETURNING ${tokenFields}`,
+        [user, id, hash, prefix ?? null],
+      ),
     async memberships(p) {
       return query<Circle>(
         `SELECT c.workspace_id,w.slug workspace_slug,c.id,c.name,c.slug,c.description,c.head_commit_id,c.schema_name,c.role_name,c.shared_executor,c.allow_agent_ddl,m.role,

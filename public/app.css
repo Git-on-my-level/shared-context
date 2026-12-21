@@ -2438,6 +2438,20 @@ dialog::backdrop {
     translate: none;
   }
 }
+
+/* Four token actions (Edit access, Rename, Rotate, Revoke) become a tidy 2 x 2 under the name on phones. */
+@media (max-width: 520px) {
+  .token-row .row-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  .token-row .row-actions button {
+    min-width: 0;
+    justify-content: center;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
