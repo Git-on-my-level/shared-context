@@ -24,6 +24,8 @@ export type Upload = z.infer<typeof upload>;
 export interface Storage {
   put(key: string, file: Upload): Promise<string>;
   get(key: string): Promise<string>;
+  /** Deletes the object and returns the store's HTTP status. 200, 204 and 404 all mean it is gone. */
+  delete(key: string): Promise<number>;
   verify(key: string, file: Upload): Promise<Verification>;
 }
 // What a HEAD on the stored object showed, so a failed finalize can say exactly what differed.
@@ -52,9 +54,11 @@ export const fileKey = (circle: string, id: string, name: string) =>
 const encode = (s: string) =>
   encodeURIComponent(s).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
 export const ttl = 300;
+// A DELETE on an object that is already gone is still a clean delete.
+export const gone = (status: number) => status === 200 || status === 204 || status === 404;
 
 export function storage(config: StorageConfig, clock = () => new Date(), send = fetch): Storage {
-  async function sign(method: 'GET' | 'PUT', key: string, file?: Upload) {
+  async function sign(method: 'GET' | 'PUT' | 'DELETE', key: string, file?: Upload) {
     const url = new URL(config.S3_ENDPOINT);
     if (
       url.protocol !== 'https:' ||
@@ -121,6 +125,11 @@ export function storage(config: StorageConfig, clock = () => new Date(), send = 
         }),
       ),
     get: (key) => sign('GET', key),
+    async delete(key) {
+      const r = await send(await sign('DELETE', key), { method: 'DELETE', redirect: 'manual' });
+      void r.body?.cancel().catch(() => undefined);
+      return r.status;
+    },
     async verify(key, file) {
       // Workers reject redirect:'error' without a compat flag. 'manual' leaves a 3xx unfollowed, and r.ok is false for it.
       // A one-byte ranged GET instead of HEAD: Cloudflare turns a HEAD for cacheable static extensions (.csv, .pdf,

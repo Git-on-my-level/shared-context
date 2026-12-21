@@ -2,7 +2,7 @@
 // interface the Worker uses (presigned PUT and GET URLs plus a HEAD-style verify) and
 // serves those URLs under /__dev/s3/. Objects live in memory or in DEV_S3_DIR.
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { mediaType, ttl, upload, type Storage, type Upload } from '../src/s3.ts';
 
@@ -32,6 +32,12 @@ function objects(dir?: string) {
       writeFileSync(file, value.body);
       writeFileSync(file + '.meta.json', JSON.stringify({ type: value.type }));
     },
+    delete(key: string) {
+      if (!base) return void memory.delete(key);
+      const file = path(key);
+      rmSync(file, { force: true });
+      rmSync(file + '.meta.json', { force: true });
+    },
   };
 }
 
@@ -55,6 +61,11 @@ export function devStorage(origin: string, secret: string, dir?: string) {
     },
     async get(key) {
       return url('GET', key);
+    },
+    async delete(key) {
+      const existed = store.get(key) !== undefined;
+      store.delete(key);
+      return existed ? 204 : 404;
     },
     async verify(key, file) {
       const object = store.get(key);

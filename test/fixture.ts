@@ -17,7 +17,15 @@ export function fixture() {
   const objects = new Map<string, number>();
   // Content-Type the store reports per key; defaults to what the upload declared.
   const mimes = new Map<string, string>();
+  // Keys the Worker asked the store to delete, and the HTTP status the store answers with.
+  const deleted: string[] = [];
+  const deleteStatus = { value: 204 };
   const s3: Storage = {
+    async delete(key) {
+      deleted.push(key);
+      objects.delete(key);
+      return deleteStatus.value;
+    },
     async get(key) {
       return 'https://storage.test/get/' + key;
     },
@@ -134,10 +142,14 @@ export function fixture() {
     const { isError, structuredContent, content } = response.result;
     assert.equal(isError, status !== 200, JSON.stringify(structuredContent));
     if (isError) assert.equal(structuredContent.status, status);
-    assert.deepEqual(JSON.parse(content[0].text), structuredContent);
+    // discover answers with a compact text index (unless format json); everything else repeats the JSON.
+    if (name === 'discover' && !isError && !(args as { format?: string }).format) {
+      assert.equal(typeof content[0].text, 'string');
+      assert.match(content[0].text, /^discover \((summary|full)\)/);
+    } else assert.deepEqual(JSON.parse(content[0].text), structuredContent);
     return structuredContent;
   };
-  return { request, login, api, rpc, call, db, objects, mimes, profile, env, calls, sql };
+  return { request, login, api, rpc, call, db, objects, mimes, deleted, deleteStatus, profile, env, calls, sql };
 }
 export async function setup() {
   const f = fixture();

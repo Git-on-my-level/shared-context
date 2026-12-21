@@ -286,6 +286,59 @@ test('discover reports real row counts, a lean payload, and per-bot commit attri
   }
 });
 
+test('real Postgres: files list, delete and the pending sweep, and a compact discover index', async () => {
+  const dev = await startDevServer({ port: 0, quiet: true });
+  try {
+    const owner = client(dev, (await signIn(dev, 'owner@dev.local')).cookie);
+    const { circles } = await owner('/me');
+    const family = circles.find((c: { slug: string }) => c.slug === 'family');
+    const rw = mcp(dev, (await owner('/tokens', 'POST', { label: 'RW', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201)).token);
+    const ro = mcp(dev, (await owner('/tokens', 'POST', { label: 'RO', scopes: ['read'], allowed_circle_ids: [family.id] }, 201)).token);
+    const bytes = new TextEncoder().encode('a,b\n1,2\n');
+    const file = { filename: 'probe.csv', mime_type: 'text/csv', size_bytes: bytes.byteLength };
+    const up = await rw.call('files', { circle: 'family', action: 'request_upload', ...file });
+    assert.equal((await fetch(up.upload_url, { method: 'PUT', headers: up.headers, body: bytes })).status, 200);
+    await rw.call('files', { action: 'finalize_upload', file_id: up.file_id });
+    const abandoned = await rw.call('files', { circle: 'family', action: 'request_upload', ...file, filename: 'abandoned.csv' });
+    // Registered false, then true once the row is committed to the circle's files table.
+    // The seeded circle has no files table yet, so registration is unknown (null) until one exists.
+    let list = await rw.call('files', { circle: 'family', action: 'list' });
+    assert.equal(list.files[0].registered, null);
+    const shaped = await rw.call('commit', { circle: 'family', expected_head: null, message: 'Files table',
+      sql: 'CREATE TABLE files (file_id uuid PRIMARY KEY, title text NOT NULL)' });
+    list = await rw.call('files', { circle: 'family', action: 'list' });
+    assert.deepEqual(list.files.map((f: { file_id: string; registered: boolean }) => [f.file_id, f.registered]), [[up.file_id, false]]);
+    assert.match(list.files[0].created_at, /^\d{4}-\d\d-\d\dT[\d:.]+Z$/);
+    await rw.call('commit', { circle: 'family', expected_head: shaped.commit_id, message: 'Register probe',
+      sql: "INSERT INTO files(file_id,title) VALUES ('" + up.file_id + "','Probe')" });
+    list = await rw.call('files', { circle: 'family', action: 'list', status: 'all' });
+    assert.deepEqual(list.files.map((f: { file_id: string; registered: boolean }) => [f.file_id, f.registered]).sort(),
+      [[up.file_id, true], [abandoned.file_id, false]].sort());
+    // The abandoned row is swept once it is older than two hours; a recent pending row is kept.
+    await dev.pg.query("UPDATE files SET created_at = now() - interval '3 hours' WHERE id=$1", [abandoned.file_id]);
+    list = await rw.call('files', { circle: 'family', action: 'list', status: 'all' });
+    assert.deepEqual(list.files.map((f: { file_id: string }) => f.file_id), [up.file_id]);
+    // Delete: read-only token refused, then the object, the row and a warning for the registered file_id.
+    await ro.call('files', { circle: 'family', action: 'delete', file_id: up.file_id }, 403);
+    const gone = await rw.call('files', { action: 'delete', file_id: up.file_id });
+    assert.deepEqual([gone.deleted, gone.filename, gone.status_was], [true, 'probe.csv', 'ready']);
+    assert.match(gone.warning, /files table/);
+    assert.equal((await fetch(up.upload_url, { method: 'GET' })).status, 403);
+    assert.equal((await fetch((await rw.call('files', { circle: 'family', action: 'request_upload', ...file })).upload_url, { method: 'GET' })).status, 403);
+    assert.equal((await rw.call('files', { circle: 'family', action: 'list', status: 'all' })).files.length, 1);
+    await rw.call('files', { action: 'delete', file_id: up.file_id }, 404);
+    const rows = await dev.pg.query<{ n: number }>('SELECT count(*)::int AS n FROM files WHERE id=$1', [up.file_id]);
+    assert.equal(rows.rows[0].n, 0);
+    // discover: text index is small, structuredContent has everything.
+    const raw = (await rw.rpc('tools/call', { name: 'discover', arguments: { circle: 'family', detail: 'full' } })).body.result;
+    assert.match(raw.content[0].text, /^discover \(full\)/);
+    assert.ok(raw.content[0].text.length < JSON.stringify(raw.structuredContent).length * 0.25);
+    assert.ok(raw.structuredContent.circles[0].tables.every((t: { columns?: unknown[] }) => Array.isArray(t.columns)));
+  } finally {
+    await dev.close();
+  }
+});
+
 test('real Postgres: a workspace-wide setup code works at zero circles and follows new circles', async () => {
   const dev = await startDevServer({ port: 0, quiet: true });
   try {
