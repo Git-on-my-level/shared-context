@@ -71,7 +71,7 @@ async function createCircle(c: Ctx, db: Store, p: Principal) {
   const input = circleInput
     .extend({
       workspace_slug: slug.optional(),
-      template: templateName.default('core'),
+      template: templateName.default('starter'),
       allow_agent_ddl: z.boolean().optional(),
     })
     .parse(await c.req.json());
@@ -101,7 +101,7 @@ async function createCircle(c: Ctx, db: Store, p: Principal) {
   if (!template.statements.length) return { circle: visible(created), template: template.name };
   // One initial commit through the same guard and audit path agents use.
   const seed = await write(db.query, created, p, {
-    message: `Start from the ${template.label} template`, sql: seedSql(template), expected_head: null,
+    message: template.name === 'starter' ? 'Add the built-in files table' : `Start from the ${template.label} template`, sql: seedSql(template), expected_head: null,
   });
   return {
     circle: visible({ ...created, head_commit_id: seed.commit_id as string }),
@@ -278,6 +278,7 @@ export function api(app: Hono<Bindings>) {
     route(async (c, db, p) => {
       const token = await issue(db, p, tokenInput.parse(await c.req.json()));
       c.var.usage.tokenCircles = token.allowed_circle_ids;
+      c.var.usage.workspace_id = token.workspace_id ?? undefined;
       return token;
     }, 201),
   );

@@ -156,8 +156,8 @@ function schemaLocked(sql: string) {
     403,
     'Schema changes are locked in this circle (allow_agent_ddl is off). Use the existing tables ' +
       'and views (run discover to see them) and row changes only. If a new table or column is truly ' +
-      'needed, ask a circle owner or workspace admin to turn on "Agents can change the schema" in ' +
-      'Circle settings, then retry.',
+      'needed, tell your human: this circle predates day-1 agent schema shaping and its owner can ' +
+      'enable allow_agent_ddl through the API (PATCH /api/circles/:slug).',
     { allow_agent_ddl: false, blocked_statement: sql.slice(0, 120) },
   );
 }

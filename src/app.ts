@@ -116,10 +116,15 @@ export function createApp(
   bootstrap(app);
   radarRoutes(app);
   mcp(app);
-  app.notFound((c) =>
-    /^\/(api|invite|oauth|auth|mcp|\.well-known)(\/|$)/.test(c.req.path) || c.req.method !== 'GET'
-      ? c.json({ error: 'Not found' }, 404)
-      : c.env.ASSETS.fetch(c.req.raw),
-  );
+  app.notFound(async (c) => {
+    if (/^\/(api|invite|oauth|auth|mcp|\.well-known)(\/|$)/.test(c.req.path) || c.req.method !== 'GET')
+      return c.json({ error: 'Not found' }, 404);
+    // no-cache means "revalidate every time": a normal reload picks up a fresh deploy via the ETag
+    // (cheap 304 when unchanged), so nobody needs a hard refresh to see new UI.
+    const served = await c.env.ASSETS.fetch(c.req.raw);
+    const asset = new Response(served.body, served);
+    asset.headers.set('Cache-Control', 'no-cache');
+    return asset;
+  });
   return app;
 }

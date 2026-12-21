@@ -15,9 +15,10 @@ psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -f test/pg-smoke.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/001_init.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/002_workspaces_invites_usage.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/003_templates_radar_bootstrap.sql
+psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/004_workspace_tokens.sql
 ```
 
-Migration 003 is re-runnable. It adds `circles.allow_agent_ddl` (existing circles keep `true`), the `bootstrap_tokens` table and a radar index.
+Migration 003 is re-runnable. It adds `circles.allow_agent_ddl` (existing circles keep `true`), the `bootstrap_tokens` table and a radar index. Migration 004 is additive and re-runnable: it adds nullable `agent_tokens.workspace_id` for workspace-wide tokens.
 
 Use the database owner (typically `neondb_owner`) with schema creation and role creation privileges for independent circle roles. The migration creates `shared_context_sql_exec` for cross-circle reads. Each new circle gets its own non-login role when the Worker login can create it and grant membership.
 
@@ -56,19 +57,21 @@ Opening the link loads the invite landing page without signing in or using the i
 
 ## Connect an agent
 
-Sign in with Google. Create a circle, add conventions and invite members by Google email. Share the site link directly. An invitation creates a membership record and does not send mail. The first verified login links all matching invitations. Owners manage membership and conventions. Editors can commit and readers can query.
+Sign in with Google. Create a circle with a name and an optional one-sentence purpose, and invite members by Google email. Share the site link directly. An invitation creates a membership record and does not send mail. The first verified login links all matching invitations. Owners manage membership and settings. Editors can commit and readers can query.
 
 In **Connect an Agent**, copy the MCP URL. OAuth clients register at `/oauth/register` and use authorization code with S256 PKCE. Consent grants one selected circle for one hour. For a manual integration, mint a token with selected circles, read or read/write access and an optional expiry. Copy the `sc_…` secret once and send it as `Authorization: Bearer sc_…`. Revoke either type from the same screen.
 
-**Agent quick start** on the same tab copies a ready-made prompt for agents that run on their own machine (Claude Code, Codex, OpenCode, Devin and similar). It covers connecting, calling `discover` first, and the working rules. Scope it to the whole workspace or one circle and pick read or read/write.
+**Agent quick start** on the same tab copies a ready-made prompt for agents that run on their own machine (Claude Code, Codex, OpenCode, Devin and similar). It covers connecting, calling `discover` first, and the working rules. Scope it to the whole workspace or one circle and pick read or read/write. A whole-workspace setup code works even before the workspace has any circles: the token carries the workspace (`workspace_id` on `POST /api/tokens` and `/api/bootstrap-tokens`, with an empty `allowed_circle_ids`), so `discover` returns an empty list until a circle exists and then shows every circle the person belongs to, including ones created later. The prompt teaches the circle model, the SQL guardrails and the built-in `files` table.
 
 **Copy setup prompt** mints a single-use `scb_…` setup code that expires in 10 minutes (`POST /api/bootstrap-tokens`) and copies a prompt with a one-line `curl` to `POST /api/tokens/exchange`. The agent's machine trades the code once for its own `sc_…` token and writes it to `~/.config/shared-context/token` with mode 600, so the long-lived secret never appears in a chat transcript. A used code returns 409 and an expired one 410. After a manual **Mint token**, **Copy prompt with this token** still copies the prompt with the secret filled in. Secrets are never stored, only hashes.
 
-## Starter templates and the overview
+## New circles and the overview
 
-New circles start from a template (`template` on `POST /api/workspaces/:slug/circles`, default `core`). `core` seeds `items`, `decisions`, `files` and `handoffs` plus the `v_active_items` and `v_stale_queue` views in one audited commit, with editable conventions. `family`, `team-knowledge` and `agent-fleet` add `family_events`, `metrics` and `agent_runs`. `blank` starts empty. `GET /api/circle-templates` lists them.
+A new circle is just a name and an optional one-sentence purpose. Humans only control who can read or write; agents shape the data. Every circle starts with `allow_agent_ddl` on and one built-in `files` table (`file_id`, `title`, `mime_type`, `tags`, `owned_by`, `notes`, `created_at`) so S3 uploads can be registered on day 1. The first write agent reads the purpose and designs 3–5 typed tables with freshness columns. The SQL guard still allows only additive DDL, and every change is an audited commit.
 
-Seeded circles start with `allow_agent_ddl` off, so agents change rows but cannot invent overlapping tables. Blank circles keep it on. Circle owners and workspace admins toggle it in **Settings** (`PATCH /api/circles/:slug`). Agent DDL in a locked circle returns a 403 tool error that explains how to ask for it.
+The `template` field on `POST /api/workspaces/:slug/circles` is optional and defaults to `starter` (the files table above). The older names `core`, `family`, `team-knowledge`, `agent-fleet` and `blank` still work for API callers, and `allow_agent_ddl` can still be set explicitly with `POST` or `PATCH /api/circles/:slug`. The web app no longer exposes either. A circle where it is `false` stays locked for agents and returns a 403 tool error that says how to change it. `GET /api/circle-templates` lists the templates.
+
+Static assets are served with `Cache-Control: no-cache`, so browsers revalidate on every load and a normal reload picks up a new deploy.
 
 **Overview** (`GET /api/workspaces/:slug/radar`) is a read-only map of the workspace: a treemap sized by storage and colored by last write, a storage tree per circle and table with row counts and overdue `review_by` rows, and a feed of recent commits. Each circle page shows the same shapes through `GET /api/circles/:slug/summary`. Neither returns row contents.
 

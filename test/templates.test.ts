@@ -7,6 +7,13 @@ import { seedSql, templateNames, templates } from '../src/templates.ts';
 test('every starter statement passes the SQL guard unchanged in meaning and is DDL', async () => {
   for (const name of templateNames) {
     const t = templates[name];
+    if (name === 'starter') {
+      assert.deepEqual(t.tables, ['files']);
+      assert.equal(t.allow_agent_ddl, true);
+      assert.equal(t.description, '');
+      assert.equal(guardCommit(seedSql(t)).length, 1);
+      continue;
+    }
     if (name === 'blank') {
       assert.equal(t.statements.length, 0);
       assert.equal(t.allow_agent_ddl, true);
@@ -42,7 +49,8 @@ test('circle creation seeds each template in one audited commit and lists templa
   assert.deepEqual(list.map((t: { name: string }) => t.name), [...templateNames]);
   assert.ok(list.every((t: object) => !('statements' in t)));
   for (const name of templateNames) {
-    const body = name === 'core' ? { name: 'Default' } : { name: 'T ' + name, template: name };
+    // Omitting the template gives the day-1 starter circle.
+    const body = name === 'starter' ? { name: 'Default' } : { name: 'T ' + name, template: name };
     const created = await a('/circles', 'POST', body, 201);
     const t = templates[name];
     assert.equal(created.template, name);
@@ -57,7 +65,7 @@ test('circle creation seeds each template in one audited commit and lists templa
     assert.equal(log.commits.length, t.statements.length ? 1 : 0);
     if (t.statements.length) {
       assert.equal(log.commits[0].id, created.circle.head_commit_id);
-      assert.match(log.commits[0].message, /^Start from the .* template$/);
+      assert.match(log.commits[0].message, name === 'starter' ? /^Add the built-in files table$/ : /^Start from the .* template$/);
       assert.equal(log.commits[0].author_agent_label, null);
     } else assert.equal(created.circle.head_commit_id, null);
   }
@@ -72,7 +80,7 @@ test('circle creation seeds each template in one audited commit and lists templa
 test('allow_agent_ddl=false blocks agent DDL but not DML, queries, humans seeding or toggled DDL', async () => {
   const f = fixture();
   const a = f.api(await f.login());
-  const { circle } = await a('/circles', 'POST', { name: 'Team', slug: 'team' }, 201);
+  const { circle } = await a('/circles', 'POST', { name: 'Team', slug: 'team', template: 'core' }, 201);
   const token = await a('/tokens', 'POST',
     { label: 'Agent', scopes: ['read', 'write'], allowed_circle_ids: [circle.id] }, 201);
   const run = (name: string, args: object, status = 200) => f.call(token.token, name, args, status);
@@ -85,7 +93,7 @@ test('allow_agent_ddl=false blocks agent DDL but not DML, queries, humans seedin
     "INSERT INTO items (slug,kind,title,body) VALUES ('mixed','fact','M','b'); CREATE TABLE facts (id int PRIMARY KEY)",
   ]) {
     const denied = await run('commit', { message: 'Try DDL', sql }, 403);
-    assert.match(denied.error, /Schema changes are locked.*allow_agent_ddl.*Circle settings/);
+    assert.match(denied.error, /Schema changes are locked.*allow_agent_ddl.*PATCH/);
     assert.equal(denied.allow_agent_ddl, false);
   }
   // Nothing from the mixed batch landed and the head did not move.

@@ -97,12 +97,20 @@ export const scopes = z
     (v) => v.includes('read') && new Set(v).size === v.length,
     'Include read and use unique scopes',
   );
-export const tokenInput = z.strictObject({
-  label,
-  scopes,
-  allowed_circle_ids: z.array(id).min(1).max(100),
-  expires_at: z.iso.datetime({ offset: true }).nullable().default(null),
-});
+// Grant either specific circles or a whole workspace. A workspace grant has no circle list: it reaches
+// every circle the user belongs to in that workspace, including circles created after the token.
+export const tokenInput = z
+  .strictObject({
+    label,
+    scopes,
+    allowed_circle_ids: z.array(id).max(100).default([]),
+    workspace_id: id.nullable().default(null),
+    expires_at: z.iso.datetime({ offset: true }).nullable().default(null),
+  })
+  .refine(
+    (v) => (v.workspace_id === null) === (v.allowed_circle_ids.length > 0),
+    'Select circles or a whole workspace, not both',
+  );
 export type User = { id: string; email: string; display_name: string; avatar_url: string | null };
 export type Circle = {
   workspace_id: string;
@@ -129,6 +137,9 @@ export type Token = TokenInput & {
   created_at: string;
 };
 export type Principal = { user: User; agent?: Token };
+// Whether a token may see a circle the token's user belongs to.
+export const reaches = (t: Pick<Token, 'allowed_circle_ids' | 'workspace_id'>, c: Pick<Circle, 'id' | 'workspace_id'>) =>
+  t.workspace_id ? c.workspace_id === t.workspace_id : t.allowed_circle_ids.includes(c.id);
 export type ClientInfo = { id: string; name: string; redirect_uris: string[] };
 export type Code = {
   client_id: string;

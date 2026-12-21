@@ -68,7 +68,7 @@ function mcp(dev: Dev, token: string) {
 test('dev:local boots with real migrations, local sign-in and seeded personas', async () => {
   const dev = await startDevServer({ port: 0, quiet: true });
   try {
-    assert.deepEqual(dev.applied, ['001_init.sql', '002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql']);
+    assert.deepEqual(dev.applied, ['001_init.sql', '002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql', '004_workspace_tokens.sql']);
     assert.ok(dev.bootMs < 30000);
     const { rows } = await dev.pg.query<{ n: number }>(
       "SELECT count(*)::int AS n FROM pg_roles WHERE rolname='shared_context_sql_exec'",
@@ -111,7 +111,7 @@ test('dev:local persists Postgres and files across restarts', async () => {
     await dev.close();
     dev = await startDevServer({ port: 0, quiet: true, pgDir: join(dir, 'pg'), s3Dir: join(dir, 's3') });
     try {
-      assert.deepEqual(dev.applied, ['002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql']);
+      assert.deepEqual(dev.applied, ['002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql', '004_workspace_tokens.sql']);
       assert.equal(dev.seeded, undefined);
       const { rows } = await dev.pg.query<{ n: number }>('SELECT count(*)::int AS n FROM circles');
       assert.equal(rows[0].n, 2);
@@ -259,3 +259,35 @@ test('discover reports real row counts, a lean payload, and per-bot commit attri
     await dev.close();
   }
 });
+
+test('real Postgres: a workspace-wide setup code works at zero circles and follows new circles', async () => {
+  const dev = await startDevServer({ port: 0, quiet: true });
+  try {
+    const owner = client(dev, (await signIn(dev, 'owner@dev.local')).cookie);
+    const { workspace } = await owner('/workspaces', 'POST', { name: 'Omi' }, 201);
+    const minted = await owner('/bootstrap-tokens', 'POST', {
+      label: 'Quick start', scopes: ['read', 'write'], allowed_circle_ids: [], workspace_id: workspace.id,
+    }, 201);
+    const exchanged = await fetch(dev.origin + '/api/tokens/exchange', {
+      method: 'POST', headers: { authorization: 'Bearer ' + minted.bootstrap_token, 'content-type': 'application/json' }, body: '{}',
+    });
+    const out = await exchanged.json();
+    assert.equal(exchanged.status, 200, JSON.stringify(out));
+    assert.deepEqual(out.circles, []);
+    const agent = mcp(dev, out.token);
+    assert.deepEqual((await agent.call('discover', {})).circles, []);
+    const { circle } = await owner('/workspaces/' + workspace.slug + '/circles', 'POST', { name: 'Product', description: 'Omi facts' }, 201);
+    const found = (await agent.call('discover', {})).circles;
+    assert.deepEqual(found.map((c: { slug: string }) => c.slug), ['product']);
+    assert.equal(found[0].allow_agent_ddl, true);
+    assert.deepEqual(found[0].tables.map((t: { name: string }) => t.name).filter((n: string) => n !== '_commits'), ['files']);
+    const wrote = await agent.call('commit', {
+      circle: 'product', expected_head: circle.head_commit_id, message: 'Shape',
+      sql: 'CREATE TABLE features (slug text PRIMARY KEY, title text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now()); INSERT INTO features (slug,title) VALUES (\'a\',\'A\')',
+    });
+    assert.deepEqual(wrote.tables_touched, ['features']);
+  } finally {
+    await dev.close();
+  }
+});
+
