@@ -141,10 +141,11 @@ test('discover reports freshness per circle in structuredContent and the text in
   await docs.run('files', { action: 'finalize_upload', file_id: id });
   const first = (await docs.run('discover')).circles[0];
   assert.equal(first.freshness.stale_count, null);
+  assert.equal(first.freshness.stale_reason, 'no_v_stale_queue');
   assert.equal(first.freshness.unregistered_files_count, 1);
   assert.match(first.freshness.last_commit_at, /^\d{4}-\d\d-\d\dT[\d:.]+Z$/);
   // The blank circle has no commits, no files table and no stale view.
-  assert.deepEqual((await blank.run('discover')).circles[0].freshness, { last_commit_at: null, stale_count: null, unregistered_files_count: null });
+  assert.deepEqual((await blank.run('discover')).circles[0].freshness, { last_commit_at: null, stale_count: null, stale_reason: 'no_v_stale_queue', unregistered_files_count: null });
   const head = first.head_commit_id;
   await docs.run('commit', {
     message: 'stale view', expected_head: head,
@@ -152,11 +153,14 @@ test('discover reports freshness per circle in structuredContent and the text in
   });
   const after = (await docs.run('discover', { detail: 'full' })).circles[0];
   assert.equal(after.freshness.stale_count, 2);
+  assert.equal('stale_reason' in after.freshness, false);
   assert.equal(after.freshness.unregistered_files_count, 0);
   const rpc = await (await t.rpc(docs.rw.token, 'tools/call', { name: 'discover', arguments: {} })).json();
   assert.match(rpc.result.content[0].text, /\n {2}freshness: last_commit=\d{4}-\d\d-\d\dT\d\d:\d\dZ stale=2 unregistered_files=0\n/);
   const text = (await (await t.rpc(blank.rw.token, 'tools/call', { name: 'discover', arguments: {} })).json()).result.content[0].text;
-  assert.match(text, /freshness: last_commit=none stale=n\/a unregistered_files=n\/a/);
+  assert.match(text, /freshness: last_commit=none stale=n\/a \(no v_stale_queue\) unregistered_files=n\/a/);
+  const withView = (await (await t.rpc(docs.rw.token, 'tools/call', { name: 'discover', arguments: {} })).json()).result.content[0].text;
+  assert.doesNotMatch(withView, /no v_stale_queue/);
 });
 
 test('register honors expected_head and agent_label like commit, and a head conflict can be retried', async () => {

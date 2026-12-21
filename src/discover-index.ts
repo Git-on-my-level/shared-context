@@ -10,11 +10,17 @@ type Circ = {
   head_commit_id: string | null;
   permissions: { write: boolean };
   tables?: Table[];
-  freshness?: { last_commit_at: string | null; stale_count: number | null; unregistered_files_count: number | null };
+  freshness?: { last_commit_at: string | null; stale_count: number | null; stale_reason?: string; unregistered_files_count: number | null };
 };
 export type DiscoverValue = { detail: 'summary' | 'full'; circles: Circ[] };
 
 const MAX_COLUMNS = 12;
+function staleText(f: NonNullable<Circ['freshness']>) {
+  if (f.stale_count != null) return String(f.stale_count);
+  if (f.stale_reason === 'no_v_stale_queue') return 'n/a (no v_stale_queue)';
+  if (f.stale_reason === 'unavailable') return 'n/a (stale count unavailable)';
+  return 'n/a';
+}
 function line(t: Table, full: boolean) {
   const rows = t.kind === 'view' ? '(view)' : t.approx_rows == null ? '' : '(' + t.approx_rows + ')';
   if (!full || !t.columns?.length) return t.name + rows;
@@ -36,7 +42,7 @@ export function discoverIndex(v: DiscoverValue) {
     if (f)
       out.push(
         '  freshness: last_commit=' + (f.last_commit_at?.slice(0, 16) + 'Z' || 'none').replace('undefinedZ', 'none') +
-          ' stale=' + (f.stale_count ?? 'n/a') + ' unregistered_files=' + (f.unregistered_files_count ?? 'n/a'),
+          ' stale=' + staleText(f) + ' unregistered_files=' + (f.unregistered_files_count ?? 'n/a'),
       );
     const tables = c.tables ?? [];
     const base = tables.filter((t) => t.kind !== 'view');

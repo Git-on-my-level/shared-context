@@ -87,7 +87,10 @@ async function probe<T>(q: Query, name: string, fn: () => Promise<T>): Promise<T
     return null;
   }
 }
-export type Freshness = { last_commit_at: string | null; stale_count: number | null; unregistered_files_count: number | null };
+export type StaleReason = 'no_v_stale_queue' | 'unavailable';
+// stale_reason is present only when stale_count is null: no_v_stale_queue when the circle has no v_stale_queue view,
+// unavailable when the view exists but counting it failed or timed out.
+export type Freshness = { last_commit_at: string | null; stale_count: number | null; stale_reason?: StaleReason; unregistered_files_count: number | null };
 // What is growing versus stale, in three numbers per circle. Each is null when it cannot be known cheaply:
 // stale_count needs a v_stale_queue view, unregistered_files_count needs the built-in files table.
 export async function freshness(q: Query, c: Circle, tables: { name: string; kind: string }[]): Promise<Freshness> {
@@ -117,5 +120,11 @@ export async function freshness(q: Query, c: Circle, tables: { name: string; kin
         ),
       )
     : null;
-  return { last_commit_at: last ? new Date(last).toISOString() : null, stale_count: stale, unregistered_files_count: unregistered };
+  const stale_reason: StaleReason | undefined = stale !== null ? undefined : has('v_stale_queue', 'view') ? 'unavailable' : 'no_v_stale_queue';
+  return {
+    last_commit_at: last ? new Date(last).toISOString() : null,
+    stale_count: stale,
+    ...(stale_reason ? { stale_reason } : {}),
+    unregistered_files_count: unregistered,
+  };
 }
