@@ -88,10 +88,23 @@ test('MCP discovery, handshake, query plan, statement boundaries and limits', as
   assert.ok((await response.clone().arrayBuffer()).byteLength <= 32768);
   assert.ok((await json(response)).result.structuredContent.truncated);
   await commit('CREATE TABLE contacts(id int primary key); INSERT INTO contacts VALUES (1)');
-  const circle = (await run('discover')).circles[0];
+  const summary = (await run('discover')).circles[0];
+  assert.equal((await run('discover')).detail, 'summary');
+  assert.equal(summary.commits, undefined, 'summary leaves out recent commits');
+  assert.equal(summary.tables[0].columns, undefined, 'summary leaves out column schemas');
+  assert.equal(summary.tables[0].name, 'contacts');
+  assert.equal(summary.head_commit_id !== undefined, true);
+  assert.equal(typeof summary.allow_agent_ddl, 'boolean');
+  const circle = (await run('discover', { detail: 'full' })).circles[0];
   assert.equal(circle.tables[0].columns[0].pk, true);
   assert.equal(circle.commits.length, 1);
   assert.ok(!circle.role_name);
+  const named = await run('discover', { circle: circle.slug });
+  assert.equal(named.detail, 'full', 'naming a circle defaults to full');
+  assert.equal(named.circles[0].tables[0].columns[0].pk, true);
+  assert.equal((await run('discover', { circle: circle.slug, detail: 'summary' })).circles[0].commits, undefined);
+  const bad = await rpc(token.token, 'tools/call', { name: 'discover', arguments: { detail: 'verbose' } });
+  assert.equal((await json(bad)).error.code, -32602);
 });
 test('DDL and DML are atomic, PK required, stale expected_head reports the locked head', async () => {
   const { run, commit, calls } = await setup();

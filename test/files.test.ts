@@ -53,9 +53,22 @@ test('signed HEAD verifies remote metadata before finalize', async () => {
     assert.match(String(url), /X-Amz-Signature=/);
     return new Response(null, { headers: { 'content-length': '12', 'content-type': 'image/png' } });
   });
-  assert.equal(await signer.verify('k', file), true);
-  assert.equal(await signer.verify('k', { ...file, size_bytes: 11 }), false);
-  assert.equal(await signer.verify('k', { ...file, mime_type: 'image/jpeg' }), false);
+  assert.equal((await signer.verify('k', file)).ok, true);
+  assert.equal((await signer.verify('k', { ...file, size_bytes: 11 })).ok, false);
+  assert.equal((await signer.verify('k', { ...file, mime_type: 'image/jpeg' })).ok, false);
+});
+test('HEAD verification compares media types, ignoring parameters and case, and says what differed', async () => {
+  const csv = { filename: 'a.csv', mime_type: 'text/csv', size_bytes: 8 };
+  const head = (headers: Record<string, string>, status = 200) =>
+    storage(config, undefined, async () => new Response(null, { status, headers }));
+  for (const type of ['text/csv', 'text/csv; charset=utf-8', 'TEXT/CSV;charset=UTF-8', ' text/csv ;x=1'])
+    assert.equal((await head({ 'content-length': '8', 'content-type': type }).verify('k', csv)).ok, true, type);
+  assert.deepEqual(await head({ 'content-length': '8', 'content-type': 'application/vnd.ms-excel' }).verify('k', csv), {
+    ok: false, reason: 'mime_mismatch', status: 200, expected_size: 8, actual_size: 8,
+    expected_mime: 'text/csv', actual_mime: 'application/vnd.ms-excel',
+  });
+  assert.equal((await head({ 'content-length': '9', 'content-type': 'text/csv' }).verify('k', csv)).reason, 'size_mismatch');
+  assert.equal((await head({}, 404).verify('k', csv)).reason, 'missing');
 });
 test('MCP upload, uploader-bound HEAD verification, finalize once and download', async () => {
   const { a, run, call, objects, circle, api, login } = await setup();
@@ -92,6 +105,73 @@ test('MCP upload, uploader-bound HEAD verification, finalize once and download',
   );
   await call(token, 'files', get, 404);
   await call(token, 'files', { action: 'request_upload', ...file }, 403);
+});
+
+test('csv finalizes when the store adds charset, and a real mismatch returns a diagnostic 409', async () => {
+  const { run, objects, mimes } = await setup();
+  const csv = { filename: 'tiny-probe.csv', mime_type: 'text/csv', size_bytes: 8 };
+  const up = await run('files', { action: 'request_upload', ...csv });
+  const key = up.upload_url.split('/put/')[1];
+  const finish = { action: 'finalize_upload', file_id: up.file_id };
+  // Nothing uploaded yet.
+  const missing = await run('files', finish, 409);
+  assert.equal(missing.error, 'Upload missing or metadata mismatch');
+  assert.deepEqual(
+    { reason: missing.reason, expected_size: missing.expected_size, actual_size: missing.actual_size, expected_mime: missing.expected_mime, actual_mime: missing.actual_mime },
+    { reason: 'missing', expected_size: 8, actual_size: null, expected_mime: 'text/csv', actual_mime: null },
+  );
+  // Wrong size.
+  objects.set(key, 9);
+  const size = await run('files', finish, 409);
+  assert.equal(size.reason, 'size_mismatch');
+  assert.equal(size.actual_size, 9);
+  // Store reports a different type.
+  objects.set(key, 8);
+  mimes.set(key, 'application/vnd.ms-excel');
+  const mime = await run('files', finish, 409);
+  assert.equal(mime.reason, 'mime_mismatch');
+  assert.equal(mime.expected_mime, 'text/csv');
+  assert.equal(mime.actual_mime, 'application/vnd.ms-excel');
+  // Parameters and case on the stored type are fine.
+  mimes.set(key, 'TEXT/CSV; charset=utf-8');
+  assert.equal((await run('files', finish)).status, 'ready');
+  assert.ok((await run('files', { action: 'get_download_url', file_id: up.file_id })).download_url.endsWith('/tiny-probe.csv'));
+});
+
+test('files input schema is one flat object (no oneOf) and each action requires its own fields', async () => {
+  const { rpc, token, run } = await setup();
+  const tools = (await (await rpc(token.token, 'tools/list')).json()).result.tools;
+  const schema = tools.find((t: { name: string }) => t.name === 'files').inputSchema;
+  assert.equal(schema.type, 'object');
+  for (const key of ['oneOf', 'anyOf', 'allOf', 'not', 'enum'])
+    assert.equal(key in schema, false, 'top-level ' + key);
+  assert.deepEqual(schema.properties.action.enum, ['request_upload', 'finalize_upload', 'get_download_url']);
+  assert.deepEqual(Object.keys(schema.properties).sort(), ['action', 'circle', 'file_id', 'filename', 'mime_type', 'size_bytes']);
+  assert.deepEqual(schema.required, ['action']);
+  const description: string = tools.find((t: { name: string }) => t.name === 'files').description;
+  assert.match(description, /forwarding the returned headers object verbatim/);
+  assert.match(description, /text\/csv/);
+  assert.match(description, /text\/html is not allowed/);
+  const bad = async (args: Record<string, unknown>) => {
+    const body = await (await rpc(token.token, 'tools/call', { name: 'files', arguments: args })).json();
+    assert.equal(body.error?.code, -32602, JSON.stringify(args));
+  };
+  await bad({ action: 'request_upload', filename: 'a.csv', mime_type: 'text/csv' });
+  await bad({ action: 'request_upload', ...file, file_id: crypto.randomUUID() });
+  await bad({ action: 'finalize_upload' });
+  await bad({ action: 'get_download_url', file_id: crypto.randomUUID(), filename: 'x.png' });
+  await bad({ action: 'finalize_upload', file_id: 'nope' });
+  assert.equal((await run('files', { action: 'request_upload', ...file })).status, 'pending');
+});
+
+test('commit accepts up to 250,000 characters of SQL', async () => {
+  const { commit, run } = await setup();
+  await commit('CREATE TABLE big(id int primary key, v text)');
+  const rows = Array.from({ length: 2500 }, (_, i) => '(' + i + ",'" + 'x'.repeat(50) + "')").join(',');
+  const sql = 'INSERT INTO big VALUES ' + rows;
+  assert.ok(sql.length > 100_000 && sql.length <= 250_000, String(sql.length));
+  assert.equal((await commit(sql)).row_changes_count, 2500);
+  await run('commit', { message: 'too big', sql: 'SELECT ' + "'x'".repeat(1) + ' '.repeat(250_001) }, 400);
 });
 
 test('upload boundaries, MIME policy and unsupported delete actions fail before signing', async () => {
@@ -166,7 +246,7 @@ test('file keys and SigV4 signing reject traversal, malformed configuration, ove
     new Response(null, { headers: { 'content-length': '12', 'content-type': 'image/jpeg' } }),
   ]) {
     const verifier = storage(config, undefined, async () => response);
-    assert.equal(await verifier.verify('missing', file), false);
+    assert.equal((await verifier.verify('missing', file)).ok, false);
   }
 });
 
@@ -179,7 +259,7 @@ test('HEAD verification works on Workers: never asks fetch for redirect:error an
     if (redirect) return new Response(null, { status: 302, headers: { location: 'https://evil.test/x' } });
     return new Response(null, { headers: { 'content-length': '12', 'content-type': 'image/png' } });
   });
-  assert.equal(await signer.verify('k', file), true);
+  assert.equal((await signer.verify('k', file)).ok, true);
   redirect = true;
-  assert.equal(await signer.verify('k', file), false);
+  assert.equal((await signer.verify('k', file)).reason, 'redirect');
 });

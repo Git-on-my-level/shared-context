@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createApp } from '../src/app.ts';
 import type { Env } from '../src/auth.ts';
 import { local } from './local.ts';
-import type { Storage } from '../src/s3.ts';
+import { mediaType, type Storage } from '../src/s3.ts';
 
 export const origin = 'https://hub.test';
 export const file = { filename: 'bill.png', mime_type: 'image/png', size_bytes: 12 };
@@ -15,6 +15,8 @@ export async function json(r: Response, status = 200) {
 export function fixture() {
   const { db, calls, sql } = local();
   const objects = new Map<string, number>();
+  // Content-Type the store reports per key; defaults to what the upload declared.
+  const mimes = new Map<string, string>();
   const s3: Storage = {
     async get(key) {
       return 'https://storage.test/get/' + key;
@@ -23,7 +25,25 @@ export function fixture() {
       return 'https://storage.test/put/' + key;
     },
     async verify(key, file) {
-      return objects.get(key) === file.size_bytes;
+      const actual_size = objects.get(key) ?? null;
+      const actual_mime = actual_size === null ? null : (mimes.get(key) ?? file.mime_type);
+      const reason =
+        actual_size === null
+          ? 'missing'
+          : actual_size !== file.size_bytes
+            ? 'size_mismatch'
+            : mediaType(actual_mime) !== mediaType(file.mime_type)
+              ? 'mime_mismatch'
+              : 'ok';
+      return {
+        ok: reason === 'ok',
+        reason,
+        status: actual_size === null ? 404 : 200,
+        expected_size: file.size_bytes,
+        actual_size,
+        expected_mime: file.mime_type,
+        actual_mime,
+      } as const;
     },
   };
   const env: Env = {
@@ -117,7 +137,7 @@ export function fixture() {
     assert.deepEqual(JSON.parse(content[0].text), structuredContent);
     return structuredContent;
   };
-  return { request, login, api, rpc, call, db, objects, profile, env, calls, sql };
+  return { request, login, api, rpc, call, db, objects, mimes, profile, env, calls, sql };
 }
 export async function setup() {
   const f = fixture();

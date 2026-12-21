@@ -255,6 +255,32 @@ test('discover reports real row counts, a lean payload, and per-bot commit attri
     assert.deepEqual(found.commits.map((c: { author_agent_label: string }) => c.author_agent_label),
       ['Shared (sc-bot)', 'Shared (zhc-meta fake)']);
     assert.ok(found.commits.every((c: { author_email: string }) => c.author_email === 'owner@dev.local'));
+
+    // Views: summary lists them with null counts, full adds the SQL definition.
+    await agent.call('commit', {
+      circle: 'family', message: 'Stale view',
+      sql: "CREATE TABLE notes (id int PRIMARY KEY, review_by date); INSERT INTO notes VALUES (1, '2020-01-01'); CREATE VIEW v_stale_queue AS SELECT id FROM notes WHERE review_by < now()",
+    });
+    const summary = await agent.call('discover', {});
+    assert.equal(summary.detail, 'summary');
+    const small = summary.circles[0];
+    assert.equal(small.commits, undefined);
+    assert.ok(small.tables.every((t: { columns?: unknown; definition?: unknown }) => !t.columns && !t.definition));
+    assert.deepEqual(small.tables.find((t: { name: string }) => t.name === 'v_stale_queue'), { name: 'v_stale_queue', kind: 'view', approx_rows: null });
+    assert.equal(small.tables.find((t: { name: string }) => t.name === 'notes').approx_rows, 1);
+    assert.equal(typeof small.head_commit_id, 'string');
+    assert.equal(typeof small.allow_agent_ddl, 'boolean');
+    const fullTables = (await agent.call('discover', { circle: 'family' })).circles[0].tables;
+    const view = fullTables.find((t: { name: string }) => t.name === 'v_stale_queue');
+    assert.equal(view.kind, 'view');
+    assert.equal(view.approx_rows, null);
+    assert.match(view.definition, /FROM notes/);
+    assert.match(view.definition, /review_by < now\(\)/);
+    assert.ok(!/c_[0-9a-f]{12}/.test(view.definition), 'internal schema name is not leaked');
+    assert.equal(fullTables.find((t: { name: string }) => t.name === 'people').definition, undefined);
+    const commitsView = fullTables.find((t: { name: string }) => t.name === '_commits');
+    if (commitsView) assert.equal(commitsView.approx_rows, 3, '_commits is counted rather than 0');
+    assert.equal((await agent.call('discover', { circle: 'family', detail: 'summary' })).circles[0].commits, undefined);
   } finally {
     await dev.close();
   }

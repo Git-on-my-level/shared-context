@@ -24,8 +24,20 @@ export type Upload = z.infer<typeof upload>;
 export interface Storage {
   put(key: string, file: Upload): Promise<string>;
   get(key: string): Promise<string>;
-  verify(key: string, file: Upload): Promise<boolean>;
+  verify(key: string, file: Upload): Promise<Verification>;
 }
+// What a HEAD on the stored object showed, so a failed finalize can say exactly what differed.
+export type Verification = {
+  ok: boolean;
+  reason: 'ok' | 'missing' | 'redirect' | 'size_mismatch' | 'mime_mismatch';
+  status: number;
+  expected_size: number;
+  actual_size: number | null;
+  expected_mime: string;
+  actual_mime: string | null;
+};
+// Object stores may append parameters (text/csv; charset=utf-8) or change case; compare the media type only.
+export const mediaType = (value: string | null) => value?.split(';')[0].trim().toLowerCase() ?? null;
 export const fileKey = (circle: string, id: string, name: string) =>
   'circles/' +
   circle +
@@ -112,11 +124,27 @@ export function storage(config: StorageConfig, clock = () => new Date(), send = 
     async verify(key, file) {
       // Workers reject redirect:'error' without a compat flag. 'manual' leaves a 3xx unfollowed, and r.ok is false for it.
       const r = await send(await sign('HEAD', key), { method: 'HEAD', redirect: 'manual' });
-      return (
-        r.ok &&
-        r.headers.get('content-length') === String(file.size_bytes) &&
-        r.headers.get('content-type') === file.mime_type
-      );
+      const length = r.headers.get('content-length');
+      const actual_size = length !== null && /^\d+$/.test(length) ? Number(length) : null;
+      const actual_mime = r.headers.get('content-type');
+      const reason: Verification['reason'] = r.status >= 300 && r.status < 400
+        ? 'redirect'
+        : !r.ok
+          ? 'missing'
+          : actual_size !== file.size_bytes
+            ? 'size_mismatch'
+            : mediaType(actual_mime) !== mediaType(file.mime_type)
+              ? 'mime_mismatch'
+              : 'ok';
+      return {
+        ok: reason === 'ok',
+        reason,
+        status: r.status,
+        expected_size: file.size_bytes,
+        actual_size,
+        expected_mime: file.mime_type,
+        actual_mime,
+      };
     },
   };
 }

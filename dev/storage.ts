@@ -4,7 +4,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { ttl, upload, type Storage, type Upload } from '../src/s3.ts';
+import { mediaType, ttl, upload, type Storage, type Upload } from '../src/s3.ts';
 
 type StoredObject = { body: Uint8Array; type: string };
 export const s3Prefix = '/__dev/s3/';
@@ -58,7 +58,24 @@ export function devStorage(origin: string, secret: string, dir?: string) {
     },
     async verify(key, file) {
       const object = store.get(key);
-      return !!object && object.body.byteLength === file.size_bytes && object.type === file.mime_type;
+      const actual_size = object ? object.body.byteLength : null;
+      const actual_mime = object ? object.type : null;
+      const reason = !object
+        ? 'missing'
+        : actual_size !== file.size_bytes
+          ? 'size_mismatch'
+          : mediaType(actual_mime) !== mediaType(file.mime_type)
+            ? 'mime_mismatch'
+            : 'ok';
+      return {
+        ok: reason === 'ok',
+        reason,
+        status: object ? 200 : 404,
+        expected_size: file.size_bytes,
+        actual_size,
+        expected_mime: file.mime_type,
+        actual_mime,
+      } as const;
     },
   };
 
