@@ -30,6 +30,7 @@ The callback checks the email and revalidates under a row lock. Account creation
 | `/api/workspaces/:slug/circles` | GET visible circles, POST create |
 | `/api/workspaces/:slug/usage` | GET plan, storage, activity and breakdowns |
 | `/api/workspaces/:slug/usage/daily` | GET workspace totals per UTC day for the rolling 30 days |
+| `/api/workspaces/:slug/tokens` | GET the caller's tokens that reach this workspace: workspace grants for it and circle grants that include one of its circles |
 | `/api/me` | GET user and accessible circles |
 | `/api/circles` | GET list, POST create |
 | `/api/circles/:slug` | PATCH name or description |

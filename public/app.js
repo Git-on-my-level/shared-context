@@ -790,6 +790,26 @@ function mount(seq, ...nodes) {
 function skeleton(rows = 4, cls = '') {
   return h('div', { class: 'skeleton ' + cls, 'aria-busy': 'true', 'aria-label': 'Loading' }, Array.from({ length: rows }, () => h('div', { class: 'sk-row' })));
 }
+// One card header everywhere: title, optional count, optional actions on the right and an
+// optional one-line description underneath.
+function cardHead(title, { count, sub, actions, pad = false } = {}) {
+  const head = h('div', { class: 'card-head' + (pad ? ' pad' : '') }, h('h2', null, title));
+  if (count != null) head.append(h('span', { class: 'count' }, nf.format(count)));
+  if (actions?.length) head.append(h('div', { class: 'card-actions' }, actions));
+  if (sub) head.append(h('p', { class: 'card-sub' }, sub));
+  return head;
+}
+// A labelled segmented control built from native radios: keyboard arrows, form data and
+// screen readers work as they do for any radio group.
+let uid = 0;
+function choiceField(labelText, name, options, value) {
+  const seg = h('div', { class: 'segmented' });
+  for (const [k, v] of Object.entries(options)) {
+    const id = 'ch' + ++uid;
+    seg.append(h('input', { type: 'radio', name, value: k, id, checked: k === value }), h('label', { for: id }, v));
+  }
+  return h('fieldset', { class: 'field choice' }, h('legend', null, labelText), seg);
+}
 function emptyState(iconName, title, text, action) {
   return h('div', { class: 'empty' }, h('div', { class: 'empty-icon' }, icon(iconName)), h('h3', null, title), text ? h('p', null, text) : null, action || null);
 }
@@ -821,13 +841,14 @@ async function viewCircles(seq) {
   if (!view.querySelector('.circle-grid') || !state.wsCirclesFor) mount(seq, head, skeleton(3, 'cards'));
   const circles = await fetchWsCircles(true);
   renderSideCircles();
-  head.querySelector('h1').after(h('p', { class: 'page-sub' }, plural(circles.length, 'circle') + ' in ' + state.ws.name));
+  head.querySelector('h1').after(h('p', { class: 'page-sub' }, circles.length ? plural(circles.length, 'circle') + ' in ' + state.ws.name : 'Shared spaces for a family, team or project'));
   if (!circles.length) {
+    head.querySelector('.page-actions')?.remove(); // the empty state carries the one call to action
     return mount(
       seq,
       head,
       isAdmin()
-        ? emptyState('circles', 'No circles yet', 'A circle is a shared space with its own tables, files and history.', h('button', { type: 'button', onclick: () => editCircle() }, icon('plus'), 'New circle'))
+        ? emptyState('circles', 'No circles yet', 'A circle holds the tables, files and history for one topic, like a trip or a household.', h('button', { type: 'button', onclick: () => editCircle() }, icon('plus'), 'New circle'))
         : emptyState('circles', 'No circles yet', 'Ask an admin of ' + state.ws.name + ' to add you to one.'),
     );
   }
@@ -862,9 +883,9 @@ async function editCircle(circle) {
     const pair = slugPair('Circle name', 'Japan trip', '/');
     body.push(pair.nameField, pair.slugField);
   }
-  const desc = h('textarea', { name: 'description', maxlength: 4000, rows: 3, placeholder: 'e.g. Omi product facts and metrics. Tasks stay in anx.' });
+  const desc = h('textarea', { name: 'description', maxlength: 4000, rows: 3, placeholder: 'e.g. Recipes, the weekly meal plan and the shopping list.' });
   desc.value = circle?.description || '';
-  body.push(field('Purpose (optional)', desc, 'What lives here, in a sentence or two. Agents read this to decide how to organize it.'));
+  body.push(field('Purpose (optional)', desc, 'A sentence or two. Agents read it to decide what belongs here.'));
   if (!circle) body.unshift(h('div', { class: 'context-chip' }, h('span', { class: 'ws-avatar xs ' + hue(state.ws.name), 'aria-hidden': 'true' }, initials(state.ws.name)), h('span', { class: 'truncate' }, 'In ' + state.ws.name)));
   openModal({
     title: circle ? 'Circle settings' : 'New circle',
@@ -904,14 +925,20 @@ async function viewCircle(seq, r) {
   const c = circles.find((x) => x.slug === r.sub);
   if (!c) return mount(seq, back, emptyState('circles', 'Circle not found', 'It may have moved or you no longer have access.', h('a', { class: 'button secondary', href: href('circles') }, 'All circles')));
   const manage = c.role === 'owner' || isAdmin();
-  const actions = [];
-  if (manage) actions.push(h('button', { type: 'button', class: 'secondary', onclick: () => editCircle(c) }, icon('edit'), 'Settings'));
-  if (manage) actions.push(h('button', { type: 'button', onclick: () => addCircleMember(c) }, icon('plus'), 'Add member'));
+  const actions = manage ? [h('button', { type: 'button', class: 'secondary', onclick: () => editCircle(c) }, icon('edit'), 'Settings')] : [];
   const head = page(c.name, {
     eyebrow: back,
     subtitle: h('span', { class: 'meta-line' }, h('span', { class: 'mono' }, c.slug), c.role ? pill(CIRCLE_ROLES[c.role], c.role === 'owner' ? 'accent' : '') : pill('Workspace admin', 'outline')),
     actions,
   });
+  // The purpose is one or two sentences, so it reads as the page's lede rather than a card.
+  head.querySelector('.page-titles').append(
+    c.description
+      ? h('p', { class: 'page-desc' }, c.description)
+      : manage
+        ? h('p', { class: 'page-desc muted' }, 'No purpose yet. ', btn('Add one', () => editCircle(c), 'link'), ' so agents know what belongs here.')
+        : h('p', { class: 'page-desc muted' }, 'No purpose yet.'),
+  );
   const body = h('div', { class: 'circle-detail' });
   if (!c.role) {
     body.append(
@@ -919,7 +946,7 @@ async function viewCircle(seq, r) {
         'div',
         { class: 'banner' },
         icon('lock'),
-        h('div', null, h('strong', null, 'You manage this circle as a workspace admin.'), h('span', null, ' Join it to read data and connect agents.')),
+        h('div', null, h('strong', null, 'You manage this circle as a workspace admin.'), h('span', null, ' Join it to see its data and connect agents.')),
         btn('Join circle', async (e) => {
           e.currentTarget.disabled = true;
           try {
@@ -931,19 +958,17 @@ async function viewCircle(seq, r) {
             fail(err);
             e.currentTarget.disabled = false;
           }
-        }),
+        }, 'secondary sm'),
       ),
     );
   }
-  body.append(
-    h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, 'Purpose')), c.description ? h('p', { class: 'prose' }, c.description) : h('p', { class: 'muted' }, manage ? 'No purpose yet. Add a sentence or two so agents know what belongs here.' : 'No purpose yet.')),
-  );
   if (c.role) body.append(circleShapeCard(c));
-  const membersCard = h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, 'Members'), c.members_count != null ? h('span', { class: 'count' }, nf.format(c.members_count)) : null), skeleton(3));
+  const add = manage ? [h('button', { type: 'button', class: 'secondary sm', onclick: () => addCircleMember(c) }, icon('plus'), 'Add member')] : [];
+  const membersCard = h('section', { class: 'card flush' }, cardHead('Members', { pad: true, count: c.members_count, actions: c.role ? add : [] }), skeleton(2, 'flat'));
   body.append(membersCard);
   mount(seq, head, body);
   if (!c.role) {
-    membersCard.querySelector('.skeleton').replaceWith(h('p', { class: 'muted' }, 'Join the circle to see its members.'));
+    membersCard.querySelector('.skeleton').replaceWith(h('p', { class: 'muted pad-block' }, 'Join the circle to see its members.'));
     return;
   }
   const path = 'circles/' + enc(c.slug) + '/members';
@@ -1002,7 +1027,7 @@ function addCircleMember(circle) {
   role.onchange = () => (hint.textContent = CIRCLE_ROLE_HINT[role.value]);
   openModal({
     title: 'Add to ' + circle.name,
-    body: [field('Google account email', email), field('Role', role, hint), h('p', { class: 'note' }, 'They get access the next time they sign in. For someone new to ' + state.ws.name + ', send an invite link from Members.')],
+    body: [field('Google account email', email, 'They get access the next time they sign in.'), field('Role', role, hint)],
     footer: footer('Cancel', 'Add member'),
     onSubmit: async (data) => {
       await api('circles/' + enc(circle.slug) + '/members', 'POST', Object.fromEntries(data));
@@ -1030,7 +1055,7 @@ async function viewMembers(seq, r) {
   const invites = invitesRes.invites;
   const activeInvites = invites.filter((i) => i.state === 'active');
   const pendingMembers = members.filter((m) => !m.user_id).length;
-  head.querySelector('h1').after(h('p', { class: 'page-sub' }, plural(members.length, 'member') + (pendingMembers ? ' · ' + pendingMembers + ' pending' : '') + ' · free and unlimited'));
+  head.querySelector('h1').after(h('p', { class: 'page-sub' }, plural(members.length, 'person', 'people') + ' in ' + state.ws.name + (pendingMembers ? ' · ' + pendingMembers + ' not signed in yet' : '')));
   for (const [key, label, count] of [['members', 'People', members.length], ['invites', 'Invites', activeInvites.length]]) {
     tabs.append(h('a', { href: href(key), class: 'tab', 'aria-current': key === tab ? 'page' : null }, label, h('span', { class: 'count' }, nf.format(count))));
   }
@@ -1135,7 +1160,7 @@ function invitesPanel(invites, circles) {
   const active = invites.filter((i) => i.state === 'active');
   const inactive = invites.filter((i) => i.state !== 'active');
   if (!invites.length) {
-    wrap.append(emptyState('link', 'No invites yet', 'Create a link and share it anywhere. People join in two clicks.', h('button', { type: 'button', onclick: () => inviteModal() }, icon('plus'), 'Invite people')));
+    wrap.append(emptyState('link', 'No invites yet', 'Create a link and share it anywhere. People join in two clicks.'));
     return wrap;
   }
   const list = h('ul', { class: 'rows' });
@@ -1196,7 +1221,7 @@ async function viewMembersReadOnly(seq, head) {
       p.circles.push(c.name + ' (' + CIRCLE_ROLES[m.role].toLowerCase() + ')');
       people.set(m.email, p);
     }
-  const banner = h('div', { class: 'banner' }, icon('lock'), h('div', null, h('strong', null, 'You are a member of ' + state.ws.name + '.'), h('span', null, ' Owners and admins manage people and invites.')));
+  const banner = h('div', { class: 'banner' }, icon('lock'), h('div', null, h('span', null, 'Owners and admins of ' + state.ws.name + ' manage people and invites.')));
   const list = h('ul', { class: 'rows' });
   for (const p of [...people.values()].sort((a, b) => a.email.localeCompare(b.email)))
     list.append(h('li', { class: 'row' }, h('div', { class: 'who' }, avatar(p.email), h('div', { class: 'who-text' }, h('span', { class: 'who-line' }, h('span', { class: 'truncate', title: p.email }, p.email), p.email === state.user.email ? pill('You', 'outline') : null, !p.user_id ? pill('Pending', 'warn') : null), h('small', { class: 'truncate-2' }, p.circles.join(', '))))));
@@ -1204,8 +1229,7 @@ async function viewMembersReadOnly(seq, head) {
     seq,
     head,
     banner,
-    h('h2', { class: 'section-title' }, 'People in your circles'),
-    people.size ? h('section', { class: 'card flush' }, list) : emptyState('users', 'No shared circles yet', 'People appear here once you share a circle.'),
+    people.size ? h('section', { class: 'card flush' }, cardHead('People in your circles', { pad: true, count: people.size }), list) : emptyState('users', 'No shared circles yet', 'People appear here once you share a circle.'),
   );
 }
 
@@ -1332,12 +1356,13 @@ function inviteCreated({ url }, payload, circleNames) {
 
 /* Usage (Vercel-style meters + Stripe-style tables) */
 async function viewUsage(seq) {
-  const head = page('Usage', { subtitle: 'Last 30 days · ' + state.ws.name });
+  const sub = h('span', { class: 'meta-line' }, 'Last 30 days');
+  const head = page('Usage', { subtitle: sub });
   mount(seq, head, skeleton(2, 'meters'), skeleton(4, 'tiles'), skeleton(5));
   const base = 'workspaces/' + enc(state.ws.slug) + '/usage';
   const [u, daily] = await Promise.all([api(base), api(base + '/daily').catch(() => null)]);
   if (!current(seq)) return;
-  head.querySelector('.page-titles').prepend(pill(capitalize(u.plan) + ' plan', 'accent plan'));
+  sub.prepend(pill(capitalize(u.plan) + ' plan', 'accent'));
   const meters = h('div', { class: 'meters' }, storageMeter(u), opsMeter(u));
   const t = u.totals_30d || {};
   const tiles = h(
@@ -1346,7 +1371,7 @@ async function viewUsage(seq) {
     tile('API calls', num(t.api_calls), 'People in the app'),
     tile('MCP calls', num(t.mcp_calls), 'Agents via MCP'),
     tile('Commits', num(t.commits), 'Including reverts'),
-    tile('Uploaded', bytes(t.bytes_uploaded), 'Finalized files'),
+    tile('Uploaded', bytes(t.bytes_uploaded), 'Files added'),
   );
   const nodes = [head, meters, tiles, daily ? dailyCard(daily) : null, circleTable(u), agentTable(u)].filter(Boolean);
   mount(seq, ...nodes);
@@ -1360,7 +1385,7 @@ function dailyCard(daily) {
   const peak = Math.max(0, ...days.map(ops));
   const short = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
   const label = (d) => short.format(new Date(d.day + 'T00:00:00Z'));
-  const section = h('section', { class: 'card daily' }, h('div', { class: 'card-head' }, h('h2', null, 'Daily activity'), h('span', { class: 'muted small' }, num(total) + ' operations')));
+  const section = h('section', { class: 'card daily' }, cardHead('Daily activity', { actions: [h('span', { class: 'card-hint' }, num(total) + ' operations')] }));
   if (!total) {
     section.append(h('p', { class: 'muted' }, 'No activity in the last 30 days. People and agent calls show up here by day.'));
     return section;
@@ -1475,7 +1500,7 @@ function table(columns, rows, caption) {
 }
 function circleTable(u) {
   const rows = [...u.by_circle].sort((a, b) => b.storage_bytes - a.storage_bytes || b.api_calls + b.mcp_calls - a.api_calls - a.mcp_calls);
-  const section = h('section', { class: 'card flush' }, h('div', { class: 'card-head pad' }, h('h2', null, 'By circle'), h('span', { class: 'count' }, nf.format(rows.length))));
+  const section = h('section', { class: 'card flush' }, cardHead('By circle', { pad: true, count: rows.length }));
   if (!rows.length) {
     section.append(emptyState('circles', 'No circles yet', 'Storage and activity per circle shows up here.'));
     return section;
@@ -1500,7 +1525,7 @@ function circleTable(u) {
 }
 function agentTable(u) {
   const rows = u.by_agent;
-  const section = h('section', { class: 'card flush' }, h('div', { class: 'card-head pad' }, h('h2', null, 'By agent'), h('span', { class: 'count' }, nf.format(rows.length))));
+  const section = h('section', { class: 'card flush' }, cardHead('By agent', { pad: true, count: rows.length }));
   if (!rows.length) {
     section.append(emptyState('plug', 'No agent activity yet', 'Connect an agent and its calls show up here.', h('a', { class: 'button secondary', href: href('agents') }, 'Connect an agent')));
     return section;
@@ -1552,8 +1577,10 @@ function relTime(value) {
 function freshDot(f) {
   return h('span', { class: 'fresh-dot fr-' + f, title: FRESH[f].label + ' · ' + FRESH[f].hint, 'aria-hidden': 'true' });
 }
+// Only movement is worth a word: growing or slowing. New, steady and idle circles stay quiet.
 function trendTag(t) {
-  const [glyph, label] = TREND[t] || TREND.idle;
+  if (t !== 'up' && t !== 'down') return null;
+  const [glyph, label] = TREND[t];
   return h('span', { class: 'trend trend-' + t, title: label + ' (last 7 days vs. the 23 before)' }, h('span', { 'aria-hidden': 'true' }, glyph), h('span', { class: 'trend-text' }, label));
 }
 function freshLegend(counts) {
@@ -1671,7 +1698,7 @@ function mapCard(r) {
   return h(
     'section',
     { class: 'card map-card' },
-    h('div', { class: 'card-head' }, h('h2', null, 'Context map'), h('small', null, 'Size is storage · color is last write')),
+    cardHead('Context map', { actions: [h('span', { class: 'card-hint' }, 'Size is storage · color is last write')] }),
     holder,
     freshLegend(r.totals.freshness),
   );
@@ -1695,7 +1722,7 @@ function filesRow(c, max) {
     'li',
     { class: 'tree-row child' },
     freshDot(c.freshness),
-    h('span', { class: 'tree-name' }, h('span', null, 'Uploads (S3)')),
+    h('span', { class: 'tree-name' }, h('span', null, 'Uploaded files')),
     sizeBar(c.files.bytes, max, c.freshness, 'Uploaded files · ' + bytes(c.files.bytes)),
     h('span', { class: 'tree-size' }, bytes(c.files.bytes)),
     h('small', { class: 'tree-meta' }, plural(c.files.count, 'file') + (kinds ? ' · ' + kinds : '')),
@@ -1729,14 +1756,14 @@ function treeCard(r) {
   for (const c of r.circles) {
     if (c.access === 'data') {
       const details = h('details', { class: 'tree-item' }, circleLine(c, max, 'summary'), circleChildren(c));
-      const open = h('a', { href: href('circle', c.slug), class: 'tree-open' }, 'Open circle');
+      const open = h('a', { href: href('circle', c.slug), class: 'tree-open' }, 'Open ' + c.name, icon('arrow', 'ic flip'));
       details.append(h('div', { class: 'tree-foot' }, open, c.contributors?.length ? h('small', null, 'Top writers: ' + c.contributors.map((p) => p.agent_label || p.author_email).join(', ')) : null));
       list.append(h('li', null, details));
     } else {
-      list.append(h('li', { class: 'tree-item locked' }, circleLine(c, max), h('small', { class: 'tree-note' }, icon('lock'), 'Aggregate only. Join the circle to see its tables.')));
+      list.append(h('li', { class: 'tree-item locked' }, circleLine(c, max), h('small', { class: 'tree-note' }, icon('lock'), 'Totals only. Join the circle to see its tables.')));
     }
   }
-  return h('section', { class: 'card flush tree-card' }, h('div', { class: 'card-head pad' }, h('h2', null, 'Storage tree'), h('small', null, 'Largest first · expand a circle for its tables')), list);
+  return h('section', { class: 'card flush tree-card' }, cardHead('Storage', { pad: true, actions: [h('span', { class: 'card-hint' }, 'Largest first')] }), list);
 }
 function pulseList(pulse, showCircle = true) {
   if (!pulse.length) return emptyState('clock', 'No commits yet', 'Writes from people and agents show up here.');
@@ -1759,10 +1786,10 @@ function pulseList(pulse, showCircle = true) {
   return list;
 }
 function pulseCard(pulse) {
-  return h('section', { class: 'card flush' }, h('div', { class: 'card-head pad' }, h('h2', null, 'Recent commits'), h('small', null, 'Who wrote what, newest first')), pulseList(pulse));
+  return h('section', { class: 'card flush' }, cardHead('Recent commits', { pad: true }), pulseList(pulse));
 }
 async function viewOverview(seq) {
-  const head = page('Overview', { subtitle: 'Where the context lives, what is growing and what is going stale' });
+  const head = page('Overview', { subtitle: 'What is growing and what is going stale in ' + state.ws.name });
   if (!view.querySelector('.map-card')) mount(seq, head, skeleton(4, 'tiles'), skeleton(5));
   const r = await api('workspaces/' + enc(state.ws.slug) + '/radar');
   if (!current(seq)) return;
@@ -1771,43 +1798,81 @@ async function viewOverview(seq) {
       seq,
       head,
       isAdmin()
-        ? emptyState('radar', 'Nothing to map yet', 'Create a circle and connect an agent. Its tables, files and commits show up here.', h('button', { type: 'button', onclick: () => editCircle() }, icon('plus'), 'New circle'))
+        ? emptyState('radar', 'Nothing to map yet', 'Create a circle, then connect an agent. What it stores shows up here.', h('button', { type: 'button', onclick: () => editCircle() }, icon('plus'), 'New circle'))
         : emptyState('radar', 'Nothing to map yet', 'Ask an admin of ' + state.ws.name + ' to add you to a circle.'),
     );
   }
   const t = r.totals;
-  const overdue = tile('Overdue reviews', num(t.stale_rows), t.stale_rows ? 'Active rows past review_by' : 'Nothing overdue');
+  const overdue = tile('Overdue for review', num(t.stale_rows), t.stale_rows ? 'Rows past their review date' : 'Nothing overdue');
   if (t.stale_rows) overdue.classList.add('warn');
   const tiles = h(
     'div',
     { class: 'tiles' },
-    tile('Footprint', bytes(t.bytes), plural(t.tables, 'table') + ' · ' + plural(t.files, 'file')),
+    tile('Storage', bytes(t.bytes), plural(t.tables, 'table') + ' · ' + plural(t.files, 'file')),
     tile('Rows', num(t.rows), 'Across ' + plural(t.circles, 'circle')),
-    tile('Commits · 7 days', num(t.commits_7d), num(t.commits_30d) + ' in 30 days'),
+    tile('Commits this week', num(t.commits_7d), num(t.commits_30d) + ' in the last 30 days'),
     overdue,
   );
   mount(seq, head, tiles, mapCard(r), h('div', { class: 'overview-grid' }, treeCard(r), pulseCard(r.pulse)));
 }
 /* Circle drill-down: the same abstract shapes for one circle. */
+function stat(label, value, tone = '') {
+  return h('div', { class: 'stat ' + tone }, h('dt', null, label), h('dd', null, value));
+}
 function circleShapeCard(c) {
-  const card = h('section', { class: 'card flush shape-card' }, h('div', { class: 'card-head pad' }, h('h2', null, 'Shape'), h('small', null, 'Tables, files and recent commits')), skeleton(3));
+  const status = h('span', { class: 'card-status' });
+  const card = h('section', { class: 'card flush shape-card' }, cardHead('Tables & files', { pad: true, actions: [status] }), skeleton(3, 'flat'));
   api('circles/' + enc(c.slug) + '/summary')
     .then(({ circle: s, pulse }) => {
       if (!card.isConnected) return;
-      const stats = h('div', { class: 'shape-stats' }, freshDot(s.freshness), h('span', null, FRESH[s.freshness].label), trendTag(s.trend), h('span', null, bytes(s.bytes)), h('span', null, num(s.rows) + ' rows'), h('span', null, num(s.commits_7d) + ' commits this week'), s.review?.stale ? pill(nf.format(s.review.stale) + ' overdue', 'warn') : null);
-      card.querySelector('.skeleton').replaceWith(h('div', { class: 'shape-body' }, stats, circleChildren(s), h('h3', { class: 'shape-sub' }, 'Recent commits'), pulseList(pulse, false)));
+      append(status, [freshDot(s.freshness), h('span', null, FRESH[s.freshness].label), trendTag(s.trend)]);
+      status.title = FRESH[s.freshness].hint;
+      const overdue = s.review?.stale || 0;
+      const stats = h(
+        'dl',
+        { class: 'stat-strip' },
+        stat('Size', bytes(s.bytes)),
+        stat('Rows', num(s.rows)),
+        stat('Commits this week', num(s.commits_7d)),
+        stat('Overdue for review', num(overdue), overdue ? 'warn' : ''),
+      );
+      card.querySelector('.skeleton').replaceWith(h('div', { class: 'shape-body' }, stats, circleChildren(s), h('h3', { class: 'section-label' }, 'Recent commits'), pulseList(pulse, false)));
     })
-    .catch((e) => card.isConnected && card.querySelector('.skeleton')?.replaceWith(h('p', { class: 'muted pad' }, e.message)));
+    .catch((e) => card.isConnected && card.querySelector('.skeleton')?.replaceWith(h('p', { class: 'muted pad-block' }, e.message)));
   return card;
 }
 
 /* Agents: MCP endpoint + bearer tokens (original feature, restyled) */
 
+// A short, stable handle for a workspace's token file, env var and MCP server name. Slugs can end
+// in a random suffix (personal-<uuid>, workspace-1a2b3c4d); strip it so the agent writes
+// personal.token, not personal-134ec817-….token. siblings are the user's other workspace slugs:
+// only when two of them would collapse to the same handle does a stripped one keep a 6-char tag.
+function workspaceHandle(slug, siblings = []) {
+  const clean = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9-]/g, '').replace(/-+/g, '-').replace(/^-|-$/g, '');
+  const randomTail = /-(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?=[a-z]*[0-9])(?=[0-9]*[a-z])[a-z0-9]{16,}|(?=[0-9]*[a-f])(?=[a-f]*[0-9])[0-9a-f]{8,})$/;
+  const strip = (s) => {
+    let base = clean(s);
+    let tail = '';
+    for (let m; (m = base.match(randomTail)) && m.index > 0; ) {
+      tail = m[0].slice(1) + tail;
+      base = base.slice(0, m.index);
+    }
+    return { base, tail: tail.replace(/-/g, '') };
+  };
+  const own = clean(slug);
+  if (!own) return '';
+  const { base, tail } = strip(own);
+  if (!tail) return own;
+  const clash = siblings.some((other) => clean(other) !== own && (clean(other) === base || strip(other).base === base));
+  return clash ? base + '-' + tail.slice(0, 6) : base;
+}
 // One source for the quick-start prompt. circle = {name, slug} narrows to one circle;
 // circles = [{name, slug}] lists a token's circles; token replaces the placeholder.
 // bootstrap = {code, expires_at} swaps the token for a single-use setup code that the
-// agent exchanges once and stores at ~/.config/shared-context/<workspace-slug>.token, so an
-// agent that joins several workspaces keeps one token file, env var and MCP entry for each.
+// agent exchanges once and stores at ~/.config/shared-context/<handle>.token, so an agent
+// that joins several workspaces keeps one token file, env var and MCP entry for each.
+// workspaceSlug is the short handle from workspaceHandle(), not necessarily the raw slug.
 function buildPrompt({ origin, workspaceName, workspaceSlug = '', circle = null, circles = [], token = null, bootstrap = null }) {
   const one = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
   const url = origin + '/mcp';
@@ -1919,30 +1984,43 @@ async function copyPending(pending) {
     return false;
   }
 }
+const ACCESS = { write: 'Read & write', read: 'Read only' };
+// The quick start is the one primary action on the Agents page: pick what the agent may touch,
+// copy one prompt, paste it into the agent. The button itself confirms the copy; a single quiet
+// line says when the code inside stops working. Nothing else repeats it.
 function quickStartCard() {
   const ws = state.ws;
   const circles = state.circles.filter((c) => c.workspace_slug === ws.slug && c.role).sort((a, b) => a.name.localeCompare(b.name));
-  const options = { '': 'Whole workspace — ' + ws.name };
-  for (const c of circles) options[c.id] = c.name + ' (' + c.slug + ')';
+  const options = { '': 'Entire workspace' };
+  for (const c of circles) options[c.id] = c.name;
   const scope = selectEl('prompt-scope', options, '');
-  const access = selectEl('prompt-access', { write: 'Read and write', read: 'Read only' }, 'write');
+  const access = choiceField('Permission', 'prompt-access', ACCESS, 'write');
   const chosen = () => circles.find((c) => c.id === scope.value) || null;
-  const promptText = (bootstrap = null) => buildPrompt({ origin: location.origin, workspaceName: ws.name, workspaceSlug: ws.slug, circle: chosen(), bootstrap });
-  const preview = h('pre', { class: 'prompt-preview', id: 'prompt-preview', tabindex: '0', role: 'region', 'aria-label': 'Prompt preview' });
-  const render = () => (preview.textContent = promptText({ code: '<SETUP_CODE minted when you copy>', expires_at: null }));
+  const handle = workspaceHandle(ws.slug, state.workspaces.map((w) => w.slug));
+  const promptText = (bootstrap) => buildPrompt({ origin: location.origin, workspaceName: ws.name, workspaceSlug: handle, circle: chosen(), bootstrap });
+  const preview = h('pre', { class: 'prompt-preview', tabindex: '0', 'aria-label': 'Setup prompt preview' });
+  const render = () => (preview.textContent = promptText({ code: '<SETUP_CODE>', expires_at: null }));
   render();
   scope.onchange = render;
-  const status = h('div', { class: 'callout ok setup-status', role: 'status', 'aria-live': 'polite', hidden: true });
+  const note = h('p', { class: 'quick-note', role: 'status', 'aria-live': 'polite' });
+  const idleNote = () => {
+    note.className = 'quick-note';
+    note.replaceChildren('Paste it into Claude Code, Codex or any MCP agent. The code inside works once, for 10 minutes.');
+  };
+  idleNote();
   const fallback = h('textarea', { class: 'mono prompt-fallback', rows: 6, readOnly: true, hidden: true, 'aria-label': 'Setup prompt', spellcheck: 'false' });
-  const setup = h('button', { type: 'button', class: 'copy-btn prompt-copy' }, icon('copy'), h('span', null, 'Copy setup prompt'));
+  const label = h('span', null, 'Copy setup prompt');
+  const setup = h('button', { type: 'button', class: 'prompt-copy' }, icon('copy'), label);
+  let timer;
   setup.onclick = async () => {
     // A whole-workspace grant has no circle list, so it also reaches circles created later.
+    clearTimeout(timer);
     setup.disabled = true;
-    status.hidden = true;
+    setup.setAttribute('aria-busy', 'true');
     fallback.hidden = true;
     const pending = api('bootstrap-tokens', 'POST', {
       label: 'Quick start · ' + (chosen()?.name || ws.name),
-      scopes: access.value === 'read' ? ['read'] : ['read', 'write'],
+      scopes: access.querySelector('input:checked').value === 'read' ? ['read'] : ['read', 'write'],
       allowed_circle_ids: chosen() ? [chosen().id] : [],
       workspace_id: chosen() ? null : ws.id,
       expires_at: null,
@@ -1954,75 +2032,95 @@ function quickStartCard() {
       minted = await pending;
     } catch (e) {
       fail(e);
-      setup.disabled = false;
       return;
+    } finally {
+      setup.disabled = false;
+      setup.removeAttribute('aria-busy');
     }
-    setup.disabled = false;
     const until = timeFmt.format(new Date(minted.b.expires_at));
-    status.replaceChildren(icon('check'), h('span', null, h('strong', null, copied ? 'Setup prompt copied.' : 'Setup code ready.'), ' Paste it into your agent before ' + until + '. The code works once and expires in 10 minutes; the agent saves its own token to ~/.config/shared-context/' + ws.slug + '.token.'));
-    status.hidden = false;
+    note.className = 'quick-note done';
     if (!copied) {
+      note.replaceChildren(icon('alert'), h('span', null, 'Copy the prompt below and paste it before ' + until + '.'));
       fallback.value = minted.text;
       fallback.hidden = false;
       fallback.focus();
       fallback.select();
-      toast('Press Ctrl+C or ⌘C to copy', 'error');
-    } else toast('Setup prompt copied · expires ' + until);
+      return;
+    }
+    setup.classList.add('copied');
+    setup.replaceChildren(icon('check'), h('span', null, 'Copied'));
+    note.replaceChildren(icon('check'), h('span', null, 'Copied. Paste it into your agent before ' + until + '.'));
+    timer = setTimeout(() => {
+      setup.classList.remove('copied');
+      setup.replaceChildren(icon('copy'), label);
+    }, 4000);
   };
-  const toggle = h('button', { type: 'button', class: 'secondary sm', 'aria-expanded': 'false', 'aria-controls': 'prompt-preview' }, 'Expand');
-  toggle.onclick = () => {
-    const open = preview.classList.toggle('expanded');
-    toggle.setAttribute('aria-expanded', String(open));
-    toggle.textContent = open ? 'Collapse' : 'Expand';
-  };
+  const disclosure = h('details', { class: 'disclosure' }, h('summary', null, 'View prompt'), preview);
   return h(
     'section',
     { class: 'card quick-start' },
-    h('div', { class: 'card-head' }, h('h2', null, 'Agent quick start')),
-    h('p', { class: 'muted' }, 'Paste this into any agent. It connects, orients and follows the house rules.'),
-    h('div', { class: 'quick-controls' }, field('Scope', scope), field('Access', access), h('div', { class: 'quick-buttons' }, setup)),
-    h('p', { class: 'setup-note' }, icon('clock'), h('span', null, h('strong', null, 'Copy setup prompt'), ' mints a single-use setup code that expires in 10 minutes. The agent trades it for its own token, so no long-lived secret lands in the chat.')),
-    status,
+    cardHead('Connect an agent', { sub: 'One prompt connects it, saves its own token and teaches it the house rules.' }),
+    h('div', { class: 'quick-row' }, field('Access to', scope), access, h('div', { class: 'quick-action' }, setup)),
+    note,
     fallback,
-    preview,
-    h('div', { class: 'quick-foot' }, h('small', null, circles.length ? '' : 'No circles yet. The agent connects now and sees each circle you create here.'), toggle),
+    disclosure,
   );
 }
 
 async function viewAgents(seq) {
-  const mintBtn = h('button', { type: 'button', onclick: () => mintToken() }, icon('plus'), 'Mint token');
-  const head = page('Agents', { actions: [mintBtn] });
+  const head = page('Agents', { subtitle: 'AI tools that read and write in ' + state.ws.name });
+  const newBtn = h('button', { type: 'button', class: 'secondary sm', onclick: () => mintToken() }, icon('plus'), 'New token');
+  const tokensCard = h('section', { class: 'card flush' }, cardHead('Tokens', { pad: true, actions: [newBtn] }), skeleton(3, 'flat'));
   const endpoint = h(
     'section',
     { class: 'card' },
-    h('div', { class: 'card-head' }, h('h2', null, 'MCP endpoint')),
-    h('p', { class: 'muted' }, 'Add this URL to your agent’s MCP settings. OAuth clients sign in and approve one circle for an hour.'),
+    cardHead('MCP endpoint', { sub: 'For clients that sign in with OAuth or take a token by hand' }),
     copyField(location.origin + '/mcp', 'MCP endpoint URL'),
   );
-  const tokensCard = h('section', { class: 'card flush' }, h('div', { class: 'card-head pad' }, h('h2', null, 'Bearer tokens')), skeleton(3));
-  mount(seq, head, endpoint, quickStartCard(), tokensCard);
-  const { tokens } = await api('tokens');
+  mount(seq, head, quickStartCard(), tokensCard, endpoint);
+  const { tokens } = await api('workspaces/' + enc(state.ws.slug) + '/tokens');
   if (!current(seq)) return;
   const live = tokens.filter((t) => !t.revoked_at);
   const list = h('ul', { class: 'rows' });
   for (const t of live) list.append(tokenRow(t));
-  tokensCard.querySelector('.skeleton').replaceWith(live.length ? list : emptyState('plug', 'No tokens', 'Mint one for agents that use a bearer token.', null));
-  tokensCard.querySelector('.card-head').append(h('span', { class: 'count' }, nf.format(live.length)));
+  tokensCard
+    .querySelector('.skeleton')
+    .replaceWith(live.length ? list : emptyState('plug', 'No agents connected yet', 'Copy a setup prompt above. Each agent you connect shows up here.'));
+  tokensCard.querySelector('.card-head h2').after(h('span', { class: 'count' }, nf.format(live.length)));
+}
+// What a token can reach, in this workspace's terms.
+function tokenScope(t) {
+  if (t.workspace_id) return 'Entire workspace';
+  const here = [];
+  let elsewhere = 0;
+  for (const id of t.allowed_circle_ids) {
+    const c = state.circles.find((x) => x.id === id) || state.wsCircles.find((x) => x.id === id);
+    if (c && (c.workspace_slug || state.ws.slug) === state.ws.slug) here.push(c.name);
+    else elsewhere++;
+  }
+  if (!here.length) return elsewhere ? plural(elsewhere, 'circle') : 'No circles';
+  const shown = here.length <= 2 ? here.join(', ') : here[0] + ' and ' + (here.length - 1) + ' more';
+  return shown + (elsewhere ? ' +' + elsewhere + ' elsewhere' : '');
 }
 function tokenRow(t) {
-  const names = t.workspace_id ? ['Whole workspace — ' + (state.workspaces.find((w) => w.id === t.workspace_id)?.name || 'workspace')] : t.allowed_circle_ids.map((id) => state.circles.find((c) => c.id === id)?.name || 'Access removed');
   const expired = t.expires_at && Date.parse(t.expires_at) < Date.now();
-  const meta = [t.scopes.includes('write') ? 'Read & write' : 'Read only', names.join(', '), t.expires_at ? (expired ? 'Expired' : 'Expires ' + relFuture(t.expires_at)) : 'No expiry'];
-  if (t.last_used_at) meta.push('used ' + date(t.last_used_at));
+  const meta = [tokenScope(t), t.scopes.includes('write') ? ACCESS.write : ACCESS.read];
+  meta.push(t.last_used_at ? 'Used ' + relTime(t.last_used_at) : 'Not used yet');
+  if (t.expires_at) meta.push(expired ? 'Expired' : 'Expires ' + relFuture(t.expires_at));
   const row = h(
     'li',
-    { class: 'row' + (expired ? ' dim' : '') },
-    h('div', { class: 'who' }, h('span', { class: 'avatar icon-avatar', 'aria-hidden': 'true' }, icon('plug')), h('div', { class: 'who-text' }, h('span', { class: 'who-line' }, h('span', { class: 'truncate', title: t.label }, t.label), h('code', { class: 'prefix' }, t.token_prefix + '…')), h('small', { class: 'truncate-2' }, meta.join(' · ')))),
+    { class: 'row stack token-row' + (expired ? ' dim' : '') },
+    h(
+      'div',
+      { class: 'who' },
+      h('span', { class: 'avatar icon-avatar', 'aria-hidden': 'true' }, icon('plug')),
+      h('div', { class: 'who-text' }, h('span', { class: 'who-line' }, h('span', { class: 'truncate', title: t.label }, t.label)), h('small', { class: 'truncate-2' }, meta.join(' · '), ' · ', h('code', { class: 'prefix', title: 'Token prefix' }, t.token_prefix + '…'))),
+    ),
   );
   const revoke = btn('Revoke', () =>
     confirmModal({
-      title: 'Revoke token?',
-      text: t.label + ' loses access through this token immediately.',
+      title: 'Revoke ' + t.label + '?',
+      text: 'The agent loses access right away. This can’t be undone.',
       action: 'Revoke',
       work: async () => {
         await api('tokens/' + enc(t.id), 'DELETE');
@@ -2038,12 +2136,16 @@ function tokenRow(t) {
     const field = h('input', { type: 'text', class: 'inline-rename', name: 'label', value: t.label, maxlength: 120, required: true, 'aria-label': 'Label for token ' + t.label, autocomplete: 'off' });
     const form = h('form', { class: 'inline-rename-form' }, field);
     const save = h('button', { type: 'submit', class: 'sm' }, 'Save');
+    save.setAttribute('form', 'rename-' + t.id);
+    form.id = 'rename-' + t.id;
     const cancel = btn('Cancel', () => stop(), 'secondary sm');
     const actions = row.querySelector('.row-actions');
     const normal = [...actions.children];
     const stop = () => {
       form.replaceWith(name);
       actions.replaceChildren(...normal);
+      row.classList.remove('editing');
+      rename.focus();
     };
     form.onkeydown = (e) => e.key === 'Escape' && stop();
     form.onsubmit = async (e) => {
@@ -2053,7 +2155,7 @@ function tokenRow(t) {
       save.disabled = true;
       try {
         await api('tokens/' + enc(t.id), 'PATCH', { label: next });
-        toast('Token renamed');
+        toast('Renamed to ' + next);
         route();
       } catch (err) {
         save.disabled = false;
@@ -2061,7 +2163,8 @@ function tokenRow(t) {
       }
     };
     name.replaceWith(form);
-    actions.replaceChildren(save, cancel);
+    actions.replaceChildren(cancel, save);
+    row.classList.add('editing');
     field.focus();
     field.select();
   }, 'secondary sm');
@@ -2069,54 +2172,59 @@ function tokenRow(t) {
   row.append(h('div', { class: 'row-actions' }, rename, revoke));
   return row;
 }
+// Manual tokens for agents that take a bearer token by hand. Same grant model as the quick start:
+// the whole workspace, or a hand-picked set of its circles.
 function mintToken() {
-  const direct = state.circles.filter((c) => c.role);
-  if (!direct.length) return toast('Join or create a circle first', 'error');
-  const sorted = [...direct].sort((a, b) => (a.workspace_slug === state.ws.slug ? -1 : 0) - (b.workspace_slug === state.ws.slug ? -1 : 0) || a.name.localeCompare(b.name));
-  const multi = new Set(direct.map((c) => c.workspace_slug)).size > 1;
-  const wsNames = new Map(state.workspaces.map((w) => [w.slug, w.name]));
+  const ws = state.ws;
+  const circles = state.circles.filter((c) => c.workspace_slug === ws.slug && c.role).sort((a, b) => a.name.localeCompare(b.name));
+  const kind = choiceField('Access to', 'kind', { workspace: 'Entire workspace', circles: 'Specific circles' }, 'workspace');
   const list = h('div', { class: 'check-list' });
-  for (const c of sorted) {
+  for (const c of circles) {
     const id = 'tc-' + c.id;
-    list.append(h('div', { class: 'check' }, h('input', { type: 'checkbox', name: 'circles', value: c.id, id, checked: direct.length === 1 }), h('label', { for: id }, h('span', { class: 'dot ' + hue(c.slug), 'aria-hidden': 'true' }), h('span', { class: 'truncate' }, c.name), h('small', null, (multi ? (wsNames.get(c.workspace_slug) || c.workspace_slug) + ' · ' : '') + CIRCLE_ROLES[c.role]))));
+    list.append(h('div', { class: 'check' }, h('input', { type: 'checkbox', name: 'circles', value: c.id, id }), h('label', { for: id }, h('span', { class: 'dot ' + hue(c.slug), 'aria-hidden': 'true' }), h('span', { class: 'truncate' }, c.name), h('small', null, CIRCLE_ROLES[c.role]))));
   }
-  const scope = selectEl('scope', { read: 'Read only', write: 'Read and write' }, 'read');
+  const picker = circles.length ? h('fieldset', { class: 'field group' }, h('legend', { class: 'sr-only' }, 'Circles'), list) : h('p', { class: 'note' }, 'You are not in any circle here yet.');
+  const sync = () => (picker.hidden = kind.querySelector('input:checked').value !== 'circles');
+  kind.onchange = sync;
+  const expires = selectEl('expires', { '': 'Never', 7: 'In 7 days', 30: 'In 30 days', 90: 'In 90 days' }, '');
   openModal({
-    title: 'Mint token',
+    title: 'New token',
     size: 'md',
     body: [
-      field('Agent label', input('label', { required: true, maxlength: 80, placeholder: 'Claude on laptop', autofocus: true })),
-      h('fieldset', { class: 'field group' }, h('legend', null, 'Allowed circles'), list),
-      h('div', { class: 'grid-2' }, field('Access', scope), field('Expires (optional)', input('expires', { type: 'datetime-local' }))),
+      field('Name', input('label', { required: true, maxlength: 80, placeholder: 'Claude on my laptop', autofocus: true })),
+      kind,
+      picker,
+      h('div', { class: 'grid-2' }, choiceField('Permission', 'scope', { read: 'Read only', write: 'Read & write' }, 'read'), field('Expires', expires)),
     ],
-    footer: footer('Cancel', 'Mint token'),
+    footer: footer('Cancel', 'Create token'),
     onSubmit: async (data) => {
-      const allowed = data.getAll('circles');
-      if (!allowed.length) throw new ApiError(400, 'Select at least one circle');
+      const whole = data.get('kind') === 'workspace';
+      const allowed = whole ? [] : data.getAll('circles');
+      if (!whole && !allowed.length) throw new ApiError(400, 'Pick at least one circle');
+      const days = Number(data.get('expires')) || 0;
       const { token } = await api('tokens', 'POST', {
         label: data.get('label').trim(),
         allowed_circle_ids: allowed,
+        workspace_id: whole ? ws.id : null,
         scopes: data.get('scope') === 'read' ? ['read'] : ['read', 'write'],
-        expires_at: data.get('expires') ? new Date(data.get('expires')).toISOString() : null,
+        expires_at: days ? new Date(Date.now() + days * 86400000).toISOString() : null,
       });
       modalBusy = false;
       // The secret lives only in this closure and the modal DOM; both are dropped on close.
       let secret = token;
-      const picked = allowed.map((id) => state.circles.find((c) => c.id === id)).filter(Boolean);
-      const wsNames = [...new Set(picked.map((c) => c.workspace_slug))].map((slug) => state.workspaces.find((w) => w.slug === slug)?.name || slug);
+      const picked = allowed.map((id) => circles.find((c) => c.id === id)).filter(Boolean);
       const tokenPrompt = () =>
         secret
           ? buildPrompt({
               origin: location.origin,
-              workspaceName: wsNames.join(', ') || state.ws.name,
+              workspaceName: ws.name,
               circle: picked.length === 1 ? picked[0] : null,
               circles: picked.length > 1 ? picked : [],
               token: secret,
             })
           : '';
       const fallback = h('textarea', { class: 'mono prompt-fallback', rows: 6, readOnly: true, hidden: true, 'aria-label': 'Prompt with token', spellcheck: 'false' });
-      const [promptBtn, live] = copyButton('Copy prompt with this token', tokenPrompt, {
-        cls: 'prompt-copy',
+      const [promptBtn, live] = copyButton('Copy as agent prompt', tokenPrompt, {
         announce: 'Prompt with token copied to clipboard',
         onFail: () => {
           fallback.value = tokenPrompt();
@@ -2126,12 +2234,12 @@ function mintToken() {
         },
       });
       openModal({
-        title: 'Copy your token',
+        title: 'Token created',
         size: 'md',
         body: [
-          h('div', { class: 'callout warn' }, icon('alert'), h('span', null, h('strong', null, 'Shown once.'), ' Store it in your agent’s secret settings.')),
+          h('p', { class: 'modal-text' }, 'Copy it now. You won’t be able to see it again.'),
           copyField(token, 'Token secret', { primary: true }),
-          h('div', { class: 'token-prompt' }, promptBtn, live, h('small', { class: 'hint' }, 'The token is only shown once and is not saved after you close this window.'), fallback),
+          h('div', { class: 'token-prompt' }, promptBtn, live, fallback),
         ],
         footer: [h('button', { type: 'submit' }, 'Done')],
         onSubmit: async () => {
@@ -2146,6 +2254,7 @@ function mintToken() {
       dialog.querySelector('.copy-btn').focus();
     },
   });
+  sync();
 }
 
 /* ---------- invite landing (/invite/:token) ---------- */
@@ -2248,7 +2357,8 @@ function inviteState(card, kind, { preview, me, message, retry, token } = {}) {
   if (kind === 'mismatch') actions.append(btn('Switch Google account', () => switchAccount(token, preview), 'lg'), h('a', { class: 'button secondary lg', href: '/' }, 'Go to my workspaces'));
   else if (kind === 'error') actions.append(btn('Try again', retry, 'lg'));
   else actions.append(h('a', { class: 'button secondary lg', href: '/' }, me ? 'Go to my workspaces' : 'Go to Shared Context'));
-  card.replaceChildren(h('div', { class: 'invite-hero' }, h('div', { class: 'state-mark ' + kind }, icon(ic)), ws && kind !== 'mismatch' ? h('p', { class: 'eyebrow truncate', title: ws }, ws) : null, h('h1', null, title), h('p', { class: 'lede' }, text)), actions);
+  const hero = h('div', { class: 'invite-hero' }, h('div', { class: 'state-mark ' + kind }, icon(ic)), ws && kind !== 'mismatch' ? h('p', { class: 'eyebrow truncate', title: ws }, ws) : null, h('h1', null, title), h('p', { class: 'lede' }, text));
+  card.replaceChildren(hero, actions);
   actions.querySelector('a,button').focus();
 }
 
