@@ -2,7 +2,7 @@ import type { Hono } from 'hono';
 import { authorizeGrant, human, issue, type Bindings } from './auth.ts';
 import { hash, random } from './crypto.ts';
 import { scheduleUsage } from './usage.ts';
-import { Problem, check, reaches, tokenInput, type Token } from './model.ts';
+import { Problem, check, cleanText, labelMax, reaches, tokenInput, type Token } from './model.ts';
 
 // Single-use setup codes. A human mints a 10-minute scb_ code; an agent's
 // machine exchanges it once for a real sc_ bearer token, so the long-lived
@@ -24,6 +24,38 @@ function presented(header: string | undefined, body: unknown) {
   const value = bearer ?? field;
   check(typeof value === 'string' && pattern.test(value), 401, 'Invalid bootstrap token');
   return value;
+}
+
+// The sample prompt ships a placeholder for the agent to replace; never keep it as a name.
+const placeholder = /^(your[\s_-]*agent[\s_-]*name|agent[\s_-]*name)$/i;
+
+// Optional self-description sent by the agent's machine with the exchange. Components drop
+// parentheses so the combined "name · client (host)" label stays unambiguous.
+function field(body: unknown, ...keys: string[]) {
+  if (!body || typeof body !== 'object') return '';
+  for (const key of keys) {
+    const value = cleanText((body as Record<string, unknown>)[key], 60).replace(/[()]/g, '').trim();
+    if (value && !placeholder.test(value)) return value;
+  }
+  return '';
+}
+
+// label wins; else name (· client) (host); else client (host); else the grant's own label,
+// with the host appended when that is all the agent said about itself.
+export function selfLabel(body: unknown, fallback: string) {
+  const own =
+    body && typeof body === 'object' ? cleanText((body as Record<string, unknown>).label, labelMax) : '';
+  if (own && !placeholder.test(own)) return own;
+  const name = field(body, 'agent_name', 'name');
+  const client = field(body, 'client');
+  const host = field(body, 'host');
+  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  let label = fallback;
+  if (name || client) {
+    label = name && client && !same(name, client) ? name + ' · ' + client : name || client;
+    if (host && !same(host, name) && !same(host, client)) label += ' (' + host + ')';
+  } else if (host) label = fallback + ' (' + host + ')';
+  return cleanText(label, labelMax) || fallback;
 }
 
 export function bootstrap(app: Hono<Bindings>) {
@@ -103,7 +135,7 @@ export function bootstrap(app: Hono<Bindings>) {
       check(user, 401, 'User unavailable');
       const p = { user };
       const token = await issue(db, p, {
-        label: row.label,
+        label: selfLabel(body, row.label),
         scopes: row.scopes,
         allowed_circle_ids: row.allowed_circle_ids,
         workspace_id: row.workspace_id,

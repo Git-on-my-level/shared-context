@@ -135,6 +135,12 @@ function store(query: Query, readOnly: boolean): Store {
       );
       return token?.allowed_circle_ids;
     },
+    rename: (user, id, label) =>
+      one<Token>(
+        `UPDATE agent_tokens SET label=$3 WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL
+         RETURNING ${tokenFields}`,
+        [user, id, label],
+      ),
     async memberships(p) {
       return query<Circle>(
         `SELECT c.workspace_id,w.slug workspace_slug,c.id,c.name,c.slug,c.description,c.head_commit_id,c.schema_name,c.role_name,c.shared_executor,c.allow_agent_ddl,m.role,
