@@ -77,6 +77,10 @@ sc-mcp --url https://<hub>/mcp --workspace <handle>   # reads ~/.config/shared-c
 
 Token lookup: `--token-file`, `SHARED_CONTEXT_TOKEN_FILE`, `--workspace`, `SHARED_CONTEXT_WORKSPACE`, `SHARED_CONTEXT_TOKEN`, then `~/.config/shared-context/token`. The URL comes from `--url`, then `SHARED_CONTEXT_URL`. A 401 re-reads the token file once, so rotated tokens need no restart. Diagnostics go to stderr only; stdout carries JSON-RPC.
 
+### Agent discovery files
+
+Three public, no-auth documents help any agent pointed at the hub understand it without a pasted prompt: `GET /llms.txt` (overview), `GET /agents.md` (onboarding guide) and `GET /.well-known/mcp.json` (machine-readable MCP metadata). They are generated in `src/discovery.ts`, use `APP_ORIGIN` (or the request origin when unset) for every URL, send `Cache-Control: public, max-age=300` and open CORS, and contain no secrets or user data. A test keeps the tool list equal to the MCP `tools/list`.
+
 ## New circles and the overview
 
 A new circle is just a name and an optional one-sentence purpose. Humans only control who can read or write; agents shape the data. Every circle starts with `allow_agent_ddl` on and one built-in `files` table (`file_id`, `title`, `mime_type`, `tags`, `owned_by`, `notes`, `created_at`) so S3 uploads can be registered on day 1. The first write agent reads the purpose and designs 3–5 typed tables with freshness columns. The SQL guard still allows only additive DDL, and every change is an audited commit.
