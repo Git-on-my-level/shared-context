@@ -234,6 +234,8 @@ export interface Store {
   revoke(user: string, id: string): Promise<string[] | undefined>;
   rename(user: string, id: string, label: string): Promise<Token | undefined>;
   regrant(user: string, id: string, grant: Grant): Promise<Token | undefined>;
+  // Swap a live token's secret in place (new hash, optional new prefix). The old secret stops working at once.
+  rekey(user: string, id: string, hash: string, prefix?: string): Promise<Token | undefined>;
   memberships(p: Principal): Promise<Circle[]>;
 }
 export interface Database {

@@ -1974,6 +1974,37 @@ function buildPrompt({ origin, workspaceName, workspaceSlug = '', circle = null,
     'Confirm you can connect by calling discover and reply with the circle names and one-line summaries.',
   ].join('\n');
 }
+// The prompt that goes with Rotate: short, because the agent already has the house rules. Same single-use
+// code and exchange as the setup prompt, but the code swaps the secret of the token it already has,
+// so the agent's name, access and place in the Agents list stay as they were.
+function buildReconnectPrompt({ origin, workspaceName, workspaceSlug = '', bootstrap }) {
+  const one = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+  const slug = String(workspaceSlug || '').toLowerCase().replace(/[^a-z0-9-]/g, '');
+  const file = '~/.config/shared-context/' + (slug ? slug + '.token' : 'token');
+  const envVar = slug ? 'SHARED_CONTEXT_TOKEN_' + slug.toUpperCase().replace(/-/g, '_') : 'SHARED_CONTEXT_TOKEN';
+  const expiry = new Date(bootstrap.expires_at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+  return [
+    '# Shared Context: replace your saved token',
+    '',
+    'Your human rotated your Shared Context token for ' + one(workspaceName) + ' (' + origin + '/mcp). The old token no longer works, so a 401 from this hub is expected until you finish this. Your name and access are unchanged.',
+    '',
+    '## Replace it (one time)',
+    '- Run this once now. It trades a single-use setup code (expires ' + expiry + ') for your new token and overwrites the saved token file (mode 600). The code stops working after this.',
+    '- If you keep your Shared Context token in a different file for this hub, change ' + file + ' below to that file. Do not create a second copy.',
+    '',
+    '  (umask 077 && mkdir -p ~/.config/shared-context && SC_HOST="$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)" && curl -fsS -X POST ' + origin + "/api/tokens/exchange -H 'Accept: text/plain' -H 'Content-Type: application/json' -H 'Authorization: Bearer " + bootstrap.code + "' -d \"{\\\"host\\\":\\\"$SC_HOST\\\"}\" -o " + file + '.new && chmod 600 ' + file + '.new && mv ' + file + '.new ' + file + " && echo 'Shared Context token replaced')",
+    '',
+    '- A 409 or 410 means the code was already used or has expired: ask your human to rotate again. Never guess or reuse codes.',
+    '- Never print, paste, log or commit the token. Load it in each session:',
+    '',
+    '  export ' + envVar + '="$(cat ' + file + ')"',
+    '',
+    '## Then',
+    '- Remove the old token from anywhere else you stored it (shell profile, MCP client settings, secret manager) and point those at the new file or value.',
+    '- Restart or reload your MCP client if it cached the old token.',
+    '- Confirm by calling discover and reply with one line.',
+  ].join('\n');
+}
 // Copy text that is still being produced. ClipboardItem keeps the user gesture alive in
 // Safari while the setup code is minted; other browsers fall back to writeText.
 async function copyPending(pending) {
@@ -2140,9 +2171,11 @@ function tokenRow(t) {
   revoke.setAttribute('aria-label', 'Revoke token ' + t.label);
   const rename = btn('Rename', () => renameToken(t), 'secondary sm');
   rename.setAttribute('aria-label', 'Rename token ' + t.label);
+  const rotate = btn('Rotate', () => rotateToken(t), 'secondary sm');
+  rotate.setAttribute('aria-label', 'Rotate token ' + t.label);
   const access = btn('Edit access', () => editAccess(t), 'secondary sm');
   access.setAttribute('aria-label', 'Edit access for token ' + t.label);
-  row.append(h('div', { class: 'row-actions' }, access, rename, revoke));
+  row.append(h('div', { class: 'row-actions' }, access, rename, expired ? null : rotate, revoke));
   return row;
 }
 // Rename in a modal, like Rename workspace: a real form with Cancel and Save inside it, a 16px field so
@@ -2163,6 +2196,58 @@ function renameToken(t) {
       }
       modalBusy = false;
       closeModal();
+    },
+  });
+}
+// Rotate: give an agent that lost its token a new one without losing its name, access or history. The
+// confirmation comes first because the current token dies the moment this is accepted. Then one
+// prompt to copy: it carries a single-use code, never the long-lived token itself.
+function rotateToken(t) {
+  const ws = state.ws;
+  openModal({
+    title: 'Rotate ' + t.label + '?',
+    size: 'sm',
+    body: [
+      h('p', { class: 'modal-text' }, 'The current token stops working immediately. The agent stays offline until you paste a new prompt into it.'),
+      h('p', { class: 'modal-text' }, 'Its name, access and expiry stay the same.'),
+    ],
+    footer: footer('Cancel', 'Rotate token', { danger: true }),
+    onSubmit: async () => {
+      const rotated = await api('tokens/' + enc(t.id) + '/rotate', 'POST', {});
+      modalBusy = false;
+      // The code lives only in this closure and the modal DOM; both are dropped on close.
+      let code = rotated.bootstrap_token;
+      const promptText = () =>
+        code ? buildReconnectPrompt({ origin: location.origin, workspaceName: ws.name, workspaceSlug: workspaceHandle(ws.slug, state.workspaces.map((w) => w.slug)), bootstrap: { code, expires_at: rotated.expires_at } }) : '';
+      const fallback = h('textarea', { class: 'mono prompt-fallback', rows: 6, readOnly: true, hidden: true, 'aria-label': 'Reconnect prompt', spellcheck: 'false' });
+      const [copyBtn, live] = copyButton('Copy reconnect prompt', promptText, {
+        primary: true,
+        announce: 'Reconnect prompt copied to clipboard',
+        onFail: () => {
+          fallback.value = promptText();
+          fallback.hidden = false;
+          fallback.focus();
+          fallback.select();
+        },
+      });
+      openModal({
+        title: 'New token for ' + t.label,
+        size: 'md',
+        body: [
+          h('p', { class: 'modal-text' }, 'The old token no longer works. Paste this prompt into the agent before ' + timeFmt.format(new Date(rotated.expires_at)) + '. It works once.'),
+          h('div', { class: 'token-prompt' }, copyBtn, live, fallback),
+        ],
+        footer: [h('button', { type: 'submit' }, 'Done')],
+        onSubmit: async () => {
+          modalBusy = false;
+          closeModal();
+        },
+        onClose: () => {
+          code = null;
+          route();
+        },
+      });
+      dialog.querySelector('.copy-btn').focus();
     },
   });
 }
