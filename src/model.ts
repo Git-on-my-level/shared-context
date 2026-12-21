@@ -70,6 +70,7 @@ export const commit = z.strictObject({
   message: z.string().trim().min(1).max(500),
   sql,
   expected_head: id.nullable().optional(),
+  agent_label: z.string().max(200).optional(),
 });
 export const history = z.strictObject({
   ...selector,
@@ -164,4 +165,18 @@ export interface Store {
 }
 export interface Database {
   transaction<T>(fn: (db: Store) => Promise<T>, readOnly?: boolean): Promise<T>;
+}
+
+// Optional self-reported name for the bot behind a shared token. Plain text only, so it cannot forge
+// the token's own label, break log lines or smuggle markup, and short enough to scan in _commits.
+export function agentLabel(raw: unknown) {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .normalize('NFKC')
+    .replace(/[\p{C}\p{Z}\u2066-\u2069]+/gu, ' ')
+    .replace(/[()<>"'`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 40)
+    .trim();
 }

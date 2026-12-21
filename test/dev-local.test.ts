@@ -221,3 +221,41 @@ test('the deployed Worker bundle contains no dev:local code or PGlite', async ()
     rmSync(out, { recursive: true, force: true });
   }
 });
+
+test('discover reports real row counts, a lean payload, and per-bot commit attribution on a shared token', async () => {
+  const dev = await startDevServer({ port: 0, quiet: true });
+  try {
+    const owner = client(dev, (await signIn(dev, 'owner@dev.local')).cookie);
+    const { circles } = await owner('/me');
+    const family = circles.find((c: { slug: string }) => c.slug === 'family');
+    const minted = await owner('/tokens', 'POST', {
+      label: 'Shared', scopes: ['read', 'write'], allowed_circle_ids: [family.id],
+    }, 201);
+    const agent = mcp(dev, minted.token);
+    const first = await agent.call('commit', {
+      circle: 'family', expected_head: null, message: 'Seed', agent_label: '  zhc-meta\n(\u202Efake)  ',
+      sql: "CREATE TABLE people (id int PRIMARY KEY, name text); INSERT INTO people VALUES (1,'a'),(2,'b'),(3,'c')",
+    });
+    // A second bot names itself with the header instead.
+    const viaHeader = await fetch(dev.origin + '/mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + minted.token, 'content-type': 'application/json', 'x-agent-label': 'sc-bot' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'commit', arguments: {
+        circle: 'family', expected_head: first.commit_id, message: 'More', sql: "INSERT INTO people VALUES (4,'d')" } } }),
+    });
+    assert.equal((await viaHeader.json()).result.isError, false);
+    const found = (await agent.call('discover', { circle: 'family' })).circles[0];
+    const people = found.tables.find((t: { name: string }) => t.name === 'people');
+    assert.equal(people.approx_rows, 4, 'fresh tables are counted without waiting for ANALYZE');
+    assert.deepEqual(people.columns[0], { name: 'id', type: 'integer', nullable: false, pk: true });
+    assert.ok(!('circle' in found), 'identity is not repeated under circle');
+    assert.equal(found.slug, 'family');
+    const history = found.tables.find((t: { name: string }) => t.name === '_commits');
+    if (history) assert.deepEqual(history.columns, []);
+    assert.deepEqual(found.commits.map((c: { author_agent_label: string }) => c.author_agent_label),
+      ['Shared (sc-bot)', 'Shared (zhc-meta fake)']);
+    assert.ok(found.commits.every((c: { author_email: string }) => c.author_email === 'owner@dev.local'));
+  } finally {
+    await dev.close();
+  }
+});

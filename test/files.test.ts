@@ -169,3 +169,17 @@ test('file keys and SigV4 signing reject traversal, malformed configuration, ove
     assert.equal(await verifier.verify('missing', file), false);
   }
 });
+
+test('HEAD verification works on Workers: never asks fetch for redirect:error and rejects redirects', async () => {
+  // Workers throw "Invalid redirect value" for redirect:'error' unless a compat flag is set, which made
+  // finalize_upload fail with an internal error in production.
+  let redirect = false;
+  const signer = storage(config, undefined, async (_url, init) => {
+    assert.ok(init?.redirect === 'manual' || init?.redirect === 'follow' || init?.redirect === undefined, 'unsupported redirect mode: ' + init?.redirect);
+    if (redirect) return new Response(null, { status: 302, headers: { location: 'https://evil.test/x' } });
+    return new Response(null, { headers: { 'content-length': '12', 'content-type': 'image/png' } });
+  });
+  assert.equal(await signer.verify('k', file), true);
+  redirect = true;
+  assert.equal(await signer.verify('k', file), false);
+});
