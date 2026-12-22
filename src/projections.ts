@@ -1,5 +1,6 @@
 import { check, Problem, type Circle, type Principal, type Query } from './model.ts';
 import { guardQuery } from './sql-guard.ts';
+import { lockSchema } from './engine.ts';
 
 const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"';
 const shared = 'shared_context_sql_exec';
@@ -50,6 +51,8 @@ export async function createProjection(
 
   // Lock both circles in deterministic order to avoid deadlocks with concurrent DDL/membership ops.
   const ordered = [source.id, target.id].sort();
+  // Also wait for in-flight schema commits in either circle, which rebuild the same read views.
+  for (const id of ordered) await lockSchema(q, id);
   await q('SELECT id FROM circles WHERE id IN ($1,$2) ORDER BY id FOR SHARE', ordered);
 
   const [lockedTarget] = await q<{ allow_agent_ddl: boolean }>(

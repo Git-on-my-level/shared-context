@@ -1,0 +1,348 @@
+// Atomic multi-agent claiming: RETURNING on row changes, FOR UPDATE SKIP LOCKED subqueries in
+// commit, bounded RETURNING output, and expected_head semantics. Guard rules are checked directly;
+// everything else runs through the real MCP endpoint against real Postgres (PGlite).
+import assert from 'node:assert/strict';
+import { openPglite } from '../dev/pglite.ts';
+import { seed } from '../dev/seed.ts';
+import { devStorage } from '../dev/storage.ts';
+import { createApp } from '../src/app.ts';
+import { issue, type Env } from '../src/auth.ts';
+import { RETURNING_BYTES, RETURNING_ROWS, write } from '../src/engine.ts';
+import { Problem, tokenInput, type Circle, type Principal, type Query } from '../src/model.ts';
+import { guardCommit, guardQuery } from '../src/sql-guard.ts';
+import { test } from './runner.ts';
+
+const origin = 'https://hub.test';
+const claim =
+  'UPDATE tasks SET claimed_by=$1 WHERE id=(SELECT id FROM tasks WHERE claimed_by IS NULL ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,claimed_by';
+
+test('guard allows RETURNING and row-lock subqueries only in commit row changes', async () => {
+  const plan = guardCommit(`INSERT INTO tasks (id,title) VALUES (1,'a') RETURNING *;
+    INSERT INTO tasks (id,title) VALUES (1,'b') ON CONFLICT (id) DO UPDATE SET title=excluded.title RETURNING id, tasks.title AS t;
+    UPDATE tasks SET claimed_by='x' WHERE id=1 AND claimed_by IS NULL RETURNING id, upper(title), jsonb_build_object('id', id);
+    DELETE FROM tasks WHERE id=1 RETURNING tasks.*;
+    ${claim};
+    UPDATE tasks AS t SET claimed_by='y' WHERE t.id IN (SELECT id FROM tasks WHERE claimed_by IS NULL LIMIT 2 FOR NO KEY UPDATE SKIP LOCKED) RETURNING t.id;
+    DELETE FROM tasks WHERE id=(SELECT id FROM tasks ORDER BY id LIMIT 1 FOR UPDATE NOWAIT);
+    UPDATE tasks SET title='z' WHERE id IN (SELECT id FROM tasks FOR SHARE SKIP LOCKED)`);
+  assert.deepEqual(
+    plan.map((s) => s.returning),
+    [true, true, true, true, true, true, false, false],
+  );
+  assert.ok(plan.every((s) => s.table === 'tasks' && !s.ddl));
+  for (const sql of [
+    'CREATE TABLE t (id int PRIMARY KEY) RETURNING id',
+    'UPDATE t SET a=1 RETURNING a RETURNING a',
+    'UPDATE t SET a=(SELECT 1 RETURNING 1)',
+    'INSERT INTO t SELECT * FROM (DELETE FROM t RETURNING *) x',
+    'WITH x AS (DELETE FROM t RETURNING *) INSERT INTO t SELECT * FROM x',
+    'UPDATE t SET a=1 "returning" a',
+    'UPDATE t SET a=1 RETURNING pg_sleep(1)',
+    "UPDATE t SET a=1 RETURNING set_config('role','x',true)",
+    'UPDATE t SET a=1 RETURNING version()',
+    'UPDATE t SET a=1 RETURNING current_user',
+    'UPDATE t SET a=1 RETURNING (SELECT email FROM public.users LIMIT 1)',
+    'UPDATE t SET a=1 RETURNING (SELECT relname FROM pg_class LIMIT 1)',
+    'DELETE FROM t RETURNING (SELECT x FROM other.t LIMIT 1)',
+    'INSERT INTO t VALUES (1) RETURNING "pg_sleep"(1)',
+    'UPDATE t SET a=1 FOR UPDATE',
+    'DELETE FROM t WHERE id IN (SELECT id FROM t FOR UPDATE) ; UPDATE x SET y=1 WHERE z IN (SELECT 1 FOR LOCK)',
+  ])
+    assert.throws(() => guardCommit(sql), sql);
+  for (const sql of [
+    'SELECT * FROM t RETURNING *',
+    'SELECT "returning" FROM t',
+    'SELECT * FROM t FOR UPDATE SKIP LOCKED',
+    'SELECT * FROM t FOR NO KEY UPDATE',
+    'SELECT * FROM (SELECT * FROM t FOR UPDATE) x',
+    'WITH a AS (UPDATE t SET x=1 RETURNING *) SELECT * FROM a',
+    'UPDATE t SET a=1 RETURNING *',
+  ])
+    assert.throws(() => guardQuery(sql), sql);
+});
+
+async function hub() {
+  const { pg, database } = await openPglite();
+  const secret = crypto.randomUUID();
+  const env: Env = {
+    APP_ORIGIN: origin,
+    SESSION_SECRET: secret,
+    GOOGLE_CLIENT_ID: 'test',
+    GOOGLE_CLIENT_SECRET: 'test',
+    DATABASE_URL: '',
+    S3_ENDPOINT: '',
+    S3_REGION: 'local',
+    S3_BUCKET: 'local',
+    S3_ACCESS_KEY_ID: '',
+    S3_SECRET_ACCESS_KEY: '',
+    ASSETS: { fetch: async () => new Response(null, { status: 404 }) },
+  };
+  await seed(database, origin);
+  const { token } = await database.transaction(async (db) => {
+    const [circle] = await db.query<{ id: string; created_by: string }>(
+      "SELECT id,created_by FROM circles WHERE slug='family'",
+    );
+    const user = await db.user(circle.created_by);
+    assert.ok(user);
+    return issue(db, { user }, tokenInput.parse({
+      label: 'Claim workers',
+      scopes: ['read', 'write'],
+      allowed_circle_ids: [circle.id],
+    }));
+  });
+  const app = createApp(() => database, () => devStorage(origin, secret).storage);
+  const pending: Promise<unknown>[] = [];
+  const ctx = { waitUntil: (t: Promise<unknown>) => void pending.push(t), passThroughOnException() {}, props: {} };
+  let id = 0;
+  async function raw(name: string, args: Record<string, unknown>) {
+    const response = await app.fetch(
+      new Request(origin + '/mcp', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } }),
+      }),
+      env,
+      ctx as never,
+    );
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    const body = JSON.parse(text);
+    assert.ok(body.result, text);
+    return { size: Buffer.byteLength(text), isError: body.result.isError as boolean, value: body.result.structuredContent };
+  }
+  async function call(name: string, args: Record<string, unknown>, status?: number) {
+    const { isError, value } = await raw(name, args);
+    assert.equal(isError, status !== undefined, JSON.stringify(value));
+    if (status !== undefined) assert.equal(value.status, status, JSON.stringify(value));
+    return value;
+  }
+  const commit = (sql: string, extra: Record<string, unknown> = {}, status?: number) =>
+    call('commit', { circle: 'family', message: 'test', sql, ...extra }, status);
+  const query = async (sql: string, params: unknown[] = []) =>
+    (await call('query', { circle: 'family', sql, params })).rows;
+  async function close() {
+    await Promise.allSettled(pending);
+    await pg.close();
+  }
+  return { raw, call, commit, query, close };
+}
+
+test('commit returns RETURNING rows per statement on real Postgres and keeps the audit trail', async () => {
+  const h = await hub();
+  try {
+    const created = await h.commit(
+      'CREATE TABLE tasks (id int PRIMARY KEY, title text NOT NULL, claimed_by text, payload text)',
+    );
+    assert.equal(created.returning, undefined, 'no RETURNING keeps the original response shape');
+    for (const key of ['commit_id', 'parent_commit_id', 'tables_touched', 'row_changes_count', 'truncated'])
+      assert.ok(key in created, key);
+
+    const inserted = await h.commit(
+      `INSERT INTO tasks (id,title) VALUES (1,'one'),(2,'two'),(3,'three') RETURNING id,title;
+       UPDATE tasks SET title=upper(title) WHERE id=2 RETURNING *;
+       INSERT INTO tasks (id,title) VALUES (4,'four');
+       INSERT INTO tasks (id,title) VALUES (1,'uno') ON CONFLICT (id) DO UPDATE SET title=excluded.title RETURNING tasks.id, tasks.title AS renamed`,
+    );
+    assert.equal(inserted.parent_commit_id, created.commit_id);
+    assert.equal(inserted.row_changes_count, 6);
+    assert.deepEqual(inserted.returning, [
+      { statement: 0, rows: [{ id: 1, title: 'one' }, { id: 2, title: 'two' }, { id: 3, title: 'three' }], row_count: 3, truncated: false },
+      { statement: 1, rows: [{ id: 2, title: 'TWO', claimed_by: null, payload: null }], row_count: 1, truncated: false },
+      { statement: 3, rows: [{ id: 1, renamed: 'uno' }], row_count: 1, truncated: false },
+    ]);
+
+    const removed = await h.commit('DELETE FROM tasks WHERE id >= 3 RETURNING id ; DELETE FROM tasks WHERE id = 99 RETURNING id');
+    assert.deepEqual(removed.returning, [
+      { statement: 0, rows: [{ id: 3 }, { id: 4 }], row_count: 2, truncated: false },
+      { statement: 1, rows: [], row_count: 0, truncated: false },
+    ]);
+    assert.deepEqual((await h.query('SELECT id FROM tasks ORDER BY id')).map((r: { id: number }) => r.id), [1, 2]);
+    const diff = await h.call('history', { circle: 'family', action: 'diff', commit_id: removed.commit_id });
+    assert.deepEqual(diff.changes.map((c: { op: string; pk: unknown }) => [c.op, c.pk]), [
+      ['DELETE', { id: 3 }],
+      ['DELETE', { id: 4 }],
+    ]);
+
+    // A failing statement after a RETURNING statement rolls the whole batch back.
+    const failed = await h.commit("UPDATE tasks SET title='gone' WHERE id=1 RETURNING id; INSERT INTO tasks (id,title) VALUES (2,'dupe')", {}, 409);
+    assert.equal(failed.code, 'constraint_violation');
+    assert.equal(failed.rolled_back, true);
+    assert.equal((await h.query('SELECT title FROM tasks WHERE id=1'))[0].title, 'uno');
+
+    // Read-only query still refuses RETURNING and row locks, and unsafe RETURNING expressions fail in commit.
+    for (const sql of ['UPDATE tasks SET title=1 RETURNING *', 'SELECT * FROM tasks FOR UPDATE SKIP LOCKED'])
+      assert.equal((await h.call('query', { circle: 'family', sql }, 400)).status, 400);
+    for (const sql of [
+      'UPDATE tasks SET title=title RETURNING pg_sleep(0)',
+      'DELETE FROM tasks WHERE id=1 RETURNING (SELECT email FROM public.users LIMIT 1)',
+      "UPDATE tasks SET title=title RETURNING set_config('role','postgres',true)",
+    ])
+      await h.commit(sql, {}, 400);
+    assert.equal((await h.query('SELECT count(*)::int AS n FROM tasks'))[0].n, 2);
+  } finally {
+    await h.close();
+  }
+});
+
+test('RETURNING output is capped by rows and bytes while the row change still runs to completion', async () => {
+  const h = await hub();
+  try {
+    await h.commit('CREATE TABLE tasks (id int PRIMARY KEY, title text NOT NULL, claimed_by text, payload text)');
+    await h.commit("INSERT INTO tasks (id,title) SELECT n, 'task ' || n FROM generate_series(1, 2000) AS n");
+    const big = await h.raw('commit', { circle: 'family', message: 'Drain', sql: 'DELETE FROM tasks RETURNING id' });
+    assert.equal(big.isError, false);
+    assert.ok(big.size <= 32 * 1024, 'MCP envelope stays within 32 KiB: ' + big.size);
+    const [r] = big.value.returning;
+    assert.equal(r.row_count, 2000);
+    assert.equal(r.truncated, true);
+    assert.ok(r.rows.length > 0 && r.rows.length <= RETURNING_ROWS);
+    assert.deepEqual(r.rows.slice(0, 3), [{ id: 1 }, { id: 2 }, { id: 3 }]);
+    assert.equal((await h.query('SELECT count(*)::int AS n FROM tasks'))[0].n, 0, 'every row was deleted');
+    assert.equal(big.value.row_changes_count, 2000);
+
+    // Wide rows hit the byte budget first; the budget is shared across statements in the batch.
+    await h.commit("INSERT INTO tasks (id,title,payload) SELECT n, 't', repeat('x', 4000) FROM generate_series(1, 40) AS n");
+    const wide = await h.raw('commit', {
+      circle: 'family',
+      message: 'Claim wide rows',
+      sql: "UPDATE tasks SET claimed_by='a' WHERE id <= 20 RETURNING *; UPDATE tasks SET claimed_by='b' WHERE id > 20 RETURNING *",
+    });
+    assert.ok(wide.size <= 32 * 1024, 'MCP envelope stays within 32 KiB: ' + wide.size);
+    const [a, b] = wide.value.returning;
+    assert.deepEqual([a.statement, a.row_count, a.truncated, b.statement, b.row_count, b.truncated], [0, 20, true, 1, 20, true]);
+    const kept = [...a.rows, ...b.rows];
+    assert.ok(kept.length < 8 && kept.length * 4000 <= RETURNING_BYTES, 'kept ' + kept.length);
+    assert.equal(b.rows.length, 0, 'the first statement used the shared budget');
+    assert.equal((await h.query("SELECT count(*)::int AS n FROM tasks WHERE claimed_by IS NOT NULL"))[0].n, 40);
+  } finally {
+    await h.close();
+  }
+});
+
+test('racing agents claim each row exactly once with no lost updates and no head conflicts', async () => {
+  const h = await hub();
+  try {
+    await h.commit('CREATE TABLE tasks (id int PRIMARY KEY, title text NOT NULL, claimed_by text, payload text)');
+    await h.commit("INSERT INTO tasks (id,title) VALUES (1,'a'),(2,'b'),(3,'c')");
+
+    // Two writers race for the same row with a conditional UPDATE: exactly one gets it back.
+    const duel = await Promise.all(
+      ['alpha', 'beta'].map((who) =>
+        h.commit(`UPDATE tasks SET claimed_by='${who}' WHERE id=1 AND claimed_by IS NULL RETURNING id,claimed_by`, { agent_label: who }),
+      ),
+    );
+    const wins = duel.filter((d) => d.returning[0].rows.length === 1);
+    assert.equal(wins.length, 1);
+    assert.equal(duel.filter((d) => d.returning[0].row_count === 0).length, 1);
+    const [row] = await h.query('SELECT claimed_by FROM tasks WHERE id=1');
+    assert.equal(row.claimed_by, wins[0].returning[0].rows[0].claimed_by, 'the winner saw the committed value');
+
+    // Eight workers drain a two-row queue with FOR UPDATE SKIP LOCKED.
+    const workers = Array.from({ length: 8 }, (_, i) => 'worker-' + i);
+    const results = await Promise.all(
+      workers.map((w) =>
+        h.call('commit', {
+          circle: 'family',
+          message: 'Claim next task',
+          sql: claim.replace('$1', `'${w}'`),
+          agent_label: w,
+        }),
+      ),
+    );
+    const claimed = results.flatMap((r) => r.returning[0].rows);
+    assert.deepEqual(claimed.map((r: { id: number }) => r.id).sort(), [2, 3], 'each free row claimed once');
+    assert.equal(results.filter((r) => r.returning[0].rows.length === 0).length, 6);
+    const rows = await h.query('SELECT id,claimed_by FROM tasks ORDER BY id');
+    for (const c of claimed)
+      assert.equal(rows.find((r: { id: number }) => r.id === c.id).claimed_by, c.claimed_by, 'no lost update');
+
+    // Every commit landed and the head chain is linear and ordered.
+    const log = (await h.call('history', { circle: 'family', action: 'log', limit: 100 })).commits;
+    assert.equal(log.length, 2 + duel.length + workers.length);
+    for (let i = 0; i < log.length - 1; i++) assert.equal(log[i].parent_commit_id, log[i + 1].id);
+    assert.equal(log.at(-1).parent_commit_id, null);
+    const discover = await h.call('discover', { circle: 'family', format: 'json' });
+    assert.equal(discover.circles[0].head_commit_id, log[0].id);
+  } finally {
+    await h.close();
+  }
+});
+
+test('expected_head stays strict when passed and is optional for independent writes', async () => {
+  const h = await hub();
+  try {
+    const first = await h.commit('CREATE TABLE tasks (id int PRIMARY KEY, title text NOT NULL, claimed_by text, payload text)', { expected_head: null });
+    await h.commit("INSERT INTO tasks (id,title) VALUES (1,'a')", { expected_head: null }, 409);
+    const second = await h.commit("INSERT INTO tasks (id,title) VALUES (1,'a') RETURNING id", { expected_head: first.commit_id });
+    assert.deepEqual(second.returning[0].rows, [{ id: 1 }]);
+
+    // A stale head is a 409 that reports the current head, and nothing from the batch is applied.
+    const stale = await h.commit("UPDATE tasks SET claimed_by='late' WHERE id=1 RETURNING *", { expected_head: first.commit_id }, 409);
+    assert.equal(stale.code, 'head_conflict');
+    assert.equal(stale.head_commit_id, second.commit_id);
+    assert.equal(stale.expected_head, first.commit_id);
+    assert.equal((await h.query('SELECT claimed_by FROM tasks WHERE id=1'))[0].claimed_by, null);
+
+    // Racing strict writers on the same head: exactly one wins, the rest get head_conflict.
+    const strict = await Promise.all(
+      ['x', 'y', 'z'].map(async (who) => {
+        const { isError, value } = await h.raw('commit', {
+          circle: 'family',
+          message: 'Strict ' + who,
+          sql: `UPDATE tasks SET claimed_by='${who}' WHERE id=1 RETURNING claimed_by`,
+          expected_head: second.commit_id,
+        });
+        return isError ? value.code : 'ok';
+      }),
+    );
+    assert.deepEqual(strict.sort(), ['head_conflict', 'head_conflict', 'ok']);
+
+    // Omitting expected_head never conflicts on the head.
+    const loose = await Promise.all(
+      [2, 3, 4].map((id) => h.commit(`INSERT INTO tasks (id,title) VALUES (${id},'t') RETURNING id`)),
+    );
+    assert.deepEqual(loose.map((r) => r.returning[0].rows[0].id).sort(), [2, 3, 4]);
+    const log = (await h.call('history', { circle: 'family', action: 'log', limit: 100 })).commits;
+    for (let i = 0; i < log.length - 1; i++) assert.equal(log[i].parent_commit_id, log[i + 1].id);
+  } finally {
+    await h.close();
+  }
+});
+
+// PGlite has one connection, so commits there never overlap. Script the database instead to prove the
+// head, membership and allow_agent_ddl are re-checked under the circle lock just before the head moves.
+test('a head, membership or DDL setting change that lands mid-batch still wins at the head move', async () => {
+  const circle = { id: crypto.randomUUID(), schema_name: 'c_000000000000', role_name: 'role_c_000000000000', shared_executor: false } as Circle;
+  const principal = { user: { id: crypto.randomUUID(), email: 'a@example.test' }, agent: { label: 'bot' } } as unknown as Principal;
+  const head = crypto.randomUUID();
+  async function run(tail: Record<string, unknown>, sql = "UPDATE tasks SET claimed_by='me' WHERE id=1 RETURNING id", expected_head?: string | null) {
+    const calls: string[] = [];
+    const q = (async (s: string) => {
+      calls.push(s);
+      if (s.includes('AS writer'))
+        return [s.includes('FOR NO KEY UPDATE') ? { head_commit_id: head, allow_agent_ddl: true, writer: true, ...tail } : { head_commit_id: head, allow_agent_ddl: true, writer: true }];
+      if (s.startsWith('WITH sc_returning')) return [{ payload: '{"id":1}', total: 1 }];
+      if (s.startsWith('UPDATE commits')) return [{ commit_id: 'x' }];
+      return [];
+    }) as Query;
+    const outcome = await write(q, circle, principal, { circle: circle.id, message: 'm', sql, expected_head }).catch((e: Problem) => e);
+    return { outcome, calls, moved: calls.some((s) => s.startsWith('UPDATE circles SET head_commit_id')) };
+  }
+  const ok = await run({});
+  assert.ok(ok.moved);
+  assert.ok(!ok.calls.some((s) => s.includes('pg_advisory')), 'row changes take no circle-wide lock while running');
+  const lockAt = ok.calls.findIndex((s) => s.includes('FOR NO KEY UPDATE'));
+  assert.ok(lockAt > ok.calls.findIndex((s) => s.startsWith('WITH sc_returning')), 'circle lock comes after the row changes');
+
+  const moved = await run({ head_commit_id: crypto.randomUUID() }, undefined, head);
+  assert.ok(moved.outcome instanceof Problem && moved.outcome.status === 409 && moved.outcome.details.code === 'head_conflict');
+  assert.ok(!moved.moved);
+  assert.ok((await run({ head_commit_id: crypto.randomUUID() })).moved, 'without expected_head a moved head is fine');
+
+  const removed = await run({ writer: false });
+  assert.ok(removed.outcome instanceof Problem && removed.outcome.status === 403 && !removed.moved);
+
+  const locked = await run({ allow_agent_ddl: false }, 'CREATE TABLE notes (id int PRIMARY KEY)');
+  assert.ok(locked.outcome instanceof Problem && locked.outcome.status === 403 && !locked.moved);
+  assert.ok(locked.calls.some((s) => s.includes('pg_advisory_xact_lock')), 'schema changes are serialized per circle');
+});

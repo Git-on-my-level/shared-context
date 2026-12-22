@@ -235,6 +235,16 @@ export function local(legacy = false) {
     }
     const read = s.startsWith('SELECT CASE WHEN sum');
     if (read) s = s.split('FROM (')[2].split(') AS r LIMIT')[0];
+    // SQLite has no data-modifying WITH: run the inner row change and apply the same row and byte caps.
+    const returning = s.startsWith('WITH sc_returning AS (')
+      ? {
+          bytes: Number(/\)<=(\d+) THEN payload/.exec(s)![1]),
+          rows: Number(/LIMIT (\d+)\) AS bounded/.exec(s)![1]),
+        }
+      : null;
+    if (returning) s = s.slice('WITH sc_returning AS ('.length, s.lastIndexOf(') SELECT CASE WHEN sum'));
+    // Row-lock clauses are no-ops on one SQLite connection.
+    s = s.replace(/ FOR (NO KEY |KEY )?(UPDATE|SHARE)( OF \w+)?( SKIP LOCKED| NOWAIT)?/gi, '');
     if (s.includes('jsonb_populate_record') || s.includes('to_jsonb(t.*)')) {
       // Bind the same before image and compare keys/changed columns.
       const insert = s.startsWith('INSERT'),
@@ -275,7 +285,8 @@ export function local(legacy = false) {
       schema &&
       (read ||
         (/^(INSERT INTO|CREATE TABLE|UPDATE |DELETE FROM)/i.test(s) &&
-          !s.startsWith('UPDATE circles')))
+          !s.startsWith('UPDATE circles') &&
+          !s.startsWith('UPDATE commits')))
     ) {
       s = s
         .replaceAll('"r_c_', '"c_')
@@ -288,8 +299,8 @@ export function local(legacy = false) {
       .replaceAll(/=ANY\((\$\d+)::\w+\[\]\)/g, ' IN (SELECT value FROM json_each($1))')
       .replaceAll(/DEFAULT now \( \)/gi, 'DEFAULT (now())')
       .replaceAll(/DEFAULT (current_setting \( '[\w.]+' (?:, \w+ )?\))/gi, 'DEFAULT ($1)')
-      .replaceAll(/::\w+/g, '')
-      .replace(/ FOR (NO KEY )?(UPDATE|SHARE)(?: OF c)?/, '');
+      .replaceAll("nextval('public.sc_commit_seq_tmp')", "NULL")
+      .replaceAll(/::\w+/g, '');
     if (s.includes('LIMIT $3') && params[2] === null) params[2] = -1;
     const args = params.map((v) =>
       typeof v === 'boolean' ? Number(v)
@@ -299,11 +310,19 @@ export function local(legacy = false) {
     const bindings = Object.fromEntries(args.map((v, i) => ['$' + (i + 1), v]));
     const stmt = sql.prepare(s);
     const rows = numbered ? stmt.all(bindings) : stmt.all(...args);
+    if (returning) {
+      let used = 0;
+      return rows.slice(0, returning.rows).map((row) => {
+        const payload = JSON.stringify(row);
+        used += Buffer.byteLength(payload);
+        return { payload: used <= returning.bytes ? payload : null, total: rows.length };
+      });
+    }
     return rows.map((row) => {
       if (read) return { payload: JSON.stringify(row) };
       for (const k of [...arrays, ...(raw ? [] : json)])
         if (row[k]) row[k] = JSON.parse(String(row[k]));
-      for (const k of ['truncated', 'shared_executor', 'allow_agent_ddl', 'ignore_self', 'enabled'])
+      for (const k of ['truncated', 'shared_executor', 'allow_agent_ddl', 'ignore_self', 'enabled', 'writer'])
         if (k in row) Object.assign(row, { [k]: !!row[k] });
       return row;
     });
