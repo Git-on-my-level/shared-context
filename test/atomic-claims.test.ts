@@ -7,7 +7,7 @@ import { seed } from '../dev/seed.ts';
 import { devStorage } from '../dev/storage.ts';
 import { createApp } from '../src/app.ts';
 import { issue, type Env } from '../src/auth.ts';
-import { RETURNING_BYTES, RETURNING_ROWS, write } from '../src/engine.ts';
+import { RETURNING_ROWS, write } from '../src/engine.ts';
 import { Problem, tokenInput, type Circle, type Principal, type Query } from '../src/model.ts';
 import { guardCommit, guardQuery } from '../src/sql-guard.ts';
 import { test } from './runner.ts';
@@ -207,15 +207,89 @@ test('RETURNING output is capped by rows and bytes while the row change still ru
       message: 'Claim wide rows',
       sql: "UPDATE tasks SET claimed_by='a' WHERE id <= 20 RETURNING *; UPDATE tasks SET claimed_by='b' WHERE id > 20 RETURNING *",
     });
-    assert.ok(wide.size <= 32 * 1024, 'MCP envelope stays within 32 KiB: ' + wide.size);
+    assert.equal(wide.isError, false);
     const [a, b] = wide.value.returning;
     assert.deepEqual([a.statement, a.row_count, a.truncated, b.statement, b.row_count, b.truncated], [0, 20, true, 1, 20, true]);
-    const kept = [...a.rows, ...b.rows];
-    assert.ok(kept.length < 8 && kept.length * 4000 <= RETURNING_BYTES, 'kept ' + kept.length);
-    assert.equal(b.rows.length, 0, 'the first statement used the shared budget');
+    assert.ok(wide.size <= 32 * 1024, 'MCP envelope stays within 32 KiB: ' + wide.size);
+    assert.equal(a.rows.length, 2, 'the envelope fits two rows in addition to the later first match');
+    assert.equal(b.rows.length, 1, 'the first row survives the remaining shared byte budget');
     assert.equal((await h.query("SELECT count(*)::int AS n FROM tasks WHERE claimed_by IS NOT NULL"))[0].n, 40);
   } finally {
     await h.close();
+  }
+});
+
+test('query and RETURNING cap a 60 KiB column and preserve the first row', async () => {
+  const { raw, commit, close } = await hub();
+  try {
+    await commit(`CREATE TABLE tasks (id int PRIMARY KEY, payload text, status text);
+      INSERT INTO tasks VALUES (1, repeat('🌊', 15360), 'open')`);
+    const payload = { $truncated_bytes: 61442 };
+
+    const { value: result } = await raw('query', { circle: 'family', sql: 'SELECT * FROM tasks WHERE id=1' });
+    assert.deepEqual(result.rows, [{ id: 1, payload, status: 'open' }]);
+    assert.deepEqual(Object.keys(result.rows[0]), ['id', 'payload', 'status']);
+    assert.equal(result.truncated, false);
+
+    const claimed = await commit("UPDATE tasks SET status='claimed' WHERE id=1 RETURNING *");
+    assert.deepEqual(claimed.returning, [{
+      statement: 0,
+      rows: [{ id: 1, payload, status: 'claimed' }],
+      row_count: 1,
+      truncated: false,
+    }]);
+    const { isError, value: wide } = await raw('query', {
+      circle: 'family',
+      sql: `SELECT id, repeat('x', 8190) AS a, repeat('x', 8190) AS b,
+        repeat('x', 8190) AS c, repeat('x', 8190) AS d FROM tasks`,
+    });
+    assert.equal(isError, false);
+    assert.equal(wide.rows.length, 1, 'the first row survives even when it exceeds the byte budget');
+    assert.equal(wide.rows[0].id, 1);
+    assert.equal(wide.rows[0].a.length, 8190, 'an 8192-byte JSON value stays intact');
+    assert.equal(wide.truncated, false);
+
+  } finally {
+    await close();
+  }
+});
+
+test('bulk RETURNING keeps 500 rows and counts the whole change', async () => {
+  const { query, commit, close } = await hub();
+  try {
+    await commit('CREATE TABLE tasks (id int PRIMARY KEY)');
+    const result = await commit(
+      'INSERT INTO tasks SELECT n FROM generate_series(1, 600) AS n RETURNING id',
+    );
+    assert.deepEqual(result.returning, [{
+      statement: 0,
+      rows: Array.from({ length: 500 }, (_, i) => ({ id: i + 1 })),
+      row_count: 600,
+      truncated: true,
+    }]);
+    assert.deepEqual(await query('SELECT count(*)::int AS n FROM tasks'), [{ n: 600 }]);
+  } finally {
+    await close();
+  }
+});
+
+test('matching statements still return their first row after the shared row budget runs out', async () => {
+  const { commit, close } = await hub();
+  try {
+    await commit('CREATE TABLE tasks (id int PRIMARY KEY)');
+    const result = await commit(`
+      INSERT INTO tasks SELECT n FROM generate_series(1, 500) AS n RETURNING id;
+      INSERT INTO tasks VALUES (501), (502) RETURNING id;
+      UPDATE tasks SET id=0 WHERE id=-1 RETURNING id
+    `);
+    assert.equal(result.returning[0].rows.length, 500);
+    assert.equal(result.returning[0].truncated, false);
+    assert.deepEqual(result.returning.slice(1), [
+      { statement: 1, rows: [{ id: 501 }], row_count: 2, truncated: true },
+      { statement: 2, rows: [], row_count: 0, truncated: false },
+    ]);
+  } finally {
+    await close();
   }
 });
 

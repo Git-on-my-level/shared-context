@@ -86,7 +86,9 @@ test('MCP discovery, handshake, query plan, statement boundaries and limits', as
     arguments: { sql: 'SELECT $1 AS x', params: ['🌊'.repeat(12000)] },
   });
   assert.ok((await response.clone().arrayBuffer()).byteLength <= 32768);
-  assert.ok((await json(response)).result.structuredContent.truncated);
+  const oversized = (await json(response)).result.structuredContent;
+  assert.equal(oversized.truncated, false);
+  assert.deepEqual(oversized.rows, [{ x: { $truncated_bytes: 48002 } }]);
   await commit('CREATE TABLE contacts(id int primary key); INSERT INTO contacts VALUES (1)');
   const summary = (await run('discover')).circles[0];
   assert.equal((await run('discover')).detail, 'summary');

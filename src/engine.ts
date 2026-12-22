@@ -125,20 +125,8 @@ export async function read(
     await q("SELECT set_config('app.read_ids',$1,true)", [selected.map((c) => c.id).join(',')]);
   await identify(q, p);
   await enter(q, mirror ? shared : first.role_name, (mirror ? 'r_' : '') + first.schema_name);
-  // Bound material sent to the Worker even if individual columns are huge.
-  const rows = await q<{ payload: string | null }>(
-    `SELECT CASE WHEN sum(octet_length(payload)) OVER
-    (ORDER BY seq ROWS UNBOUNDED PRECEDING)<=32768 THEN payload END AS payload
-    FROM (SELECT row_to_json(r.*)::text AS payload,row_number() OVER () AS seq
-      FROM (${statement}) AS r LIMIT 501) AS bounded ORDER BY seq`,
-    params,
-  );
-  const data = [];
-  for (const { payload } of rows) {
-    if (payload === null || data.length === 500) break;
-    data.push(JSON.parse(payload));
-  }
-  return { rows: data, truncated: data.length < rows.length };
+  const { rows, truncated } = await boundRows(q, statement, params);
+  return { rows, truncated };
 }
 
 type History = z.infer<typeof history>;
@@ -242,19 +230,46 @@ async function revertPlan(q: Query, c: Circle, target: string) {
     statements: changes.map(inverse),
   };
 }
-// RETURNING rows are bounded inside Postgres, like query, so a huge DELETE ... RETURNING * never
-// reaches the Worker in full. The budget is shared by every statement in one commit.
 export const RETURNING_ROWS = 500;
 export const RETURNING_BYTES = 32768;
-function bounded(sql: string, rows: number, bytes: number) {
-  // A data-modifying WITH always runs to completion, whatever the outer LIMIT reads.
-  return `WITH sc_returning AS (${sql}) SELECT CASE WHEN sum(octet_length(payload)) OVER
-    (ORDER BY seq ROWS UNBOUNDED PRECEDING)<=${bytes} THEN payload END AS payload,
-    (SELECT count(*) FROM sc_returning)::float8 AS total
-    FROM (SELECT row_to_json(r.*)::text AS payload,row_number() OVER () AS seq
-      FROM sc_returning AS r LIMIT ${rows + 1}) AS bounded ORDER BY seq`;
-}
+const COLUMN_BYTES = 8192;
 const utf8 = new TextEncoder();
+
+async function boundRows(
+  q: Query,
+  sql: string,
+  params: unknown[] | undefined,
+  { rows: rowBudget = RETURNING_ROWS, bytes: byteBudget = RETURNING_BYTES, returning = false } = {},
+) {
+  // A data-modifying WITH always runs to completion. Count it separately from the bounded sample.
+  const prefix = returning ? `WITH sc_returning AS (${sql}) ` : '';
+  const source = returning ? 'sc_returning' : `(${sql})`;
+  const total = returning ? ', (SELECT count(*) FROM sc_returning)::float8 AS total' : '';
+  const out = await q<{ payload: string | null; total?: number }>(
+    `${prefix}SELECT CASE WHEN seq = 1 OR (seq <= ${rowBudget} AND
+      sum(octet_length(payload)) OVER (ORDER BY seq ROWS UNBOUNDED PRECEDING) <= ${byteBudget})
+      THEN payload END AS payload${total}
+    FROM (
+      SELECT row_number() OVER () AS seq, coalesce((
+        SELECT json_object_agg(key, CASE WHEN octet_length(value::text) > ${COLUMN_BYTES}
+          THEN json_build_object('$truncated_bytes', octet_length(value::text))
+          ELSE value END ORDER BY position)
+        FROM json_each(row_to_json(r.*)) WITH ORDINALITY AS col(key, value, position)
+      ), '{}'::json)::text AS payload
+      FROM (SELECT * FROM ${source} AS sampled LIMIT ${Math.max(1, rowBudget) + 1}) AS r
+    ) AS bounded ORDER BY seq`,
+    params,
+  );
+  const rows: unknown[] = [];
+  let bytes = 0;
+  for (const { payload } of out) {
+    if (payload === null) break;
+    if (returning) bytes += utf8.encode(payload).length;
+    rows.push(JSON.parse(payload));
+  }
+  const row_count = returning ? Number(out[0]?.total ?? 0) : out.length;
+  return { rows, bytes, row_count, truncated: rows.length < row_count };
+}
 export type Returned = { statement: number; rows: unknown[]; row_count: number; truncated: boolean };
 type Gate = { head_commit_id: string | null; allow_agent_ddl: boolean; writer: boolean };
 // Checks run twice: once unlocked to fail fast, and again under the circle row lock just before the
@@ -337,19 +352,15 @@ export async function write(
     if (!active) await enter(q, c.shared_executor ? shared : c.role_name, c.schema_name);
     active = true;
     if (s.returning) {
-      const out = await q<{ payload: string | null; total: number }>(
-        bounded(s.sql, rowsLeft, bytesLeft),
-        s.params,
-      );
-      const rows: unknown[] = [];
-      for (const { payload } of out) {
-        if (payload === null || rows.length === rowsLeft) break;
-        bytesLeft -= utf8.encode(payload).length;
-        rows.push(JSON.parse(payload));
-      }
-      rowsLeft -= rows.length;
-      const total = Number(out[0]?.total ?? 0);
-      returning.push({ statement: index, rows, row_count: total, truncated: rows.length < total });
+      // Share the remaining budget across statements, with one row guaranteed for each match.
+      const { rows, bytes, row_count, truncated } = await boundRows(q, s.sql, s.params, {
+        rows: rowsLeft,
+        bytes: bytesLeft,
+        returning: true,
+      });
+      rowsLeft = Math.max(0, rowsLeft - rows.length);
+      bytesLeft = Math.max(0, bytesLeft - bytes);
+      returning.push({ statement: index, rows, row_count, truncated });
     } else {
       const rows = await q(s.sql, s.params);
       if (target) check(rows.length === 1, 409, 'Revert conflict: the row has changed');

@@ -43,14 +43,14 @@ const tools = [
   ),
   tool(
     'query',
-    'Read one SELECT with $1 parameters. For multiple circles use circles and slug.table (replace hyphens with underscores). Use aliases for joins. Up to 500 rows / 32 KiB.',
+    'Read one SELECT with $1 parameters. For multiple circles use circles and slug.table (replace hyphens with underscores). Use aliases for joins. A 500-row / 32 KiB budget applies after replacing values over 8 KiB with a $truncated_bytes marker. A matching query always returns its first row.',
     query,
     (h, s) => h.query(s),
     page,
   ),
   tool(
     'commit',
-    'Apply one atomic SQL batch in a circle. Pass expected_head (from discover) when your change depends on what you last read, to get a 409 head_conflict if anyone committed since; omit it for independent writes and claims, which run concurrently under Postgres row locks and never 409 on the head. INSERT, UPDATE and DELETE may end in RETURNING; the rows come back in returning [{statement, rows, row_count, truncated}] (up to 500 rows / 32 KiB per commit). Claim work atomically with UPDATE t SET claimed_by=... WHERE id=(SELECT id FROM t WHERE claimed_by IS NULL ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING * (no row back means nothing was left to claim); a 409 lock_conflict with retryable: true can simply be retried. Guardrails: every table needs a PRIMARY KEY; additive DDL and row changes only (no DROP or TRUNCATE); no REFERENCES (foreign keys); name the column owned_by, not owner; DDL only where discover shows allow_agent_ddl: true. Shaping a new circle that only has the built-in files table: design 3-5 clean typed tables (not one blob table, not 15 micro-tables) with freshness columns (updated_at, verified_at, review_by) and optionally a v_stale_queue view, because the human radar tracks what is growing versus stale. Optional agent_label (or X-Agent-Label header) names the bot on a shared token in _commits. For bulk loads use multi-row INSERT ... VALUES (...), (...), ... ON CONFLICT (pk) DO UPDATE rather than one statement per row (sql up to 250,000 characters).',
+    'Apply one atomic SQL batch in a circle. Pass expected_head (from discover) when your change depends on what you last read, to get a 409 head_conflict if anyone committed since; omit it for independent writes and claims, which run concurrently under Postgres row locks and never 409 on the head. INSERT, UPDATE and DELETE may end in RETURNING; the rows come back in returning [{statement, rows, row_count, truncated}] (shared 500-row / 32 KiB budget after replacing values over 8 KiB with a $truncated_bytes marker, with the first match always returned per statement). Claim work atomically with UPDATE t SET claimed_by=... WHERE id=(SELECT id FROM t WHERE claimed_by IS NULL ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING * (no row back means nothing was left to claim); a 409 lock_conflict with retryable: true can simply be retried. Guardrails: every table needs a PRIMARY KEY; additive DDL and row changes only (no DROP or TRUNCATE); no REFERENCES (foreign keys); name the column owned_by, not owner; DDL only where discover shows allow_agent_ddl: true. Shaping a new circle that only has the built-in files table: design 3-5 clean typed tables (not one blob table, not 15 micro-tables) with freshness columns (updated_at, verified_at, review_by) and optionally a v_stale_queue view, because the human radar tracks what is growing versus stale. Optional agent_label (or X-Agent-Label header) names the bot on a shared token in _commits. For bulk loads use multi-row INSERT ... VALUES (...), (...), ... ON CONFLICT (pk) DO UPDATE rather than one statement per row (sql up to 250,000 characters).',
     commit,
     (h, s) => h.commit(s),
     fitCommit,
@@ -130,7 +130,7 @@ function largest(max: number, build: (n: number) => unknown) {
   }
   return low;
 }
-// The commit already ran, so never fail here: keep the first RETURNING rows that fit and flag the rest.
+// Keep the first match per statement and fit as many additional rows as the envelope allows.
 function fitCommit(id: RpcId, value: Awaited<ReturnType<Hub['commit']>>) {
   const full = result(id, value);
   const returned = value.returning;
@@ -140,28 +140,21 @@ function fitCommit(id: RpcId, value: Awaited<ReturnType<Hub['commit']>>) {
     return result(id, {
       ...value,
       returning: returned.map((r) => {
-        const rows = r.rows.slice(0, left);
-        left -= rows.length;
+        const rows = r.rows.slice(0, left + 1);
+        left -= Math.max(0, rows.length - 1);
         return rows.length < r.rows.length ? { ...r, rows, truncated: true } : r;
       }),
     });
   };
-  return prefix(largest(returned.reduce((n, r) => n + r.rows.length, 0), prefix));
+  return prefix(largest(returned.reduce((n, r) => n + Math.max(0, r.rows.length - 1), 0), prefix));
 }
 function page(id: RpcId, value: Awaited<ReturnType<Hub['query']>>) {
   const full = result(id, value);
   if (fits(full)) return full;
-  const prefix = (size: number) =>
-    result(id, { ...value, rows: value.rows.slice(0, size), truncated: true });
-  let low = 0,
-    high = value.rows.length;
-  while (high - low > 1) {
-    const mid = Math.floor((low + high) / 2);
-    if (fits(prefix(mid))) low = mid;
-    else high = mid;
-  }
-  check(fits(prefix(low)), 400, 'Query metadata exceeds 32 KiB');
-  return prefix(low);
+  check(value.rows.length, 400, 'Query metadata exceeds 32 KiB');
+  const prefix = (extra: number) =>
+    result(id, { ...value, rows: value.rows.slice(0, extra + 1), truncated: true });
+  return value.rows.length === 1 ? full : prefix(largest(value.rows.length - 1, prefix));
 }
 
 export function mcp(app: Hono<Bindings>) {

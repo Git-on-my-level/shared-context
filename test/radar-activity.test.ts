@@ -123,7 +123,7 @@ test('table activity failures never affect query or commit results, usage, or th
   f.calls.length = 0;
   await f.run('query', { sql: 'SELECT * FROM data' });
   const at = f.calls.findIndex((s) => s.startsWith('INSERT INTO table_activity_daily'));
-  const read = f.calls.findIndex((s) => s.startsWith('SELECT CASE WHEN sum'));
+  const read = f.calls.findIndex((s) => s.startsWith('SELECT CASE WHEN seq = 1'));
   assert.ok(read >= 0 && at > read);
   assert.ok(f.calls.slice(read, at).includes('COMMIT'), 'business transaction commits first');
   assert.match(f.calls.slice(0, at).findLast((s) => s.startsWith('BEGIN')) ?? '', /^BEGIN$/);
