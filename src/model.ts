@@ -80,11 +80,13 @@ export const query = z.strictObject({
   sql,
   params: z.array(z.unknown()).max(100).optional(),
 });
+const expectedHead = z.union([z.int().min(0), id]).nullable();
+export type ExpectedHead = z.infer<typeof expectedHead>;
 export const commit = z.strictObject({
   ...selector,
   message: z.string().trim().min(1).max(500),
   sql,
-  expected_head: id.nullable().optional(),
+  expected_head: expectedHead.optional(),
   agent_label: z.string().max(200).optional(),
 });
 export const history = z.strictObject({
@@ -125,7 +127,7 @@ export const fileAction = z
     file_id: id.optional(),
     sha256: z.string().regex(/^[0-9a-fA-F]{64}$/, 'sha256 must be 64 hex characters').optional(),
     register: register.optional(),
-    expected_head: id.nullable().optional(),
+    expected_head: expectedHead.optional(),
     agent_label: z.string().max(200).optional(),
     status: z.enum(['ready', 'pending', 'all']).optional(),
     limit: z.int().min(1).max(200).optional(),
@@ -151,7 +153,7 @@ export const fileAction = z
 export type FileAction =
   | ({ action: 'request_upload'; circle?: string } & Upload)
   | { action: 'get_download_url' | 'delete'; circle?: string; file_id: string }
-  | { action: 'finalize_upload'; circle?: string; file_id: string; sha256?: string; register?: Register; expected_head?: string | null; agent_label?: string }
+  | { action: 'finalize_upload'; circle?: string; file_id: string; sha256?: string; register?: Register; expected_head?: ExpectedHead; agent_label?: string }
   | { action: 'list'; circle?: string; status: 'ready' | 'pending' | 'all'; limit: number };
 export const viewName = z
   .string()
@@ -276,6 +278,7 @@ export type Circle = {
   name: string;
   description: string;
   role: z.infer<typeof role>;
+  head: number | string;
   head_commit_id: string | null;
   members_count: number;
   schema_name: string;

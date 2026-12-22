@@ -3,6 +3,7 @@ import {
   found,
   Problem,
   type Circle,
+  type ExpectedHead,
   type Principal,
   type Query,
   type commit,
@@ -177,6 +178,7 @@ type Statement = {
   returning?: boolean;
   ddl?: boolean;
   params?: unknown[];
+  revertPk?: string;
 };
 function schemaLocked(sql: string) {
   return new Problem(
@@ -207,6 +209,7 @@ function inverse(d: Delta): Statement {
       table: d.table_name,
       sql: `INSERT INTO ${table} (${cols}) SELECT ${values} FROM ${source} RETURNING 1`,
       params: [d.before_diff],
+      revertPk: d.pk,
     };
   const undo =
     d.op === 'INSERT'
@@ -218,18 +221,33 @@ function inverse(d: Delta): Statement {
   return {
     table: d.table_name,
     params,
+    revertPk: d.pk,
     sql: `${undo}
     WHERE to_jsonb(t.*) @> $${start}::jsonb AND NOT EXISTS (
       SELECT 1 FROM jsonb_each($${start}::jsonb || $${start + 1}::jsonb) j
       WHERE to_jsonb(t.*)->j.key IS DISTINCT FROM j.value) RETURNING 1`,
   };
 }
-async function revertPlan(q: Query, c: Circle, target: string) {
+function checkRevertAuthor(author: string | null, p: Principal, role: Gate['role']) {
+  check(author === p.user.id || role === 'owner', 403, 'Only the commit author or a circle owner can revert it');
+}
+async function revertPlan(q: Query, c: Circle, target: string, p: Principal, role: Gate['role']) {
+  // Serialize reverts of this target before touching data rows. The lock is compatible with
+  // foreign key checks by other commits. Read for a later revert after any lock wait.
   const meta = found(
     (
-      await q('SELECT message,truncated FROM commits WHERE circle_id=$1 AND id=$2', [c.id, target])
+      await q<{ message: string; truncated: boolean; author_user_id: string | null; seq: number | string }>(
+        'SELECT message,truncated,author_user_id,seq FROM commits WHERE circle_id=$1 AND id=$2 FOR NO KEY UPDATE',
+        [c.id, target],
+      )
     )[0],
   );
+  checkRevertAuthor(meta.author_user_id, p, role);
+  const [later] = await q(
+    'SELECT 1 FROM commits WHERE circle_id=$1 AND reverts_commit_id=$2 AND seq>$3 LIMIT 1',
+    [c.id, target, meta.seq],
+  );
+  if (later) throw new Problem(409, 'This commit has already been reverted', { code: 'already_reverted' });
   check(!meta.truncated, 409, 'Cannot revert a truncated commit');
   const changes = await q<Delta>(
     `SELECT table_name,op,pk::text,before_diff::text,after_diff::text
@@ -238,6 +256,7 @@ async function revertPlan(q: Query, c: Circle, target: string) {
   );
   check(changes.length, 409, 'Cannot revert a DDL-only commit or one with no row changes');
   return {
+    author: meta.author_user_id,
     message: `Revert ${target.slice(0, 8)}: ${meta.message}`,
     statements: changes.map(inverse),
   };
@@ -256,24 +275,56 @@ function bounded(sql: string, rows: number, bytes: number) {
 }
 const utf8 = new TextEncoder();
 export type Returned = { statement: number; rows: unknown[]; row_count: number; truncated: boolean };
-type Gate = { head_commit_id: string | null; allow_agent_ddl: boolean; writer: boolean };
-// Checks run twice: once unlocked to fail fast, and again under the circle row lock just before the
-// head moves, so a membership, allow_agent_ddl or head change that commits meanwhile still wins.
-function gate(g: Gate | undefined, p: Principal, expected: string | null | undefined, ddl?: Statement) {
-  const state = found(g);
-  check(state.writer, 403, 'Write access required');
-  if (expected !== undefined && expected !== state.head_commit_id)
+type Gate = {
+  head: number | string;
+  head_commit_id: string | null;
+  allow_agent_ddl: boolean;
+  role: Circle['role'] | null;
+};
+type Written = {
+  commit_id: string;
+  head: number;
+  parent_commit_id: string | null;
+  tables_touched: string[];
+  row_changes_count: number;
+  truncated: boolean;
+  reverts_commit_id: string | null;
+  returning?: Returned[];
+};
+type Skipped = {
+  skipped: true;
+  commit_id: null;
+  head: number;
+  head_commit_id: string | null;
+  returning: Returned[];
+};
+// Check once to fail fast, then under the circle row lock before deciding whether to advance the head.
+// DDL and shared-executor writes also recheck after taking the schema lock.
+async function gate(q: Query, c: Circle, p: Principal, expected?: ExpectedHead, ddl?: Statement) {
+  const state = found((await q<Gate>(gateSql, [c.id, p.user.id]))[0]);
+  check(state.role === 'owner' || state.role === 'editor', 403, 'Write access required');
+  const head = Number(state.head);
+  const current = typeof expected === 'number' ? head : state.head_commit_id;
+  const expectedValue = typeof expected === 'string' ? expected.toLowerCase() : expected;
+  if (expectedValue !== undefined && expectedValue !== current) {
+    const [prior] = typeof expected === 'string'
+      ? await q<{ seq: number | string }>('SELECT seq FROM commits WHERE circle_id=$1 AND id=$2', [c.id, expectedValue])
+      : [];
+    const cursor = typeof expected === 'number' ? expected : Number(prior?.seq ?? 0);
     throw new Problem(409, 'Head changed. Review history and retry.', {
       code: 'head_conflict',
+      head,
       head_commit_id: state.head_commit_id,
       expected_head: expected,
+      commits_since: Math.max(0, head - cursor),
     });
+  }
   if (p.agent && ddl && !state.allow_agent_ddl) throw schemaLocked(ddl.sql);
-  return state;
+  return { ...state, head };
 }
-const gateSql = `SELECT c.head_commit_id,c.allow_agent_ddl,EXISTS (SELECT 1 FROM circle_members m
-  WHERE m.circle_id=c.id AND m.user_id=$2 AND m.role IN ('owner','editor')) AS writer
-  FROM circles c WHERE c.id=$1`;
+const gateSql = `SELECT c.head_commit_id,c.allow_agent_ddl,coalesce(h.seq,0) AS head,
+  (SELECT m.role FROM circle_members m WHERE m.circle_id=c.id AND m.user_id=$2) AS role
+  FROM circles c LEFT JOIN commits h ON h.id=c.head_commit_id WHERE c.id=$1`;
 // Concurrency: row changes from many agents run in parallel under Postgres row locks (claim with
 // UPDATE ... WHERE claimed_by IS NULL RETURNING *, or a FOR UPDATE SKIP LOCKED subquery). Only the
 // final head move takes the circle row lock, so the history stays one linear chain without
@@ -287,19 +338,19 @@ export async function write(
   p: Principal,
   input: z.infer<typeof commit> | string,
   attribution = '',
-) {
-  const target = typeof input === 'string' ? input : null;
+): Promise<Written | Skipped> {
   const expected = typeof input === 'string' ? undefined : input.expected_head;
-  gate((await q<Gate>(gateSql, [c.id, p.user.id]))[0], p, expected);
-  const { message, statements }: { message: string; statements: Statement[] } =
-    typeof input === 'string'
-      ? await revertPlan(q, c, input)
-      : { message: input.message, statements: guardCommit(input.sql) };
+  const initial = await gate(q, c, p, expected);
+  const revert = typeof input === 'string' ? await revertPlan(q, c, input, p, initial.role) : null;
+  const { message, statements }: { message: string; statements: Statement[] } = typeof input === 'string'
+    ? found(revert)
+    : { message: input.message, statements: guardCommit(input.sql) };
   const ddl = statements.find((s) => s.ddl);
   if (ddl || c.shared_executor) {
     await lockSchema(q, c.id);
     // Re-read after waiting so a commit or settings change that landed meanwhile is seen before DDL runs.
-    gate((await q<Gate>(gateSql, [c.id, p.user.id]))[0], p, expected, ddl);
+    const current = await gate(q, c, p, expected, ddl);
+    if (revert) checkRevertAuthor(revert.author, p, current.role);
   }
   const id = crypto.randomUUID();
   // parent_commit_id and created_at are set when the head moves, so history order matches the chain.
@@ -315,7 +366,7 @@ export async function write(
       p.agent ? p.agent.label + (attribution ? ' (' + attribution + ')' : '') : null,
       message,
       typeof input === 'string' ? statements.map((s) => s.sql).join(';\n') : input.sql,
-      target,
+      typeof input === 'string' ? input : null,
       [...new Set(statements.map((s) => s.table))],
     ],
   );
@@ -351,8 +402,12 @@ export async function write(
       const total = Number(out[0]?.total ?? 0);
       returning.push({ statement: index, rows, row_count: total, truncated: rows.length < total });
     } else {
-      const rows = await q(s.sql, s.params);
-      if (target) check(rows.length === 1, 409, 'Revert conflict: the row has changed');
+      const pk = s.revertPk;
+      const rows = await q(s.sql, s.params).catch((error) => {
+        if (pk !== undefined && error?.code === '23505') throw revertConflict(s.table, pk);
+        throw error;
+      });
+      if (pk !== undefined && rows.length !== 1) throw revertConflict(s.table, pk);
     }
     if (s.instrument) {
       await leave(q);
@@ -362,28 +417,43 @@ export async function write(
   }
   if (active) await leave(q);
   if (c.shared_executor) await q(`REVOKE ALL ON SCHEMA ${schema} FROM ${shared}`);
-  const head = gate(
-    (await q<Gate>(gateSql + ' FOR NO KEY UPDATE OF c', [c.id, p.user.id]))[0],
-    p,
-    expected,
-    ddl,
-  ).head_commit_id;
+  // Read the gate in a separate statement so its snapshot includes changes made while waiting.
+  await q('SELECT id FROM circles WHERE id=$1 FOR NO KEY UPDATE', [c.id]);
+  const { head, head_commit_id, role } = await gate(q, c, p, expected, ddl);
+  if (revert) checkRevertAuthor(revert.author, p, role);
+  if (!ddl && !revert) {
+    const [{ row_changes_count }] = await q<{ row_changes_count: number }>(
+      'SELECT row_changes_count FROM commits WHERE id=$1',
+      [id],
+    );
+    if (row_changes_count === 0) {
+      await q('DELETE FROM commits WHERE id=$1', [id]);
+      return { skipped: true, commit_id: null, head, head_commit_id, returning };
+    }
+  }
   const done = found(
     (
-      await q<{ commit_id: string; head: number | string } & Record<string, unknown>>(
+      await q<Omit<Written, 'head'> & { head: number | string }>(
         `UPDATE commits SET parent_commit_id=$2,created_at=clock_timestamp(),
           seq=(SELECT CASE WHEN coalesce(max(seq),0) > 0 THEN max(seq) + 1 ELSE 1 END FROM commits WHERE circle_id=$3)
         WHERE id=$1
         RETURNING id AS commit_id,parent_commit_id,seq AS head,tables_touched,row_changes_count,truncated,reverts_commit_id`,
-        [id, head, c.id],
+        [id, head_commit_id, c.id],
       )
     )[0],
   );
   await q('UPDATE circles SET head_commit_id=$1 WHERE id=$2', [id, c.id]);
   // returning is only present when a statement used RETURNING, so older callers see the same shape.
-  const out: Record<string, unknown> & { commit_id: string; head: number; returning?: Returned[] } = { ...done, head: Number(done.head) };
+  const out = { ...done, head: Number(done.head) };
   if (returning.length) out.returning = returning;
   return out;
+}
+function revertConflict(table: string, pk: string) {
+  return new Problem(409, 'Revert conflict: the row has changed', {
+    code: 'revert_conflict',
+    table,
+    pk: JSON.parse(pk),
+  });
 }
 // Per-circle schema lock: transaction scoped, never visible to agent SQL (pg_ functions are blocked).
 export async function lockSchema(q: Query, circleId: string) {

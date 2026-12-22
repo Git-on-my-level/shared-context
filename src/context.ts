@@ -7,6 +7,7 @@ import {
   matchesCircle,
   Problem,
   type Circle,
+  type ExpectedHead,
   type Principal,
   type Store,
   agentLabel,
@@ -39,7 +40,7 @@ import type { WebhookAction } from './model.ts';
 import type { z } from 'zod';
 
 export function visible(c: Circle, agent?: Principal['agent']) {
-  const { schema_name, role_name, shared_executor, workspace_id, ...info } = c;
+  const { schema_name, role_name, shared_executor, workspace_id, head, ...info } = c;
   return {
     ...info,
     permissions: {
@@ -83,7 +84,10 @@ export async function context(
   const { agent } = p;
   check(agent, 403, 'Agent required');
   // Queue a webhook event only when the circle has a live webhook, so plain commits open no extra connection.
-  const committed = async <T extends { commit_id: string }>(c: Circle, done: T) => {
+  const committed = async (c: Circle, done: Awaited<ReturnType<typeof write>>) => {
+    if (done.commit_id === null) return done;
+    usage.commits = 1;
+    track(() => touchTables(usage, c.id, done.tables_touched, 'writes'));
     const [hook] = await q('SELECT 1 FROM circle_webhooks WHERE circle_id=$1 AND enabled LIMIT 1', [c.id]);
     if (hook) outbox.push({ circle_id: c.id, commit_id: done.commit_id, token_id: agent.id, user_id: p.user.id });
     return done;
@@ -100,9 +104,6 @@ export async function context(
       // Best effort only.
     }
   }
-  function wrote(c: Circle, done: Record<string, unknown>) {
-    track(() => touchTables(usage, c.id, Array.isArray(done.tables_touched) ? done.tables_touched : [], 'writes'));
-  }
   function select(key?: string, edit = false) {
     check(key || circles.length === 1, 400, 'Select a circle by slug, workspace/slug, or id from discover');
     const c = foundCircle(circles.find((c) => !key || matchesCircle(c, key)));
@@ -115,7 +116,7 @@ export async function context(
     c: Circle,
     file: { id: string; filename: string; mime_type: string },
     r: Register,
-    commitControls: { expected_head?: string | null; agent_label?: string } = {},
+    commitControls: { expected_head?: ExpectedHead; agent_label?: string } = {},
   ) {
     try {
       await q('SAVEPOINT register_file');
@@ -124,7 +125,6 @@ export async function context(
           agentLabel(commitControls.agent_label ?? labelHeader),
         );
         await q('RELEASE SAVEPOINT register_file');
-        wrote(c, done);
         await committed(c, done);
         return { registered: true as const, commit_id: done.commit_id, head: done.head };
       } catch (error) {
@@ -134,7 +134,7 @@ export async function context(
       }
     } catch (error) {
       const code = error instanceof Problem ? error.details.code : undefined;
-      const head = error instanceof Problem ? error.details.head_commit_id : undefined;
+      const { head, head_commit_id, commits_since } = error instanceof Problem ? error.details : {};
       const why = error instanceof Problem
         ? error.message
         : 'the circle files table rejected the row: ' + (error instanceof Error ? error.message : 'unknown error');
@@ -142,7 +142,8 @@ export async function context(
         registered: false as const,
         register_error: why.slice(0, 300),
         ...(typeof code === 'string' ? { register_code: code } : {}),
-        ...(typeof head === 'string' || head === null ? { head_commit_id: head } : {}),
+        ...(typeof head_commit_id === 'string' || head_commit_id === null ? { head_commit_id } : {}),
+        ...(typeof head === 'number' ? { head, commits_since } : {}),
       };
     }
   }
@@ -236,7 +237,6 @@ export async function context(
     if (f.status === 'ready' && input.register) {
       // A retry after a failed registration (for example a head conflict): the bytes are already verified, so only register.
       const again = await probeRegister(c, { id, filename: f.filename, mime_type: f.mime_type }, input.register, controls);
-      if (again.registered) usage.commits = 1;
       return { ...tagged, status: 'ready', sha256: f.sha256, ...again };
     }
     check(f.status === 'pending', 409, 'Already finalized');
@@ -280,7 +280,6 @@ export async function context(
     // The upload stays finalized even if registering fails (for example the circle has no files table),
     // so the caller can fix the table and register with a normal commit.
     const registered = await probeRegister(c, { id, filename: f.filename, mime_type: f.mime_type }, input.register, controls);
-    if (registered.registered) usage.commits = 1;
     return { ...done, ...registered };
   }
   async function projections(input: ProjectionAction) {
@@ -400,6 +399,7 @@ export async function context(
         const d = await describe(q, c, detail);
         result.push({
           ...visible(c, agent),
+          head: Number(c.head),
           ...slimProvenance(c),
           ...d,
           freshness: await freshness(q, c, d.tables),
@@ -434,10 +434,8 @@ export async function context(
     },
     async commit(input: z.infer<typeof commit>) {
       const c = select(input.circle, true);
-      usage.commits = 1;
       const label = agentLabel(input.agent_label ?? labelHeader);
       const written = await write(q, c, p, input, label);
-      wrote(c, written);
       const done = await committed(c, written);
       return { ...provenance(c, actor), ...done };
     },
@@ -448,9 +446,7 @@ export async function context(
       check(input.commit_id, 400, 'Supply commit_id');
       if (input.action === 'diff')
         return { ...provenance(c), ...(await diff(q, c, input.commit_id)) };
-      usage.commits = 1;
       const written = await write(q, c, p, input.commit_id, agentLabel(labelHeader));
-      wrote(c, written);
       const done = await committed(c, written);
       return { ...provenance(c, actor), ...done };
     },
