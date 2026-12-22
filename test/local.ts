@@ -92,6 +92,14 @@ export function migrateWebhooks(sql: DatabaseSync) {
     .replaceAll(/REFERENCES \w+/g, '$& (id)'));
 }
 
+// Execute 008's table, translating only PostgreSQL syntax. Safe to repeat like the real file.
+export function migrateTableActivity(sql: DatabaseSync) {
+  sql.exec(readFileSync('migrations/008_table_activity.sql', 'utf8')
+    .replace(/SET LOCAL .*;/, '')
+    .replace(/REVOKE ALL .*;/g, '')
+    .replaceAll(/REFERENCES \w+/g, '$& (id)'));
+}
+
 export function local(legacy = false) {
   const sql = new DatabaseSync(':memory:');
   let seq = 0;
@@ -126,6 +134,7 @@ export function local(legacy = false) {
     migrateTokenSeen(sql);
     migrateProjections(sql);
     migrateWebhooks(sql);
+    migrateTableActivity(sql);
   }
   const calls: string[] = [];
   let schema = '',

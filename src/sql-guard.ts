@@ -210,3 +210,38 @@ export function guardQuery(sql: string, aliases = new Map<string, string>()) {
 export function guardCommit(sql: string) {
   return split(sql).map((s) => guard(s, false, new Map()));
 }
+
+export type TableRef = { qualifier: string | null; table: string };
+// Relations a guarded SELECT reads, from the same token stream the guard checked. Best effort
+// for telemetry: CTE names are skipped and callers keep only names that exist in the catalog.
+export function readTables(sql: string): TableRef[] {
+  const w = split(sql)[0].map((x) => x.replaceAll('"', '').toLowerCase());
+  const ctes = new Set<string>();
+  for (let i = 0; i < w.length; i++)
+    if (w[i + 1] === 'as' && w[i + 2] === '(' && (w[i - 1] === 'with' || w[i - 1] === ','))
+      ctes.add(w[i]);
+  const found = new Map<string, TableRef>();
+  const from = new Set<number>();
+  let depth = 0;
+  for (let i = 0; i < w.length; i++) {
+    const name = w[i];
+    if (name === '(') depth++;
+    if (name === ')') {
+      from.delete(depth);
+      depth--;
+    }
+    if (['where', 'group', 'order', 'having', 'limit', 'union', 'select', 'on', 'using'].includes(name))
+      from.delete(depth);
+    const relation =
+      (name === 'from' && w[i - 1] !== 'distinct') || name === 'join' || (name === ',' && from.has(depth));
+    if (name === 'from' || name === 'join') from.add(depth);
+    if (!relation) continue;
+    const qualified = w[i + 2] === '.';
+    const table = w[i + (qualified ? 3 : 1)];
+    const after = w[i + (qualified ? 4 : 2)];
+    if (!table || !ident.test(table) || after === '(' || (!qualified && ctes.has(table))) continue;
+    const ref = { qualifier: qualified ? w[i + 1] : null, table };
+    found.set(ref.qualifier + '.' + table, ref);
+  }
+  return [...found.values()];
+}

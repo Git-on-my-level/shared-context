@@ -1,4 +1,5 @@
-import type { Activity } from './usage.ts';
+import { touchTables, type Activity } from './usage.ts';
+import { readTables } from './sql-guard.ts';
 import {
   check,
   found,
@@ -91,6 +92,17 @@ export async function context(
   const circles = (await db.memberships(p)).filter(
     (c) => agent.scopes.includes('read') && reaches(agent, c),
   );
+  // Radar telemetry must never fail the call it describes.
+  function track(fn: () => void) {
+    try {
+      fn();
+    } catch {
+      // Best effort only.
+    }
+  }
+  function wrote(c: Circle, done: Record<string, unknown>) {
+    track(() => touchTables(usage, c.id, Array.isArray(done.tables_touched) ? done.tables_touched : [], 'writes'));
+  }
   function select(key?: string, edit = false) {
     check(key || circles.length === 1, 400, 'Select a circle by slug, workspace/slug, or id from discover');
     const c = foundCircle(circles.find((c) => !key || matchesCircle(c, key)));
@@ -112,6 +124,7 @@ export async function context(
           agentLabel(commitControls.agent_label ?? labelHeader),
         );
         await q('RELEASE SAVEPOINT register_file');
+        wrote(c, done);
         await committed(c, done);
         return { registered: true as const, commit_id: done.commit_id, head: done.head };
       } catch (error) {
@@ -405,16 +418,28 @@ export async function context(
       check(!input.circle || !input.circles, 400, 'Use circle or circles');
       const selected = input.circles?.map((k) => select(k)) ?? [select(input.circle)];
       const tags = selected.map((c) => provenance(c));
+      const result = await read(q, p, selected, !!input.circles, input.sql, input.params);
+      track(() => {
+        // Unqualified names resolve in the first circle; slug_with_underscores.table in a listed one.
+        const bySlug = new Map(selected.map((c) => [c.slug.replaceAll('-', '_'), c]));
+        for (const ref of readTables(input.sql)) {
+          const c = ref.qualifier === null ? selected[0] : input.circles ? bySlug.get(ref.qualifier) : undefined;
+          if (c) touchTables(usage, c.id, [ref.table], 'reads');
+        }
+      });
       return {
         ...(tags.length === 1 ? tags[0] : { sources: tags, untrusted_content: true }),
-        ...(await read(q, p, selected, !!input.circles, input.sql, input.params)),
+        ...result,
       };
     },
     async commit(input: z.infer<typeof commit>) {
       const c = select(input.circle, true);
       usage.commits = 1;
       const label = agentLabel(input.agent_label ?? labelHeader);
-      return { ...provenance(c, actor), ...(await committed(c, await write(q, c, p, input, label))) };
+      const written = await write(q, c, p, input, label);
+      wrote(c, written);
+      const done = await committed(c, written);
+      return { ...provenance(c, actor), ...done };
     },
     async history(input: z.infer<typeof history>) {
       const c = select(input.circle, input.action === 'revert');
@@ -424,10 +449,10 @@ export async function context(
       if (input.action === 'diff')
         return { ...provenance(c), ...(await diff(q, c, input.commit_id)) };
       usage.commits = 1;
-      return {
-        ...provenance(c, actor),
-        ...(await committed(c, await write(q, c, p, input.commit_id, agentLabel(labelHeader)))),
-      };
+      const written = await write(q, c, p, input.commit_id, agentLabel(labelHeader));
+      wrote(c, written);
+      const done = await committed(c, written);
+      return { ...provenance(c, actor), ...done };
     },
   };
 }

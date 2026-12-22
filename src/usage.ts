@@ -8,7 +8,34 @@ export type Activity = {
   tokenCircles?: string[];
   commits?: number;
   bytes_uploaded?: number;
+  // Reads vs. writes per circle table for the radar, keyed by circle_id + '\0' + table.
+  tables?: Map<string, { circle_id: string; table_name: string; reads: number; writes: number }>;
 };
+
+// Bound the telemetry a single call can produce. Names are Postgres identifiers (<= 63 chars).
+const MAX_TABLES_PER_CALL = 32;
+export function touchTables(event: Activity, circle_id: string, names: Iterable<unknown>, kind: 'reads' | 'writes') {
+  event.tables ??= new Map();
+  for (const name of names) {
+    if (typeof name !== 'string' || !name || name.length > 63) continue;
+    const key = circle_id + '\0' + name;
+    const row = event.tables.get(key);
+    if (row) row[kind] = 1;
+    else if (event.tables.size < MAX_TABLES_PER_CALL)
+      event.tables.set(key, { circle_id, table_name: name, reads: 0, writes: 0, [kind]: 1 });
+  }
+}
+
+async function recordTables(db: Store, event: Activity, day: string) {
+  for (const t of event.tables?.values() ?? [])
+    await db.query(
+      `INSERT INTO table_activity_daily(day,circle_id,table_name,reads,writes) VALUES($1,$2,$3,$4,$5)
+       ON CONFLICT(circle_id,day,table_name) DO UPDATE SET
+         reads=table_activity_daily.reads+excluded.reads,
+         writes=table_activity_daily.writes+excluded.writes`,
+      [day, t.circle_id, t.table_name, t.reads, t.writes],
+    );
+}
 
 async function record(db: Store, p: Principal | undefined, event: Activity, day: string) {
   const agent = p?.agent;
@@ -47,11 +74,19 @@ async function record(db: Store, p: Principal | undefined, event: Activity, day:
 // Called only after the business transaction commits, including read-only MCP queries.
 export function scheduleUsage(c: Ctx, p?: Principal) {
   const day = new Date().toISOString().slice(0, 10);
+  const event = c.var.usage;
   const task = Promise.resolve()
-    .then(() => c.var.db.transaction(db => record(db, p, c.var.usage, day)))
+    .then(() => c.var.db.transaction(db => record(db, p, event, day)))
     .catch(() => console.warn('Usage recording failed'));
+  // A separate transaction, so radar telemetry can never roll back usage (or the reverse).
+  const tables = event.tables?.size
+    ? Promise.resolve()
+        .then(() => c.var.db.transaction(db => recordTables(db, event, day)))
+        .catch(() => console.warn('Table activity recording failed'))
+    : undefined;
   try {
     c.executionCtx.waitUntil(task);
+    if (tables) c.executionCtx.waitUntil(tables);
   } catch {
     // Hono can also run without a Worker execution context.
   }
