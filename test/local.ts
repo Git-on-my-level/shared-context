@@ -269,7 +269,7 @@ export function local(legacy = false) {
       .replaceAll(/=ANY\((\$\d+)::\w+\[\]\)/g, ' IN (SELECT value FROM json_each($1))')
       .replaceAll(/DEFAULT now \( \)/gi, 'DEFAULT (now())')
       .replaceAll(/::\w+/g, '')
-      .replace(/ FOR (NO KEY )?(UPDATE|SHARE)/, '');
+      .replace(/ FOR (NO KEY )?(UPDATE|SHARE)(?: OF c)?/, '');
     if (s.includes('LIMIT $3') && params[2] === null) params[2] = -1;
     const args = params.map((v) =>
       typeof v === 'boolean' ? Number(v)

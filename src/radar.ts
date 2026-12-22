@@ -2,7 +2,7 @@ import type { Hono } from 'hono';
 import { human, type Bindings, type Ctx } from './auth.ts';
 import { scheduleUsage } from './usage.ts';
 import { workspace } from './workspaces.ts';
-import { found, slug, type Principal, type Store } from './model.ts';
+import { circleKey, found, foundCircle, matchesCircle, slug, type Principal, type Store } from './model.ts';
 
 // High-level, read-only "disk usage tree" for humans: footprint, momentum and
 // freshness per circle and table. Never returns row contents. Table names,
@@ -133,7 +133,7 @@ export type RadarScope = {
   user: Principal['user'];
   workspaceId?: string;
   workspaceRole?: string | null;
-  circleSlug?: string;
+  circleId?: string;
   pulse?: number;
 };
 
@@ -146,9 +146,9 @@ export async function radar(db: Store, scope: RadarScope) {
     `SELECT c.id,c.slug,c.name,c.schema_name,c.allow_agent_ddl,c.created_at,m.role,
        (SELECT count(*)::int FROM circle_members WHERE circle_id=c.id) members_count
      FROM circles c LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$1
-     WHERE ($2::uuid IS NULL OR c.workspace_id=$2) AND ($3::text IS NULL OR c.slug=$3)
+     WHERE ($2::uuid IS NULL OR c.workspace_id=$2) AND ($3::uuid IS NULL OR c.id=$3)
      ORDER BY c.slug`,
-    [scope.user.id, scope.workspaceId ?? null, scope.circleSlug ?? null],
+    [scope.user.id, scope.workspaceId ?? null, scope.circleId ?? null],
   );
   const circles = rows.filter((c) => c.role || admin);
   const ids = circles.map((c) => c.id);
@@ -363,19 +363,11 @@ export function radarRoutes(app: Hono<Bindings>) {
   app.get(
     '/api/circles/:slug/summary',
     read(async (c, db, p) => {
-      const key = slug.parse(c.req.param('slug'));
-      const meta = found(
-        (
-          await db.query<{ id: string; workspace_id: string; description: string; head_commit_id: string | null }>(
-            `SELECT c.id,c.workspace_id,c.description,c.head_commit_id FROM circles c
-             JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$2 WHERE c.slug=$1`,
-            [key, p.user.id],
-          )
-        )[0],
-      );
+      const key = circleKey.parse(c.req.param('slug'));
+      const meta = foundCircle((await db.memberships(p)).find((entry) => matchesCircle(entry, key)));
       c.var.usage.workspace_id = meta.workspace_id;
       c.var.usage.circle_id = meta.id;
-      const report = await radar(db, { user: p.user, circleSlug: key, pulse: 15 });
+      const report = await radar(db, { user: p.user, circleId: meta.id, pulse: 15 });
       const circle = found(report.circles[0]);
       return { circle: { ...circle, head_commit_id: meta.head_commit_id }, pulse: report.pulse, windows: report.windows, generated_at: report.generated_at };
     }),

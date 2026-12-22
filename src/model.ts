@@ -56,7 +56,17 @@ export type Workspace = {
   monthly_ops_limit: number;
   circles_count: number;
 };
-const selector = { circle: z.string().min(1).max(63).optional() };
+export const circleKey = z.string().min(1).max(127)
+  .describe('Circle slug, workspace/slug, or id from discover.');
+const selector = { circle: circleKey.optional() };
+export const circleNotFound = 'Circle not found or inaccessible. Use the circle slug, workspace/slug, or id from discover.';
+export function foundCircle<T>(value: T | undefined): T {
+  check(value !== undefined, 404, circleNotFound);
+  return value;
+}
+export function matchesCircle(c: Pick<Circle, 'id' | 'slug' | 'workspace_slug'>, key: string) {
+  return c.id === key || c.slug === key || c.workspace_slug + '/' + c.slug === key;
+}
 const sql = z.string().trim().min(1).max(250_000);
 // format "json" also puts the full JSON in content[0].text, for clients that show only text and ignore structuredContent.
 export const discover = z.strictObject({
@@ -66,7 +76,7 @@ export const discover = z.strictObject({
 });
 export const query = z.strictObject({
   ...selector,
-  circles: z.array(z.string().min(1).max(63)).min(1).max(100).optional(),
+  circles: z.array(circleKey).min(1).max(100).optional(),
   sql,
   params: z.array(z.unknown()).max(100).optional(),
 });
@@ -148,8 +158,8 @@ export const viewName = z
   .regex(/^[a-z][a-z0-9_]{0,62}$/, 'view_name must be lowercase letters, digits or underscores starting with a letter')
   .refine((v) => v !== '_commits', 'view_name cannot be _commits');
 export const projectionInput = z.strictObject({
-  source_circle: z.string().min(1).max(63),
-  target_circle: z.string().min(1).max(63),
+  source_circle: circleKey,
+  target_circle: circleKey,
   view_name: viewName,
   select_sql: z.string().trim().min(1).max(50_000),
 });
@@ -162,9 +172,9 @@ const projectionRequired = new Set(['source_circle', 'target_circle', 'view_name
 export const projectionAction = z
   .strictObject({
     action: z.enum(['list', 'create', 'revoke']),
-    circle: z.string().min(1).max(63).optional(),
-    source_circle: z.string().min(1).max(63).optional(),
-    target_circle: z.string().min(1).max(63).optional(),
+    ...selector,
+    source_circle: circleKey.optional(),
+    target_circle: circleKey.optional(),
     view_name: viewName.optional(),
     select_sql: z.string().trim().min(1).max(50_000).optional(),
     projection_id: id.optional(),
@@ -242,6 +252,10 @@ export const scopes = z
     (v) => v.includes('read') && new Set(v).size === v.length,
     'Include read and use unique scopes',
   );
+export const validGrantReach = (grant: { workspace_id: string | null; allowed_circle_ids: string[] }) =>
+  (grant.workspace_id === null) === (grant.allowed_circle_ids.length > 0);
+export const grantReachError = 'Select circles or a whole workspace, not both';
+
 // Grant either specific circles or a whole workspace. A workspace grant has no circle list: it reaches
 // every circle the user belongs to in that workspace, including circles created after the token.
 export const tokenInput = z
@@ -252,10 +266,7 @@ export const tokenInput = z
     workspace_id: id.nullable().default(null),
     expires_at: z.iso.datetime({ offset: true }).nullable().default(null),
   })
-  .refine(
-    (v) => (v.workspace_id === null) === (v.allowed_circle_ids.length > 0),
-    'Select circles or a whole workspace, not both',
-  );
+  .refine(validGrantReach, grantReachError);
 export type User = { id: string; email: string; display_name: string; avatar_url: string | null };
 export type Circle = {
   workspace_id: string;
@@ -286,7 +297,7 @@ export type Token = TokenInput & {
 export type Principal = { user: User; agent?: Token };
 // Whether a token may see a circle the token's user belongs to.
 export const reaches = (t: Pick<Token, 'allowed_circle_ids' | 'workspace_id'>, c: Pick<Circle, 'id' | 'workspace_id'>) =>
-  t.workspace_id ? c.workspace_id === t.workspace_id : t.allowed_circle_ids.includes(c.id);
+  t.allowed_circle_ids.length > 0 ? t.allowed_circle_ids.includes(c.id) : c.workspace_id === t.workspace_id;
 export type ClientInfo = { id: string; name: string; redirect_uris: string[] };
 export type Code = {
   client_id: string;

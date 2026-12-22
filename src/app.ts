@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { getMimeType } from 'hono/utils/mime';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import { api } from './api.ts';
@@ -10,6 +11,16 @@ import { discovery } from './discovery.ts';
 import { csp, isJsonContentType } from './http.ts';
 import { Problem, check, type Database } from './model.ts';
 import { storage, type Storage } from './s3.ts';
+
+function staticAsset(served: Response, contentType: string, cache: string) {
+  const response = new Response(served.body, served);
+  if (!response.headers.has('Content-Type')) response.headers.set('Content-Type', contentType);
+  response.headers.set('Cache-Control', cache);
+  response.headers.set('Referrer-Policy', 'no-referrer');
+  response.headers.set('X-Content-Type-Options', 'nosniff');
+  response.headers.set('Content-Security-Policy', csp);
+  return response;
+}
 
 export function createApp(
   connect: (env: Env) => Database,
@@ -49,7 +60,6 @@ export function createApp(
     c.set('s3', objects(c.env));
     c.set('deliver', deliver);
     await next();
-    // Static assets reach us through ASSETS.fetch with immutable headers, so wrap the response.
     // Routes that set their own CSP (the OAuth consent page) keep it.
     if (c.res.headers.get('content-type')?.startsWith('text/html') && !c.res.headers.has('content-security-policy')) {
       c.res = new Response(c.res.body, c.res);
@@ -114,19 +124,15 @@ export function createApp(
   app.get('/sc-mcp.mjs', async (c) => {
     const served = await c.env.ASSETS.fetch(c.req.raw);
     if (!served.ok) return c.json({ error: 'Not found' }, 404);
-    const response = new Response(served.body, { status: 200 });
+    const response = staticAsset(served, 'text/javascript; charset=utf-8', 'public, max-age=300');
     response.headers.set('Content-Type', 'text/javascript; charset=utf-8');
-    response.headers.set('Cache-Control', 'public, max-age=300');
-    response.headers.set('X-Content-Type-Options', 'nosniff');
     return response;
   });
   discovery(app);
   app.get('/invite/:token', async (c) => {
     // Always serve the SPA index without forwarding the invite URL or session to ASSETS.
     const shell = await c.env.ASSETS.fetch(new Request(new URL('/', c.req.url)));
-    const response = c.newResponse(shell.body, shell);
-    response.headers.set('Cache-Control', 'no-store');
-    return response;
+    return staticAsset(shell, 'text/html; charset=utf-8', 'no-store');
   });
   auth(app, send);
   api(app);
@@ -138,10 +144,15 @@ export function createApp(
       return c.json({ error: 'Not found' }, 404);
     // no-cache means "revalidate every time": a normal reload picks up a fresh deploy via the ETag
     // (cheap 304 when unchanged), so nobody needs a hard refresh to see new UI.
+    const path = c.req.path;
+    const isPage = !/\.[^/]+$/.test(path) || c.req.header('sec-fetch-mode') === 'navigate';
     const served = await c.env.ASSETS.fetch(c.req.raw);
-    const asset = new Response(served.body, served);
-    asset.headers.set('Cache-Control', 'no-cache');
-    return asset;
+    if (served.status === 404 && isPage && path !== '/') {
+      const shell = await c.env.ASSETS.fetch(new Request(new URL('/', c.req.url), c.req.raw));
+      return staticAsset(shell, 'text/html; charset=utf-8', 'no-cache');
+    }
+    const mime = getMimeType(path) ?? (isPage && served.status < 400 ? 'text/html; charset=utf-8' : 'application/octet-stream');
+    return staticAsset(served, mime, 'no-cache');
   });
   return app;
 }

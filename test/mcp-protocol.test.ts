@@ -65,6 +65,7 @@ test('Streamable HTTP lifecycle negotiates versions, accepts notifications and a
   );
   for (const tool of list.result.tools) {
     assert.equal(tool.inputSchema.type, 'object');
+    assert.match(tool.inputSchema.properties.circle.description, /workspace\/slug/);
     assert.ok(tool.description.length > 20);
   }
 
@@ -252,4 +253,23 @@ test('missing, malformed, expired and revoked bearer tokens receive the RFC9728 
   const revoked = await f.rpc(f.token.token, 'tools/list');
   assert.equal(revoked.status, 401);
   assert.equal(revoked.headers.get('www-authenticate'), challenge);
+});
+
+test('MCP tools and REST circle routes resolve workspace-qualified selectors', async () => {
+  const f = await setup();
+  const circle = f.circle.workspace_slug + '/' + f.circle.slug;
+  assert.equal((await f.run('discover', { circle })).circles[0].id, f.circle.id);
+  await f.run('commit', {
+    circle, message: 'Add a reading list',
+    sql: 'CREATE TABLE reading(id int PRIMARY KEY); INSERT INTO reading VALUES (1)',
+  });
+  assert.deepEqual((await f.run('query', { circle, sql: 'SELECT id FROM reading' })).rows, [{ id: 1 }]);
+  assert.deepEqual((await f.run('query', { circles: [circle], sql: 'SELECT id FROM family.reading' })).rows, [{ id: 1 }]);
+  const missing = await f.run('discover', { circle: 'other/' + f.circle.slug }, 404);
+  assert.match(missing.error, /Use the circle slug, workspace\/slug, or id from discover/);
+
+  const path = '/circles/' + encodeURIComponent(circle);
+  assert.equal((await f.a(path + '/summary')).circle.id, f.circle.id);
+  assert.equal((await f.a(path, 'PATCH', { description: 'Updated' })).circle.description, 'Updated');
+  assert.equal((await f.a('/circles/' + f.circle.id + '/summary')).circle.id, f.circle.id);
 });

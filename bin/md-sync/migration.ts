@@ -4,7 +4,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { type Transport } from './mcp.ts';
 import { Store, type Attachment, type IndexedEdge, type Note } from './store.ts';
-import { MAX_ATTACHMENT_BYTES, safeRelative, scanVault, sha256, type Edge, type VaultFile } from './vault.ts';
+import { MAX_ATTACHMENT_BYTES, safeRelative, scanVault, sha256, type Edge, type Vault, type VaultFile } from './vault.ts';
 
 type Scope = { transport: Transport; circle: string; namespace: string };
 type Source = { root: string };
@@ -49,8 +49,7 @@ function changeFor(file: VaultFile, old?: Attachment): Change {
 
 const edgeKey = (edge: Edge) => JSON.stringify([edge.raw, edge.occurrence]);
 
-async function plan(root: string, store?: Store) {
-  const vault = await scanVault(root);
+async function plan(vault: Vault, store?: Store) {
   const previous: { notes: Note[]; attachments: Attachment[]; edges: IndexedEdge[] } =
     store ? await store.index() : { notes: [], attachments: [], edges: [] };
   const noteFiles = vault.files.filter((file) => file.kind === 'note');
@@ -116,7 +115,7 @@ async function plan(root: string, store?: Store) {
     blockers: binaries.filter(({ file }) => file.size_bytes > MAX_ATTACHMENT_BYTES)
       .map(({ file }) => ({ source_path: file.source_path, reason: 'Attachment exceeds the hub’s 25 MiB limit' })),
   };
-  return { vault, indexed, binaries, report };
+  return { indexed, binaries, report };
 }
 
 async function connect({ transport, circle, namespace }: Scope) {
@@ -127,12 +126,13 @@ async function connect({ transport, circle, namespace }: Scope) {
 }
 
 export async function previewVault({ root, scope }: Source & { scope?: Scope }) {
-  return (await plan(root, scope && await connect(scope))).report;
+  return (await plan(await scanVault(root), scope && await connect(scope))).report;
 }
 
 export async function importVault(options: Source & Scope) {
+  const vault = await scanVault(options.root);
   const store = await connect(options);
-  const { vault, indexed, binaries, report } = await plan(options.root, store);
+  const { indexed, binaries, report } = await plan(vault, store);
   if (report.blockers.length) throw Error(report.blockers.map(({ source_path, reason }) => source_path + ': ' + reason).join('\n'));
   if (!indexed.length && !binaries.length) return report;
   await store.ensureSchema();

@@ -64,8 +64,8 @@ function markdown(bytes: Buffer) {
       continue;
     }
     const tokens = /\\.|<!--|-->|\x60+|!?\[\[([^\]\r\n]+)\]\]|!?\[([^\]\r\n]*)\]\(\s*(?:<([^>]+)>|([^\s()]+))(?:(?:[ \t]+)["'][^"']*["'])?\s*\)/g;
-    for (const match of line.matchAll(tokens)) {
-      const [raw, wiki, label, angle, dest] = match;
+    for (const [raw, wikiText, label, angle, dest] of line.matchAll(tokens)) {
+      const wiki = wikiText?.replace(/\\\|/g, '|');
       if (!inline && raw === '<!--') comment = true;
       if (raw === '-->') comment = false;
       if (comment) continue;
@@ -98,10 +98,29 @@ function localPath(base: string, target: string) {
   return safeRelative(normalized) ? normalized : null;
 }
 
-export async function scanVault(input: string): Promise<Vault> {
+export class VaultRootError extends Error {}
+
+async function vaultRoot(input: string) {
   const absolute = resolve(input);
-  if (!(await lstat(absolute)).isDirectory()) throw Error('Vault root must be a real directory');
-  const root = await realpath(absolute);
+  try {
+    const stat = await lstat(absolute);
+    if (!stat.isDirectory()) {
+      if (stat.isSymbolicLink()) throw new VaultRootError('Vault root must be a real directory');
+      throw new VaultRootError('Vault root not found: ' + input);
+    }
+    return await realpath(absolute);
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === 'ENOENT' || code === 'ENOTDIR') throw new VaultRootError('Vault root not found: ' + input);
+    throw error;
+  }
+}
+
+const fold = (value: string) => value.normalize('NFC').toLowerCase().normalize('NFC');
+const noteName = (path: string) => basename(path).replace(/\.md$/i, '');
+
+export async function scanVault(input: string): Promise<Vault> {
+  const root = await vaultRoot(input);
   const files: VaultFile[] = [];
   const excluded: Vault['excluded'] = [];
   const denied = new Map<string, Rejection>();
@@ -136,7 +155,8 @@ export async function scanVault(input: string): Promise<Vault> {
         if (!safeRelative(path) || stat.isSymbolicLink() || !stat.isDirectory() && !stat.isFile()) {
           reject(path, 'out_of_scope', 'Symlink, special file, or unsupported path');
         } else if (stat.isDirectory()) {
-          await withEntry(access, name, path, true, (dir) => walk(dir, path));
+          if (name.startsWith('.') || name === 'node_modules') reject(path, 'out_of_scope', 'tool_directory');
+          else await withEntry(access, name, path, true, (dir) => walk(dir, path));
         } else {
           const bytes = await withEntry(access, name, path, false, (_, read) => read());
           const kind = extname(path).toLowerCase() === '.md' ? 'note' : 'attachment';
@@ -153,15 +173,24 @@ export async function scanVault(input: string): Promise<Vault> {
   const inRoot = <T>(use: (access: string) => Promise<T>) => withEntry(dirname(root), basename(root), '', true, use);
   await inRoot((access) => walk(access, ''));
   const byPath = new Map(files.map((f) => [f.source_path, f]));
+  const toolDirectories = new Set(excluded.filter((entry) => entry.reason === 'tool_directory')
+    .map((entry) => entry.source_path));
   const byName = new Map<string, string[]>();
-  for (const path of [...byPath.keys(), ...denied.keys()]) {
-    const name = basename(path).replace(/\.md$/i, '');
-    const paths = byName.get(name) ?? [];
-    paths.push(path);
-    byName.set(name, paths);
+  const byFoldedPath = new Map<string, string[]>();
+  const foldedToolDirectories = new Set([...toolDirectories].map(fold));
+  function indexPath(index: Map<string, string[]>, key: string, path: string) {
+    const group = index.get(key);
+    if (group) group.push(path);
+    else index.set(key, [path]);
   }
-  const duplicate_basenames = Array.from(byName, ([basename, paths]) => ({ basename, paths: paths.sort() }))
-    .filter(({ paths }) => paths.length > 1).sort((a, b) => a.basename.localeCompare(b.basename));
+  for (const path of [...byPath.keys(), ...denied.keys()]) {
+    indexPath(byFoldedPath, fold(path), path);
+    if (!toolDirectories.has(path)) indexPath(byName, fold(noteName(path)), path);
+  }
+  const duplicate_basenames = Array.from(byName.values())
+    .filter((paths) => paths.length > 1)
+    .map((paths) => ({ basename: noteName(paths[0]), paths: [...paths].sort() }))
+    .sort((a, b) => a.basename.localeCompare(b.basename));
 
   function status(path: string) {
     if (byPath.has(path)) return 'resolved';
@@ -186,21 +215,35 @@ export async function scanVault(input: string): Promise<Vault> {
       } else if (/^(?:[a-z][a-z\d+.-]*:|\/|\\)/i.test(target) || target.includes('\\') || target.includes('\0')) {
         state = 'out_of_scope';
       } else if (target && link.wiki && !target.includes('/')) {
-        candidates = (byName.get(target.replace(/\.md$/i, '')) ?? [])
-          .filter((path) => !/\.md$/i.test(target) || /\.md$/i.test(path));
+        const explicitNote = /\.md$/i.test(target);
+        candidates = (byName.get(fold(noteName(target))) ?? [])
+          .filter((path) => !explicitNote || /\.md$/i.test(path));
+        const exact = candidates.filter((path) => (explicitNote ? basename(path) : noteName(path)) === target);
+        if (exact.length) candidates = exact;
         state = candidates.length > 1 ? 'ambiguous' : candidates.length ? status(candidates[0]) : 'unresolved';
       } else if (target) {
         const relative = localPath(posix.dirname(file.source_path), target);
         const rooted = link.wiki && !target.startsWith('.') ? localPath('.', target) : null;
-        if (!relative && !rooted) state = 'out_of_scope';
-        for (const path of new Set([rooted, relative])) {
-          if (!path) continue;
-          const options = [path, ...(!posix.extname(path) ? [path + '.md'] : [])];
-          const found = options.find((option) => status(option) !== 'unresolved');
-          if (found) {
-            candidates = [found];
-            state = status(found);
-            break;
+        const options = [...new Set([rooted, relative])].flatMap((path) =>
+          path ? [path, ...(!posix.extname(path) ? [path + '.md'] : [])] : []);
+        if (!options.length) state = 'out_of_scope';
+        const exact = options.find((option) => status(option) !== 'unresolved');
+        if (exact) {
+          candidates = [exact];
+          state = status(exact);
+        } else if (link.wiki) {
+          for (const option of options) {
+            const matches = byFoldedPath.get(fold(option));
+            if (matches) {
+              candidates = matches;
+              state = matches.length > 1 ? 'ambiguous' : status(matches[0]);
+              break;
+            }
+            // A folded link into a skipped directory is still outside the scanned scope.
+            for (let parent = posix.dirname(option); parent !== '.'; parent = posix.dirname(parent)) {
+              if (foldedToolDirectories.has(fold(parent))) state = 'out_of_scope';
+            }
+            if (state === 'out_of_scope') break;
           }
         }
       }

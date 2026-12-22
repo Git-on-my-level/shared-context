@@ -13,7 +13,7 @@ import { createProjection, formatProjection, revokeProjection, type ProjectionDe
 import { seedSql, templateList, templateName, templates } from './templates.ts';
 import { z } from 'zod';
 import {
-  circleInput, check, cleanText, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
+  circleInput, circleKey, foundCircle, matchesCircle, check, cleanText, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
   scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
@@ -39,14 +39,18 @@ function scoped(fn: WorkspaceOperation, manage = true, status: 200 | 201 = 200) 
 }
 
 async function circle(c: Ctx, db: Store, p: Principal, manage = true) {
-  const key = slug.parse(c.req.param('slug'));
-  if (manage) await db.query('SELECT id FROM circles WHERE slug=$1 FOR NO KEY UPDATE', [key]);
-  const row = found((await db.query<{id: string; workspace_id: string; role: string; admin: string}>(
-    `SELECT c.id,c.workspace_id,m.role,w.role AS admin FROM circles c
+  const key = circleKey.parse(c.req.param('slug'));
+  if (manage) await db.query(
+    `SELECT c.id FROM circles c JOIN workspaces ws ON ws.id=c.workspace_id
+     WHERE c.slug=$1 OR c.id::text=$1 OR ws.slug || '/' || c.slug=$1 FOR NO KEY UPDATE OF c`,
+    [key],
+  );
+  const row = foundCircle((await db.query<{id: string; workspace_id: string; role: string | null; admin: string | null}>(
+    `SELECT c.id,c.workspace_id,m.role,w.role AS admin FROM circles c JOIN workspaces ws ON ws.id=c.workspace_id
       LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$2
       LEFT JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
         AND w.role IN ('owner','admin')
-      WHERE c.slug=$1 AND (m.user_id IS NOT NULL OR w.user_id IS NOT NULL)`,
+      WHERE (c.slug=$1 OR c.id::text=$1 OR ws.slug || '/' || c.slug=$1) AND (m.user_id IS NOT NULL OR w.user_id IS NOT NULL)`,
     [key, p.user.id],
   ))[0]);
   check(!manage || row.role === 'owner' || row.admin, 403, 'Circle owner or workspace admin required');
@@ -305,7 +309,7 @@ export function api(app: Hono<Bindings>) {
   app.get(scope + '/tokens', scoped(async (_, db, p, w) => {
     const ids = new Set((await db.query<{ id: string }>('SELECT id FROM circles WHERE workspace_id=$1', [w.id])).map(r => r.id));
     const tokens = (await db.tokens(p.user.id)).filter(t =>
-      t.workspace_id ? t.workspace_id === w.id : t.allowed_circle_ids.some(id => ids.has(id)));
+      t.allowed_circle_ids.length ? t.allowed_circle_ids.some(id => ids.has(id)) : t.workspace_id === w.id);
     return { tokens };
   }, false));
   app.get(scope + '/circles', scoped(async (_, db, p, w) =>
@@ -334,22 +338,7 @@ export function api(app: Hono<Bindings>) {
   app.get(
     '/api/circles/:slug/projections',
     route(async (c, db, p) => {
-      const key = c.req.param('slug') ?? '';
-      check(key.length >= 1 && key.length <= 63, 400, 'Invalid circle');
-      const target = found(
-        (
-          await db.query<{ id: string; workspace_id: string; role: string | null; admin: string | null }>(
-            `SELECT c.id,c.workspace_id,m.role,w.role AS admin FROM circles c
-              LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$2
-              LEFT JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
-                AND w.role IN ('owner','admin')
-              WHERE (c.slug=$1 OR c.id::text=$1) AND (m.user_id IS NOT NULL OR w.user_id IS NOT NULL)`,
-            [key, p.user.id],
-          )
-        )[0],
-      );
-      c.var.usage.workspace_id = target.workspace_id;
-      c.var.usage.circle_id = target.id;
+      const target = await circle(c, db, p, false);
       const rows = await db.query<ProjectionDetailRow>(
         `SELECT p.id,p.source_circle_id,p.target_circle_id,p.view_name,p.select_sql,
           p.created_by_email,p.created_by_token_id,p.created_at,
@@ -393,8 +382,8 @@ export function api(app: Hono<Bindings>) {
     route(async (c, db, p) => {
       const input = projectionInput.parse(await c.req.json());
       const mine = await db.memberships(p);
-      const source = found(mine.find((x) => x.slug === input.source_circle || x.id === input.source_circle));
-      const target = found(mine.find((x) => x.slug === input.target_circle || x.id === input.target_circle));
+      const source = foundCircle(mine.find((x) => matchesCircle(x, input.source_circle)));
+      const target = foundCircle(mine.find((x) => matchesCircle(x, input.target_circle)));
       check(target.role === 'owner' || target.role === 'editor', 403, 'Write access to target circle required');
       c.var.usage.workspace_id = target.workspace_id;
       c.var.usage.circle_id = target.id;
@@ -528,6 +517,8 @@ export function api(app: Hono<Bindings>) {
         .refine((v) => Object.keys(v).length > 0, 'Nothing to change')
         .parse(await c.req.json());
       const tokenId = id.parse(c.req.param('id'));
+      // Resolve scopes-only edits against the grant after any concurrent edit completes.
+      await db.query('SELECT id FROM agent_tokens WHERE id=$1 AND user_id=$2 FOR UPDATE', [tokenId, p.user.id]);
       let token = (await db.tokens(p.user.id)).find((t) => t.id === tokenId && !t.revoked_at);
       check(token, 404, 'Token not found');
       if (input.label !== undefined) {
@@ -540,10 +531,9 @@ export function api(app: Hono<Bindings>) {
       if (input.scopes || reach) {
         const grant = {
           scopes: input.scopes ?? token.scopes,
-          workspace_id: reach ? (input.workspace_id ?? null) : token.workspace_id,
+          workspace_id: reach ? (input.workspace_id ?? null) : token.allowed_circle_ids.length ? null : token.workspace_id,
           allowed_circle_ids: reach ? (input.allowed_circle_ids ?? []) : token.allowed_circle_ids,
         };
-        check((grant.workspace_id === null) === (grant.allowed_circle_ids.length > 0), 400, 'Select circles or a whole workspace, not both');
         await authorizeGrant(db, p, { ...grant, label: token.label, expires_at: null });
         token = await db.regrant(p.user.id, tokenId, grant);
         check(token, 404, 'Token not found');

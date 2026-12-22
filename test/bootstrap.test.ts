@@ -14,6 +14,8 @@ const exchange = (f: Awaited<ReturnType<typeof setup>>, code: string, init: Requ
 
 test('bootstrap codes are short-lived, hash-only and exchange once for a scoped bearer token', async () => {
   const f = await setup();
+  const { circle: sibling } = await f.a('/circles', 'POST', { name: 'Sibling' }, 201);
+  assert.equal(sibling.workspace_slug, f.circle.workspace_slug);
   const grant = { label: 'Laptop agent', scopes: ['read', 'write'], allowed_circle_ids: [f.circle.id] };
   const before = Date.now();
   const minted = await f.a('/bootstrap-tokens', 'POST', grant, 201);
@@ -27,7 +29,7 @@ test('bootstrap codes are short-lived, hash-only and exchange once for a scoped 
   assert.equal(stored.length, 1);
   assert.equal(stored[0].token_hash, createHash('sha256').update(minted.bootstrap_token).digest('hex'));
   assert.ok(!JSON.stringify(stored).includes(minted.bootstrap_token));
-  assert.equal(stored[0].workspace_id, f.sql.prepare('SELECT workspace_id FROM circles').get()?.workspace_id);
+  assert.equal(stored[0].workspace_id, null);
 
   const out = await json(await exchange(f, minted.bootstrap_token));
   assert.match(out.token, /^sc_[\w-]{43}$/);
@@ -38,9 +40,17 @@ test('bootstrap codes are short-lived, hash-only and exchange once for a scoped 
   assert.equal(out.token_prefix, out.token.slice(0, 11));
   // The minted token works over MCP and shows up in the human's token list.
   const discovered = await f.call(out.token, 'discover');
-  assert.equal(discovered.circles[0].slug, 'family');
+  assert.deepEqual(discovered.circles.map((circle: { id: string }) => circle.id), [f.circle.id]);
+  await f.call(out.token, 'discover', { circle: f.circle.id });
+  await f.call(out.token, 'discover', { circle: sibling.id }, 404);
   const listed = (await f.a('/tokens')).tokens.find((t: { id: string }) => t.id === out.token_id);
   assert.equal(listed.label, 'Laptop agent');
+  const { token: edited } = await f.a('/tokens/' + out.token_id, 'PATCH', { scopes: ['read'] });
+  assert.deepEqual(edited.scopes, ['read']);
+  assert.deepEqual(edited.allowed_circle_ids, [f.circle.id]);
+  assert.equal(edited.workspace_id, null);
+  await f.call(out.token, 'commit', { circle: f.circle.id, message: 'x', sql: 'CREATE TABLE t (id int PRIMARY KEY)' }, 403);
+  await f.call(out.token, 'discover', { circle: sibling.slug }, 404);
   assert.equal(f.sql.prepare('SELECT agent_token_id FROM bootstrap_tokens').get()?.agent_token_id, out.token_id);
   assert.ok(f.sql.prepare('SELECT used_at FROM bootstrap_tokens').get()?.used_at);
 
@@ -48,6 +58,25 @@ test('bootstrap codes are short-lived, hash-only and exchange once for a scoped 
   const replay = await json(await exchange(f, minted.bootstrap_token), 409);
   assert.match(replay.error, /already used/);
   assert.equal((await f.a('/tokens')).tokens.length, 2);
+});
+
+test('legacy dual-scope bootstrap codes and tokens keep their circle boundary', async () => {
+  const f = await setup();
+  const { circle: sibling } = await f.a('/circles', 'POST', { name: 'Sibling' }, 201);
+  const minted = await f.a('/bootstrap-tokens', 'POST',
+    { label: 'Legacy', scopes: ['read', 'write'], allowed_circle_ids: [f.circle.id] }, 201);
+  const workspaceId = f.sql.prepare('SELECT workspace_id FROM circles WHERE id=?').get(f.circle.id)?.workspace_id;
+  assert.ok(typeof workspaceId === 'string');
+  f.sql.prepare('UPDATE bootstrap_tokens SET workspace_id=? WHERE id=?').run(workspaceId, minted.id);
+
+  const exchanged = await json(await exchange(f, minted.bootstrap_token));
+  assert.equal(f.sql.prepare('SELECT workspace_id FROM agent_tokens WHERE id=?').get(exchanged.token_id)?.workspace_id, null);
+  f.sql.prepare('UPDATE agent_tokens SET workspace_id=? WHERE id=?').run(workspaceId, exchanged.token_id);
+  await f.call(exchanged.token, 'discover', { circle: f.circle.id });
+  await f.call(exchanged.token, 'discover', { circle: sibling.id }, 404);
+  const { token } = await f.a('/tokens/' + exchanged.token_id, 'PATCH', { scopes: ['read'] });
+  assert.equal(token.workspace_id, null);
+  assert.deepEqual(token.allowed_circle_ids, [f.circle.id]);
 });
 
 test('bootstrap exchange rejects expired, unknown and malformed codes and supports body and text forms', async () => {
@@ -58,9 +87,8 @@ test('bootstrap exchange rejects expired, unknown and malformed codes and suppor
   assert.match((await json(await exchange(f, expired.bootstrap_token), 410)).error, /expired/);
   await json(await exchange(f, 'scb_' + 'x'.repeat(43)), 401);
   await json(await exchange(f, 'sc_' + 'x'.repeat(43)), 401);
-  await json(await f.request('/api/tokens/exchange', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
-  }), 401);
+  const missing = await json(await f.request('/api/tokens/exchange', { method: 'POST' }), 401);
+  assert.match(missing.error, /Send the scb_ code as Authorization: Bearer <code>/);
   await json(await f.request('/api/tokens/exchange', {
     method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: '{}',
   }), 415);

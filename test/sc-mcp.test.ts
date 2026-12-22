@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -365,5 +365,39 @@ test('a missing token says why: no file, an unused default token, an empty file'
     assert.equal(server.seen.length, 0);
   } finally {
     await server.close();
+  }
+});
+
+test('the bridge explains empty environment tokens and rejects non-HTTP URLs during argument parsing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sc-mcp-diagnostics-'));
+  const input = join(dir, 'stdin');
+  const diagnostics = join(dir, 'stderr');
+  writeFileSync(input, rpc(1, 'initialize') + '\n');
+  function diagnose(args: string[], token: string) {
+    const stdin = openSync(input, 'r');
+    const stderr = openSync(diagnostics, 'w');
+    try {
+      const child = spawnSync(process.execPath, [script, ...args], {
+        env: { SHARED_CONTEXT_TOKEN: token },
+        stdio: [stdin, 'ignore', stderr],
+      });
+      assert.ifError(child.error);
+      return { status: child.status, stderr: readFileSync(diagnostics, 'utf8') };
+    } finally {
+      closeSync(stdin);
+      closeSync(stderr);
+    }
+  }
+  try {
+    for (const token of ['', '  ']) {
+      const empty = diagnose([], token);
+      assert.equal(empty.status, 0);
+      assert.match(empty.stderr, /SHARED_CONTEXT_TOKEN is set but empty/);
+    }
+    const invalid = diagnose(['--help', '--url', 'file:///tmp/hub'], '');
+    assert.equal(invalid.status, 2);
+    assert.match(invalid.stderr, /file:\/\/\/tmp\/hub.*https:\/\/hub\.example\/mcp/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
