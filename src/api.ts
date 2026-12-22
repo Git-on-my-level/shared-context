@@ -1,6 +1,10 @@
 import type { Hono } from 'hono';
-import { authorizeGrant, human, issue, type Bindings, type Ctx } from './auth.ts';
-import { visible } from './context.ts';
+import { authorizeGrant, bearer, human, issue, type Bindings, type Ctx } from './auth.ts';
+import { context, visible, type Hub } from './context.ts';
+import {
+  changes, createWebhook, deleteWebhook, formatWebhook, getWebhook, listWebhooks, scheduleWebhooks,
+  WEBHOOK_CAP, type CommitEvent,
+} from './webhooks.ts';
 import { createInvite, listInvites, preview, redeem } from './invites.ts';
 import { createWorkspace, freeSlug, makeSlug, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
 import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
@@ -9,7 +13,7 @@ import { createProjection, formatProjection, revokeProjection, type ProjectionDe
 import { seedSql, templateList, templateName, templates } from './templates.ts';
 import { z } from 'zod';
 import {
-  circleInput, check, cleanText, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput,
+  circleInput, check, cleanText, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
   scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
@@ -110,6 +114,111 @@ async function createCircle(c: Ctx, db: Store, p: Principal) {
   };
 }
 
+// Circle routes that agents may also call with their bearer token (curl pollers, webhook setup).
+// Token requests run through the same hub, and therefore the same checks, as the MCP tools.
+function viaToken(run: (hub: Hub, c: Ctx) => Promise<unknown>, readOnly = false, status: 200 | 201 = 200) {
+  return async (c: Ctx) => {
+    const outbox: CommitEvent[] = [];
+    let principal: Principal | undefined;
+    const result = await c.var.db.transaction(async (db) => {
+      const p = await bearer(c, db);
+      principal = p;
+      const hub = await context(db, p, c.var.s3, c.var.usage, c.req.header('x-agent-label'), {
+        sessionSecret: c.env.SESSION_SECRET,
+        outbox,
+      });
+      return run(hub, c);
+    }, readOnly);
+    scheduleUsage(c, principal);
+    scheduleWebhooks(c, outbox);
+    return c.json(result, status);
+  };
+}
+const either = (token: ReturnType<typeof viaToken>, session: ReturnType<typeof route>) => (c: Ctx) =>
+  /^Bearer /i.test(c.req.header('authorization') ?? '') ? token(c) : session(c);
+
+type CircleAccess = { id: string; slug: string; workspace_id: string; role: string | null; admin: string | null };
+// Circle by slug or ID for a signed-in human: a member (data access) or a workspace admin (oversight only).
+async function circleAccess(c: Ctx, db: Store, p: Principal) {
+  const key = c.req.param('id') ?? '';
+  check(key.length >= 1 && key.length <= 63, 400, 'Invalid circle');
+  const row = found((await db.query<CircleAccess>(
+    `SELECT c.id,c.slug,c.workspace_id,m.role,w.role AS admin FROM circles c
+      LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$2
+      LEFT JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
+        AND w.role IN ('owner','admin')
+      WHERE (c.slug=$1 OR c.id::text=$1) AND (m.user_id IS NOT NULL OR w.user_id IS NOT NULL)`,
+    [key, p.user.id],
+  ))[0]);
+  c.var.usage.workspace_id = row.workspace_id;
+  c.var.usage.circle_id = row.id;
+  return row;
+}
+const reader = (row: CircleAccess) => {
+  check(row.role, 403, 'Read access to this circle required');
+  return row;
+};
+const changesQuery = z.object({
+  since_head: z.coerce.number().int().min(0).default(0),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+  tables: z.array(z.string().trim().min(1).max(63)).max(50).optional(),
+});
+function changesArgs(c: Ctx) {
+  const tables = (c.req.queries('tables') ?? []).flatMap((t) => t.split(',')).map((t) => t.trim()).filter(Boolean);
+  return changesQuery.parse({
+    since_head: c.req.query('since_head') || undefined,
+    limit: c.req.query('limit') || undefined,
+    tables: tables.length ? tables : undefined,
+  });
+}
+
+function circleWebhookRoutes(app: Hono<Bindings>) {
+  const hooks = '/api/circles/:id/webhooks';
+  const key = (c: Ctx) => c.req.param('id') ?? '';
+  app.get('/api/circles/:id/changes', either(
+    viaToken((hub, c) => hub.changes({ circle: key(c), ...changesArgs(c) }), true),
+    route(async (c, db, p) => {
+      const row = reader(await circleAccess(c, db, p));
+      return changes(db.query, row, changesArgs(c));
+    }),
+  ));
+  app.get(hooks, either(
+    viaToken((hub, c) => hub.webhooks({ action: 'list', circle: key(c) })),
+    route(async (c, db, p) => {
+      const row = await circleAccess(c, db, p);
+      const admin = row.role === 'owner' || !!row.admin;
+      return {
+        circle: row.slug,
+        circle_id: row.id,
+        limit: WEBHOOK_CAP,
+        webhooks: (await listWebhooks(db.query, row.id)).map((w) => {
+          const mine = w.created_by_user_id === p.user.id;
+          return formatWebhook(w, row, { can_delete: admin || mine, mine });
+        }),
+      };
+    }),
+  ));
+  app.post(hooks, either(
+    viaToken(async (hub, c) => hub.webhooks({ action: 'create', circle: key(c), ...webhookInput.parse(await c.req.json()) }), false, 201),
+    route(async (c, db, p) => {
+      const row = reader(await circleAccess(c, db, p));
+      const input = webhookInput.parse(await c.req.json());
+      return createWebhook(db.query, c.env.SESSION_SECRET, row, { user_id: p.user.id, token_id: null }, input);
+    }, 201),
+  ));
+  app.delete(hooks + '/:webhookId', either(
+    viaToken((hub, c) => hub.webhooks({ action: 'delete', circle: key(c), webhook_id: id.parse(c.req.param('webhookId')) })),
+    route(async (c, db, p) => {
+      const row = await circleAccess(c, db, p);
+      const w = await getWebhook(db.query, row.id, id.parse(c.req.param('webhookId')));
+      // A human may remove webhooks they or their own agents created, or any as circle owner or workspace admin.
+      check(w.created_by_user_id === p.user.id || row.role === 'owner' || row.admin, 403,
+        'Circle owner or workspace admin required');
+      return deleteWebhook(db.query, row.id, w.id);
+    }),
+  ));
+}
+
 const memberFields = 'email,user_id,role,created_at';
 const base = '/api/workspaces';
 const scope = base + '/:slug';
@@ -117,6 +226,7 @@ const members = scope + '/members';
 const invites = scope + '/invites';
 
 export function api(app: Hono<Bindings>) {
+  circleWebhookRoutes(app);
   app.get(base, route(async (_, db, p) => ({ workspaces: await workspaces(db, p.user) })));
   app.post(base, route(async (c, db, p) => {
     const { name, slug } = workspaceInput.parse(await c.req.json());

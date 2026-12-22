@@ -71,6 +71,27 @@ export function migrateProjections(sql: DatabaseSync) {
     .replaceAll(/REFERENCES \w+/g, '$& (id)'));
 }
 
+// Execute 007's commit sequence column, index and webhooks table, translating only PostgreSQL syntax.
+// The seq backfill, trigger and NOT NULL are PostgreSQL-only (the Worker assigns seq itself) and run
+// for real against PGlite in webhooks.test.ts. Safe to repeat like the real file.
+export function migrateWebhooks(sql: DatabaseSync) {
+  const added = sql.prepare("SELECT 1 FROM pragma_table_info('commits') WHERE name='seq'").get();
+  sql.exec(readFileSync('migrations/007_webhooks.sql', 'utf8')
+    .replace(/SET LOCAL .*;/, '')
+    .replace(/ALTER TABLE commits ADD COLUMN IF NOT EXISTS (.*);/, added ? '' : 'ALTER TABLE commits ADD COLUMN $1;')
+    .replace(/LOCK TABLE .*;/, '')
+    .replace(/UPDATE commits c SET seq[\s\S]*?;/, '')
+    .replace(/CREATE OR REPLACE FUNCTION[\s\S]*?\$\$;/g, '')
+    .replace(/DROP TRIGGER .*;/g, '')
+    .replace(/CREATE TRIGGER[\s\S]*?;/g, '')
+    .replace(/ALTER TABLE commits ALTER COLUMN .*;/, '')
+    .replace(/REVOKE (ALL|EXECUTE) .*;/g, '')
+    .replaceAll('text[]', 'text')
+    .replaceAll('DEFAULT gen_random_uuid()', 'DEFAULT (gen_random_uuid())')
+    .replaceAll('DEFAULT now()', 'DEFAULT (now())')
+    .replaceAll(/REFERENCES \w+/g, '$& (id)'));
+}
+
 export function local(legacy = false) {
   const sql = new DatabaseSync(':memory:');
   let seq = 0;
@@ -96,13 +117,14 @@ export function local(legacy = false) {
     migrateTemplates(sql);
     migrateWorkspaceTokens(sql);
     migrateTokenSeen(sql);
-  migrateProjections(sql);
+    migrateProjections(sql);
+    migrateWebhooks(sql);
   }
   const calls: string[] = [];
   let schema = '',
     cid = '',
     revision = '';
-  const arrays = ['allowed_circle_ids', 'scopes', 'redirect_uris', 'tables_touched'];
+  const arrays = ['allowed_circle_ids', 'scopes', 'redirect_uris', 'tables_touched', 'tables_filter'];
   const json = ['pk', 'before_diff', 'after_diff', 'circle_ids'];
   function instrument() {
     const tables = sql.prepare(`SELECT name FROM ${schema}.sqlite_schema WHERE type='table'`).all();
@@ -242,6 +264,8 @@ export function local(legacy = false) {
     }
     const raw = s.includes('pk::text');
     s = s
+      // Array overlap (a && $n::text[]) over JSON-encoded arrays.
+      .replaceAll(/(\w+) && (\$\d+)::text\[\]/g, 'EXISTS (SELECT 1 FROM json_each($1) a JOIN json_each($2) b ON a.value=b.value)')
       .replaceAll(/=ANY\((\$\d+)::\w+\[\]\)/g, ' IN (SELECT value FROM json_each($1))')
       .replaceAll(/DEFAULT now \( \)/gi, 'DEFAULT (now())')
       .replaceAll(/::\w+/g, '')
@@ -259,7 +283,7 @@ export function local(legacy = false) {
       if (read) return { payload: JSON.stringify(row) };
       for (const k of [...arrays, ...(raw ? [] : json)])
         if (row[k]) row[k] = JSON.parse(String(row[k]));
-      for (const k of ['truncated', 'shared_executor', 'allow_agent_ddl'])
+      for (const k of ['truncated', 'shared_executor', 'allow_agent_ddl', 'ignore_self', 'enabled'])
         if (k in row) Object.assign(row, { [k]: !!row[k] });
       return row;
     });

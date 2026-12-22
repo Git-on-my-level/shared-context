@@ -8,7 +8,7 @@ import { postgres, type SqlConnection } from '../src/postgres.ts';
 import type { Database } from '../src/model.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-export const migrations = ['001_init.sql', '002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql', '004_workspace_tokens.sql', '005_token_seen.sql', '006_projections.sql'];
+export const migrations = ['001_init.sql', '002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql', '004_workspace_tokens.sql', '005_token_seen.sql', '006_projections.sql', '007_webhooks.sql'];
 
 /** Applies the real migration files unmodified, each in one transaction like `psql -1`. */
 export async function migrate(pg: PGlite) {

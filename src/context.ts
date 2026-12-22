@@ -20,6 +20,19 @@ import { fileKey, gone, HASH_MAX_BYTES, ttl, type Storage } from './s3.ts';
 import { freshness, registeredIds, registerSql, sweepExpiredPendingFiles } from './files.ts';
 import { describe, diff, log, read, write } from './engine.ts';
 import { createProjection, formatProjection, revokeProjection, type ProjectionDetailRow } from './projections.ts';
+import {
+  changes,
+  createdBy,
+  createWebhook,
+  deleteWebhook,
+  formatWebhook,
+  getWebhook,
+  listWebhooks,
+  type ChangesInput,
+  type CommitEvent,
+  WEBHOOK_CAP,
+} from './webhooks.ts';
+import type { WebhookAction } from './model.ts';
 import type { z } from 'zod';
 
 export function visible(c: Circle, agent?: Principal['agent']) {
@@ -53,10 +66,25 @@ type FileListRow = {
 const iso = (v: string | Date) => new Date(v).toISOString();
 const fileFields = 'id,circle_id,s3_key,filename,mime_type,size_bytes::int,status,uploaded_by,sha256';
 
-export async function context(db: Store, p: Principal, s3: Storage, usage: Activity, labelHeader?: string | null) {
+// outbox collects committed changes; the caller delivers webhooks only after the transaction commits.
+export type HubOptions = { sessionSecret?: string; outbox?: CommitEvent[] };
+export async function context(
+  db: Store,
+  p: Principal,
+  s3: Storage,
+  usage: Activity,
+  labelHeader?: string | null,
+  { sessionSecret = '', outbox = [] }: HubOptions = {},
+) {
   const q = db.query;
   const { agent } = p;
   check(agent, 403, 'Agent required');
+  // Queue a webhook event only when the circle has a live webhook, so plain commits open no extra connection.
+  const committed = async <T extends { commit_id: string }>(c: Circle, done: T) => {
+    const [hook] = await q('SELECT 1 FROM circle_webhooks WHERE circle_id=$1 AND enabled LIMIT 1', [c.id]);
+    if (hook) outbox.push({ circle_id: c.id, commit_id: done.commit_id, token_id: agent.id, user_id: p.user.id });
+    return done;
+  };
   const actor = 'agent:' + agent.id;
   const circles = (await db.memberships(p)).filter(
     (c) => agent.scopes.includes('read') && reaches(agent, c),
@@ -82,7 +110,8 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
           agentLabel(commitControls.agent_label ?? labelHeader),
         );
         await q('RELEASE SAVEPOINT register_file');
-        return { registered: true as const, commit_id: done.commit_id as string };
+        await committed(c, done);
+        return { registered: true as const, commit_id: done.commit_id, head: done.head };
       } catch (error) {
         await q('ROLLBACK TO SAVEPOINT register_file').catch(() => undefined);
         await q('RELEASE SAVEPOINT register_file').catch(() => undefined);
@@ -309,9 +338,45 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
     await revokeProjection(q, proj);
     return { ok: true, id: proj.id };
   }
+  // Deleting a webhook takes its creating token, or a write-scoped token of a circle owner or workspace admin.
+  async function canAdminister(c: Circle) {
+    if (!agent!.scopes.includes('write')) return false;
+    if (c.role === 'owner') return true;
+    const admin = await q(
+      "SELECT 1 FROM workspace_members WHERE workspace_id=$1 AND user_id=$2 AND role IN ('owner','admin')",
+      [c.workspace_id, p.user.id],
+    );
+    return admin.length > 0;
+  }
+  async function webhooks(input: WebhookAction) {
+    const c = select(input.circle);
+    const by = { user_id: p.user.id, token_id: agent!.id };
+    if (input.action === 'create')
+      return { ...(await createWebhook(q, sessionSecret, c, by, input)), source_actor: actor };
+    if (input.action === 'delete') {
+      const w = await getWebhook(q, c.id, input.webhook_id);
+      check(createdBy(w, by) || (await canAdminister(c)), 403, 'Only the token that created this webhook, a circle owner or a workspace admin can delete it');
+      return deleteWebhook(q, c.id, w.id);
+    }
+    const admin = await canAdminister(c);
+    return {
+      circle: c.slug,
+      circle_id: c.id,
+      limit: WEBHOOK_CAP,
+      webhooks: (await listWebhooks(q, c.id)).map((w) => {
+        const mine = createdBy(w, by);
+        return formatWebhook(w, c, { can_delete: admin || mine, mine });
+      }),
+      untrusted_content: true,
+    };
+  }
   return {
     files,
     projections,
+    webhooks,
+    async changes(input: ChangesInput & { circle?: string }) {
+      return changes(q, select(input.circle), input);
+    },
     // Without a circle the default is a compact summary of every circle; naming one returns its full schema.
     async discover(key?: string, detail: 'summary' | 'full' = key ? 'full' : 'summary') {
       const result = [];
@@ -347,7 +412,7 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
       const c = select(input.circle, true);
       usage.commits = 1;
       const label = agentLabel(input.agent_label ?? labelHeader);
-      return { ...provenance(c, actor), ...(await write(q, c, p, input, label)) };
+      return { ...provenance(c, actor), ...(await committed(c, await write(q, c, p, input, label))) };
     },
     async history(input: z.infer<typeof history>) {
       const c = select(input.circle, input.action === 'revert');
@@ -359,7 +424,7 @@ export async function context(db: Store, p: Principal, s3: Storage, usage: Activ
       usage.commits = 1;
       return {
         ...provenance(c, actor),
-        ...(await write(q, c, p, input.commit_id, agentLabel(labelHeader))),
+        ...(await committed(c, await write(q, c, p, input.commit_id, agentLabel(labelHeader)))),
       };
     },
   };

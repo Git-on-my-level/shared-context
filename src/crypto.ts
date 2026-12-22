@@ -14,3 +14,5 @@ export const hmacKey = (key: Uint8Array<ArrayBuffer>) =>
   crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
 export const hmac = async (key: Uint8Array<ArrayBuffer>, s: string) =>
   new Uint8Array(await crypto.subtle.sign('HMAC', await hmacKey(key), bytes(s)));
+export const unbase64 = (s: string) =>
+  Uint8Array.from(atob(s.replaceAll('-', '+').replaceAll('_', '/')), (ch) => ch.charCodeAt(0));

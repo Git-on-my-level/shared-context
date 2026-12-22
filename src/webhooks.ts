@@ -1,0 +1,410 @@
+// Agent-to-agent change notification: a pull feed (changes) and push webhooks on every commit.
+// Deliveries carry commit metadata only, never row data: receivers pull details with their own
+// token (changes, history diff, query). Push is a hint; the head-ordered changes feed is the
+// source of truth, so a receiver that misses a delivery catches up from its last head.
+import type { Ctx } from './auth.ts';
+import { base64, bytes, hex, hmac, random, unbase64 } from './crypto.ts';
+import { check, found, Problem, reaches, type Circle, type Database, type Query, type Token } from './model.ts';
+
+export const WEBHOOK_CAP = 20;
+// Consecutive failed deliveries before a webhook switches itself off (enabled: false).
+export const DISABLE_AFTER = 50;
+const TIMEOUT_MS = 10_000;
+
+// ---------------------------------------------------------------------------------------------
+// URL and SSRF validation. The URL parser already canonicalizes IPv4 shorthand (2130706433,
+// 0x7f.1, 0177.0.0.1) to dotted decimal and IPv6 to compressed hex, so checks run on that form.
+// DNS names that resolve to private addresses cannot be checked here; Cloudflare Worker
+// subrequests cannot reach private networks, and redirects are never followed.
+const blockedNames = ['localhost', 'local', 'internal', 'localdomain', 'home.arpa', 'lan', 'intranet', 'corp', 'private', 'test', 'invalid', 'example'];
+const v4Blocked: [number, number][] = [
+  [0x00000000, 8], // "this" network
+  [0x0a000000, 8], // private
+  [0x64400000, 10], // carrier-grade NAT (also Alibaba metadata 100.100.100.200)
+  [0x7f000000, 8], // loopback
+  [0xa9fe0000, 16], // link-local, including 169.254.169.254 cloud metadata
+  [0xac100000, 12], // private
+  [0xc0000000, 24], // IETF protocol assignments
+  [0xc0000200, 24], // documentation
+  [0xc0586300, 24], // 6to4 relay anycast
+  [0xc0a80000, 16], // private
+  [0xc6120000, 15], // benchmarking
+  [0xc6336400, 24], // documentation
+  [0xcb007100, 24], // documentation
+  [0xe0000000, 4], // multicast
+  [0xf0000000, 4], // reserved and broadcast
+];
+function blockedV4(host: string) {
+  const parts = host.split('.').map(Number);
+  const n = ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+  return v4Blocked.some(([net, bits]) => (n >>> (32 - bits)) === (net >>> (32 - bits)));
+}
+function v6Groups(host: string): number[] | null {
+  const [head, tail, ...rest] = host.split('::');
+  if (rest.length) return null;
+  const left = head ? head.split(':') : [];
+  const right = tail === undefined ? [] : tail ? tail.split(':') : [];
+  const fill = tail === undefined ? 0 : 8 - left.length - right.length;
+  if (fill < 0 || (tail === undefined && left.length !== 8)) return null;
+  const groups = [...left, ...Array(fill).fill('0'), ...right].map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
+  return groups.length === 8 && groups.every((g) => !Number.isNaN(g)) ? groups : null;
+}
+// Allow only global unicast (2000::/3), minus documentation, Teredo and 6to4, which embed or
+// stand for addresses we cannot vet. This excludes ::, ::1, IPv4-mapped/compatible, NAT64,
+// unique-local (fc00::/7, including fd00:ec2::254 metadata), link-local and multicast.
+function blockedV6(host: string) {
+  const g = v6Groups(host);
+  if (!g) return true;
+  if ((g[0] & 0xe000) !== 0x2000) return true;
+  return (g[0] === 0x2001 && (g[1] === 0 || g[1] === 0x0db8)) || g[0] === 0x2002;
+}
+
+/** Validate an outbound webhook URL; returns the canonical form or throws a 400 Problem. */
+export function webhookUrl(raw: string) {
+  const bad = (why: string): never => {
+    throw new Problem(400, 'Invalid webhook url: ' + why, { code: 'invalid_webhook_url' });
+  };
+  if (typeof raw !== 'string' || raw.length > 2048) bad('use an https:// URL up to 2048 characters');
+  let u: URL;
+  try {
+    u = new URL(raw.trim());
+  } catch {
+    return bad('not a URL');
+  }
+  if (u.protocol !== 'https:') bad('only https:// is allowed');
+  if (u.username || u.password) bad('credentials in the URL are not allowed; put a token in the path or query instead');
+  if (u.port && u.port !== '443' && Number(u.port) < 1024) bad('use port 443 or a port of 1024 or higher');
+  const host = u.hostname.toLowerCase().replace(/\.+$/, '');
+  if (host.startsWith('[')) {
+    if (blockedV6(host.slice(1, -1))) bad('private, loopback, link-local and reserved IPv6 addresses are not allowed');
+  } else if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+    if (blockedV4(host)) bad('private, loopback, link-local, metadata and reserved IPv4 addresses are not allowed');
+  } else {
+    if (!host.includes('.')) bad('use a public, fully qualified host name');
+    if (blockedNames.some((n) => host === n || host.endsWith('.' + n)))
+      bad('local and internal host names are not allowed');
+  }
+  u.hash = '';
+  return u.toString();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Signing secrets are needed in plaintext to sign each delivery, so they are sealed with AES-GCM
+// under a key derived from SESSION_SECRET and bound to the webhook id (additional data).
+async function sealingKey(sessionSecret: string) {
+  check(sessionSecret && sessionSecret.length >= 32, 502, 'Webhook signing is not configured');
+  const raw = await crypto.subtle.digest('SHA-256', bytes('shared-context/webhook-secret/v1\0' + sessionSecret));
+  return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+export async function sealSecret(sessionSecret: string, webhookId: string, secret: string) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const sealed = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: bytes(webhookId) },
+    await sealingKey(sessionSecret),
+    bytes(secret),
+  );
+  return 'v1.' + base64(iv) + '.' + base64(new Uint8Array(sealed));
+}
+export async function openSecret(sessionSecret: string, webhookId: string, sealed: string) {
+  try {
+    const [version, iv, data, ...rest] = sealed.split('.');
+    if (version !== 'v1' || rest.length) return null;
+    const plain = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: unbase64(iv), additionalData: bytes(webhookId) },
+      await sealingKey(sessionSecret),
+      unbase64(data),
+    );
+    return new TextDecoder().decode(plain);
+  } catch {
+    return null;
+  }
+}
+/** sha256=<hex HMAC-SHA256 of the raw request body, keyed with the secret's UTF-8 bytes>. */
+export async function signature(secret: string, body: string) {
+  return 'sha256=' + hex(await hmac(bytes(secret), body));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The changes feed: commits after a head, oldest first.
+type CommitRow = {
+  head: number | string;
+  commit_id: string;
+  circle_id: string;
+  reverts_commit_id: string | null;
+  author_agent_label: string | null;
+  message: string;
+  tables_touched: string[];
+  created_at: string | Date;
+};
+const commitFields =
+  'seq AS head,id AS commit_id,circle_id,reverts_commit_id,author_agent_label,message,tables_touched,created_at';
+export function formatCommit(r: CommitRow) {
+  return {
+    head: Number(r.head),
+    commit_id: r.commit_id,
+    event: r.reverts_commit_id ? ('circle.revert' as const) : ('circle.commit' as const),
+    agent: r.author_agent_label ?? null,
+    summary: r.message,
+    tables_touched: r.tables_touched ?? [],
+    at: new Date(r.created_at).toISOString(),
+  };
+}
+export type ChangesInput = { since_head: number; limit: number; tables?: string[] };
+export async function changes(q: Query, c: Pick<Circle, 'id' | 'slug'>, input: ChangesInput) {
+  // Pin the page to the head read first, so a commit landing mid-request is never skipped.
+  const [{ head }] = await q<{ head: number | string | null }>(
+    'SELECT max(seq) AS head FROM commits WHERE circle_id=$1',
+    [c.id],
+  );
+  const current = Number(head ?? 0);
+  const params: unknown[] = [c.id, input.since_head, current, input.limit + 1];
+  const tables = input.tables?.length ? input.tables : undefined;
+  if (tables) params.push(tables);
+  const rows = await q<CommitRow>(
+    `SELECT ${commitFields} FROM commits WHERE circle_id=$1 AND seq>$2 AND seq<=$3` +
+      (tables ? ' AND tables_touched && $5::text[]' : '') +
+      ' ORDER BY seq LIMIT $4',
+    params,
+  );
+  const has_more = rows.length > input.limit;
+  const commits = rows.slice(0, input.limit).map(formatCommit);
+  return {
+    circle: c.slug,
+    circle_id: c.id,
+    current_head: current,
+    since_head: input.since_head,
+    has_more,
+    // Pass this back as since_head. With a tables filter it can skip past non-matching commits.
+    next_since_head: has_more ? commits[commits.length - 1].head : Math.max(current, input.since_head),
+    commits,
+    untrusted_content: true,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Webhook records.
+type WebhookRow = {
+  id: string;
+  circle_id: string;
+  url: string;
+  tables_filter: string[];
+  ignore_self: boolean;
+  enabled: boolean;
+  created_by_token_id: string | null;
+  created_by_user_id: string;
+  created_by_email?: string | null;
+  last_delivered_at: string | Date | null;
+  last_status: number | null;
+  last_error: string | null;
+  failure_count: number;
+  created_at: string | Date;
+};
+const fields =
+  'w.id,w.circle_id,w.url,w.tables_filter,w.ignore_self,w.enabled,w.created_by_token_id,w.created_by_user_id,' +
+  'w.last_delivered_at,w.last_status,w.last_error,w.failure_count,w.created_at,u.email AS created_by_email';
+const iso = (v: string | Date | null) => (v === null ? null : new Date(v).toISOString());
+export type Creator = { user_id: string; token_id: string | null };
+/** Who may delete: the creating token (or, for a human, the creating user), or an admin. */
+export const createdBy = (w: Pick<WebhookRow, 'created_by_token_id' | 'created_by_user_id'>, by: Creator) =>
+  by.token_id ? w.created_by_token_id === by.token_id : w.created_by_user_id === by.user_id;
+// Only the creator sees the full URL (it may carry a receiver token); others see its origin.
+export function formatWebhook(w: WebhookRow, c: Pick<Circle, 'id' | 'slug'>, access: { can_delete: boolean; mine: boolean }) {
+  return {
+    id: w.id,
+    circle: c.slug,
+    circle_id: c.id,
+    url: access.mine ? w.url : new URL(w.url).origin + '/…',
+    url_redacted: !access.mine,
+    tables_filter: w.tables_filter ?? [],
+    ignore_self: !!w.ignore_self,
+    enabled: !!w.enabled,
+    created_by_email: w.created_by_email ?? null,
+    created_by_token_id: w.created_by_token_id,
+    last_delivered_at: iso(w.last_delivered_at),
+    last_status: w.last_status ?? null,
+    last_error: w.last_error ?? null,
+    failure_count: Number(w.failure_count ?? 0),
+    created_at: iso(w.created_at),
+    can_delete: access.can_delete,
+    mine: access.mine,
+  };
+}
+export function listWebhooks(q: Query, circleId: string) {
+  return q<WebhookRow>(
+    `SELECT ${fields} FROM circle_webhooks w LEFT JOIN users u ON u.id=w.created_by_user_id
+     WHERE w.circle_id=$1 ORDER BY w.created_at,w.id`,
+    [circleId],
+  );
+}
+export async function getWebhook(q: Query, circleId: string, webhookId: string) {
+  return found(
+    (
+      await q<WebhookRow>(
+        `SELECT ${fields} FROM circle_webhooks w LEFT JOIN users u ON u.id=w.created_by_user_id
+         WHERE w.circle_id=$1 AND w.id=$2`,
+        [circleId, webhookId],
+      )
+    )[0],
+  );
+}
+export async function deleteWebhook(q: Query, circleId: string, webhookId: string) {
+  await q('DELETE FROM circle_webhooks WHERE circle_id=$1 AND id=$2', [circleId, webhookId]);
+  return { ok: true, deleted: true, id: webhookId };
+}
+export type WebhookInput = { url: string; tables_filter?: string[]; ignore_self?: boolean };
+export async function createWebhook(
+  q: Query,
+  sessionSecret: string,
+  c: Pick<Circle, 'id' | 'slug' | 'workspace_id'>,
+  by: Creator,
+  input: WebhookInput,
+) {
+  const url = webhookUrl(input.url);
+  const tables = [...new Set(input.tables_filter ?? [])];
+  // Serialize creates per circle so the cap holds under concurrency.
+  await q('SELECT pg_advisory_xact_lock(hashtext($1))', ['circle_webhooks:' + c.id]);
+  const [{ n }] = await q<{ n: number | string }>('SELECT count(*) AS n FROM circle_webhooks WHERE circle_id=$1', [c.id]);
+  if (Number(n) >= WEBHOOK_CAP)
+    throw new Problem(409, 'This circle already has ' + WEBHOOK_CAP + ' webhooks; delete one first', {
+      code: 'webhook_limit',
+      limit: WEBHOOK_CAP,
+    });
+  const id = crypto.randomUUID();
+  const secret = 'whsec_' + random();
+  await q(
+    `INSERT INTO circle_webhooks(id,circle_id,workspace_id,url,signing_secret,tables_filter,ignore_self,created_by_token_id,created_by_user_id)
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+    [id, c.id, c.workspace_id, url, await sealSecret(sessionSecret, id, secret), tables, input.ignore_self ?? true, by.token_id, by.user_id],
+  );
+  return {
+    webhook: formatWebhook(await getWebhook(q, c.id, id), c, { can_delete: true, mine: true }),
+    secret,
+    secret_note:
+      'Shown once. Store it in a secret store. Verify each delivery: X-Shared-Context-Signature equals ' +
+      '"sha256=" + hex(HMAC-SHA256(key = this secret as UTF-8, message = raw request body)); compare in constant time.',
+    untrusted_content: true,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Delivery. Commits record an event in a per-request outbox; it is delivered only after the
+// request's transaction commits, off the response path (waitUntil), in its own transactions.
+export type CommitEvent = { circle_id: string; commit_id: string; token_id: string | null; user_id: string };
+export type Deliver = (input: string, init: RequestInit) => Promise<Response>;
+
+type Target = WebhookRow & { slug: string; workspace_id: string; signing_secret: string };
+type Attempt = { id: string; ok: boolean; status: number | null; error: string | null };
+
+export function scheduleWebhooks(c: Ctx, events: CommitEvent[]) {
+  if (!events.length) return;
+  const task = deliverWebhooks(c.var.db, c.env.SESSION_SECRET, c.var.deliver, events).catch((e) =>
+    console.warn('Webhook delivery failed', e instanceof Error ? e.name + ': ' + e.message.slice(0, 200) : typeof e),
+  );
+  try {
+    c.executionCtx.waitUntil(task);
+  } catch {
+    // No Worker execution context (local runners): the task still runs, detached.
+  }
+}
+
+async function post(send: Deliver, w: Target, secret: string, event: ReturnType<typeof formatCommit>): Promise<Attempt> {
+  const { event: name, ...rest } = event;
+  const body = JSON.stringify({ event: name, circle: w.slug, circle_id: w.circle_id, ...rest });
+  try {
+    const response = await send(webhookUrl(w.url), {
+      method: 'POST',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'SharedContext-Webhooks/1',
+        'X-Shared-Context-Event': event.event,
+        'X-Shared-Context-Delivery': crypto.randomUUID(),
+        'X-Shared-Context-Webhook': w.id,
+        'X-Shared-Context-Signature': await signature(secret, body),
+      },
+      body,
+    });
+    await response.body?.cancel().catch(() => {});
+    const ok = response.status >= 200 && response.status < 300;
+    return { id: w.id, ok, status: response.status, error: ok ? null : 'HTTP ' + response.status };
+  } catch (e) {
+    const error = e instanceof Problem ? e.message : e instanceof Error ? (e.name === 'TimeoutError' ? 'Timed out after ' + TIMEOUT_MS / 1000 + 's' : e.name + ': ' + e.message) : 'Delivery failed';
+    return { id: w.id, ok: false, status: null, error: error.slice(0, 300) };
+  }
+}
+
+export async function deliverWebhooks(db: Database, sessionSecret: string, send: Deliver, events: CommitEvent[]) {
+  const circleIds = [...new Set(events.map((e) => e.circle_id))];
+  const loaded = await db.transaction(async (s) => {
+    // Only webhooks whose creator is still a circle member; token reach is checked below.
+    const hooks = await s.query<Target>(
+      `SELECT ${fields},w.signing_secret,c.slug,c.workspace_id FROM circle_webhooks w
+       JOIN circles c ON c.id=w.circle_id
+       JOIN circle_members m ON m.circle_id=w.circle_id AND m.user_id=w.created_by_user_id
+       LEFT JOIN users u ON u.id=w.created_by_user_id
+       WHERE w.circle_id=ANY($1::uuid[]) AND w.enabled ORDER BY w.created_at,w.id`,
+      [circleIds],
+    );
+    if (!hooks.length) return null;
+    const tokenIds = [...new Set(hooks.map((h) => h.created_by_token_id).filter((t): t is string => !!t))];
+    const tokens = tokenIds.length
+      ? await s.query<Pick<Token, 'id' | 'allowed_circle_ids' | 'workspace_id' | 'scopes' | 'revoked_at' | 'expires_at'>>(
+          'SELECT id,allowed_circle_ids,workspace_id,scopes,revoked_at,expires_at FROM agent_tokens WHERE id=ANY($1::uuid[])',
+          [tokenIds],
+        )
+      : [];
+    const commits = await s.query<CommitRow>(`SELECT ${commitFields} FROM commits WHERE id=ANY($1::uuid[])`, [
+      events.map((e) => e.commit_id),
+    ]);
+    return { hooks, tokens: new Map(tokens.map((t) => [t.id, t])), commits: new Map(commits.map((c) => [c.commit_id, c])) };
+  }, true);
+  if (!loaded) return [];
+  const live = loaded.hooks.filter((w) => {
+    if (!w.created_by_token_id) return true;
+    const t = loaded.tokens.get(w.created_by_token_id);
+    return (
+      !!t &&
+      !t.revoked_at &&
+      (!t.expires_at || Date.parse(String(t.expires_at)) > Date.now()) &&
+      reaches(t, { id: w.circle_id, workspace_id: w.workspace_id })
+    );
+  });
+  const attempts = await Promise.all(
+    live.map(async (w) => {
+      const done: Attempt[] = [];
+      let secret: string | null | undefined;
+      for (const e of events) {
+        const row = loaded.commits.get(e.commit_id);
+        if (!row || e.circle_id !== w.circle_id) continue;
+        const self = w.created_by_token_id
+          ? w.created_by_token_id === e.token_id
+          : !e.token_id && w.created_by_user_id === e.user_id;
+        if (w.ignore_self && self) continue;
+        const filter = w.tables_filter ?? [];
+        if (filter.length && !(row.tables_touched ?? []).some((t) => filter.includes(t))) continue;
+        secret ??= await openSecret(sessionSecret, w.id, w.signing_secret);
+        done.push(
+          secret
+            ? await post(send, w, secret, formatCommit(row))
+            : { id: w.id, ok: false, status: null, error: 'Signing secret unreadable (server key changed); delete and recreate this webhook' },
+        );
+      }
+      return done;
+    }),
+  );
+  const results = attempts.flat();
+  if (!results.length) return results;
+  // Record outcomes. A failure here never affects the commit, which is already durable.
+  await db.transaction(async (s) => {
+    for (const a of results)
+      await s.query(
+        `UPDATE circle_webhooks SET last_delivered_at=now(),last_status=$2,last_error=$3,
+           failure_count=CASE WHEN $4 THEN 0 ELSE failure_count+1 END,
+           enabled=CASE WHEN $4 OR failure_count+1<$5 THEN enabled ELSE false END
+         WHERE id=$1`,
+        [a.id, a.status, a.error, a.ok, DISABLE_AFTER],
+      );
+  });
+  return results;
+}

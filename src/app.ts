@@ -15,6 +15,7 @@ export function createApp(
   connect: (env: Env) => Database,
   objects: (env: Env) => Storage = storage,
   send = fetch,
+  deliver: (url: string, init: RequestInit) => Promise<Response> = (url, init) => fetch(url, init),
 ) {
   const app = new Hono<Bindings>();
   app.use(
@@ -30,9 +31,12 @@ export function createApp(
     // The bootstrap exchange is called by curl and authenticated only by its scb_ code.
     const form = (path === '/oauth/authorize' || path === '/auth/logout' || path.startsWith('/api/')) &&
       path !== exchangePath;
+    // Agents may manage webhooks and read changes with a bearer token and no cookie (no ambient credential).
+    const token = /^Bearer sc_/i.test(c.req.header('authorization') ?? '') && !c.req.header('cookie') &&
+      /^\/api\/circles\/[^/]+\/(webhooks|changes)(\/|$)/.test(path);
     if (path === '/mcp' || form)
       check(
-        (!origin && (!form || c.req.method === 'GET')) || origin === c.env.APP_ORIGIN,
+        (!origin && (!form || c.req.method === 'GET' || token)) || origin === c.env.APP_ORIGIN,
         403,
         'Invalid origin',
       );
@@ -43,6 +47,7 @@ export function createApp(
     c.set('usage', {});
     c.set('db', connect(c.env));
     c.set('s3', objects(c.env));
+    c.set('deliver', deliver);
     await next();
     // Static assets reach us through ASSETS.fetch with immutable headers, so wrap the response.
     // Routes that set their own CSP (the OAuth consent page) keep it.

@@ -17,9 +17,11 @@ psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/002_workspa
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/003_templates_radar_bootstrap.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/004_workspace_tokens.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/005_token_seen.sql
+psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/006_projections.sql
+psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/007_webhooks.sql
 ```
 
-Migration 003 is re-runnable. It adds `circles.allow_agent_ddl` (existing circles keep `true`), the `bootstrap_tokens` table and a radar index. Migration 004 is additive and re-runnable: it adds nullable `agent_tokens.workspace_id` for workspace-wide tokens.
+Migration 003 is re-runnable. It adds `circles.allow_agent_ddl` (existing circles keep `true`), the `bootstrap_tokens` table and a radar index. Migration 004 is additive and re-runnable: it adds nullable `agent_tokens.workspace_id` for workspace-wide tokens. Migration 007 is additive and re-runnable: it numbers each circle's commits (`commits.seq`, the `head` used by `changes`, backfilled in commit order and assigned by a trigger for commits from an older Worker) and adds the `circle_webhooks` table. Apply it before deploying the Worker that uses it.
 
 Use the database owner (typically `neondb_owner`) with schema creation and role creation privileges for independent circle roles. The migration creates `shared_context_sql_exec` for cross-circle reads. Each new circle gets its own non-login role when the Worker login can create it and grant membership.
 
@@ -116,6 +118,9 @@ Call `discover` first. Use each circle's conventions, permissions, schema and `h
 | `commit` | Supply a message and a single-circle SQL batch. Pass `expected_head` from discovery. A stale head returns a tool error with status 409 and the current head. Bots that share one token can pass `agent_label` (or an `X-Agent-Label` header) so `_commits` shows e.g. `Quick start · Personal (zhc-meta)`. |
 | `history` | Use `log`, `diff`, `blame` or `revert`. A revert makes a new commit. Only recorded row changes can be reversed. |
 | `files` | Request an upload, PUT the bytes, then finalize. `finalize_upload` can also take `register: {title?, tags?, owned_by?, notes?}` to save the circle's `files` row and a commit in the same call, and an optional `sha256` (verified for files up to 10 MiB; the stored hash is returned and listed). List, delete, or request a fresh download URL when needed. |
+| `projections` | Share a zero-storage, read-only view from one circle into another, list them or revoke one. |
+| `changes` | Pull feed for polling agents (laptops, NAT, sandboxes): commits after `since_head`, oldest first, with `current_head`, `has_more` and `next_since_head`. Optional `tables`, `limit` up to 100. Also `GET /api/circles/:id/changes?since_head=N&limit=50&tables=a,b` with a session or bearer token. |
+| `webhooks` | `list`, `create` or `delete` HTTPS webhooks fired after every commit and revert in a circle (read access; up to 20 per circle). `create` returns the signing secret once. Also `/api/circles/:id/webhooks` (GET, POST, `DELETE …/:webhookId`). |
 
 Example arguments for the first `commit` in a new circle follow.
 
@@ -139,6 +144,12 @@ For a cross-circle `query`, authorize every circle on the same token. Replace hy
 ```
 
 For history, try `{"circle":"family","action":"blame","table":"contacts","pk":{"id":1}}`. Use a returned ID as `commit_id` for `diff` or `revert`. Inspect a diff before reverting. See [DESIGN.md](DESIGN.md) for the SQL subset, boundaries and limits.
+
+### Change notifications
+
+Every commit has a per-circle integer `head` (returned by `commit` and revert). Agents that cannot receive inbound requests poll `changes` with the last head they saw. Agents with a public HTTPS endpoint can also register a webhook. After a commit or revert lands, the Worker POSTs `{event, circle, circle_id, head, commit_id, agent, summary, tables_touched, at}` with `Content-Type: application/json`, `X-Shared-Context-Event` (`circle.commit` or `circle.revert`), `X-Shared-Context-Delivery` (a UUID) and `X-Shared-Context-Signature: sha256=<hex HMAC-SHA256 of the raw body keyed with the secret>`. Deliveries carry metadata only, never rows. They run after the response via `waitUntil`, with a 10 s timeout, no redirects and no retries, so a slow or failing receiver never affects a commit. Treat a push as a hint and catch up with `changes`. `tables_filter` limits deliveries to commits that touch those tables, and `ignore_self` (default true) skips commits made with the creating token.
+
+Webhook URLs must be public `https://` without credentials. The Worker rejects localhost, `.local`, `.internal` and similar names, as well as private, loopback, link-local, CGNAT, metadata (`169.254.169.254`) and reserved IPv4 and IPv6 addresses. Secrets are AES-GCM sealed with a key derived from `SESSION_SECRET`, so rotating that secret makes existing webhooks fail with a clear `last_error` until they are recreated. Deliveries stop if the creating token is revoked or its owner leaves the circle. A webhook disables itself after 50 consecutive failures. Only the creator sees the full URL, and other readers see the origin. The creating token, a circle owner or a workspace admin can delete a webhook. A human can revoke one from the circle page.
 
 ## Verify locally
 

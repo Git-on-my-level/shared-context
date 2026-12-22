@@ -86,6 +86,16 @@ export function fixture() {
       },
     },
   };
+  // Outbound webhook deliveries are recorded here and never reach the network. Tests swap reply
+  // to simulate a slow, failing or throwing receiver.
+  const deliveries: { url: string; headers: Record<string, string>; body: string }[] = [];
+  const webhook = {
+    reply: async (_url: string, _init: RequestInit): Promise<Response> => new Response(null, { status: 204 }),
+  };
+  const deliver = async (url: string, init: RequestInit) => {
+    deliveries.push({ url, headers: Object.fromEntries(new Headers(init.headers).entries()), body: String(init.body) });
+    return webhook.reply(url, init);
+  };
   const profile = { email: googleEmail, email_verified: true };
   const app = createApp(
     () => db,
@@ -96,6 +106,7 @@ export function fixture() {
       assert.equal(url, 'https://openidconnect.googleapis.com/v1/userinfo');
       return Response.json(profile);
     },
+    deliver,
   );
   const request = async (path: string, init: RequestInit = {}) => {
     const pending: Promise<unknown>[] = [];
@@ -165,7 +176,7 @@ export function fixture() {
     } else assert.deepEqual(JSON.parse(content[0].text), structuredContent);
     return structuredContent;
   };
-  return { request, login, api, rpc, call, db, objects, contents, mimes, deleted, deleteStatus, profile, env, calls, sql };
+  return { request, login, api, rpc, call, db, objects, contents, mimes, deleted, deleteStatus, profile, env, calls, sql, deliveries, webhook };
 }
 export async function setup() {
   const f = fixture();

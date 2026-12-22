@@ -967,6 +967,9 @@ async function viewCircle(seq, r) {
   const projectionsSlot = h('div', { class: 'projections-slot' });
   body.append(projectionsSlot);
   loadCircleProjections(c, projectionsSlot, seq);
+  const webhooksSlot = h('div', { class: 'webhooks-slot' });
+  body.append(webhooksSlot);
+  loadCircleWebhooks(c, webhooksSlot, seq);
   const add = manage ? [h('button', { type: 'button', class: 'secondary sm', onclick: () => addCircleMember(c) }, icon('plus'), 'Add member')] : [];
   const membersCard = h('section', { class: 'card flush' }, cardHead('Members', { pad: true, count: c.members_count, actions: c.role ? add : [] }), skeleton(2, 'flat'));
   body.append(membersCard);
@@ -1029,6 +1032,49 @@ function loadCircleProjections(circle, slot, seq) {
         list.append(row);
       }
       slot.replaceChildren(h('section', { class: 'card flush' }, cardHead('Shared views', { pad: true, count: projections.length }), list));
+    })
+    .catch(() => {});
+}
+
+// Agents create webhooks; people only see them and can revoke one. Shown only when the circle has any.
+function loadCircleWebhooks(circle, slot, seq) {
+  api('circles/' + enc(circle.slug) + '/webhooks')
+    .then(({ webhooks }) => {
+      if (!current(seq) || !slot.isConnected || !webhooks.length) return;
+      const list = h('ul', { class: 'rows' });
+      for (const w of webhooks) {
+        const status = !w.enabled ? pill('Disabled', 'warn') : w.failure_count ? pill('Failing', 'warn') : null;
+        const scope = w.tables_filter.length ? 'Tables ' + w.tables_filter.join(', ') : 'Every commit';
+        const last = w.last_delivered_at ? ' · Last sent ' + date(w.last_delivered_at) + (w.last_error ? ' (' + w.last_error + ')' : '') : ' · Not sent yet';
+        const info = h(
+          'div',
+          { class: 'who-text' },
+          h('span', { class: 'who-line' }, h('span', { class: 'mono truncate', title: w.url }, w.url), status),
+          h('small', null, scope + ' · By ' + (w.created_by_email || 'unknown') + last),
+        );
+        const row = h('li', { class: 'row' }, info);
+        if (w.can_delete)
+          row.append(
+            btn(
+              'Revoke',
+              () =>
+                confirmModal({
+                  title: 'Revoke webhook?',
+                  text: 'Commits in this circle stop being sent to ' + w.url + '. No circle data is deleted.',
+                  action: 'Revoke webhook',
+                  danger: true,
+                  work: async () => {
+                    await api('circles/' + enc(circle.slug) + '/webhooks/' + enc(w.id), 'DELETE');
+                    toast('Webhook revoked');
+                    route();
+                  },
+                }),
+              'ghost danger sm',
+            ),
+          );
+        list.append(row);
+      }
+      slot.replaceChildren(h('section', { class: 'card flush' }, cardHead('Webhooks', { pad: true, count: webhooks.length }), list));
     })
     .catch(() => {});
 }

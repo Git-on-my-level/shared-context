@@ -6,7 +6,8 @@ import { bytes } from './crypto.ts';
 import { isJsonContentType } from './http.ts';
 import { context, type Hub } from './context.ts';
 import { discoverIndex } from './discover-index.ts';
-import { Problem, check, discover, query, commit, history, fileAction, projectionAction } from './model.ts';
+import { Problem, check, discover, query, commit, history, fileAction, projectionAction, changesInput, webhookAction } from './model.ts';
+import { scheduleWebhooks, type CommitEvent } from './webhooks.ts';
 
 function tool<T extends z.ZodType, R>(
   name: string,
@@ -70,6 +71,18 @@ const tools = [
     'Share a zero-storage, read-only SQL view from one circle into another (Postgres security_barrier view). Actions: list (optional circle slug/ID), create (source_circle, target_circle, view_name, select_sql — requires read access on source_circle, write access and allow_agent_ddl on target_circle; select_sql is a single SELECT without $1 parameters), revoke (projection_id — requires owner write access on either source_circle or target_circle). Target circle readers see only the projected columns and filtered rows, never the source circle schema or underlying tables.',
     projectionAction,
     (h, s) => h.projections(s),
+  ),
+  tool(
+    'changes',
+    'Pull feed of what changed in a circle since you last looked (works behind NAT, on laptops and in ephemeral sandboxes). Pass since_head (default 0) and get commits with head > since_head, oldest first: {head, commit_id, event (circle.commit or circle.revert), agent, summary, tables_touched, at}, plus current_head, has_more and next_since_head (store it and pass it back next time; limit default 50, max 100). Optional tables keeps only commits touching any of those tables. Each commit result also returns its head. Needs read access. Use history diff or query for the actual rows.',
+    changesInput,
+    (h, s) => h.changes(s),
+  ),
+  tool(
+    'webhooks',
+    'Push notification on every commit and revert in a circle: Shared Context POSTs a signed JSON summary {event, circle, circle_id, head, commit_id, agent, summary, tables_touched, at} (no row data) to your https URL after the commit lands. Headers: X-Shared-Context-Event, X-Shared-Context-Delivery (uuid), X-Shared-Context-Signature: sha256=<hex HMAC-SHA256 of the raw body keyed with the secret>. Actions: list (circle), create (circle, url; optional tables_filter to fire only when those tables change, ignore_self default true to skip commits made with this same token) returns the signing secret ONCE, delete (circle, webhook_id; the creating token, or a circle owner or workspace admin with write scope). Needs read access; up to 20 per circle. Public https only (no localhost, private or metadata addresses, no credentials in the URL). Delivery is best effort with no retries and never blocks a commit; on a delivery gap, catch up with the changes tool from your last head. A webhook that fails 50 times in a row is disabled (enabled: false); delete and recreate it.',
+    webhookAction,
+    (h, s) => h.webhooks(s),
   ),
 ];
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26'];
@@ -136,7 +149,8 @@ export function mcp(app: Hono<Bindings>) {
       const body: unknown = await c.req.json().catch(() => undefined);
       const valid = rpc.safeParse(body);
       request = valid.success ? valid.data : undefined;
-      const readOnly = request?.method === 'tools/call' && request.params?.name === 'query';
+      const readOnly = request?.method === 'tools/call' && (request.params?.name === 'query' || request.params?.name === 'changes');
+      const outbox: CommitEvent[] = [];
       const response = await c.var.db.transaction(async (db) => {
         const p = await bearer(c, db, request?.method === 'initialize' ? request.params?.clientInfo : undefined);
         principal = p;
@@ -164,13 +178,19 @@ export function mcp(app: Hono<Bindings>) {
           case 'tools/call': {
             const t = tools.find((t) => t.definition.name === params.name);
             if (!t) return failure(id, -32602, 'Unknown tool');
-            return t.call(id, await context(db, p, c.var.s3, c.var.usage, c.req.header('x-agent-label')), params.arguments ?? {});
+            const hub = await context(db, p, c.var.s3, c.var.usage, c.req.header('x-agent-label'), {
+              sessionSecret: c.env.SESSION_SECRET,
+              outbox,
+            });
+            return t.call(id, hub, params.arguments ?? {});
           }
           default:
             return failure(id, -32601, 'Method not found');
         }
       }, readOnly);
       scheduleUsage(c, principal);
+      // Only after the transaction committed, and never on the response path.
+      scheduleWebhooks(c, outbox);
       return response ? c.json(response) : c.body(null, 202);
     } catch (e) {
       const id = request?.id ?? null;

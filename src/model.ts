@@ -189,6 +189,51 @@ export type ProjectionAction =
   | { action: 'list'; circle?: string }
   | { action: 'create'; source_circle: string; target_circle: string; view_name: string; select_sql: string }
   | { action: 'revoke'; projection_id: string };
+// Pull feed of commits after a head (the circle's commit sequence number), oldest first.
+const tableName = z.string().trim().min(1).max(63);
+export const changesInput = z.strictObject({
+  ...selector,
+  since_head: z.int().min(0).default(0),
+  limit: z.int().min(1).max(100).default(50),
+  tables: z.array(tableName).max(50).optional(),
+});
+export const webhookInput = z.strictObject({
+  url: z.string().trim().min(1).max(2048),
+  tables_filter: z.array(tableName).max(50).optional(),
+  ignore_self: z.boolean().optional(),
+});
+const webhookFields = {
+  list: [],
+  create: ['url', 'tables_filter', 'ignore_self'],
+  delete: ['webhook_id'],
+} as const;
+export const webhookAction = z
+  .strictObject({
+    action: z.enum(['list', 'create', 'delete']),
+    ...selector,
+    ...webhookInput.partial().shape,
+    webhook_id: id.optional(),
+  })
+  .superRefine((v, ctx) => {
+    const used: readonly string[] = webhookFields[v.action];
+    for (const f of ['url', 'webhook_id'])
+      if (used.includes(f) && v[f as keyof typeof v] === undefined)
+        ctx.addIssue({ code: 'custom', path: [f], message: f + ' is required for ' + v.action });
+    for (const f of Object.keys(v))
+      if (f !== 'action' && f !== 'circle' && v[f as keyof typeof v] !== undefined && !used.includes(f))
+        ctx.addIssue({ code: 'custom', path: [f], message: f + ' is not used by ' + v.action });
+  })
+  .transform((v): WebhookAction =>
+    v.action === 'create'
+      ? { action: 'create', circle: v.circle, url: v.url!, tables_filter: v.tables_filter, ignore_self: v.ignore_self }
+      : v.action === 'delete'
+        ? { action: 'delete', circle: v.circle, webhook_id: v.webhook_id! }
+        : { action: 'list', circle: v.circle },
+  );
+export type WebhookAction =
+  | { action: 'list'; circle?: string }
+  | { action: 'create'; circle?: string; url: string; tables_filter?: string[]; ignore_self?: boolean }
+  | { action: 'delete'; circle?: string; webhook_id: string };
 export const scopes = z
   .array(z.enum(['read', 'write']))
   .min(1)
