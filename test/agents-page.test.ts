@@ -60,7 +60,7 @@ function load<T>(name: string): T {
     assert.ok(start >= 0, fn + ' exists');
     return js.slice(start, js.indexOf('\n}\n', start) + 2);
   };
-  return new Function(pick('workspaceHandle') + pick('buildPrompt') + '\nreturn ' + name + ';')() as T;
+  return new Function(pick('workspaceHandle') + pick('setupCredentialSteps') + pick('buildPrompt') + pick('buildReconnectPrompt') + '\nreturn ' + name + ';')() as T;
 }
 
 test('workspace handles drop random slug suffixes and only disambiguate on a clash', async () => {
@@ -90,12 +90,29 @@ test('the quick-start prompt for a personal-<uuid> workspace uses the short hand
   const buildPrompt = load<(o: Record<string, unknown>) => string>('buildPrompt');
   const slug = 'personal-134ec817-6f6e-400a-9324-96481d086a19';
   const prompt = buildPrompt({ origin: 'https://hub.test', workspaceName: 'Personal', workspaceSlug: handle(slug), bootstrap: { code: 'scb_CODE', expires_at: null } });
-  assert.ok(prompt.includes('-o ~/.config/shared-context/personal.token)'));
-  assert.ok(prompt.includes('export SHARED_CONTEXT_TOKEN_PERSONAL="$(cat ~/.config/shared-context/personal.token)"'));
+  assert.match(prompt, /~\/.config\/shared-context\/personal\.token with mode 0600/);
   assert.ok(prompt.includes('claude mcp add --transport http shared-context-personal https://hub.test/mcp'));
   assert.ok(prompt.includes('"shared-context-personal"'));
   assert.ok(!prompt.includes('134ec817'), 'no UUID anywhere in the prompt');
-  assert.ok(!/SHARED_CONTEXT_TOKEN_PERSONAL_/.test(prompt));
+});
+
+test('setup and rotation prompts select authentication based on the agent runtime', async () => {
+  const base = {
+    origin: 'https://hub.test', workspaceName: 'Personal', workspaceSlug: 'personal',
+    bootstrap: { code: 'scb_CODE', expires_at: '2026-12-21T20:00:00Z' }, token: 'sc_NEVER_PASTE',
+  };
+  for (const name of ['buildPrompt', 'buildReconnectPrompt']) {
+    const prompt = load<(options: typeof base) => string>(name)(base);
+    assert.match(prompt, /Detect your runtime[\s\S]+MCP OAuth[\s\S]+SHARED_CONTEXT_TOKEN[\s\S]+mode 0600[\s\S]+session-only[\s\S]+fresh turn or container reset/);
+    assert.match(prompt, /POST to https:\/\/hub.test\/api\/tokens\/exchange with Authorization: Bearer scb_CODE/);
+    assert.match(prompt, /Never reuse a consumed code/);
+    assert.match(prompt, /Never put a permanent credential in prompts, commits, logs, or circle file storage/);
+    assert.doesNotMatch(prompt, /sc_NEVER_PASTE/);
+  }
+  const reconnect = load<(options: typeof base) => string>('buildReconnectPrompt')(base);
+  assert.match(reconnect, /replace the old secret there/);
+  assert.match(reconnect, /Clear a stale SHARED_CONTEXT_TOKEN override/);
+  assert.doesNotMatch(readFileSync('public/app.js', 'utf8'), /Copy as agent prompt/);
 });
 
 // Native replaceChildren/append stringify null as the text "null"; the h()/append() helpers skip it.

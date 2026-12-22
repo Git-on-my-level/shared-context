@@ -32,8 +32,8 @@ const HELP = [
   '  --workspace <handle> Use ~/.config/shared-context/<handle>.token (env SHARED_CONTEXT_WORKSPACE)',
   '  --help, --version',
   '',
-  'Token lookup order: --token-file, SHARED_CONTEXT_TOKEN_FILE, --workspace,',
-  'SHARED_CONTEXT_WORKSPACE, SHARED_CONTEXT_TOKEN, then ~/.config/shared-context/token.',
+  'Token lookup order: --token-file, SHARED_CONTEXT_TOKEN_FILE, SHARED_CONTEXT_TOKEN,',
+  '--workspace, SHARED_CONTEXT_WORKSPACE, then ~/.config/shared-context/token.',
   'Token files are re-read on a 401, so a rotated token needs no restart.',
   '',
 ].join('\n');
@@ -74,12 +74,12 @@ function resolveToken(args, env, home = homedir()) {
   const handle = args.workspace || env.SHARED_CONTEXT_WORKSPACE;
   if (args.tokenFile) return file(args.tokenFile);
   if (env.SHARED_CONTEXT_TOKEN_FILE) return file(env.SHARED_CONTEXT_TOKEN_FILE);
+  if (env.SHARED_CONTEXT_TOKEN && env.SHARED_CONTEXT_TOKEN.trim()) return { value: env.SHARED_CONTEXT_TOKEN.trim() };
   if (handle) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(handle) || handle.includes('..'))
       throw new Error('Invalid workspace handle: ' + handle);
     return { ...file(join(home, '.config', 'shared-context', handle + '.token')), handle, home };
   }
-  if (env.SHARED_CONTEXT_TOKEN && env.SHARED_CONTEXT_TOKEN.trim()) return { value: env.SHARED_CONTEXT_TOKEN.trim() };
   return file(join(home, '.config', 'shared-context', 'token'));
 }
 

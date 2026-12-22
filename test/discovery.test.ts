@@ -43,6 +43,11 @@ test('llms.txt and agents.md cover connecting, tools, concurrency, files and fre
     'request_upload', 'finalize_upload', 'register', 'sha256', 'v_stale_queue', 'review_by',
     ...publicTools.map((t) => t.name),
   ]) assert.ok(agents.includes(needle), 'agents.md missing ' + needle);
+  for (const doc of [agents, llms]) {
+    assert.match(doc, /Detect your runtime[\s\S]+MCP OAuth[\s\S]+SHARED_CONTEXT_TOKEN[\s\S]+mode 0600[\s\S]+session-only[\s\S]+fresh turn or container reset/);
+    assert.match(doc, /Never reuse a consumed code/);
+    assert.match(doc, /Never put permanent credentials in prompts, commits, logs, or circle file storage/);
+  }
   assert.ok(!/<script|javascript:/i.test(agents + llms));
 });
 

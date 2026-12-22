@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "bin": {
-    "sc-mcp": "./bin/sc-mcp.mjs"
+    "sc-mcp": "./bin/sc-mcp.mjs",
+    "sc-md-sync": "./bin/sc-md-sync.ts"
   },
   "engines": {
     "node": ">=22.13"

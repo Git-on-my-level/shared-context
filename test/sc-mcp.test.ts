@@ -91,7 +91,7 @@ test('the script has no dependencies beyond Node built-ins', async () => {
   for (const name of imports) assert.match(name, /^node:/);
 });
 
-test('token precedence: token file, env file, workspace, env workspace, env token, default file', async () => {
+test('token precedence: explicit token files, host env token, workspace files, default file', async () => {
   const home = mkdtempSync(join(tmpdir(), 'sc-mcp-home-'));
   mkdirSync(join(home, '.config', 'shared-context'), { recursive: true });
   const dir = join(home, '.config', 'shared-context');
@@ -112,8 +112,11 @@ test('token precedence: token file, env file, workspace, env workspace, env toke
     assert.equal(await call(['--token-file', flagFile, '--workspace', 'team'], all), 'Bearer flag-file-token');
     assert.equal(await call(['--workspace', 'team'], all), 'Bearer env-file-token');
     const { SHARED_CONTEXT_TOKEN_FILE: _f, ...noFile } = all;
-    assert.equal(await call(['--workspace', 'team'], noFile), 'Bearer team-token');
-    assert.equal(await call([], noFile), 'Bearer env-workspace-token');
+    assert.equal(await call(['--workspace', 'team'], noFile), 'Bearer env-token');
+    assert.equal(await call(['--workspace', 'missing'], noFile), 'Bearer env-token');
+    assert.equal(await call(['--workspace', 'team'], { ...noFile, SHARED_CONTEXT_TOKEN: ' ' }), 'Bearer team-token');
+    assert.equal(await call([], noFile), 'Bearer env-token');
+    assert.equal(await call([], { SHARED_CONTEXT_WORKSPACE: 'envws' }), 'Bearer env-workspace-token');
     assert.equal(await call([], { SHARED_CONTEXT_TOKEN: ' env-token \n' }), 'Bearer env-token');
     assert.equal(await call([], {}), 'Bearer default-token');
     const tilde = await call(['--token-file', '~/.config/shared-context/team.token'], {});
@@ -333,17 +336,14 @@ test('Worker serves /sc-mcp.mjs as JavaScript, identical to bin/sc-mcp.mjs, and 
 
 test('the quick-start prompt offers the sc-mcp stdio bridge next to direct HTTP', async () => {
   const js = readFileSync(join(root, 'public', 'app.js'), 'utf8');
-  const start = js.indexOf('function buildPrompt(');
-  const buildPrompt = new Function(js.slice(start, js.indexOf('\n}\n', start) + 2) + '\nreturn buildPrompt;')() as (o: Record<string, unknown>) => string;
-  const base = { origin: 'https://hub.test', workspaceName: 'Acme', workspaceSlug: 'acme' };
-  const scoped = buildPrompt({ ...base, bootstrap: { code: 'scb_CODE', expires_at: null } });
+  const start = js.indexOf('function setupCredentialSteps(');
+  const promptStart = js.indexOf('function buildPrompt(');
+  const buildPrompt = new Function(js.slice(start, js.indexOf('\n}\n', promptStart) + 2) + '\nreturn buildPrompt;')() as (o: Record<string, unknown>) => string;
+  const scoped = buildPrompt({ origin: 'https://hub.test', workspaceName: 'Acme', workspaceSlug: 'acme', bootstrap: { code: 'scb_CODE' } });
   assert.ok(scoped.includes('curl -fsSL https://hub.test/sc-mcp.mjs -o ~/.local/bin/sc-mcp && chmod +x ~/.local/bin/sc-mcp'));
-  assert.ok(scoped.includes('"command": "sc-mcp", "args": ["--url", "https://hub.test/mcp", "--workspace", "acme"]'));
-  assert.ok(scoped.includes('claude mcp add --transport http shared-context-acme https://hub.test/mcp'), 'direct HTTP stays');
-  const manual = buildPrompt({ ...base, token: 'sc_secret' });
-  assert.ok(manual.includes('"args": ["--url", "https://hub.test/mcp"]'));
-  assert.ok(manual.includes('(or SHARED_CONTEXT_TOKEN)'));
-  assert.ok(!scoped.includes('sc_secret') && !scoped.includes('sc-mcp --token'));
+  assert.ok(scoped.includes('"command": "sc-mcp", "args": ["--url","https://hub.test/mcp","--workspace","acme"]'));
+  assert.ok(scoped.includes('claude mcp add --transport http shared-context-acme https://hub.test/mcp'));
+  assert.match(scoped, /reads SHARED_CONTEXT_TOKEN before the workspace token file/);
 });
 
 test('a missing token says why: no file, an unused default token, an empty file', async () => {

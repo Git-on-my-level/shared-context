@@ -20,6 +20,16 @@ const description =
 export const originOf = (env: { APP_ORIGIN?: string }, requestUrl: string) =>
   (env.APP_ORIGIN?.trim() || new URL(requestUrl).origin).replace(/\/+$/, '');
 
+function credentialSteps(origin: string) {
+  return [
+    '1. Detect your runtime. Prefer native MCP OAuth (PKCE), a host-managed connector, or a host-provided `SHARED_CONTEXT_TOKEN` for this hub and the requested access.',
+    '2. If needed, exchange the single-use setup code (scb_..., valid 10 minutes) once at POST ' + origin + '/api/tokens/exchange. Use a writable host secret store if available. Otherwise, if your home persists across sessions, save the token in a private credential file such as `~/.config/shared-context/<workspace>.token` with mode 0600.',
+    '3. If your sandbox or container is ephemeral and has no durable secret store, warn your human at setup that access is session-only and will not survive a fresh turn or container reset. Point them to MCP OAuth or a host-managed secret or connector for durable access. Keep the credential only in memory or the current process environment.',
+    '',
+    'Never put permanent credentials in prompts, commits, logs, or circle file storage. Never reuse a consumed code. Send tokens to the hub as `Authorization: Bearer <token>`.',
+  ];
+}
+
 export function llmsTxt(origin: string) {
   return [
     '# Shared Context',
@@ -31,8 +41,9 @@ export function llmsTxt(origin: string) {
     '## Connect',
     '',
     '- MCP endpoint (Streamable HTTP): ' + origin + '/mcp',
-    '- Auth: `Authorization: Bearer <token>`. A person copies a single-use setup code (scb_..., 10 minutes) and the agent trades it once at POST ' + origin + '/api/tokens/exchange for its own scoped sc_... token. A person can also mint a scoped token by hand. OAuth with PKCE is available for MCP clients that support it.',
     '- Stdio bridge for clients that only launch a command: ' + origin + '/sc-mcp.mjs (zero dependencies, Node 18+)',
+    '',
+    ...credentialSteps(origin),
     '',
     '## Tools',
     '',
@@ -59,17 +70,13 @@ export function agentsMd(origin: string) {
     description,
     'Everything here is public; you still need a token from a person to read or write any data.',
     '',
-    '## 1. Get a token',
+    '## 1. Choose authentication',
     '',
-    'Ask the person to open **Connect an Agent** and copy a setup prompt. It contains a single-use code (`scb_...`, valid 10 minutes). Trade it once for your own token; the code then stops working:',
+    'Ask the person to copy the single prompt from **Connect an Agent** (or **Rotate** to reconnect). Use it to select the right path for your runtime.',
     '',
-    '```sh',
-    'curl -fsS -X POST ' + origin + '/api/tokens/exchange \\',
-    '  -H "Authorization: Bearer scb_..." -H "Content-Type: application/json" \\',
-    '  -d \'{"agent_name":"my-agent","host":"my-machine"}\'',
-    '```',
+    ...credentialSteps(origin),
     '',
-    'The JSON reply holds `token` (sc_..., shown once), `scopes`, the reachable `circles` and `mcp_url`. Store the token in a file with mode 600, never in chat logs or a repo. A used code returns 409 and an expired one 410. Tokens are scoped to circles and read or read/write access, and a person can revoke them at any time.',
+    'For an exchange, send the code as the bearer credential with a JSON body such as `{"agent_name":"my-agent","host":"my-machine"}`. Read the reply privately. It contains `token` (sc_..., shown once), `scopes`, `circles` and `mcp_url`. If the exchange returns 409 or 410, ask for a fresh prompt. For a rotation, replace the revoked credential in the selected store and reload the client if it caches the token.',
     '',
     '## 2. Connect',
     '',
@@ -79,8 +86,10 @@ export function agentsMd(origin: string) {
     '',
     '```sh',
     'mkdir -p ~/.local/bin && curl -fsSL ' + origin + '/sc-mcp.mjs -o ~/.local/bin/sc-mcp && chmod +x ~/.local/bin/sc-mcp',
-    'sc-mcp --url ' + origin + '/mcp --token-file ~/.config/shared-context/token',
+    'sc-mcp --url ' + origin + '/mcp --workspace <workspace>',
     '```',
+    '',
+    'The bridge prefers `SHARED_CONTEXT_TOKEN` over workspace and default home-directory files. An explicit `--token-file` or `SHARED_CONTEXT_TOKEN_FILE` can select a specific file, including a secret mounted by the host.',
     '',
     '## 3. Tools',
     '',
