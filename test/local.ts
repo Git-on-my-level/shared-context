@@ -233,16 +233,22 @@ export function local(legacy = false) {
         ...views.map(({ name }) => ({ name, kind: 'view', columns: [] })),
       ];
     }
-    const read = s.startsWith('SELECT CASE WHEN sum');
-    if (read) s = s.split('FROM (')[2].split(') AS r LIMIT')[0];
-    // SQLite has no data-modifying WITH: run the inner row change and apply the same row and byte caps.
-    const returning = s.startsWith('WITH sc_returning AS (')
+    // SQLite has no data-modifying WITH. Execute the inner statement and mirror boundRows.
+    const returning = s.startsWith('WITH sc_returning AS (');
+    const read = s.startsWith('SELECT CASE WHEN seq = 1');
+    const bounds = read || returning
       ? {
-          bytes: Number(/\)<=(\d+) THEN payload/.exec(s)![1]),
-          rows: Number(/LIMIT (\d+)\) AS bounded/.exec(s)![1]),
+          rows: Number(/seq <= (\d+)/.exec(s)![1]),
+          bytes: Number(/PRECEDING\) <= (\d+)/.exec(s)![1]),
+          columnBytes: Number(/octet_length\(value::text\) > (\d+)/.exec(s)![1]),
+          sample: Number(/LIMIT (\d+)\) AS r\s+\) AS bounded ORDER BY seq$/.exec(s)![1]),
         }
       : null;
-    if (returning) s = s.slice('WITH sc_returning AS ('.length, s.lastIndexOf(') SELECT CASE WHEN sum'));
+    if (returning) s = s.slice('WITH sc_returning AS ('.length, s.lastIndexOf(') SELECT CASE WHEN seq = 1'));
+    if (read) {
+      const source = 'FROM (SELECT * FROM (';
+      s = s.slice(s.indexOf(source) + source.length, s.lastIndexOf(') AS sampled LIMIT'));
+    }
     // Row-lock clauses are no-ops on one SQLite connection.
     s = s.replace(/ FOR (NO KEY |KEY )?(UPDATE|SHARE)( OF \w+)?( SKIP LOCKED| NOWAIT)?/gi, '');
     if (s.includes('jsonb_populate_record') || s.includes('to_jsonb(t.*)')) {
@@ -311,16 +317,22 @@ export function local(legacy = false) {
     const bindings = Object.fromEntries(args.map((v, i) => ['$' + (i + 1), v]));
     const stmt = sql.prepare(s);
     const rows = numbered ? stmt.all(bindings) : stmt.all(...args);
-    if (returning) {
+    if (bounds) {
       let used = 0;
-      return rows.slice(0, returning.rows).map((row) => {
-        const payload = JSON.stringify(row);
+      return rows.slice(0, bounds.sample).map((row, i) => {
+        const capped = Object.fromEntries(Object.entries(row).map(([key, value]) => {
+          const size = Buffer.byteLength(JSON.stringify(value));
+          return [key, size > bounds.columnBytes ? { $truncated_bytes: size } : value];
+        }));
+        const payload = JSON.stringify(capped);
         used += Buffer.byteLength(payload);
-        return { payload: used <= returning.bytes ? payload : null, total: rows.length };
+        return {
+          payload: i === 0 || (i < bounds.rows && used <= bounds.bytes) ? payload : null,
+          total: rows.length,
+        };
       });
     }
     return rows.map((row) => {
-      if (read) return { payload: JSON.stringify(row) };
       for (const k of [...arrays, ...(raw ? [] : json)])
         if (row[k]) row[k] = JSON.parse(String(row[k]));
       for (const k of ['truncated', 'shared_executor', 'allow_agent_ddl', 'ignore_self', 'enabled', 'writer'])

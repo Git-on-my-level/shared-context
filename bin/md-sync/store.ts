@@ -168,10 +168,11 @@ export class Store {
 
   async noteBytes(sha: string) {
     const buffers: Buffer[] = [];
-    for await (const row of this.pages<{ chunk_no: number; bytes_hex: string }, number>(
-      'SELECT chunk_no, bytes_hex FROM md_sync_note_chunks WHERE sha256=$1 AND chunk_no>$2 ORDER BY chunk_no LIMIT 100',
+    // Query rows cap any single column at 8 KiB, so read each hex chunk (up to 12,000 characters) in slices.
+    for await (const row of this.pages<{ chunk_no: number; h0: string; h1: string; h2: string }, number>(
+      'SELECT chunk_no, substr(bytes_hex, 1, 4096) AS h0, substr(bytes_hex, 4097, 4096) AS h1, substr(bytes_hex, 8193, 4096) AS h2 FROM md_sync_note_chunks WHERE sha256=$1 AND chunk_no>$2 ORDER BY chunk_no LIMIT 100',
       [sha], -1, (row) => row.chunk_no,
-    )) buffers.push(Buffer.from(row.bytes_hex, 'hex'));
+    )) buffers.push(Buffer.from(row.h0 + row.h1 + row.h2, 'hex'));
     return Buffer.concat(buffers);
   }
 
