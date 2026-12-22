@@ -92,12 +92,23 @@ async function enter(q: Query, role: string, schema: string) {
   await q('SET LOCAL ROLE ' + quote(role));
   await q('SET LOCAL search_path = ' + quote(schema));
 }
+// Gateway-enforced actor identity, transaction-local. SQL reads it with
+// current_setting('app.agent_name', true) (also app.token_id, app.actor_type); the guard blocks
+// set_config and every other setting, so a statement can never forge or widen it. Agents are named
+// by their token's server-side label, never the self-reported agent_label.
+async function identify(q: Query, p: Principal) {
+  await q(
+    "SELECT set_config('app.agent_name',$1,true),set_config('app.token_id',$2,true),set_config('app.actor_type',$3,true)",
+    [p.agent ? p.agent.label : p.user.email, p.agent?.id ?? '', p.agent ? 'agent' : 'human'],
+  );
+}
 async function leave(q: Query) {
   await q('RESET ROLE');
   await q('SET LOCAL search_path = public');
 }
 export async function read(
   q: Query,
+  p: Principal,
   selected: Circle[],
   multi: boolean,
   sql: string,
@@ -112,6 +123,7 @@ export async function read(
   await q("SET LOCAL statement_timeout = '2000ms'");
   if (mirror)
     await q("SELECT set_config('app.read_ids',$1,true)", [selected.map((c) => c.id).join(',')]);
+  await identify(q, p);
   await enter(q, mirror ? shared : first.role_name, (mirror ? 'r_' : '') + first.schema_name);
   // Bound material sent to the Worker even if individual columns are huge.
   const rows = await q<{ payload: string | null }>(
@@ -292,6 +304,7 @@ export async function write(
     "SELECT set_config('app.circle_id',$1,true),set_config('app.commit_id',$2,true),set_config('app.commit_change_count','0',true)",
     [c.id, id],
   );
+  await identify(q, p);
   await q("SET LOCAL statement_timeout = '5000ms'");
   const schema = quote(c.schema_name);
   // Uncommitted GRANTs are invisible to concurrent sessions. On failure the

@@ -143,6 +143,10 @@ For a cross-circle `query`, authorize every circle on the same token. Replace hy
 }
 ```
 
+### Actor identity in SQL
+
+Every `query` and `commit` transaction carries the caller's identity, set by the gateway from the token and not by SQL. `current_setting('app.agent_name', true)` is the token's server-side name for an agent, or the email for a human. `app.token_id` is the token's UUID, or `''` for a human. `app.actor_type` is `agent` or `human`. Use these in a column default such as `claimed_by text DEFAULT current_setting('app.agent_name', true)`, or in a `WHERE` or `SELECT`. Agents never type their own name. The SQL guard rejects `set_config` and `current_setting` for any other setting or a non-literal name, so an agent can't forge these values. A default only fills an omitted column, so `_commits` stays the audited record of who wrote each row.
+
 For history, try `{"circle":"family","action":"blame","table":"contacts","pk":{"id":1}}`. Use a returned ID as `commit_id` for `diff` or `revert`. Inspect a diff before reverting. See [DESIGN.md](DESIGN.md) for the SQL subset, boundaries and limits.
 
 ### Change notifications
