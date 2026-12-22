@@ -5,6 +5,7 @@
 import type { Ctx } from './auth.ts';
 import { base64, bytes, hex, hmac, random, unbase64 } from './crypto.ts';
 import { check, found, Problem, reaches, type Circle, type Database, type Query, type Token } from './model.ts';
+import { hasSchemaStatements } from './sql-guard.ts';
 
 export const WEBHOOK_CAP = 20;
 // Consecutive failed deliveries before a webhook switches itself off (enabled: false).
@@ -136,6 +137,7 @@ type CommitRow = {
   tables_touched: string[];
   created_at: string | Date;
 };
+type ChangeRow = CommitRow & { row_changes_count: number; sql_text: string };
 const commitFields =
   'seq AS head,id AS commit_id,circle_id,reverts_commit_id,author_agent_label,message,tables_touched,created_at';
 export function formatCommit(r: CommitRow) {
@@ -152,22 +154,28 @@ export function formatCommit(r: CommitRow) {
 export type ChangesInput = { since_head: number; limit: number; tables?: string[] };
 export async function changes(q: Query, c: Pick<Circle, 'id' | 'slug'>, input: ChangesInput) {
   // Pin the page to the head read first, so a commit landing mid-request is never skipped.
-  const [{ head }] = await q<{ head: number | string | null }>(
-    'SELECT max(seq) AS head FROM commits WHERE circle_id=$1',
+  const [state] = await q<{ head: number | string }>(
+    'SELECT coalesce(h.seq,0) AS head FROM circles c LEFT JOIN commits h ON h.id=c.head_commit_id WHERE c.id=$1',
     [c.id],
   );
-  const current = Number(head ?? 0);
+  const current = Number(found(state).head);
+  if (input.since_head > current)
+    throw new Problem(400, 'since_head exceeds the current head', { current_head: current, since_head: input.since_head });
   const params: unknown[] = [c.id, input.since_head, current, input.limit + 1];
   const tables = input.tables?.length ? input.tables : undefined;
   if (tables) params.push(tables);
-  const rows = await q<CommitRow>(
-    `SELECT ${commitFields} FROM commits WHERE circle_id=$1 AND seq>$2 AND seq<=$3` +
+  const rows = await q<ChangeRow>(
+    `SELECT ${commitFields},row_changes_count,sql_text FROM commits WHERE circle_id=$1 AND seq>$2 AND seq<=$3` +
       (tables ? ' AND tables_touched && $5::text[]' : '') +
       ' ORDER BY seq LIMIT $4',
     params,
   );
   const has_more = rows.length > input.limit;
-  const commits = rows.slice(0, input.limit).map(formatCommit);
+  const commits = rows.slice(0, input.limit).map((row) => ({
+    ...formatCommit(row),
+    row_changes_count: row.row_changes_count,
+    schema: !row.reverts_commit_id && hasSchemaStatements(row.sql_text),
+  }));
   return {
     circle: c.slug,
     circle_id: c.id,
@@ -175,7 +183,7 @@ export async function changes(q: Query, c: Pick<Circle, 'id' | 'slug'>, input: C
     since_head: input.since_head,
     has_more,
     // Pass this back as since_head. With a tables filter it can skip past non-matching commits.
-    next_since_head: has_more ? commits[commits.length - 1].head : Math.max(current, input.since_head),
+    next_since_head: has_more ? commits[commits.length - 1].head : current,
     commits,
     untrusted_content: true,
   };

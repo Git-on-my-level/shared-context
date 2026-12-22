@@ -301,23 +301,35 @@ test('changes feed pages by head with has_more, tables filter and read permissio
     { ...empty, untrusted_content: undefined },
     { circle: 'family', circle_id: f.circle.id, current_head: 0, since_head: 0, has_more: false, next_since_head: 0, commits: [], untrusted_content: undefined },
   );
-  await f.commit('CREATE TABLE a(id int PRIMARY KEY); CREATE TABLE b(id int PRIMARY KEY)', 'Tables');
-  await f.commit('INSERT INTO a VALUES(1)', 'One a');
-  await f.commit('INSERT INTO b VALUES(1)', 'One b');
-  const last = await f.commit('INSERT INTO a VALUES(2)', 'Two a');
+  const initial = (await f.run('discover')).circles[0];
+  assert.deepEqual([initial.head, initial.head_commit_id], [0, null]);
+  await f.commit('CREATE TABLE a(id int PRIMARY KEY, note text); CREATE TABLE b(id int PRIMARY KEY)', 'Tables');
+  await f.commit("INSERT INTO a VALUES(1,'; CREATE TABLE ignored')", 'One a');
+  const oneB = await f.commit('INSERT INTO b VALUES(1)', 'One b');
+  const skipped = await f.commit('DELETE FROM b WHERE id=99', 'Empty delete');
+  assert.deepEqual([skipped.skipped, skipped.commit_id, skipped.head, skipped.head_commit_id, skipped.returning],
+    [true, null, oneB.head, oneB.commit_id, []]);
+  const last = await f.commit('/* mixed batch */ CREATE TABLE c(id int PRIMARY KEY); INSERT INTO a (id) VALUES(2)', 'Two a');
   await f.run('history', { action: 'revert', commit_id: last.commit_id });
 
   const page1 = await f.run('changes', { limit: 2 });
   assert.deepEqual(page1.commits.map((c: { head: number }) => c.head), [1, 2]);
   assert.deepEqual([page1.current_head, page1.has_more, page1.next_since_head], [5, true, 2]);
-  assert.deepEqual(Object.keys(page1.commits[0]), ['head', 'commit_id', 'event', 'agent', 'summary', 'tables_touched', 'at']);
-  assert.deepEqual(page1.commits[1], { ...page1.commits[1], event: 'circle.commit', agent: 'Agent', summary: 'One a', tables_touched: ['a'] });
+  assert.deepEqual([page1.commits[0].row_changes_count, page1.commits[0].schema], [0, true]);
+  assert.deepEqual(page1.commits[1], {
+    head: 2, commit_id: page1.commits[1].commit_id, event: 'circle.commit', agent: 'Agent',
+    summary: 'One a', tables_touched: ['a'], at: page1.commits[1].at, row_changes_count: 1, schema: false,
+  });
   const page2 = await f.run('changes', { since_head: page1.next_since_head, limit: 2 });
   assert.deepEqual(page2.commits.map((c: { head: number }) => c.head), [3, 4]);
+  assert.deepEqual([page2.commits[1].row_changes_count, page2.commits[1].schema], [1, true]);
   const page3 = await f.run('changes', { since_head: page2.next_since_head, limit: 2 });
   assert.deepEqual(page3.commits.map((c: { head: number; event: string }) => [c.head, c.event]), [[5, 'circle.revert']]);
   assert.deepEqual([page3.has_more, page3.next_since_head], [false, 5]);
+  assert.deepEqual([page3.commits[0].row_changes_count, page3.commits[0].schema], [1, false]);
   assert.deepEqual((await f.run('changes', { since_head: 5 })).commits, []);
+  const future = await f.run('changes', { since_head: 6 }, 400);
+  assert.deepEqual([future.current_head, future.since_head], [5, 6]);
 
   const onlyB = await f.run('changes', { tables: ['b'] });
   assert.deepEqual(onlyB.commits.map((c: { summary: string }) => c.summary), ['Tables', 'One b']);
@@ -339,6 +351,7 @@ test('changes feed pages by head with has_more, tables filter and read permissio
   const polled = await json(await f.request('/api/circles/family/changes?since_head=4', { headers: { authorization: 'Bearer ' + f.token.token } }));
   assert.deepEqual(polled.commits.map((c: { head: number }) => c.head), [5]);
   await f.a('/circles/family/changes?limit=500', 'GET', undefined, 400);
+  await f.a('/circles/family/changes?since_head=6', 'GET', undefined, 400);
 
   // Read access is required: non-members, tokens without the circle and anonymous callers are refused.
   const other = (await f.a('/circles', 'POST', { name: 'Private', slug: 'private', template: 'blank' }, 201)).circle;

@@ -167,7 +167,7 @@ test('register honors expected_head and agent_label like commit, and a head conf
   const t = await circles();
   const docs = await t.mk('docs', 'starter');
   const a = await t.put(docs, 'a.csv');
-  const head = (await docs.run('discover')).circles[0].head_commit_id;
+  const head = (await docs.run('discover')).circles[0].head;
   const ok = await docs.run('files', {
     action: 'finalize_upload', file_id: a.id, register: {}, expected_head: head, agent_label: 'astra-bot',
   });
@@ -181,8 +181,10 @@ test('register honors expected_head and agent_label like commit, and a head conf
   assert.equal(stale.registered, false);
   assert.equal(stale.register_code, 'head_conflict');
   assert.equal(stale.head_commit_id, ok.commit_id);
+  assert.equal(stale.head, ok.head);
+  assert.equal(stale.commits_since, 1);
   assert.equal((await docs.run('query', { sql: 'SELECT count(*) AS n FROM files' })).rows[0].n, 1);
-  const retry = await docs.run('files', { action: 'finalize_upload', file_id: b.id, register: {}, expected_head: stale.head_commit_id });
+  const retry = await docs.run('files', { action: 'finalize_upload', file_id: b.id, register: {}, expected_head: stale.head });
   assert.equal(retry.registered, true);
   assert.equal((await docs.run('query', { sql: 'SELECT count(*) AS n FROM files' })).rows[0].n, 2);
 });

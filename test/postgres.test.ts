@@ -171,8 +171,45 @@ test('column diffs, PK blame, author, reverse-order undo and conflicting edits',
     { id: 2, a: 'y', b: 'saved' },
   ]);
   await commit("UPDATE t SET a='later' WHERE id=1");
-  await run('history', { action: 'revert', commit_id: first.commit_id }, 409);
+  const conflict = await run('history', { action: 'revert', commit_id: first.commit_id }, 409);
+  assert.deepEqual([conflict.code, conflict.table, conflict.pk], ['revert_conflict', 't', { id: 1 }]);
   assert.equal((await run('query', { sql: 'SELECT * FROM t' })).rows.length, 2);
+});
+
+test('revert requires the human author or circle owner and a target can be reverted once', async () => {
+  const { a, call, login, api, circle, run, commit } = await setup();
+  const seed = await commit('CREATE TABLE t(id int PRIMARY KEY); INSERT INTO t VALUES(1)');
+  await a('/circles/family/members', 'POST', { email: 'bob@example.test', role: 'editor' }, 201);
+  const bob = api(await login('bob@example.test'));
+  const bobToken = async (label: string) =>
+    (await bob('/tokens', 'POST', { label, scopes: ['read', 'write'], allowed_circle_ids: [circle.id] }, 201)).token;
+  const editor = await bobToken('Writer');
+  const otherToken = await bobToken('Undo');
+  const revert = (commit_id: string) => ({ action: 'revert', commit_id });
+  await call(editor, 'history', revert(seed.commit_id), 403);
+  assert.deepEqual((await run('query', { sql: 'SELECT id FROM t' })).rows, [{ id: 1 }]);
+
+  const edit = await call(editor, 'commit', { message: 'Insert', sql: 'INSERT INTO t VALUES(2)' });
+  const authorUndo = await call(otherToken, 'history', revert(edit.commit_id));
+  assert.equal(authorUndo.reverts_commit_id, edit.commit_id);
+  const repeat = await call(editor, 'history', revert(edit.commit_id), 409);
+  assert.equal(repeat.code, 'already_reverted');
+  assert.equal((await run('discover')).circles[0].head, authorUndo.head);
+  const secondEdit = await call(editor, 'commit', { message: 'Another insert', sql: 'INSERT INTO t VALUES(3)' });
+  const undone = await run('history', revert(secondEdit.commit_id));
+  assert.equal(undone.reverts_commit_id, secondEdit.commit_id);
+  assert.deepEqual((await run('query', { sql: 'SELECT id FROM t ORDER BY id' })).rows, [{ id: 1 }]);
+});
+
+test('reverting a delete reports the primary key if it has been reused', async () => {
+  const { run, commit } = await setup();
+  await commit("CREATE TABLE t(id int PRIMARY KEY, name text); INSERT INTO t VALUES(1,'original')");
+  const removed = await commit('DELETE FROM t WHERE id=1');
+  const replacement = await commit("INSERT INTO t VALUES(1,'replacement')");
+  const conflict = await run('history', { action: 'revert', commit_id: removed.commit_id }, 409);
+  assert.deepEqual([conflict.code, conflict.table, conflict.pk], ['revert_conflict', 't', { id: 1 }]);
+  assert.equal((await run('discover')).circles[0].head, replacement.head);
+  assert.deepEqual((await run('query', { sql: 'SELECT * FROM t' })).rows, [{ id: 1, name: 'replacement' }]);
 });
 test('bulk history retains 500 rows and counts the rest; queries truncate; incomplete undo refused', async () => {
   const { run, commit } = await setup();

@@ -149,13 +149,15 @@ test('discover puts a compact index in content[0].text and the full structure in
   const stmts = ['CREATE TABLE items (id text PRIMARY KEY, title text, status text, review_by text, notes text)'];
   for (let i = 0; i < 6; i++) stmts.push('CREATE TABLE t' + i + ' (id text PRIMARY KEY, a text, b text, c text, d text)');
   stmts.push('CREATE VIEW v_stale AS SELECT id FROM items');
-  await t.run('commit', { message: 'shape', sql: stmts.join(';\n') });
+  const shaped = await t.run('commit', { message: 'shape', sql: stmts.join(';\n') });
   const raw = async (args: Record<string, unknown>) =>
     (await (await t.rpc(t.rw.token, 'tools/call', { name: 'discover', arguments: args })).json()).result;
   const full = await raw({ circle: 'docs', detail: 'full' });
   const text: string = full.content[0].text;
   assert.match(text, /^discover \(full\)/);
-  assert.match(text, /app\/docs|[\w-]+\/docs role=owner write=true allow_agent_ddl=true head=[0-9a-f-]{36}/);
+  assert.match(text, /[\w-]+\/docs role=owner write=true allow_agent_ddl=true head=2\n/);
+  assert.equal(full.structuredContent.circles[0].head, shaped.head);
+  assert.equal(full.structuredContent.circles[0].head_commit_id, shaped.commit_id);
   assert.match(text, /items(\(0\))?\[id\*,title,status,review_by,notes\]/);
   assert.match(text, /structuredContent/);
   const structured = JSON.stringify(full.structuredContent);
