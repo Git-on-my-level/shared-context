@@ -286,7 +286,8 @@ export function local(legacy = false) {
       (read ||
         (/^(INSERT INTO|CREATE TABLE|UPDATE |DELETE FROM)/i.test(s) &&
           !s.startsWith('UPDATE circles') &&
-          !s.startsWith('UPDATE commits')))
+          !s.startsWith('UPDATE commits') &&
+          s !== 'DELETE FROM commits WHERE id=$1'))
     ) {
       s = s
         .replaceAll('"r_c_', '"c_')

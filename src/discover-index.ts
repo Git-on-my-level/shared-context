@@ -7,7 +7,7 @@ type Circ = {
   slug: string;
   role: string;
   allow_agent_ddl: boolean;
-  head_commit_id: string | null;
+  head: number;
   permissions: { write: boolean };
   tables?: Table[];
   freshness?: { last_commit_at: string | null; stale_count: number | null; stale_reason?: string; unregistered_files_count: number | null };
@@ -36,7 +36,7 @@ export function discoverIndex(v: DiscoverValue) {
   for (const c of v.circles) {
     out.push(
       c.workspace_slug + '/' + c.slug + ' role=' + c.role + ' write=' + c.permissions.write +
-        ' allow_agent_ddl=' + c.allow_agent_ddl + ' head=' + (c.head_commit_id ?? 'none'),
+        ' allow_agent_ddl=' + c.allow_agent_ddl + ' head=' + c.head,
     );
     const f = c.freshness;
     if (f)

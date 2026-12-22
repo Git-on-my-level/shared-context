@@ -90,7 +90,11 @@ async function hub() {
       allowed_circle_ids: [circle.id],
     }));
   });
-  const app = createApp(() => database, () => devStorage(origin, secret).storage);
+  const deliveries: string[] = [];
+  const app = createApp(() => database, () => devStorage(origin, secret).storage, undefined, async (_url, init) => {
+    deliveries.push(String(init.body));
+    return new Response(null, { status: 204 });
+  });
   const pending: Promise<unknown>[] = [];
   const ctx = { waitUntil: (t: Promise<unknown>) => void pending.push(t), passThroughOnException() {}, props: {} };
   let id = 0;
@@ -124,7 +128,7 @@ async function hub() {
     await Promise.allSettled(pending);
     await pg.close();
   }
-  return { raw, call, commit, query, close };
+  return { raw, call, commit, query, close, deliveries, flush: () => Promise.all(pending), pg };
 }
 
 test('commit returns RETURNING rows per statement on real Postgres and keeps the audit trail', async () => {
@@ -179,6 +183,18 @@ test('commit returns RETURNING rows per statement on real Postgres and keeps the
     ])
       await h.commit(sql, {}, 400);
     assert.equal((await h.query('SELECT count(*)::int AS n FROM tasks'))[0].n, 2);
+
+    // A reused key can obstruct the inverse of a delete. Rolls back the other inverse too.
+    const revert = { circle: 'family', action: 'revert', commit_id: removed.commit_id };
+    await h.commit("INSERT INTO tasks (id,title) VALUES (3,'replacement')");
+    const conflict = await h.call('history', revert, 409);
+    assert.deepEqual([conflict.code, conflict.table, conflict.pk], ['revert_conflict', 'tasks', { id: 3 }]);
+    assert.deepEqual(await h.query('SELECT id FROM tasks ORDER BY id'), [{ id: 1 }, { id: 2 }, { id: 3 }]);
+    await h.commit('DELETE FROM tasks WHERE id=3');
+    const undone = await h.call('history', revert);
+    assert.equal(undone.reverts_commit_id, removed.commit_id);
+    assert.equal(undone.row_changes_count, 2);
+    assert.equal((await h.call('history', revert, 409)).code, 'already_reverted');
   } finally {
     await h.close();
   }
@@ -256,13 +272,60 @@ test('racing agents claim each row exactly once with no lost updates and no head
     for (const c of claimed)
       assert.equal(rows.find((r: { id: number }) => r.id === c.id).claimed_by, c.claimed_by, 'no lost update');
 
-    // Every commit landed and the head chain is linear and ordered.
+    // Only successful claims enter the linear history.
     const log = (await h.call('history', { circle: 'family', action: 'log', limit: 100 })).commits;
-    assert.equal(log.length, 2 + duel.length + workers.length);
+    assert.equal(log.length, 2 + wins.length + claimed.length);
+    assert.ok([...duel, ...results].filter((r) => r.returning[0].row_count === 0)
+      .every((r) => r.skipped && r.commit_id === null));
     for (let i = 0; i < log.length - 1; i++) assert.equal(log[i].parent_commit_id, log[i + 1].id);
     assert.equal(log.at(-1).parent_commit_id, null);
     const discover = await h.call('discover', { circle: 'family', format: 'json' });
     assert.equal(discover.circles[0].head_commit_id, log[0].id);
+    assert.equal(discover.circles[0].head, log.length);
+  } finally {
+    await h.close();
+  }
+});
+
+test('empty claims preserve the head and skip history, webhooks and radar writes', async () => {
+  const h = await hub();
+  try {
+    const circle = { circle: 'family' };
+    await h.call('webhooks', { ...circle, action: 'create', url: 'https://hooks.example.com/claim', ignore_self: false });
+    const ddl = await h.commit('CREATE TABLE tasks (id int PRIMARY KEY, claimed_by text)', { expected_head: 0 });
+    assert.ok(ddl.commit_id);
+    assert.equal(ddl.row_changes_count, 0);
+    await h.flush();
+    const seed = await h.commit("INSERT INTO tasks VALUES (1,'taken')", { expected_head: ddl.head });
+    await h.flush();
+    assert.deepEqual(h.deliveries.map((body) => JSON.parse(body).commit_id), [ddl.commit_id, seed.commit_id]);
+    const activity = () => h.pg.query("SELECT reads,writes FROM table_activity_daily WHERE table_name='tasks'");
+    const before = (await activity()).rows;
+    assert.ok(before.length > 0);
+
+    const sql = claim.replace('$1', "'worker'");
+    const skipped = await h.commit(sql, { expected_head: seed.head });
+    const { skipped: flag, commit_id, head, head_commit_id, returning } = skipped;
+    assert.deepEqual({ flag, commit_id, head, head_commit_id, returning }, {
+      flag: true, commit_id: null, head: seed.head, head_commit_id: seed.commit_id,
+      returning: [{ statement: 0, rows: [], row_count: 0, truncated: false }],
+    });
+    const unchanged = await h.commit('UPDATE tasks SET claimed_by=claimed_by RETURNING id');
+    assert.equal(unchanged.returning[0].row_count, 1);
+    assert.equal(unchanged.skipped, true, 'use the audit count even when RETURNING yields a row');
+    const stale = await h.commit(sql, { expected_head: ddl.head }, 409);
+    assert.deepEqual(
+      [stale.code, stale.head, stale.head_commit_id, stale.expected_head, stale.commits_since],
+      ['head_conflict', seed.head, seed.commit_id, ddl.head, 1],
+    );
+
+    await h.flush();
+    assert.equal(h.deliveries.length, 2);
+    assert.deepEqual((await activity()).rows, before);
+    const log = await h.call('history', { ...circle, action: 'log' });
+    assert.deepEqual(log.commits.map((c: { id: string }) => c.id), [seed.commit_id, ddl.commit_id]);
+    const feed = await h.call('changes', circle);
+    assert.deepEqual(feed.commits.map((c: { head: number }) => c.head), [1, 2]);
   } finally {
     await h.close();
   }
@@ -281,6 +344,8 @@ test('expected_head stays strict when passed and is optional for independent wri
     assert.equal(stale.code, 'head_conflict');
     assert.equal(stale.head_commit_id, second.commit_id);
     assert.equal(stale.expected_head, first.commit_id);
+    assert.equal(stale.head, second.head);
+    assert.equal(stale.commits_since, 1);
     assert.equal((await h.query('SELECT claimed_by FROM tasks WHERE id=1'))[0].claimed_by, null);
 
     // Racing strict writers on the same head: exactly one wins, the rest get head_conflict.
@@ -315,13 +380,16 @@ test('a head, membership or DDL setting change that lands mid-batch still wins a
   const circle = { id: crypto.randomUUID(), schema_name: 'c_000000000000', role_name: 'role_c_000000000000', shared_executor: false } as Circle;
   const principal = { user: { id: crypto.randomUUID(), email: 'a@example.test' }, agent: { label: 'bot' } } as unknown as Principal;
   const head = crypto.randomUUID();
-  async function run(tail: Record<string, unknown>, sql = "UPDATE tasks SET claimed_by='me' WHERE id=1 RETURNING id", expected_head?: string | null) {
+  async function run(tail: Record<string, unknown>, sql = "UPDATE tasks SET claimed_by='me' WHERE id=1 RETURNING id", expected_head?: number, auditCount = 1) {
     const calls: string[] = [];
     const q = (async (s: string) => {
       calls.push(s);
-      if (s.includes('AS writer'))
-        return [s.includes('FOR NO KEY UPDATE') ? { head_commit_id: head, allow_agent_ddl: true, writer: true, ...tail } : { head_commit_id: head, allow_agent_ddl: true, writer: true }];
+      if (s.includes('AS role')) {
+        const locked = calls.some((stmt) => stmt.includes('FOR NO KEY UPDATE'));
+        return [{ head: 1, head_commit_id: head, allow_agent_ddl: true, role: 'editor', ...(locked ? tail : {}) }];
+      }
       if (s.startsWith('WITH sc_returning')) return [{ payload: '{"id":1}', total: 1 }];
+      if (s.startsWith('SELECT row_changes_count')) return [{ row_changes_count: auditCount }];
       if (s.startsWith('UPDATE commits')) return [{ commit_id: 'x' }];
       return [];
     }) as Query;
@@ -334,12 +402,14 @@ test('a head, membership or DDL setting change that lands mid-batch still wins a
   const lockAt = ok.calls.findIndex((s) => s.includes('FOR NO KEY UPDATE'));
   assert.ok(lockAt > ok.calls.findIndex((s) => s.startsWith('WITH sc_returning')), 'circle lock comes after the row changes');
 
-  const moved = await run({ head_commit_id: crypto.randomUUID() }, undefined, head);
-  assert.ok(moved.outcome instanceof Problem && moved.outcome.status === 409 && moved.outcome.details.code === 'head_conflict');
-  assert.ok(!moved.moved);
-  assert.ok((await run({ head_commit_id: crypto.randomUUID() })).moved, 'without expected_head a moved head is fine');
+  const movedHead = { head: 2, head_commit_id: crypto.randomUUID() };
+  const moved = await run(movedHead, undefined, 1, 0);
+  assert.ok(moved.outcome instanceof Problem && moved.outcome.status === 409);
+  assert.deepEqual(moved.outcome.details, { code: 'head_conflict', ...movedHead, expected_head: 1, commits_since: 1 });
+  assert.ok(!moved.moved && !moved.calls.some((s) => s.startsWith('DELETE FROM commits')));
+  assert.ok((await run(movedHead)).moved, 'without expected_head a moved head is fine');
 
-  const removed = await run({ writer: false });
+  const removed = await run({ role: 'reader' });
   assert.ok(removed.outcome instanceof Problem && removed.outcome.status === 403 && !removed.moved);
 
   const locked = await run({ allow_agent_ddl: false }, 'CREATE TABLE notes (id int PRIMARY KEY)');

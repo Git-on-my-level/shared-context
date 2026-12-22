@@ -1,4 +1,4 @@
-import { check } from './model.ts';
+import { check, Problem } from './model.ts';
 
 // Parse a deliberately small lexical subset. Emit the token stream we checked,
 // never splice replacements into raw SQL (comments, escapes and dollar quotes).
@@ -58,6 +58,8 @@ function split(sql: string) {
   check(statements.length && statements.length <= 50, 400, 'Supply 1–50 SQL statements');
   return statements;
 }
+
+const isDdl = (head: string) => ['create', 'alter', 'comment'].includes(head);
 
 function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
   const w = parts.map((x) => x.replaceAll('"', '').toLowerCase());
@@ -218,7 +220,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
     instrument,
     returning,
     // Schema-changing statements, gated by circles.allow_agent_ddl for agents.
-    ddl: ['create', 'alter', 'comment'].includes(head),
+    ddl: isDdl(head),
   };
 }
 
@@ -229,6 +231,15 @@ export function guardQuery(sql: string, aliases = new Map<string, string>()) {
 }
 export function guardCommit(sql: string) {
   return split(sql).map((s) => guard(s, false, new Map()));
+}
+export function hasSchemaStatements(sql: string) {
+  try {
+    return split(sql).some(([head]) => isDdl(head.toLowerCase()));
+  } catch (error) {
+    // Legacy entries can contain empty or unrecognized SQL.
+    if (error instanceof Problem) return false;
+    throw error;
+  }
 }
 
 export type TableRef = { qualifier: string | null; table: string };
