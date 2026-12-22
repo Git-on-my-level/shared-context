@@ -2830,6 +2830,48 @@ summary.tree-row:focus-visible {
   margin-right: 3px;
 }
 
+/* Reads vs. writes: a quiet split bar, reads in indigo and writes in green. */
+.rw {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.rw-bar {
+  display: block;
+  width: 32px;
+  height: 6px;
+  border-radius: 3px;
+  overflow: hidden;
+}
+.rw-reads,
+.rw-key-reads {
+  fill: var(--s2);
+  background: var(--s2);
+}
+.rw-writes,
+.rw-key-writes {
+  fill: var(--s1);
+  background: var(--s1);
+}
+.rw.lean-mixed .rw-text {
+  display: none;
+}
+.rw-head {
+  padding: 0 16px 10px;
+}
+.shape-body .rw-head {
+  padding: 10px 20px 0;
+}
+.rw-legend {
+  margin: 0;
+  font-size: 13px;
+}
+
 @media (max-width: 1024px) {
   .overview-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -2867,8 +2909,14 @@ summary.tree-row:focus-visible {
   .tree-foot {
     padding-left: 36px;
   }
-  .trend-text {
+  .trend-text,
+  .rw-text {
     display: none;
+  }
+  .rw-head,
+  .shape-body .rw-head {
+    padding-left: 16px;
+    padding-right: 16px;
   }
 }
 @media (forced-colors: active) {
@@ -2881,6 +2929,16 @@ summary.tree-row:focus-visible {
   .fresh-dot {
     fill: Highlight;
     background: Highlight;
+  }
+  .rw-reads,
+  .rw-key-reads {
+    fill: Highlight;
+    background: Highlight;
+  }
+  .rw-writes,
+  .rw-key-writes {
+    fill: CanvasText;
+    background: CanvasText;
   }
 }
 

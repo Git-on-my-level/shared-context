@@ -1683,6 +1683,42 @@ function trendTag(t) {
   const [glyph, label] = TREND[t];
   return h('span', { class: 'trend trend-' + t, title: label + ' (last 7 days vs. the 23 before)' }, h('span', { 'aria-hidden': 'true' }, glyph), h('span', { class: 'trend-text' }, label));
 }
+/* Reads vs. writes: one glanceable split bar from daily agent counters (last 7 days).
+   Abstract counts only, never queries. Idle tables stay quiet. */
+const LEAN = {
+  read: 'Read-heavy',
+  write: 'Write-heavy',
+  mixed: 'Reads and writes',
+  idle: 'No agent reads or writes',
+};
+function rwText(a) {
+  return plural(a.reads_7d, 'read') + ' · ' + plural(a.writes_7d, 'write') + ' this week';
+}
+function rwMeter(a, subject) {
+  if (!a || a.lean === 'idle') return null;
+  const total = a.reads_7d + a.writes_7d;
+  const r = (a.reads_7d / total) * 100;
+  const label = subject + ' · ' + LEAN[a.lean] + ' · ' + rwText(a);
+  const bar = svg('svg', { class: 'rw-bar', viewBox: '0 0 100 6', preserveAspectRatio: 'none', 'aria-hidden': 'true' });
+  bar.append(
+    svg('rect', { class: 'rw-reads', x: 0, y: 0, width: r, height: 6 }),
+    svg('rect', { class: 'rw-writes', x: r, y: 0, width: 100 - r, height: 6 }),
+  );
+  return h('span', { class: 'rw lean-' + a.lean, role: 'img', title: label, 'aria-label': label }, bar, h('span', { class: 'rw-text' }, LEAN[a.lean]));
+}
+function rwMeta(a) {
+  return a && a.lean !== 'idle' ? ' · ' + rwText(a) : '';
+}
+function rwLegend(a) {
+  if (!a || a.lean === 'idle') return h('p', { class: 'rw-legend muted' }, 'No agent reads or writes this week.');
+  return h(
+    'ul',
+    { class: 'legend rw-legend', 'aria-label': 'Agent reads vs. writes, last 7 days' },
+    h('li', null, h('span', { class: 'key rw-key-reads', 'aria-hidden': 'true' }), 'Reads ', h('strong', null, num(a.reads_7d))),
+    h('li', null, h('span', { class: 'key rw-key-writes', 'aria-hidden': 'true' }), 'Writes ', h('strong', null, num(a.writes_7d))),
+    h('li', null, LEAN[a.lean] + ' this week'),
+  );
+}
 function freshLegend(counts) {
   return h(
     'ul',
@@ -1810,10 +1846,10 @@ function tableRow(t, max, circle) {
     'li',
     { class: 'tree-row child' },
     freshDot(t.freshness),
-    h('span', { class: 'tree-name' }, h('span', { class: 'mono truncate', title: t.name }, t.name), review),
+    h('span', { class: 'tree-name' }, h('span', { class: 'mono truncate', title: t.name }, t.name), review, rwMeter(t.activity, circle + ' / ' + t.name)),
     sizeBar(t.bytes, max, t.freshness, circle + ' / ' + t.name + ' · ' + bytes(t.bytes)),
     h('span', { class: 'tree-size' }, t.kind === 'view' ? '—' : bytes(t.bytes)),
-    h('small', { class: 'tree-meta' }, meta),
+    h('small', { class: 'tree-meta' }, meta + rwMeta(t.activity)),
   );
 }
 function filesRow(c, max) {
@@ -1844,10 +1880,10 @@ function circleLine(c, max, tag = 'div') {
     tag,
     { class: 'tree-row' },
     freshDot(c.freshness),
-    h('span', { class: 'tree-name' }, h('strong', { class: 'truncate', title: c.name }, c.name), trendTag(c.trend), c.review?.stale ? pill(nf.format(c.review.stale) + ' overdue', 'warn') : null),
+    h('span', { class: 'tree-name' }, h('strong', { class: 'truncate', title: c.name }, c.name), trendTag(c.trend), c.review?.stale ? pill(nf.format(c.review.stale) + ' overdue', 'warn') : null, rwMeter(c.activity, c.name)),
     sizeBar(c.bytes, max, c.freshness, c.name + ' · ' + bytes(c.bytes)),
     h('span', { class: 'tree-size' }, bytes(c.bytes)),
-    h('small', { class: 'tree-meta' }, num(c.rows) + ' rows · ' + (c.last_activity_at ? 'last write ' + relTime(c.last_activity_at) : 'no writes yet')),
+    h('small', { class: 'tree-meta' }, num(c.rows) + ' rows · ' + (c.last_activity_at ? 'last write ' + relTime(c.last_activity_at) : 'no writes yet') + rwMeta(c.activity)),
   );
 }
 function treeCard(r) {
@@ -1863,7 +1899,7 @@ function treeCard(r) {
       list.append(h('li', { class: 'tree-item locked' }, circleLine(c, max), h('small', { class: 'tree-note' }, icon('lock'), 'Totals only. Join the circle to see its tables.')));
     }
   }
-  return h('section', { class: 'card flush tree-card' }, cardHead('Storage', { pad: true, actions: [h('span', { class: 'card-hint' }, 'Largest first')] }), list);
+  return h('section', { class: 'card flush tree-card' }, cardHead('Storage', { pad: true, actions: [h('span', { class: 'card-hint' }, 'Largest first')] }), r.totals.activity ? h('div', { class: 'rw-head' }, rwLegend(r.totals.activity)) : null, list);
 }
 function pulseList(pulse, showCircle = true) {
   if (!pulse.length) return emptyState('clock', 'No commits yet', 'Writes from people and agents show up here.');
@@ -1936,7 +1972,7 @@ function circleShapeCard(c) {
         stat('Commits this week', num(s.commits_7d)),
         stat('Overdue for review', num(overdue), overdue ? 'warn' : ''),
       );
-      card.querySelector('.skeleton').replaceWith(h('div', { class: 'shape-body' }, stats, circleChildren(s), h('h3', { class: 'section-label' }, 'Recent commits'), pulseList(pulse, false)));
+      card.querySelector('.skeleton').replaceWith(h('div', { class: 'shape-body' }, stats, s.activity ? h('div', { class: 'rw-head' }, rwLegend(s.activity)) : null, circleChildren(s), h('h3', { class: 'section-label' }, 'Recent commits'), pulseList(pulse, false)));
     })
     .catch((e) => card.isConnected && card.querySelector('.skeleton')?.replaceWith(h('p', { class: 'muted pad-block' }, e.message)));
   return card;

@@ -64,6 +64,26 @@ function fileKind(mime: string) {
   return 'other';
 }
 
+type Activity = { reads_7d: number; writes_7d: number; reads_30d: number; writes_30d: number };
+type Lean = 'read' | 'write' | 'mixed' | 'idle';
+// Which way recent agent traffic leans: two-thirds or more of one kind reads as that kind.
+export function lean(reads: number, writes: number): Lean {
+  const total = reads + writes;
+  if (!total) return 'idle';
+  if (reads * 3 >= total * 2) return 'read';
+  if (writes * 3 >= total * 2) return 'write';
+  return 'mixed';
+}
+const emptyActivity = (): Activity => ({ reads_7d: 0, writes_7d: 0, reads_30d: 0, writes_30d: 0 });
+function addActivity(into: Activity, from: Activity) {
+  into.reads_7d += from.reads_7d;
+  into.writes_7d += from.writes_7d;
+  into.reads_30d += from.reads_30d;
+  into.writes_30d += from.writes_30d;
+  return into;
+}
+const withLean = (a: Activity) => ({ ...a, lean: lean(a.reads_7d, a.writes_7d) });
+
 async function guarded<T>(db: Store, name: string, fallback: T, fn: () => Promise<T>) {
   // A failing catalog probe must not abort the surrounding transaction.
   await db.query('SAVEPOINT ' + name);
@@ -195,6 +215,30 @@ export async function radar(db: Store, scope: RadarScope) {
         [ids],
       )
     : [];
+  // Reads vs. writes per table, from best-effort daily counters (absent before migration 008).
+  const today = Date.parse(new Date(now).toISOString().slice(0, 10));
+  const day = (back: number) => new Date(today - back * DAY).toISOString().slice(0, 10);
+  const activityRows = ids.length
+    ? await guarded(db, 'radar_activity', [] as Record<string, unknown>[], () =>
+        db.query<Record<string, unknown>>(
+          `SELECT circle_id,table_name,
+            sum(CASE WHEN day>=$2 THEN reads ELSE 0 END)::float8 AS reads_7d,
+            sum(CASE WHEN day>=$2 THEN writes ELSE 0 END)::float8 AS writes_7d,
+            sum(reads)::float8 AS reads_30d,sum(writes)::float8 AS writes_30d
+           FROM table_activity_daily WHERE circle_id=ANY($1::uuid[]) AND day>=$3
+           GROUP BY circle_id,table_name`,
+          [ids, day(RECENT_DAYS - 1), day(TREND_DAYS - 1)],
+        ),
+      )
+    : [];
+  const activity = new Map<string, Activity>();
+  for (const r of activityRows)
+    activity.set(String(r.circle_id) + '\0' + String(r.table_name), {
+      reads_7d: n(r.reads_7d),
+      writes_7d: n(r.writes_7d),
+      reads_30d: n(r.reads_30d),
+      writes_30d: n(r.writes_30d),
+    });
   const pulse = dataIds.length
     ? await db.query<Record<string, unknown>>(
         `SELECT circle_id,id,message,author_email,author_agent_label,tables_touched,
@@ -208,6 +252,10 @@ export async function radar(db: Store, scope: RadarScope) {
     const full = data.has(c.id);
     const own = tables.filter((t) => t.schema_name === c.schema_name).slice(0, MAX_TABLES);
     const exact = await counts(db, c.schema_name, own);
+    // Only names that exist in the catalog count, so CTE aliases or dropped tables never show.
+    const circleActivity = tables
+      .filter((t) => t.schema_name === c.schema_name)
+      .reduce((sum, t) => addActivity(sum, activity.get(c.id + '\0' + t.name) ?? emptyActivity()), emptyActivity());
     const stats = commitStats.find((s) => s.circle_id === c.id) ?? {};
     const kinds = new Map<string, { kind: string; count: number; bytes: number }>();
     let fileLast: number | null = null;
@@ -237,6 +285,7 @@ export async function radar(db: Store, scope: RadarScope) {
         last_write_at: iso(lastWrite),
         writes_7d: n(changes.writes_7d),
         writes_30d: n(changes.writes_30d),
+        activity: withLean(activity.get(c.id + '\0' + t.name) ?? emptyActivity()),
         freshness: lastWrite ? freshness(lastWrite, now) : rowsCount ? 'quiet' : 'empty',
         review:
           count?.tracked == null
@@ -268,6 +317,7 @@ export async function radar(db: Store, scope: RadarScope) {
       commits_30d: n(stats.commits_30d),
       writes_7d: n(stats.writes_7d),
       writes_30d: n(stats.writes_30d),
+      activity: withLean(circleActivity),
       last_commit_at: iso(lastCommit),
       last_activity_at: iso(last),
       freshness: freshness(last, now),
@@ -313,6 +363,7 @@ export async function radar(db: Store, scope: RadarScope) {
       commits_30d: sum('commits_30d'),
       writes_7d: sum('writes_7d'),
       writes_30d: sum('writes_30d'),
+      activity: withLean(result.reduce((s, c) => addActivity(s, c.activity), emptyActivity())),
       stale_rows: result.reduce((s, c) => s + (c.review?.stale ?? 0), 0),
       freshness: Object.fromEntries(
         (['active', 'quiet', 'stale', 'empty'] as const).map((f) => [f, result.filter((c) => c.freshness === f).length]),
