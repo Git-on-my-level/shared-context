@@ -8,6 +8,8 @@ export type IndexedEdge = { edge_id: string; source_note_id: string; edge: Edge 
 type StoredObject = { file_id: string; ready: boolean };
 type Page<T> = { rows: T[]; truncated: boolean };
 
+class AttachmentDownloadError extends Error {}
+
 const schema = `
 CREATE TABLE IF NOT EXISTS md_sync_notes (
   note_id uuid PRIMARY KEY, source_namespace text NOT NULL, source_path text NOT NULL,
@@ -218,21 +220,27 @@ export class Store {
     const finalize = (id: string) => this.files<{ sha256: string | null }>('finalize_upload', {
       file_id: id, ...(bytes.length <= 10 * 1024 * 1024 ? { sha256: hash } : {}),
     });
+    const matchesHash = async (id: string, finalizedHash?: string | null) =>
+      finalizedHash === hash || sha256(await this.download(id)) === hash;
     let fileId = stored?.file_id;
     if (fileId) {
       // A prior process may have stopped after the PUT or after finalize.
       try {
-        await this.download(fileId).then((body) => {
-          if (sha256(body) !== hash) throw Error('Stored attachment hash mismatch: ' + file.source_path);
-        });
-      } catch (error) {
-        if (!(error instanceof McpError) || ![404, 409].includes(error.details.status ?? 0)) throw error;
+        let verified: boolean;
         try {
-          await finalize(fileId);
-        } catch (pending) {
-          if (!(pending instanceof McpError) || pending.details.status !== 404 && pending.details.reason !== 'missing') throw pending;
-          fileId = undefined;
+          verified = await matchesHash(fileId);
+        } catch (error) {
+          if (!(error instanceof McpError) || error.details.status !== 409) throw error;
+          const finalized = await finalize(fileId);
+          verified = await matchesHash(fileId, finalized.sha256);
         }
+        if (!verified) fileId = undefined;
+      } catch (error) {
+        const details = error instanceof McpError ? error.details : undefined;
+        const unusable = details?.status === 404 || details?.status === 502 ||
+          details?.status === 409 && (details.reason || details.code === 'sha256_mismatch');
+        if (!(error instanceof AttachmentDownloadError) && !unusable) throw error;
+        fileId = undefined;
       }
     }
     if (!fileId) {
@@ -249,7 +257,7 @@ export class Store {
       await response.body?.cancel();
       if (!response.ok) throw Error('Attachment upload returned HTTP ' + response.status + ' for ' + file.source_path);
       const finalized = await finalize(fileId);
-      if (finalized.sha256 !== hash && sha256(await this.download(fileId)) !== hash) {
+      if (!await matchesHash(fileId, finalized.sha256)) {
         throw Error('Stored attachment hash mismatch: ' + file.source_path);
       }
     }
@@ -261,12 +269,16 @@ export class Store {
 
   private async download(id: string) {
     const { download_url } = await this.files<{ download_url: string }>('get_download_url', { file_id: id });
-    const response = await this.transport.fetch(download_url, { redirect: 'error' });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw Error('Attachment download returned HTTP ' + response.status);
+    try {
+      const response = await this.transport.fetch(download_url, { redirect: 'error' });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw Error('HTTP ' + response.status);
+      }
+      return Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+      throw new AttachmentDownloadError('Attachment download failed: ' + String(error), { cause: error });
     }
-    return Buffer.from(await response.arrayBuffer());
   }
 
   async attachmentBytes(file: Attachment) {

@@ -76,7 +76,7 @@ async function plan(root: string, store?: Store) {
     const before = oldEdges.get(note.note_id) ?? new Map<string, Edge>();
     const edges = vault.resolveLinks(file).map((edge) => {
       const prior = before.get(edgeKey(edge));
-      if (prior?.state === 'unreadable' || prior?.state === 'ambiguous' && prior.wiki && !prior.target.includes('/')) return prior;
+      if (prior?.state === 'ambiguous' && prior.wiki && !prior.target.includes('/')) return prior;
       if (prior?.state === 'resolved' && prior.target_note_id && paths.has(prior.target_note_id)) {
         const path = paths.get(prior.target_note_id)!;
         return { ...edge, state: 'resolved' as const, target_note_id: prior.target_note_id, target_path: path, candidates: [path] };

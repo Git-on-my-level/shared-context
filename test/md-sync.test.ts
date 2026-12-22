@@ -4,8 +4,9 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFil
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { exportVault, importVault, previewVault } from '../bin/md-sync/migration.ts';
-import { streamableHttp } from '../bin/md-sync/mcp.ts';
+import { McpError, streamableHttp, type Transport } from '../bin/md-sync/mcp.ts';
 import { Store } from '../bin/md-sync/store.ts';
+import type { VaultFile } from '../bin/md-sync/vault.ts';
 import { openPglite } from '../dev/pglite.ts';
 import { seed } from '../dev/seed.ts';
 import { devStorage, s3Prefix } from '../dev/storage.ts';
@@ -47,6 +48,85 @@ function assertLinkReport(report: Report) {
     [outside]: 'out_of_scope',
     [symlinked]: 'out_of_scope',
     [embed]: 'resolved',
+  });
+}
+
+for (const { name, alreadyFinalized, reportedHash, downloadStatus, corrupt, replace } of [
+  { name: 'a matching finalized hash', reportedHash: 'matching' },
+  { name: 'a matching download when the finalized hash is null' },
+  { name: 'a matching download when the finalized hash differs', reportedHash: 'different' },
+  { name: 'a corrupt download after finalize', corrupt: true, replace: true },
+  { name: 'a failed download after finalize', downloadStatus: 503, replace: true },
+  { name: 'a missing already-finalized object', alreadyFinalized: true, downloadStatus: 404, replace: true },
+  { name: 'an inaccessible already-finalized object', alreadyFinalized: true, downloadStatus: 403, replace: true },
+  { name: 'a corrupt already-finalized object', alreadyFinalized: true, corrupt: true, replace: true },
+]) {
+  test('Markdown attachment recovery handles ' + name, async () => {
+    const bytes = Buffer.alloc(reportedHash ? 8 : 10 * 1024 * 1024 + 1, 1);
+    const file: VaultFile = {
+      source_path: 'diagram.png', sha256: hash(bytes), size_bytes: bytes.length,
+      kind: 'attachment', frontmatter: null, links: [],
+    };
+    const previousId = crypto.randomUUID();
+    const replacementId = crypto.randomUUID();
+    const requests: string[] = [];
+    const commits: string[] = [];
+    const transport: Transport = {
+      async call<T>(tool: 'query' | 'commit' | 'files', args: Record<string, unknown>): Promise<T> {
+        if (tool === 'query') return { rows: [{ file_id: previousId, ready: false }] } as T;
+        if (tool === 'commit') {
+          commits.push(String(args.sql));
+          return { commit_id: crypto.randomUUID() } as T;
+        }
+        requests.push(String(args.action));
+        switch (args.action) {
+          case 'get_download_url':
+            if (args.file_id === replacementId) return { download_url: origin + '/replacement' } as T;
+            assert.equal(args.file_id, previousId);
+            if (!alreadyFinalized && requests.length === 1) throw new McpError('File is not ready', { status: 409 });
+            return { download_url: origin + '/download' } as T;
+          case 'finalize_upload':
+            assert.equal(args.sha256, reportedHash ? file.sha256 : undefined);
+            if (args.file_id === replacementId) return { sha256: null } as T;
+            assert.equal(args.file_id, previousId);
+            if (reportedHash === 'matching') return { sha256: file.sha256 } as T;
+            return { sha256: reportedHash === 'different' ? hash(Buffer.from('different')) : null } as T;
+          case 'request_upload':
+            return { file_id: replacementId, upload_url: origin + '/upload', headers: {} } as T;
+          default:
+            throw Error('Unexpected files action ' + args.action);
+        }
+      },
+      async fetch(input, init) {
+        if (input === origin + '/replacement') {
+          requests.push('GET replacement');
+          return new Response(new Uint8Array(bytes));
+        }
+        if (input === origin + '/download') {
+          requests.push('GET');
+          if (downloadStatus) return new Response(null, { status: downloadStatus });
+          return new Response(corrupt ? 'corrupt' : new Uint8Array(bytes));
+        }
+        assert.equal(input, origin + '/upload');
+        assert.equal(init?.method, 'PUT');
+        assert.deepEqual(init?.body, bytes);
+        requests.push('PUT');
+        return new Response(null);
+      },
+    };
+    await new Store(transport, 'family', 'test-vault').writeAttachment(file, bytes);
+
+    const expected = ['get_download_url'];
+    if (!alreadyFinalized) {
+      expected.push('finalize_upload');
+      if (reportedHash !== 'matching') expected.push('get_download_url');
+    }
+    if (reportedHash !== 'matching') expected.push('GET');
+    if (replace) expected.push('request_upload', 'PUT', 'finalize_upload', 'get_download_url', 'GET replacement');
+    assert.deepEqual(requests, expected);
+    const ready = commits.filter((sql) => sql.startsWith('UPDATE md_sync_objects SET ready=true'));
+    assert.equal(ready.length, 1);
+    assert.ok(ready[0].includes("AND file_id='" + (replace ? replacementId : previousId) + "'"));
   });
 }
 
@@ -223,6 +303,17 @@ test('Markdown migration retries, preserves link identities on rename, and resto
       assert.equal(hash(bytes), hash(originalBytes), file.source_path);
       assert.equal(file.sha256, hash(originalBytes), file.source_path);
     }
+
+    await chmod(privateFile, 0o600);
+    const repaired = await importVault({ root, ...scope });
+    assert.equal(repaired.files.find((file) => file.source_path === 'index.md')?.change, 'reindex');
+    const repairedIndex = await snapshot();
+    const privateNote = repairedIndex.notes.find((note) => note.source_path === 'private.md');
+    assert.ok(privateNote);
+    const repairedEdge = sourceEdge(repairedIndex, unreadable).edge;
+    assert.equal(repairedEdge.state, 'resolved');
+    assert.equal(repairedEdge.target_note_id, privateNote.note_id);
+    assert.equal(repairedEdge.target_path, privateNote.source_path);
   } finally {
     await Promise.allSettled(pending);
     await pg.close();

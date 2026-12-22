@@ -1946,7 +1946,6 @@ function buildPrompt({ origin, workspaceName, workspaceSlug = '', circle = null,
   const one = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
   const url = origin + '/mcp';
   const where = one(workspaceName) + (circle ? ' / circle ' + one(circle.name) + ' (' + circle.slug + ')' : '');
-  const args = circle ? '{"circle":"' + circle.slug + '"}' : '{}';
   const slug = String(workspaceSlug || '').toLowerCase().replace(/[^a-z0-9-]/g, '');
   const file = '~/.config/shared-context/' + (slug ? slug + '.token' : 'token');
   const server = slug ? 'shared-context-' + slug : 'shared-context';
