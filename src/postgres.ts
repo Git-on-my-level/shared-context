@@ -158,11 +158,8 @@ function store(query: Query, readOnly: boolean): Store {
         coalesce(h.seq,0) AS head,
         (SELECT count(*)::int FROM circle_members WHERE circle_id=c.id) members_count
         FROM circles c JOIN workspaces w ON w.id=c.workspace_id JOIN circle_members m ON m.circle_id=c.id
-<<<<<<< HEAD
         LEFT JOIN commits h ON h.id=c.head_commit_id
-=======
         JOIN workspace_members wm ON wm.workspace_id=c.workspace_id AND wm.user_id=m.user_id
->>>>>>> 0a60670 (Membership is the root: gate circle access on workspace membership, offboard pipes (#PR-A))
         WHERE m.user_id=$1 ORDER BY c.slug`,
         [p.user.id],
       );

@@ -101,6 +101,6 @@ test('with an empty bootstrap list, existing accounts and pending circle members
   assert.equal(workspace.circles_count, 1);
   await guest('/circles', 'POST', { name: 'Mine' }, 403);
   const { workspace: personal } = await guest('/workspaces', 'POST', { name: 'Mine' }, 201);
-  const { circle } = await guest('/circles', 'POST', { name: 'Mine' }, 201);
+  const { circle } = await guest('/workspaces/' + personal.slug + '/circles', 'POST', { name: 'Mine' }, 201);
   assert.equal(personal.slug, circle.workspace_slug);
 });

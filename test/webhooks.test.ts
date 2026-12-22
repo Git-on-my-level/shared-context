@@ -214,12 +214,12 @@ test('webhook re-registration updates the same row and re-anchors expired and re
   assert.ok(!verify(expired.secret, f.deliveries[0]));
 
   await f.a('/tokens/' + replacement.id, 'DELETE');
-  assert.equal((await f.a(hooks)).webhooks[0].paused, undefined);
+  assert.deepEqual((await f.a(hooks)).webhooks, []);
   await commit(3);
   assert.equal(f.deliveries.length, 1);
   const next = await mint();
   const three = await f.call(next.token, 'webhooks', { action: 'create', url });
-  assert.equal(three.webhook.id, one.webhook.id);
+  assert.notEqual(three.webhook.id, one.webhook.id);
   assert.equal(three.webhook.created_by_token_id, next.id);
   await commit(4);
   assert.equal(f.deliveries.length, 2);

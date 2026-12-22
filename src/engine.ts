@@ -337,16 +337,10 @@ async function gate(q: Query, c: Circle, p: Principal, expected?: ExpectedHead, 
   if (p.agent && ddl && !state.allow_agent_ddl) throw schemaLocked(ddl.sql);
   return { ...state, head };
 }
-<<<<<<< HEAD
 const gateSql = `SELECT c.head_commit_id,c.allow_agent_ddl,coalesce(h.seq,0) AS head,
-  (SELECT m.role FROM circle_members m WHERE m.circle_id=c.id AND m.user_id=$2) AS role
+  (SELECT m.role FROM circle_members m JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=m.user_id
+    WHERE m.circle_id=c.id AND m.user_id=$2) AS role
   FROM circles c LEFT JOIN commits h ON h.id=c.head_commit_id WHERE c.id=$1`;
-=======
-const gateSql = `SELECT c.head_commit_id,c.allow_agent_ddl,EXISTS (SELECT 1 FROM circle_members m
-  JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=m.user_id
-  WHERE m.circle_id=c.id AND m.user_id=$2 AND m.role IN ('owner','editor')) AS writer
-  FROM circles c WHERE c.id=$1`;
->>>>>>> 0a60670 (Membership is the root: gate circle access on workspace membership, offboard pipes (#PR-A))
 // Concurrency: row changes from many agents run in parallel under Postgres row locks (claim with
 // UPDATE ... WHERE claimed_by IS NULL RETURNING *, or a FOR UPDATE SKIP LOCKED subquery). Only the
 // final head move takes the circle row lock, so the history stays one linear chain without

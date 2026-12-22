@@ -156,12 +156,8 @@ async function circleAccess(c: Ctx, db: Store, p: Principal) {
   const key = c.req.param('id') ?? '';
   check(key.length >= 1 && key.length <= 63, 400, 'Invalid circle');
   const row = found((await db.query<CircleAccess>(
-<<<<<<< HEAD
-    `SELECT c.id,c.slug,c.workspace_id,c.schema_name,m.role,w.role AS admin FROM circles c
-=======
-    `SELECT c.id,c.slug,c.workspace_id,m.role,CASE WHEN w.role IN ('owner','admin') THEN w.role END AS admin
+    `SELECT c.id,c.slug,c.workspace_id,c.schema_name,m.role,CASE WHEN w.role IN ('owner','admin') THEN w.role END AS admin
       FROM circles c JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
->>>>>>> 0a60670 (Membership is the root: gate circle access on workspace membership, offboard pipes (#PR-A))
       LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$2
       WHERE (c.slug=$1 OR c.id::text=$1) AND (m.user_id IS NOT NULL OR w.role IN ('owner','admin'))`,
     [key, p.user.id],
