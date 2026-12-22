@@ -6,6 +6,7 @@ import {
   WEBHOOK_CAP, type CommitEvent,
 } from './webhooks.ts';
 import { createInvite, listInvites, preview, redeem } from './invites.ts';
+import { lockMembership, offboard, offboardCircle, revokePendingInvites } from './offboard.ts';
 import { createWorkspace, freeSlug, makeSlug, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
 import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
 import { write } from './engine.ts';
@@ -40,17 +41,20 @@ function scoped(fn: WorkspaceOperation, manage = true, status: 200 | 201 = 200) 
 
 async function circle(c: Ctx, db: Store, p: Principal, manage = true) {
   const key = circleKey.parse(c.req.param('slug'));
+  // Roster changes can prune tokens while agent commits hold a token row and advance the circle head.
   if (manage) await db.query(
-    `SELECT c.id FROM circles c JOIN workspaces ws ON ws.id=c.workspace_id
-     WHERE c.slug=$1 OR c.id::text=$1 OR ws.slug || '/' || c.slug=$1 FOR NO KEY UPDATE OF c`,
+    `SELECT pg_advisory_xact_lock(hashtext('circle_roster:' || c.id::text))
+     FROM circles c JOIN workspaces ws ON ws.id=c.workspace_id
+     WHERE c.slug=$1 OR c.id::text=$1 OR ws.slug || '/' || c.slug=$1`,
     [key],
   );
   const row = foundCircle((await db.query<{id: string; workspace_id: string; role: string | null; admin: string | null}>(
-    `SELECT c.id,c.workspace_id,m.role,w.role AS admin FROM circles c JOIN workspaces ws ON ws.id=c.workspace_id
+    `SELECT c.id,c.workspace_id,m.role,CASE WHEN w.role IN ('owner','admin') THEN w.role END AS admin
+      FROM circles c JOIN workspaces ws ON ws.id=c.workspace_id
+      JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
       LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$2
-      LEFT JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
-        AND w.role IN ('owner','admin')
-      WHERE (c.slug=$1 OR c.id::text=$1 OR ws.slug || '/' || c.slug=$1) AND (m.user_id IS NOT NULL OR w.user_id IS NOT NULL)`,
+      WHERE (c.slug=$1 OR c.id::text=$1 OR ws.slug || '/' || c.slug=$1)
+        AND (m.user_id IS NOT NULL OR w.role IN ('owner','admin'))`,
     [key, p.user.id],
   ))[0]);
   check(!manage || row.role === 'owner' || row.admin, 403, 'Circle owner or workspace admin required');
@@ -125,12 +129,12 @@ async function createCircle(c: Ctx, db: Store, p: Principal) {
 
 // Circle routes that agents may also call with their bearer token (curl pollers, webhook setup).
 // Token requests run through the same hub, and therefore the same checks, as the MCP tools.
-function viaToken(run: (hub: Hub, c: Ctx) => Promise<unknown>, readOnly = false, status: 200 | 201 = 200) {
+function viaToken(run: (hub: Hub, c: Ctx) => Promise<unknown>, readOnly = false, createPipe = false) {
   return async (c: Ctx) => {
     const outbox: CommitEvent[] = [];
     let principal: Principal | undefined;
     const result = await c.var.db.transaction(async (db) => {
-      const p = await bearer(c, db);
+      const p = await bearer(c, db, undefined, createPipe);
       principal = p;
       const hub = await context(db, p, c.var.s3, c.var.usage, c.req.header('x-agent-label'), {
         sessionSecret: c.env.SESSION_SECRET,
@@ -140,7 +144,7 @@ function viaToken(run: (hub: Hub, c: Ctx) => Promise<unknown>, readOnly = false,
     }, readOnly);
     scheduleUsage(c, principal);
     scheduleWebhooks(c, outbox);
-    return c.json(result, status);
+    return c.json(result, createPipe ? 201 : 200);
   };
 }
 const either = (token: ReturnType<typeof viaToken>, session: ReturnType<typeof route>) => (c: Ctx) =>
@@ -152,11 +156,10 @@ async function circleAccess(c: Ctx, db: Store, p: Principal) {
   const key = c.req.param('id') ?? '';
   check(key.length >= 1 && key.length <= 63, 400, 'Invalid circle');
   const row = found((await db.query<CircleAccess>(
-    `SELECT c.id,c.slug,c.workspace_id,c.schema_name,m.role,w.role AS admin FROM circles c
+    `SELECT c.id,c.slug,c.workspace_id,c.schema_name,m.role,CASE WHEN w.role IN ('owner','admin') THEN w.role END AS admin
+      FROM circles c JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
       LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$2
-      LEFT JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
-        AND w.role IN ('owner','admin')
-      WHERE (c.slug=$1 OR c.id::text=$1) AND (m.user_id IS NOT NULL OR w.user_id IS NOT NULL)`,
+      WHERE (c.slug=$1 OR c.id::text=$1) AND (m.user_id IS NOT NULL OR w.role IN ('owner','admin'))`,
     [key, p.user.id],
   ))[0]);
   c.var.usage.workspace_id = row.workspace_id;
@@ -208,8 +211,9 @@ function circleWebhookRoutes(app: Hono<Bindings>) {
     }),
   ));
   app.post(hooks, either(
-    viaToken(async (hub, c) => hub.webhooks({ action: 'create', circle: key(c), ...webhookInput.parse(await c.req.json()) }), false, 201),
+    viaToken(async (hub, c) => hub.webhooks({ action: 'create', circle: key(c), ...webhookInput.parse(await c.req.json()) }), false, true),
     route(async (c, db, p) => {
+      await lockMembership(db, p.user.email);
       const row = reader(await circleAccess(c, db, p));
       const input = webhookInput.parse(await c.req.json());
       return createWebhook(db.query, c.env.SESSION_SECRET, row, { user_id: p.user.id, token_id: null }, input);
@@ -257,7 +261,7 @@ export function api(app: Hono<Bindings>) {
       role: workspaceMember.shape.role.default('member'),
     }).parse(await c.req.json());
     check(w.role === 'owner' || input.role !== 'owner', 403, 'Only owners can grant ownership');
-    await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', [input.email]);
+    await lockMembership(db, input.email);
     const [member] = await db.query(
       `INSERT INTO workspace_members(workspace_id,email,user_id,role,invited_by)
         VALUES($1,$2,(SELECT id FROM users WHERE email=$2),$3,$4) RETURNING ${memberFields}`,
@@ -271,8 +275,9 @@ export function api(app: Hono<Bindings>) {
     const input = param ? { ...body, email: param } : body;
     const who = email.parse(input?.email);
     const role = remove ? undefined : workspaceMember.parse(input).role;
-    const current = found((await db.query(
-      'SELECT role FROM workspace_members WHERE workspace_id=$1 AND email=$2 FOR UPDATE',
+    await lockMembership(db, who);
+    const current = found((await db.query<{ role: string; user_id: string | null }>(
+      'SELECT role,user_id FROM workspace_members WHERE workspace_id=$1 AND email=$2 FOR UPDATE',
       [w.id, who]))[0]);
     check(w.role === 'owner' || (current.role !== 'owner' && role !== 'owner'),
       403, 'Only owners can manage ownership');
@@ -284,6 +289,16 @@ export function api(app: Hono<Bindings>) {
     check((await db.query(
       "SELECT 1 FROM workspace_members WHERE workspace_id=$1 AND role='owner' AND user_id IS NOT NULL",
       [w.id])).length, 409, 'Keep at least one signed-in owner');
+    if (remove) {
+      await db.query(
+        `DELETE FROM circle_members WHERE email=$2 AND user_id IS NULL
+         AND circle_id IN (SELECT id FROM circles WHERE workspace_id=$1)`,
+        [w.id, who],
+      );
+      if (current.user_id) await offboard(db, w.id, current.user_id);
+    } else if (current.user_id && (role === 'member' || (current.role === 'owner' && role === 'admin'))) {
+      await revokePendingInvites(db, w.id, current.user_id, role === 'admin');
+    }
     return remove ? { ok: true } : { member };
   }));
   app.get(invites, scoped(async (_, db, p, w) => ({ invites: await listInvites(db, w) })));
@@ -452,13 +467,18 @@ export function api(app: Hono<Bindings>) {
   app.post(
     path,
     route(async (c, db, p) => {
-      const { id } = await circle(c, db, p);
       const input = membership.parse(await c.req.json());
-      await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', [input.email]);
-      const [member] = await db.query(
+      await lockMembership(db, input.email);
+      const { id, workspace_id } = await circle(c, db, p);
+      const [member] = await db.query<{ user_id: string | null }>(
         `INSERT INTO circle_members(circle_id,email,user_id,role,invited_by)
       VALUES($1,$2,(SELECT id FROM users WHERE email=$2),$3,$4) RETURNING ${memberFields}`,
         [id, input.email, input.role, p.user.id],
+      );
+      await db.query(
+        `INSERT INTO workspace_members(workspace_id,email,user_id,role,invited_by)
+         VALUES($1,$2,$3,'member',$4) ON CONFLICT(workspace_id,email) DO NOTHING`,
+        [workspace_id, input.email, member.user_id, p.user.id],
       );
       return { member };
     }, 201),
@@ -467,15 +487,16 @@ export function api(app: Hono<Bindings>) {
     ['PATCH', 'DELETE'],
     path + '/:email',
     route(async (c, db, p) => {
-      const { id } = await circle(c, db, p);
       const who = email.parse(c.req.param('email'));
+      await lockMembership(db, who);
+      const { id } = await circle(c, db, p);
       const remove = c.req.method === 'DELETE';
       const [member] = remove
-        ? await db.query(
+        ? await db.query<{ user_id: string | null }>(
             `DELETE FROM circle_members WHERE circle_id=$1 AND email=$2 RETURNING ${memberFields}`,
             [id, who],
           )
-        : await db.query(
+        : await db.query<{ user_id: string | null }>(
             `UPDATE circle_members SET role=$3 WHERE circle_id=$1 AND email=$2 RETURNING ${memberFields}`,
             [id, who, membership.pick({ role: true }).parse(await c.req.json()).role],
           );
@@ -490,6 +511,7 @@ export function api(app: Hono<Bindings>) {
         409,
         'Keep at least one signed-in owner',
       );
+      if (remove && member.user_id) await offboardCircle(db, id, member.user_id);
       return remove ? { ok: true } : { member };
     }),
   );
@@ -522,6 +544,7 @@ export function api(app: Hono<Bindings>) {
         .refine((v) => Object.keys(v).length > 0, 'Nothing to change')
         .parse(await c.req.json());
       const tokenId = id.parse(c.req.param('id'));
+      await lockMembership(db, p.user.email);
       // Resolve scopes-only edits against the grant after any concurrent edit completes.
       await db.query('SELECT id FROM agent_tokens WHERE id=$1 AND user_id=$2 FOR UPDATE', [tokenId, p.user.id]);
       let token = (await db.tokens(p.user.id)).find((t) => t.id === tokenId && !t.revoked_at);
@@ -539,9 +562,13 @@ export function api(app: Hono<Bindings>) {
           workspace_id: reach ? (input.workspace_id ?? null) : token.allowed_circle_ids.length ? null : token.workspace_id,
           allowed_circle_ids: reach ? (input.allowed_circle_ids ?? []) : token.allowed_circle_ids,
         };
-        await authorizeGrant(db, p, { ...grant, label: token.label, expires_at: null });
+        const circles = await authorizeGrant(db, p, { ...grant, label: token.label, expires_at: null });
         token = await db.regrant(p.user.id, tokenId, grant);
         check(token, 404, 'Token not found');
+        if (reach) await db.query(
+          'DELETE FROM circle_webhooks WHERE created_by_token_id=$1 AND NOT (circle_id=ANY($2::uuid[]))',
+          [tokenId, circles.map(c => c.id)],
+        );
       }
       c.var.usage.tokenCircles = token.allowed_circle_ids;
       c.var.usage.workspace_id = token.workspace_id ?? undefined;
@@ -551,7 +578,12 @@ export function api(app: Hono<Bindings>) {
   app.delete(
     '/api/tokens/:id',
     route(async (c, db, p) => {
-      c.var.usage.tokenCircles = await db.revoke(p.user.id, id.parse(c.req.param('id')));
+      const tokenId = id.parse(c.req.param('id'));
+      c.var.usage.tokenCircles = await db.revoke(p.user.id, tokenId);
+      await db.query(
+        'DELETE FROM circle_webhooks WHERE created_by_token_id=$1 AND created_by_user_id=$2',
+        [tokenId, p.user.id],
+      );
       return { ok: true };
     }),
   );

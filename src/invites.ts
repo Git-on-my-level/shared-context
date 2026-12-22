@@ -1,6 +1,7 @@
 import { hash, random } from './crypto.ts';
 import { check, found, inviteInput, type Store, type User, type Workspace } from './model.ts';
 import type { z } from 'zod';
+import { lockMembership } from './offboard.ts';
 
 type Input = z.infer<typeof inviteInput>;
 type Invite = Omit<Input, 'expires_in_days' | 'max_uses'> & {
@@ -81,10 +82,17 @@ export async function preview(db: Store, token: string) {
 export async function activeInvite(db: Store, token: string, lock = false) {
   const i = await lookup(db, token, lock);
   check(state(i) === 'active', 410, 'Invite is no longer active');
+  const [creator] = await db.query(
+    `SELECT 1 FROM workspace_members WHERE workspace_id=$1 AND user_id=$2
+     AND (role='owner' OR (role='admin' AND $3 <> 'owner'))`,
+    [i.workspace_id, i.created_by, i.workspace_role],
+  );
+  check(creator, 410, 'Invite is no longer active');
   return i;
 }
 
 export async function redeem(db: Store, token: string, user: User) {
+  await lockMembership(db, user.email);
   const i = await activeInvite(db, token, true);
   check(!i.email || i.email === user.email, 403, 'Invite is for a different account');
   // A weaker invitation must never demote an existing member or the last owner.

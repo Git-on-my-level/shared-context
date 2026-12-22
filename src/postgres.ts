@@ -45,8 +45,7 @@ function store(query: Query, readOnly: boolean): Store {
       await query('SELECT pg_advisory_xact_lock(hashtext($1))', [u.email]);
       if (!admitted)
         check(await one(`SELECT 1 FROM users WHERE email=$1
-          UNION ALL SELECT 1 FROM workspace_members WHERE email=$1
-          UNION ALL SELECT 1 FROM circle_members WHERE email=$1 LIMIT 1`, [u.email]),
+          UNION ALL SELECT 1 FROM workspace_members WHERE email=$1 LIMIT 1`, [u.email]),
           403, 'Account not allowed');
       const user = (await one<User>(
         `INSERT INTO users(email,display_name,avatar_url) VALUES($1,$2,$3)
@@ -160,6 +159,7 @@ function store(query: Query, readOnly: boolean): Store {
         (SELECT count(*)::int FROM circle_members WHERE circle_id=c.id) members_count
         FROM circles c JOIN workspaces w ON w.id=c.workspace_id JOIN circle_members m ON m.circle_id=c.id
         LEFT JOIN commits h ON h.id=c.head_commit_id
+        JOIN workspace_members wm ON wm.workspace_id=c.workspace_id AND wm.user_id=m.user_id
         WHERE m.user_id=$1 ORDER BY c.slug`,
         [p.user.id],
       );

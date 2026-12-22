@@ -398,6 +398,7 @@ export async function deliverWebhooks(db: Database, sessionSecret: string, send:
       `SELECT ${fields},w.signing_secret,c.slug,c.workspace_id FROM circle_webhooks w
        JOIN circles c ON c.id=w.circle_id
        JOIN circle_members m ON m.circle_id=w.circle_id AND m.user_id=w.created_by_user_id
+       JOIN workspace_members wm ON wm.workspace_id=c.workspace_id AND wm.user_id=m.user_id
        LEFT JOIN users u ON u.id=w.created_by_user_id
        WHERE w.circle_id=ANY($1::uuid[]) AND w.enabled ORDER BY w.created_at,w.id`,
       [circleIds],

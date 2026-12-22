@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createApp } from '../src/app.ts';
 import type { Env } from '../src/auth.ts';
+import type { Database } from '../src/model.ts';
 import { local } from './local.ts';
 import { hex } from '../src/crypto.ts';
 import { mediaType, type Storage } from '../src/s3.ts';
@@ -17,6 +18,9 @@ export async function json(r: Response, status = 200) {
 }
 export function fixture() {
   const { db, calls, sql } = local();
+  return { ...appFixture(db), calls, sql };
+}
+export function appFixture(db: Database) {
   const objects = new Map<string, number>();
   // Optional real bytes per key, only needed by tests that check sha256.
   const contents = new Map<string, Uint8Array<ArrayBuffer>>();
@@ -176,7 +180,7 @@ export function fixture() {
     } else assert.deepEqual(JSON.parse(content[0].text), structuredContent);
     return structuredContent;
   };
-  return { request, login, api, rpc, call, db, objects, contents, mimes, deleted, deleteStatus, profile, env, calls, sql, deliveries, webhook };
+  return { request, login, api, rpc, call, db, objects, contents, mimes, deleted, deleteStatus, profile, env, deliveries, webhook };
 }
 export async function setup() {
   const f = fixture();

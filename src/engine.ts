@@ -338,7 +338,8 @@ async function gate(q: Query, c: Circle, p: Principal, expected?: ExpectedHead, 
   return { ...state, head };
 }
 const gateSql = `SELECT c.head_commit_id,c.allow_agent_ddl,coalesce(h.seq,0) AS head,
-  (SELECT m.role FROM circle_members m WHERE m.circle_id=c.id AND m.user_id=$2) AS role
+  (SELECT m.role FROM circle_members m JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=m.user_id
+    WHERE m.circle_id=c.id AND m.user_id=$2) AS role
   FROM circles c LEFT JOIN commits h ON h.id=c.head_commit_id WHERE c.id=$1`;
 // Concurrency: row changes from many agents run in parallel under Postgres row locks (claim with
 // UPDATE ... WHERE claimed_by IS NULL RETURNING *, or a FOR UPDATE SKIP LOCKED subquery). Only the

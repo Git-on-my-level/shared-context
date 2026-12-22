@@ -45,6 +45,7 @@ async function record(db: Store, p: Principal | undefined, event: Activity, day:
     if (ids) {
       const [first] = await db.query<{ workspace_id: string; id: string }>(
         `SELECT c.workspace_id,c.id FROM circles c JOIN circle_members m ON m.circle_id=c.id
+         JOIN workspace_members wm ON wm.workspace_id=c.workspace_id AND wm.user_id=m.user_id
          WHERE m.user_id=$1 AND c.id=ANY($2::uuid[]) ORDER BY c.slug LIMIT 1`,
         [p.user.id, ids]);
       if (first) {
@@ -130,7 +131,8 @@ export async function usageReport(db: Store, w: Workspace, user: User) {
     `SELECT c.id AS circle_id,c.name,c.slug,m.user_id AS linked,
        coalesce((SELECT sum(size_bytes) FROM files WHERE circle_id=c.id AND status='ready'),0)::float8 AS s3_bytes,
        ${sums}
-     FROM circles c LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$4
+     FROM circles c JOIN workspace_members wm ON wm.workspace_id=c.workspace_id AND wm.user_id=$4
+     LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=wm.user_id
      LEFT JOIN usage_daily d ON d.workspace_id=c.workspace_id AND d.circle_id=c.id::text
        AND d.day BETWEEN $2 AND $3
      WHERE c.workspace_id=$1 GROUP BY c.id,c.name,c.slug,m.user_id ORDER BY c.slug`,
@@ -149,7 +151,9 @@ export async function usageReport(db: Store, w: Workspace, user: User) {
      FROM usage_daily d LEFT JOIN users u ON u.id::text=d.user_id
      WHERE d.workspace_id=$1 AND day BETWEEN $2 AND $3 AND d.token_id<>''
        AND ($4::text<>'member' OR d.user_id=$5::text OR EXISTS (
-         SELECT 1 FROM circle_members m WHERE m.circle_id::text=d.circle_id AND m.user_id::text=$5))
+         SELECT 1 FROM circle_members m JOIN workspace_members wm
+           ON wm.workspace_id=d.workspace_id AND wm.user_id=m.user_id
+         WHERE m.circle_id::text=d.circle_id AND m.user_id::text=$5))
      GROUP BY u.email,d.token_id,d.agent_label ORDER BY last_active_day DESC,d.token_id`,
     [...window, w.role, user.id]);
   return {
