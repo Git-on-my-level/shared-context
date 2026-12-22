@@ -13,7 +13,7 @@ import { createProjection, formatProjection, revokeProjection, type ProjectionDe
 import { seedSql, templateList, templateName, templates } from './templates.ts';
 import { z } from 'zod';
 import {
-  circleInput, circleKey, foundCircle, matchesCircle, check, cleanText, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
+  circleInput, circleKey, foundCircle, matchesCircle, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
   scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
@@ -87,7 +87,12 @@ async function createCircle(c: Ctx, db: Store, p: Principal) {
   const template = templates[input.template];
   const key = c.req.param('slug');
   check(!key || !input.workspace_slug || key === input.workspace_slug, 400, 'Workspace mismatch');
-  const target = key ?? input.workspace_slug ?? (await primaryWorkspace(db, p.user)).slug;
+  let target = key ?? input.workspace_slug;
+  if (!target) {
+    const memberships = await workspaces(db, p.user);
+    check(memberships.length <= 1, 400, 'Choose a workspace with workspace_slug or POST /api/workspaces/:slug/circles');
+    target = memberships[0]?.slug ?? (await primaryWorkspace(db, p.user)).slug;
+  }
   const w = await workspace(db, p.user, slug.parse(target));
   const cid = crypto.randomUUID();
   const handle = await freeSlug(db, 'circles', input.slug ?? makeSlug(input.name, 'circle-' + cid.slice(0, 8)), !!input.slug);
@@ -141,13 +146,13 @@ function viaToken(run: (hub: Hub, c: Ctx) => Promise<unknown>, readOnly = false,
 const either = (token: ReturnType<typeof viaToken>, session: ReturnType<typeof route>) => (c: Ctx) =>
   /^Bearer /i.test(c.req.header('authorization') ?? '') ? token(c) : session(c);
 
-type CircleAccess = { id: string; slug: string; workspace_id: string; role: string | null; admin: string | null };
+type CircleAccess = { id: string; slug: string; workspace_id: string; schema_name: string; role: string | null; admin: string | null };
 // Circle by slug or ID for a signed-in human: a member (data access) or a workspace admin (oversight only).
 async function circleAccess(c: Ctx, db: Store, p: Principal) {
   const key = c.req.param('id') ?? '';
   check(key.length >= 1 && key.length <= 63, 400, 'Invalid circle');
   const row = found((await db.query<CircleAccess>(
-    `SELECT c.id,c.slug,c.workspace_id,m.role,w.role AS admin FROM circles c
+    `SELECT c.id,c.slug,c.workspace_id,c.schema_name,m.role,w.role AS admin FROM circles c
       LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$2
       LEFT JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
         AND w.role IN ('owner','admin')
@@ -509,7 +514,7 @@ export function api(app: Hono<Bindings>) {
     route(async (c, db, p) => {
       const input = z
         .strictObject({
-          label: z.string().optional(),
+          label: tokenLabel.optional(),
           scopes: scopes.optional(),
           workspace_id: id.nullable().optional(),
           allowed_circle_ids: z.array(id).max(100).optional(),
@@ -523,7 +528,7 @@ export function api(app: Hono<Bindings>) {
       check(token, 404, 'Token not found');
       if (input.label !== undefined) {
         const label = cleanText(input.label);
-        check(label, 400, 'Label required');
+        check(label, 400, 'label: Required');
         token = await db.rename(p.user.id, tokenId, label);
         check(token, 404, 'Token not found');
       }

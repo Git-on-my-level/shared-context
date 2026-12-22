@@ -209,6 +209,11 @@ export function local(legacy = false) {
       const relName = String(params[1]);
       return sql.prepare('SELECT 1 FROM "' + targetSchema + '".sqlite_schema WHERE name=?').all(relName);
     }
+    if (s.startsWith('SELECT c.relname FROM pg_class c JOIN pg_namespace')) {
+      const [targetSchema, names] = params as [string, string[]];
+      return sql.prepare('SELECT name AS relname FROM "' + targetSchema +
+        '".sqlite_schema WHERE type=\'table\' AND name IN (SELECT value FROM json_each(?))').all(JSON.stringify(names));
+    }
     if (s.startsWith('SELECT public.sc_provision')) {
       sql.exec(`ATTACH DATABASE ':memory:' AS "${params[1]}"`);
       return [];

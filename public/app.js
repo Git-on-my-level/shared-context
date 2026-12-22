@@ -1043,7 +1043,8 @@ function loadCircleWebhooks(circle, slot, seq) {
       if (!current(seq) || !slot.isConnected || !webhooks.length) return;
       const list = h('ul', { class: 'rows' });
       for (const w of webhooks) {
-        const status = !w.enabled ? pill('Disabled', 'warn') : w.failure_count ? pill('Failing', 'warn') : null;
+        const status = w.paused ? pill('Paused: ' + w.paused, 'warn')
+          : !w.enabled ? pill('Disabled', 'warn') : w.failure_count ? pill('Failing', 'warn') : null;
         const scope = w.tables_filter.length ? 'Tables ' + w.tables_filter.join(', ') : 'Every commit';
         const last = w.last_delivered_at ? ' · Last sent ' + date(w.last_delivered_at) + (w.last_error ? ' (' + w.last_error + ')' : '') : ' · Not sent yet';
         const info = h(
@@ -1366,6 +1367,11 @@ async function inviteModal(preset = {}) {
 
   const expires = selectEl('expires_in_days', { '': 'Never', 1: '1 day', 7: '7 days', 30: '30 days' }, '7');
   const maxUses = selectEl('max_uses', { '': 'Unlimited', 1: '1 use', 5: '5 uses', 25: '25 uses' }, '');
+  let maxUsesEdited = false;
+  maxUses.onchange = () => { maxUsesEdited = true; };
+  circleRole.onchange = () => {
+    if (!maxUsesEdited) maxUses.value = circleRole.value === 'owner' ? '1' : '';
+  };
   const limits = h('div', { class: 'grid-2' }, field('Expires', expires), field('Max uses', maxUses));
 
   const sync = () => {
@@ -1389,7 +1395,7 @@ async function inviteModal(preset = {}) {
         workspace_role: data.get('workspace_role'),
         circle_ids: data.getAll('circle_ids'),
         circle_role: data.get('circle_role'),
-        max_uses: !emailMode && data.get('max_uses') ? Number(data.get('max_uses')) : null,
+        ...(emailMode || !maxUsesEdited ? {} : { max_uses: data.get('max_uses') ? Number(data.get('max_uses')) : null }),
         expires_in_days: data.get('expires_in_days') ? Number(data.get('expires_in_days')) : null,
       };
       const res = await api('workspaces/' + enc(ws.slug) + '/invites', 'POST', payload);
@@ -1403,7 +1409,7 @@ async function inviteModal(preset = {}) {
   setTimeout(() => (modeEmail.checked ? email : modeLink).focus());
 }
 
-function inviteCreated({ url }, payload, circleNames) {
+function inviteCreated({ url, invite }, payload, circleNames) {
   const ws = state.ws;
   let copied = false;
   const warn = h('div', { class: 'callout warn', role: 'note' }, icon('alert'), h('span', null, h('strong', null, 'Shown once.'), ' Copy it now — only a hash is stored.'));
@@ -1419,7 +1425,7 @@ function inviteCreated({ url }, payload, circleNames) {
   if (circleNames.length) summary.push(circleNames.join(', ') + ' as ' + CIRCLE_ROLES[payload.circle_role].toLowerCase());
   const limits = [];
   if (payload.expires_in_days) limits.push('expires in ' + plural(payload.expires_in_days, 'day'));
-  if (payload.max_uses) limits.push(plural(payload.max_uses, 'use'));
+  if (invite.max_uses) limits.push(plural(invite.max_uses, 'use'));
   const shareRow = h('div', { class: 'share-row' });
   if (payload.email) {
     const subject = 'Join ' + ws.name + ' on Shared Context';

@@ -3,7 +3,8 @@ import { check, found, inviteInput, type Store, type User, type Workspace } from
 import type { z } from 'zod';
 
 type Input = z.infer<typeof inviteInput>;
-type Invite = Omit<Input, 'expires_in_days'> & {
+type Invite = Omit<Input, 'expires_in_days' | 'max_uses'> & {
+  max_uses: number | null;
   id: string;
   workspace_id: string;
   created_by: string;
@@ -35,11 +36,14 @@ export async function createInvite(db: Store, w: Workspace, user: User, input: I
     400, 'Select circles in this workspace');
   const raw = random();
   const expires = input.expires_in_days ? new Date(Date.now() + input.expires_in_days * 86400000) : null;
+  const maxUses = input.max_uses === undefined
+    ? (input.email || input.circle_role === 'owner' ? 1 : null)
+    : input.max_uses;
   const [invite] = await db.query<Invite>(
     `INSERT INTO invites(token_hash,workspace_id,email,workspace_role,circle_ids,circle_role,
       max_uses,expires_at,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING ${fields}`,
     [await hash(raw), w.id, input.email, input.workspace_role, JSON.stringify(input.circle_ids),
-      input.circle_role, input.max_uses, expires?.toISOString() ?? null, user.id],
+      input.circle_role, maxUses, expires?.toISOString() ?? null, user.id],
   );
   return { invite, url: origin + '/invite/' + raw };
 }

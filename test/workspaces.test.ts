@@ -11,8 +11,12 @@ test('bootstrap workspace, creation, rename, both circle routes and isolation', 
   assert.equal(primary.circles_count, 1);
   assert.equal(f.circle.workspace_slug, primary.slug);
   assert.equal((await f.run('discover')).circles[0].workspace_slug, primary.slug);
+  const single = await f.a('/circles', 'POST', { name: 'Unscoped' }, 201);
+  assert.equal(single.circle.workspace_slug, primary.slug);
   const { workspace } = await f.a('/workspaces', 'POST', { name: 'Book Club' }, 201);
   assert.equal(workspace.slug, 'book-club');
+  const ambiguous = await f.a('/circles', 'POST', { name: 'Ambiguous' }, 400);
+  assert.match(ambiguous.error, /\/api\/workspaces\/:slug\/circles/);
   const path = '/workspaces/book-club';
   await f.a('/workspaces', 'POST', { name: 'Duplicate', slug: 'book-club' }, 409);
   await f.a('/workspaces', 'POST', { name: 'Bad', slug: 'INVALID' }, 400);

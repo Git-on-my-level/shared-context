@@ -49,12 +49,11 @@ test('exchange names the token from label, agent_name/host/client, host only, or
 
 test('exchange sanitizes and bounds self-reported names, and text/plain still returns only the secret', async () => {
   const f = await setup();
-  const evil = await json(
-    await exchange(f, { agent_name: 'Bot\u0000\u202e <b>"x"</b>\n\tName (admin)', host: 'h'.repeat(500) }),
+  const cleaned = await json(
+    await exchange(f, { agent_name: 'Bot <b>"x"</b> Name (admin)', host: 'h'.repeat(500) }),
   );
-  assert.ok(!/[\u0000-\u001f\u202e<>"]/.test(evil.label), evil.label);
-  assert.ok(evil.label.length <= 120, 'bounded: ' + evil.label.length);
-  assert.match(evil.label, /^Bot bx\/b Name admin \(h+\)$/);
+  assert.ok(cleaned.label.length <= 120, 'bounded: ' + cleaned.label.length);
+  assert.match(cleaned.label, /^Bot bx\/b Name admin \(h+\)$/);
   const long = await json(await exchange(f, { label: 'L'.repeat(500) }));
   assert.equal(long.label.length, 120);
   assert.equal(cleanText('  a\u0007 b\u200bc  ', 10), 'a b c');
@@ -74,7 +73,7 @@ test('PATCH /api/tokens/:id renames a live token for its owner only', async () =
   const f = await setup();
   const out = await json(await exchange(f, { agent_name: 'Scout', host: 'box' }));
   const path = '/tokens/' + out.token_id;
-  const renamed = await f.a(path, 'PATCH', { label: '  Scout on the NAS  ' });
+  const renamed = await f.a(path, 'PATCH', { label: 'Scout on the NAS' });
   assert.equal(renamed.token.label, 'Scout on the NAS');
   assert.equal(renamed.token.id, out.token_id);
   assert.equal(renamed.token.token_prefix, out.token_prefix);
@@ -84,6 +83,7 @@ test('PATCH /api/tokens/:id renames a live token for its owner only', async () =
   assert.equal((await f.call(out.token, 'discover')).circles.length, 1);
 
   await f.a(path, 'PATCH', { label: '   ' }, 400);
+  await f.a(path, 'PATCH', { label: ' Scout on the NAS' }, 400);
   await f.a(path, 'PATCH', { label: '\u0000\u202e' }, 400);
   await f.a(path, 'PATCH', {}, 400);
   await f.a(path, 'PATCH', { label: 'x', scopes: ['write'] }, 400);
@@ -112,6 +112,34 @@ test('PATCH /api/tokens/:id renames a live token for its owner only', async () =
   await f.a(path, 'DELETE');
   await f.a(path, 'PATCH', { label: 'Zombie' }, 404);
   assert.equal(f.sql.prepare('SELECT label FROM agent_tokens WHERE id=?').get(out.token_id)?.label, 'Scout on the NAS');
+});
+
+test('token grant and exchange errors identify invalid label fields', async () => {
+  const f = await setup();
+  const [{ id: workspaceId }] = (await f.a('/workspaces')).workspaces;
+  const scopes = ['read'];
+  for (const label of ['Scout@host', 'Scout\nBot', ' Scout', 'Scout ', 'Scout\u202eBot', 'Scout＠host']) {
+    for (const [route, reach] of [
+      ['/tokens', { allowed_circle_ids: [f.circle.id] }],
+      ['/tokens', { workspace_id: workspaceId }],
+      ['/bootstrap-tokens', { workspace_id: workspaceId }],
+    ] as const) {
+      const failure = await f.a(route, 'POST', { label, scopes, ...reach }, 400);
+      assert.match(failure.error, /^label:/);
+      assert.deepEqual(failure.fields, ['label']);
+    }
+  }
+  for (const field of ['label', 'agent_name', 'name', 'client', 'host']) {
+    const failure = await json(await exchange(f, { [field]: 'Scout@host' }), 400);
+    assert.ok(failure.error.startsWith(field + ':'));
+  }
+  const control = await json(await exchange(f, { agent_name: 'Scout\nBot' }), 400);
+  assert.match(control.error, /^agent_name:/);
+  const extra = await f.a('/tokens', 'POST', {
+    label: 'Scout', scopes, workspace_id: workspaceId, unexpected: true,
+  }, 400);
+  assert.match(extra.error, /^unexpected:/);
+  assert.deepEqual(extra.fields, ['unexpected']);
 });
 
 // Evaluate the prompt builder and its credential helper without loading the browser UI.

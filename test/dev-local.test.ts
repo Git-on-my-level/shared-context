@@ -233,7 +233,7 @@ test('discover reports real row counts, a lean payload, and per-bot commit attri
     }, 201);
     const agent = mcp(dev, minted.token);
     const first = await agent.call('commit', {
-      circle: 'family', expected_head: null, message: 'Seed', agent_label: '  zhc-meta\n(\u202Efake)  ',
+      circle: 'family', expected_head: null, message: 'Seed', agent_label: '  zhc-meta (fake)  ',
       sql: "CREATE TABLE people (id int PRIMARY KEY, name text); INSERT INTO people VALUES (1,'a'),(2,'b'),(3,'c')",
     });
     // A second bot names itself with the header instead.

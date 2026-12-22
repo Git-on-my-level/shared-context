@@ -6,7 +6,7 @@ import { bytes } from './crypto.ts';
 import { isJsonContentType } from './http.ts';
 import { context, type Hub } from './context.ts';
 import { discoverIndex } from './discover-index.ts';
-import { Problem, check, discover, query, commit, history, fileAction, projectionAction, changesInput, webhookAction } from './model.ts';
+import { Problem, check, validationIssues, discover, query, commit, history, fileAction, projectionAction, changesInput, webhookAction } from './model.ts';
 import { scheduleWebhooks, type CommitEvent } from './webhooks.ts';
 
 function tool<T extends z.ZodType, R>(
@@ -43,14 +43,14 @@ const tools = [
   ),
   tool(
     'query',
-    'Read one SELECT with $1 parameters. For multiple circles use circles and slug.table (replace hyphens with underscores). Use aliases for joins. A 500-row / 32 KiB budget applies after replacing values over 8 KiB with a $truncated_bytes marker. A matching query always returns its first row.',
+    'Read one SELECT with $1 parameters. For multiple circles use circles and slug.table (replace hyphens with underscores). Use aliases for joins. A 500-row / 32 KiB budget applies after replacing values over 8 KiB with a $truncated_bytes marker. A matching query always returns its first row. app.token_id is the canonical durable agent identity and app.agent_name is display-only.',
     query,
     (h, s) => h.query(s),
     page,
   ),
   tool(
     'commit',
-    'Apply one atomic SQL batch in a circle. Pass the integer head from discover as expected_head when your change depends on what you last read. A commit UUID or null for empty history also works. A stale head returns 409 head_conflict with head, head_commit_id and commits_since, even when the batch changes no rows. Omit expected_head for independent writes and claims, which run concurrently under Postgres row locks. INSERT, UPDATE and DELETE may end in RETURNING; the rows come back in returning [{statement, rows, row_count, truncated}] (shared 500-row / 32 KiB budget after replacing values over 8 KiB with a $truncated_bytes marker, with the first match always returned per statement). Claim work atomically with UPDATE t SET claimed_by=... WHERE id=(SELECT id FROM t WHERE claimed_by IS NULL ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING * (row_count: 0 means no row was available to claim). A batch with no audited row changes and no DDL returns skipped: true, commit_id: null, the current head and head_commit_id, and returning. DDL always creates a commit. Retry a 409 lock_conflict when retryable is true. Guardrails: every table needs a PRIMARY KEY; additive DDL and row changes only (no DROP or TRUNCATE); no REFERENCES (foreign keys); name the column owned_by, not owner; DDL only where discover shows allow_agent_ddl: true. Shaping a new circle that only has the built-in files table: design 3-5 clean typed tables (not one blob table, not 15 micro-tables) with freshness columns (updated_at, verified_at, review_by) and optionally a v_stale_queue view, because the human radar tracks what is growing versus stale. Optional agent_label (or X-Agent-Label header) names the bot on a shared token in _commits. For bulk loads use multi-row INSERT ... VALUES (...), (...), ... ON CONFLICT (pk) DO UPDATE rather than one statement per row (sql up to 250,000 characters).',
+    'Apply one atomic SQL batch in a circle. Pass the integer head from discover as expected_head when your change depends on what you last read. A commit UUID or null for empty history also works. A stale head returns 409 head_conflict with head, head_commit_id and commits_since, even when the batch changes no rows. Omit expected_head for independent writes and claims, which run concurrently under Postgres row locks. INSERT, UPDATE and DELETE may end in RETURNING; the rows come back in returning [{statement, rows, row_count, truncated}] (shared 500-row / 32 KiB budget after replacing values over 8 KiB with a $truncated_bytes marker, with the first match always returned per statement). Claim work atomically with UPDATE t SET claimed_by=current_setting(\'app.token_id\', true) WHERE id=(SELECT id FROM t WHERE claimed_by IS NULL ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING * (row_count: 0 means no row was available to claim). A batch with no audited row changes and no DDL returns skipped: true, commit_id: null, the current head and head_commit_id, and returning. DDL always creates a commit. Retry a 409 lock_conflict when retryable is true. Guardrails: every table needs a PRIMARY KEY; additive DDL and row changes only (no DROP or TRUNCATE); no REFERENCES (foreign keys); name the column owned_by, not owner; DDL only where discover shows allow_agent_ddl: true. Shaping a new circle that only has the built-in files table: design 3-5 clean typed tables (not one blob table, not 15 micro-tables) with freshness columns (updated_at, verified_at, review_by) and optionally a v_stale_queue view, because the human radar tracks what is growing versus stale. Optional agent_label (or X-Agent-Label header) names the bot on a shared token in _commits. For bulk loads use multi-row INSERT ... VALUES (...), (...), ... ON CONFLICT (pk) DO UPDATE rather than one statement per row (sql up to 250,000 characters).',
     commit,
     (h, s) => h.commit(s),
     fitCommit,
@@ -81,7 +81,7 @@ const tools = [
   ),
   tool(
     'webhooks',
-    'Push notification on every commit and revert in a circle: Shared Context POSTs a signed JSON summary {event, circle, circle_id, head, commit_id, agent, summary, tables_touched, at} (no row data) to your https URL after the commit lands. Headers: X-Shared-Context-Event, X-Shared-Context-Delivery (uuid), X-Shared-Context-Signature: sha256=<hex HMAC-SHA256 of the raw body keyed with the secret>. Actions: list (circle), create (circle, url; optional tables_filter to fire only when those tables change, ignore_self default true to skip commits made with this same token) returns the signing secret ONCE, delete (circle, webhook_id; the creating token, or a circle owner or workspace admin with write scope). Needs read access; up to 20 per circle. Public https only (no localhost, private or metadata addresses, no credentials in the URL). Delivery is best effort with no retries and never blocks a commit; on a delivery gap, catch up with the changes tool from your last head. A webhook that fails 50 times in a row is disabled (enabled: false); delete and recreate it.',
+    'Receive signed JSON summaries {event, circle, circle_id, head, commit_id, agent, summary, tables_touched, at} after commits and reverts. Read access is enough to register. Actions are list, create (url, optional tables_filter and ignore_self) and delete (webhook_id, for the creating token or a circle owner or workspace admin with write scope). Create upserts by circle, user and normalized URL. Re-registration returns the same ID and a new signing secret, replaces the filters, re-enables delivery and attaches it to the calling token. Only new rows count toward the 20-per-circle limit. Use SQL identifiers for tables_filter. Missing tables produce warnings. ignore_self defaults to true and skips commits from the creating token. List reports paused: "creator token expired" for naturally expired creator tokens. Public HTTPS is required on port 443 or ports 1024 and above, excluding internal service ports 6379, 5432, 3306, 27017, 11211, 2375, 2379 and 9200. Headers include X-Shared-Context-Event, X-Shared-Context-Delivery (UUID) and X-Shared-Context-Signature (sha256=<hex HMAC-SHA256 of the raw body keyed with the secret>). Verify the signature before processing. Delivery is best effort without retries. Use changes to catch up after a gap. Delivery disables after 50 consecutive failures.',
     webhookAction,
     (h, s) => h.webhooks(s),
   ),
@@ -224,9 +224,9 @@ export function mcp(app: Hono<Bindings>) {
             id,
             -32602,
             'Invalid arguments: ' +
-              e.issues
+              validationIssues(e)
                 .slice(0, 4)
-                .map((i) => (i.path.length ? i.path.join('.') + ': ' : '') + i.message)
+                .map((i) => i.message)
                 .join('; ')
                 .slice(0, 400),
           ),
