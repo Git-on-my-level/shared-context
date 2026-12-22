@@ -52,7 +52,7 @@ function parseArgs(argv) {
       if (!(flag in names)) throw new Error('Unknown option: ' + arg);
       const value = eq > 0 ? arg.slice(eq + 1) : argv[++i];
       if (!value) throw new Error('Missing value for ' + flag);
-      out[names[flag]] = value;
+      out[names[flag]] = flag === '--url' ? normalizeUrl(value) : value;
     }
   }
   return out;
@@ -60,7 +60,14 @@ function parseArgs(argv) {
 
 /** Accept an origin or a full /mcp URL; always return the /mcp endpoint. */
 function normalizeUrl(input) {
-  const url = new URL(String(input).trim());
+  let url;
+  try {
+    url = new URL(String(input).trim());
+  } catch {
+    // Use the same diagnostic for malformed URLs and unsupported protocols.
+  }
+  if (url?.protocol !== 'http:' && url?.protocol !== 'https:')
+    throw new Error('Invalid MCP URL: ' + input + '. Use an HTTP(S) URL such as https://hub.example/mcp.');
   url.hash = '';
   url.search = '';
   const path = url.pathname.replace(/\/+$/, '');
@@ -74,13 +81,15 @@ function resolveToken(args, env, home = homedir()) {
   const handle = args.workspace || env.SHARED_CONTEXT_WORKSPACE;
   if (args.tokenFile) return file(args.tokenFile);
   if (env.SHARED_CONTEXT_TOKEN_FILE) return file(env.SHARED_CONTEXT_TOKEN_FILE);
-  if (env.SHARED_CONTEXT_TOKEN && env.SHARED_CONTEXT_TOKEN.trim()) return { value: env.SHARED_CONTEXT_TOKEN.trim() };
+  const envToken = env.SHARED_CONTEXT_TOKEN?.trim();
+  if (envToken) return { value: envToken };
+  if (env.SHARED_CONTEXT_TOKEN !== undefined && !handle) return { value: '' };
   if (handle) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(handle) || handle.includes('..'))
       throw new Error('Invalid workspace handle: ' + handle);
     return { ...file(join(home, '.config', 'shared-context', handle + '.token')), handle, home };
   }
-  return file(join(home, '.config', 'shared-context', 'token'));
+  return { ...file(join(home, '.config', 'shared-context', 'token')) };
 }
 
 /** Why a token file gave no token, so a missing file, an empty file and a --workspace/default mix-up read differently. */
@@ -131,7 +140,7 @@ function createBridge({ url, source, write, log, fetchImpl = fetch }) {
         -32001,
         source.file
           ? 'No token found. ' + whyNoToken(source)
-          : 'No token set. Set SHARED_CONTEXT_TOKEN or pass --token-file.',
+          : 'SHARED_CONTEXT_TOKEN is set but empty.',
       );
   };
 
@@ -295,7 +304,7 @@ async function main() {
   const log = (text) => process.stderr.write('sc-mcp: ' + text + '\n');
   let url, source;
   try {
-    url = normalizeUrl(args.url || process.env.SHARED_CONTEXT_URL || DEFAULT_URL);
+    url = args.url ?? normalizeUrl(process.env.SHARED_CONTEXT_URL || DEFAULT_URL);
     source = resolveToken(args, process.env);
   } catch (error) {
     log(error.message);

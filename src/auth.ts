@@ -13,6 +13,8 @@ import {
   id,
   Problem,
   scopes,
+  grantReachError,
+  validGrantReach,
   type Principal,
   type Database,
   type Seen,
@@ -108,6 +110,7 @@ export async function bearer(c: Ctx, db: Store, clientInfo?: unknown): Promise<P
 // Shared by bearer tokens and bootstrap codes: a human may only delegate live circle access.
 export async function authorizeGrant(db: Store, p: Principal, input: TokenInput) {
   check(!p.agent, 403, 'Human required');
+  check(validGrantReach(input), 400, grantReachError);
   check(
     !input.expires_at || Date.parse(input.expires_at) > Date.now(),
     400,

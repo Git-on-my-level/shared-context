@@ -12,7 +12,7 @@ export type Activity = {
 
 async function record(db: Store, p: Principal | undefined, event: Activity, day: string) {
   const agent = p?.agent;
-  event.workspace_id ??= agent?.workspace_id ?? undefined;
+  if (!agent?.allowed_circle_ids.length) event.workspace_id ??= agent?.workspace_id ?? undefined;
   if (!event.workspace_id && p) {
     const ids = agent?.allowed_circle_ids ?? event.tokenCircles;
     if (ids) {

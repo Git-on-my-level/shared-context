@@ -1,3 +1,4 @@
+import { circleNotFound } from '../src/model.ts';
 import assert from 'node:assert/strict';
 import { test } from './runner.ts';
 import { setup, file } from './fixture.ts';
@@ -72,13 +73,13 @@ test('token circle allowlist is enforced even when the same user belongs to both
   ] as const;
   for (const [label, tool, args] of inaccessible) {
     const failure = await f.run(tool, args, 404);
-    assert.equal(failure.error, 'Not found or inaccessible', label);
+    assert.equal(failure.error, label === 'download blob' ? 'Not found or inaccessible' : circleNotFound, label);
     assert.equal(failure.status, 404, label);
     assert.equal(JSON.stringify(failure).includes('work-secret'), false, label);
   }
 
   const missing = await f.run('discover', { circle: crypto.randomUUID() }, 404);
-  assert.equal(missing.error, 'Not found or inaccessible');
+  assert.equal(missing.error, circleNotFound);
 
   const aliasAttack = await f.run(
     'query',
@@ -138,7 +139,7 @@ test('different users and their tokens cannot enumerate or mutate rows, revision
     }],
   ] as const) {
     const failure = await f.call(bobToken.token, 'query', args, 404);
-    assert.equal(failure.error, 'Not found or inaccessible', label);
+    assert.equal(failure.error, circleNotFound, label);
   }
   const aliceBlob = await f.call(
     bobToken.token,
@@ -153,7 +154,7 @@ test('different users and their tokens cannot enumerate or mutate rows, revision
     { circle: 'family', message: 'unauthorized', sql: 'DELETE FROM entries' },
     404,
   );
-  assert.equal(aliceMutation.error, 'Not found or inaccessible');
+  assert.equal(aliceMutation.error, circleNotFound);
 
   const stillThere = await f.run('query', { sql: 'SELECT body FROM entries' });
   assert.deepEqual(stillThere.rows, [{ body: 'alice-secret' }]);

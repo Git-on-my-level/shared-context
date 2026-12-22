@@ -148,3 +148,11 @@ test('circle status never renders a literal "null" when the trend is quiet', asy
     assert.doesNotMatch(m[1], /\?[^;]*:\s*null/, 'nullable child passed to replaceChildren: ' + m[0].slice(0, 80));
   }
 });
+
+test('the setup prompt calls discover with the selected circle when supplied', async () => {
+  const buildPrompt = load<(o: Record<string, unknown>) => string>('buildPrompt');
+  const options = { origin: 'https://hub.test', workspaceName: 'Personal', bootstrap: { code: 'scb_CODE' } };
+  assert.match(buildPrompt(options), /^1\. Call discover\.$/m);
+  assert.match(buildPrompt({ ...options, circle: { slug: 'family', name: 'Family' } }),
+    /^1\. Call discover \{"circle":"family"\}\.$/m);
+});

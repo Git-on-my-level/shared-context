@@ -92,6 +92,8 @@ export function agentsMd(origin: string) {
     'sc-mcp --url ' + origin + '/mcp --workspace <workspace>',
     '```',
     '',
+    'The bridge inherits the launching MCP client’s environment. Clients can also pass an `"env": {"SHARED_CONTEXT_TOKEN": "..."}` block on the MCP entry using their secret support.',
+    'If `~/.local/bin` is outside the client’s PATH, use the absolute bridge path as the command, or use `node` with the absolute bridge path first in the arguments.',
     'The bridge prefers `SHARED_CONTEXT_TOKEN` over workspace and default home-directory files. An explicit `--token-file` or `SHARED_CONTEXT_TOKEN_FILE` can select a specific file, including a secret mounted by the host.',
     '',
     '## 3. Tools',

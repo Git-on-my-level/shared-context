@@ -16,6 +16,33 @@ test('HTML from static assets gets the strict CSP, other responses do not', asyn
   assert.equal((await f.request('/api/me')).headers.get('content-security-policy'), null);
 });
 
+test('headerless static assets and SPA shell get MIME types, nosniff and CSP', async () => {
+  const f = fixture();
+  f.env.ASSETS.fetch = async (request) => {
+    const path = new URL(request.url).pathname;
+    const files = ['/', '/index.html', '/app.js', '/app.css'];
+    return files.includes(path)
+      ? new Response(new TextEncoder().encode(path))
+      : new Response(null, { status: 404 });
+  };
+  for (const [path, type, body] of [
+    ['/', 'text/html', '/'],
+    ['/index.html', 'text/html', '/index.html'],
+    ['/workspace/settings', 'text/html', '/'],
+    ['/invite/abc', 'text/html', '/'],
+    ['/app.js', 'text/javascript', '/app.js'],
+    ['/app.css', 'text/css', '/app.css'],
+  ]) {
+    const response = await f.request(path);
+    assert.equal(response.status, 200, path);
+    assert.equal(response.headers.get('content-type'), type + '; charset=utf-8', path);
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff', path);
+    assert.equal(response.headers.get('content-security-policy'), csp, path);
+    assert.equal(await response.text(), body, path);
+  }
+  assert.equal((await f.request('/missing.js')).status, 404);
+});
+
 test('GET /api/health checks the database without leaking errors', async () => {
   const f = fixture();
   const ok = await f.request('/api/health');

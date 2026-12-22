@@ -31,6 +31,7 @@ function presented(header: string | undefined, body: unknown) {
   const field =
     body && typeof body === 'object' && 'bootstrap_token' in body ? body.bootstrap_token : undefined;
   const value = bearer ?? field;
+  check(value != null && value !== '', 401, 'Send the scb_ code as Authorization: Bearer <code>');
   check(typeof value === 'string' && pattern.test(value), 401, 'Invalid bootstrap token');
   return value;
 }
@@ -118,7 +119,7 @@ export function bootstrap(app: Hono<Bindings>) {
     const input = tokenInput.parse(await c.req.json());
     const { result, p } = await c.var.db.transaction(async (db) => {
       const p = await human(c, db);
-      const circles = await authorizeGrant(db, p, input);
+      await authorizeGrant(db, p, input);
       const now = Date.now();
       // Keep the table small: drop this user's codes that expired over a day ago.
       await db.query('DELETE FROM bootstrap_tokens WHERE user_id=$1 AND expires_at<$2', [
@@ -135,7 +136,7 @@ export function bootstrap(app: Hono<Bindings>) {
           id,
           await hash(code),
           p.user.id,
-          input.workspace_id ?? circles[0]?.workspace_id ?? null,
+          input.workspace_id,
           input.label,
           input.allowed_circle_ids,
           input.scopes,
@@ -196,7 +197,7 @@ export function bootstrap(app: Hono<Bindings>) {
             label: selfLabel(body, row.label),
             scopes: row.scopes,
             allowed_circle_ids: row.allowed_circle_ids,
-            workspace_id: row.workspace_id,
+            workspace_id: row.allowed_circle_ids.length ? null : row.workspace_id,
             expires_at:
               row.token_expires_at == null ? null : new Date(row.token_expires_at).toISOString(),
           });

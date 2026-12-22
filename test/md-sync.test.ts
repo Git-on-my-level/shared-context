@@ -1,6 +1,7 @@
+import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, open, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { exportVault, importVault, previewVault } from '../bin/md-sync/migration.ts';
@@ -144,6 +145,7 @@ test('Markdown migration retries, preserves link identities on rename, and resto
       ['b/shared.md', Buffer.from('# Second shared note\n\n[[a/shared]]\n')],
       ['folder/target.md', Buffer.from('# Heading\n\n[[index]]\n')],
       ['other.md', Buffer.from('[[folder/target]]\n\n' + 'Markdown text.\n'.repeat(600))],
+      ['Cafe\u0301.md', Buffer.from('# Café\n')],
       ['diagram.png', Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0xff, 0x0d, 0x0a])],
     ]);
     for (const [path, bytes] of original) {
@@ -271,7 +273,7 @@ test('Markdown migration retries, preserves link identities on rename, and resto
     const reimported = await importVault({ root, ...scope });
     assert.equal(reimported.files.find((file) => file.source_path === 'index.md')?.change, 'reindex');
     const after = await snapshot();
-    assert.equal(after.notes.length, 5);
+    assert.equal(after.notes.length, first.notes.length);
     assert.equal(after.edges.length, first.edges.length);
     assert.deepEqual(after.notes.find((note) => note.source_path === 'index.md'), source);
     assert.deepEqual(after.notes.find((note) => note.source_path === 'b/renamed.md'), {
@@ -317,6 +319,68 @@ test('Markdown migration retries, preserves link identities on rename, and resto
   } finally {
     await Promise.allSettled(pending);
     await pg.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('vault preview skips tool directories and resolves wikilinks by exact form before folded matches', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'sc-md-sync-links-'));
+  try {
+    const decomposed = 'Cafe\u0301.md';
+    const pipe = String.raw`[[note\|display]]`;
+    await writeFile(join(root, 'index.md'),
+      [pipe, '[[CAFÉ]]', '[[folder/other]]', '[[Mixed]]', '[[MIXED]]', '[[.GIT/Note]]'].join('\n'));
+    for (const path of [decomposed, 'Note.md', 'Folder/Other.md', 'a/Mixed.md', 'b/mixed.md',
+      '.git/Note.md', '.obsidian/Note.md', '.trash/Note.md', 'nested/.tool/Note.md', 'node_modules/Note.md']) {
+      const file = join(root, path);
+      await mkdir(dirname(file), { recursive: true });
+      await writeFile(file, '');
+    }
+    const report = await previewVault({ root });
+    assert.deepEqual(report.excluded.map(({ source_path, reason }) => [source_path, reason]), [
+      ['.git', 'tool_directory'], ['.obsidian', 'tool_directory'], ['.trash', 'tool_directory'],
+      ['nested/.tool', 'tool_directory'], ['node_modules', 'tool_directory'],
+    ]);
+    assert.deepEqual(report.duplicate_basenames.map(({ paths }) => paths), [['a/Mixed.md', 'b/mixed.md']]);
+    const edges = report.files.find(({ source_path }) => source_path === 'index.md')?.edges;
+    assert.ok(edges);
+    assert.deepEqual(edges.map(({ target_path }) => target_path),
+      ['Note.md', decomposed, 'Folder/Other.md', 'a/Mixed.md', null, null]);
+    assert.equal(edges[0].raw, pipe);
+    assert.equal(edges[0].alias, 'display');
+    assert.equal(edges[4].state, 'ambiguous');
+    assert.deepEqual(edges[4].candidates, ['a/Mixed.md', 'b/mixed.md']);
+    assert.equal(edges[5].state, 'out_of_scope');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('sc-md-sync reports missing and non-directory roots as usage errors', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'sc-md-sync-root-'));
+  try {
+    const file = join(directory, 'file');
+    await writeFile(file, '');
+    const cli = join(import.meta.dirname, '../bin/sc-md-sync.ts');
+    for (const root of [join(directory, 'missing'), file, join(file, 'child')]) {
+      await assert.rejects(previewVault({ root }), { message: 'Vault root not found: ' + root });
+      const diagnostic = join(directory, 'stderr');
+      const stderr = await open(diagnostic, 'w');
+      try {
+        const status = await new Promise<number | null>((resolve, reject) => {
+          const child = spawn(process.execPath,
+            ['--experimental-strip-types', '--disable-warning=ExperimentalWarning', cli, 'preview', '--root', root],
+            { stdio: ['ignore', 'ignore', stderr.fd] });
+          child.once('error', reject);
+          child.once('close', resolve);
+        });
+        assert.equal(status, 2);
+        assert.equal(await readFile(diagnostic, 'utf8'), 'sc-md-sync: Vault root not found: ' + root + '\n');
+      } finally {
+        await stderr.close();
+      }
+    }
+  } finally {
     await rm(directory, { recursive: true, force: true });
   }
 });

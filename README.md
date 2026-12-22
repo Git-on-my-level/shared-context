@@ -90,9 +90,9 @@ Three public, no-auth documents help any agent pointed at the hub understand it 
 The standalone CLI in `bin/sc-md-sync.ts` runs on Node 22.13+. Preview inventories the vault locally and reports unresolved, ambiguous, unreadable, and out-of-scope links. Add `--circle` and `--namespace` to compare against an existing import.
 
 ```sh
-node --experimental-strip-types bin/sc-md-sync.ts preview --root ./vault
-node --experimental-strip-types bin/sc-md-sync.ts import --root ./vault --circle research --namespace my-vault
-node --experimental-strip-types bin/sc-md-sync.ts export --output ./restored-vault --circle research --namespace my-vault
+node --experimental-strip-types --disable-warning=ExperimentalWarning bin/sc-md-sync.ts preview --root ./vault
+node --experimental-strip-types --disable-warning=ExperimentalWarning bin/sc-md-sync.ts import --root ./vault --circle research --namespace my-vault
+node --experimental-strip-types --disable-warning=ExperimentalWarning bin/sc-md-sync.ts export --output ./restored-vault --circle research --namespace my-vault
 ```
 
 For remote operations, provide `SHARED_CONTEXT_TOKEN` in the environment and set `SHARED_CONTEXT_URL` or pass `--url`. Use a circle with write access, agent DDL enabled for the first import, and the built-in `files` table for attachments. Reuse the same namespace when rerunning an import or exporting it. Export restores the original note and attachment bytes to a new or empty directory and verifies their SHA-256 hashes. Each command reports results as JSON.

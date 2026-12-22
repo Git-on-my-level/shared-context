@@ -68,7 +68,7 @@ const tools = [
   ),
   tool(
     'projections',
-    'Share a zero-storage, read-only SQL view from one circle into another (Postgres security_barrier view). Actions: list (optional circle slug/ID), create (source_circle, target_circle, view_name, select_sql — requires read access on source_circle, write access and allow_agent_ddl on target_circle; select_sql is a single SELECT without $1 parameters), revoke (projection_id — requires owner write access on either source_circle or target_circle). Target circle readers see only the projected columns and filtered rows, never the source circle schema or underlying tables.',
+    'Share a zero-storage, read-only SQL view from one circle into another (Postgres security_barrier view). Actions: list (optional circle slug, workspace/slug, or ID), create (source_circle, target_circle, view_name, select_sql — requires read access on source_circle, write access and allow_agent_ddl on target_circle; select_sql is a single SELECT without $1 parameters), revoke (projection_id — requires owner write access on either source_circle or target_circle). Target circle readers see only the projected columns and filtered rows, never the source circle schema or underlying tables.',
     projectionAction,
     (h, s) => h.projections(s),
   ),
