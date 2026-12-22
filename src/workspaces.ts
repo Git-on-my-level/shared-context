@@ -40,7 +40,10 @@ export function workspaces(db: Store, user: User, key?: string) {
   return db.query<Workspace>(
     `SELECT w.id,w.slug,w.name,w.plan,w.storage_limit_bytes::float8 AS storage_limit_bytes,
       w.monthly_ops_limit::float8 AS monthly_ops_limit,m.role,
-      (SELECT count(*)::int FROM circles WHERE workspace_id=w.id) circles_count
+      (SELECT count(*)::int FROM circles c WHERE c.workspace_id=w.id
+        AND (m.role IN ('owner','admin') OR EXISTS (
+          SELECT 1 FROM circle_members cm WHERE cm.circle_id=c.id AND cm.user_id=m.user_id
+        ))) circles_count
     FROM workspaces w JOIN workspace_members m ON m.workspace_id=w.id
     WHERE m.user_id=$1 AND ($2::text IS NULL OR w.slug=$2)
     ${priority}`,

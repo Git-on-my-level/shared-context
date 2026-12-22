@@ -142,8 +142,7 @@ test('pending email invitations link on first login, live membership and token c
   await call(write.token, 'commit', data, 403);
   assert.equal((await call(write.token, 'discover')).circles[0].permissions.write, false);
   await a(path + '/' + email, 'DELETE');
-  assert.deepEqual((await call(write.token, 'discover')).circles, []);
-  await call(write.token, 'query', { circle: 'family', sql: 'SELECT * FROM t' }, 404);
+  await call(write.token, 'query', { circle: 'family', sql: 'SELECT * FROM t' }, 401);
   await b('/tokens', 'DELETE', undefined, 404);
   await b('/tokens/' + write.id, 'DELETE');
   await call(write.token, 'discover', {}, 401);

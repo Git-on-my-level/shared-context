@@ -173,9 +173,12 @@ export function mcp(app: Hono<Bindings>) {
       const valid = rpc.safeParse(body);
       request = valid.success ? valid.data : undefined;
       const readOnly = request?.method === 'tools/call' && (request.params?.name === 'query' || request.params?.name === 'changes');
+      const args = request?.params?.arguments;
+      const makeWebhook = request?.method === 'tools/call' && request.params?.name === 'webhooks' &&
+        typeof args === 'object' && args !== null && 'action' in args && args.action === 'create';
       const outbox: CommitEvent[] = [];
       const response = await c.var.db.transaction(async (db) => {
-        const p = await bearer(c, db, request?.method === 'initialize' ? request.params?.clientInfo : undefined);
+        const p = await bearer(c, db, request?.method === 'initialize' ? request.params?.clientInfo : undefined, makeWebhook);
         principal = p;
         if (body === undefined) return failure(null, -32700, 'Parse error');
         if (!request)

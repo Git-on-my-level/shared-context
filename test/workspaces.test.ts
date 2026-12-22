@@ -86,7 +86,7 @@ test('last signed-in workspace owner survives deletion, demotion and pending own
   assert.equal((await b(path)).members.length, 1);
 });
 
-test('empty bootstrap list denies strangers, existing accounts and circle-only pending members sign in', async () => {
+test('with an empty bootstrap list, existing accounts and pending circle members can sign in', async () => {
   const f = fixture();
   await f.login();
   f.env.ALLOWED_EMAILS = '';
@@ -96,7 +96,11 @@ test('empty bootstrap list denies strangers, existing accounts and circle-only p
   await a('/circles/shared/members', 'POST', { email, role: 'reader' }, 201);
   const guest = f.api(await f.login(email));
   assert.equal((await guest('/me')).circles[0].role, 'reader');
-  assert.equal((await guest('/workspaces')).workspaces.length, 0);
+  const [workspace] = (await guest('/workspaces')).workspaces;
+  assert.equal(workspace.role, 'member');
+  assert.equal(workspace.circles_count, 1);
+  await guest('/circles', 'POST', { name: 'Mine' }, 403);
+  const { workspace: personal } = await guest('/workspaces', 'POST', { name: 'Mine' }, 201);
   const { circle } = await guest('/circles', 'POST', { name: 'Mine' }, 201);
-  assert.equal((await guest('/workspaces')).workspaces[0].slug, circle.workspace_slug);
+  assert.equal(personal.slug, circle.workspace_slug);
 });

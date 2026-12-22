@@ -3,6 +3,7 @@ import { accepts } from 'hono/accepts';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import type { Context, Hono } from 'hono';
 import { activeInvite, redeem } from './invites.ts';
+import { lockMembership } from './offboard.ts';
 import { primaryWorkspace } from './workspaces.ts';
 import { z } from 'zod';
 import { base64, bytes, digest, hash, hmac, hmacKey, random } from './crypto.ts';
@@ -96,9 +97,19 @@ export function seenBy(c: Ctx, clientInfo?: unknown): Seen {
   const version = cleanText(info.version, 20);
   return { host: host || undefined, client: name ? (version ? name + ' ' + version : name) : undefined };
 }
-export async function bearer(c: Ctx, db: Store, clientInfo?: unknown): Promise<Principal> {
+export async function bearer(c: Ctx, db: Store, clientInfo?: unknown, lockCreator = false): Promise<Principal> {
   const value = c.req.header('authorization')?.match(/^Bearer (sc_[\w-]{43})$/i)?.[1];
-  const agent = value && (await db.authenticate(await hash(value), seenBy(c, clientInfo)));
+  check(value, 401, 'Invalid or expired bearer token');
+  const digest = await hash(value);
+  // Webhook creation must take the membership lock before authenticate updates the token row.
+  if (lockCreator) {
+    const [creator] = await db.query<{ email: string }>(
+      'SELECT u.email FROM agent_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=$1',
+      [digest],
+    );
+    if (creator) await lockMembership(db, creator.email);
+  }
+  const agent = await db.authenticate(digest, seenBy(c, clientInfo));
   check(
     agent && !agent.revoked_at && (!agent.expires_at || Date.parse(agent.expires_at) > Date.now()),
     401,
@@ -117,6 +128,7 @@ export async function authorizeGrant(db: Store, p: Principal, input: TokenInput)
     400,
     'Expiration must be in the future',
   );
+  await lockMembership(db, p.user.email);
   const circles = await db.memberships(p);
   if (input.workspace_id) {
     const member = await db.query(

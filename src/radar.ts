@@ -152,7 +152,6 @@ async function counts(db: Store, schema: string, tables: CatalogRow[]) {
 export type RadarScope = {
   user: Principal['user'];
   workspaceId?: string;
-  workspaceRole?: string | null;
   circleId?: string;
   pulse?: number;
 };
@@ -161,16 +160,16 @@ export async function radar(db: Store, scope: RadarScope) {
   const now = Date.now();
   const recent = new Date(now - RECENT_DAYS * DAY).toISOString();
   const month = new Date(now - TREND_DAYS * DAY).toISOString();
-  const admin = scope.workspaceRole === 'owner' || scope.workspaceRole === 'admin';
-  const rows = await db.query<CircleRow>(
+  const circles = await db.query<CircleRow>(
     `SELECT c.id,c.slug,c.name,c.schema_name,c.allow_agent_ddl,c.created_at,m.role,
        (SELECT count(*)::int FROM circle_members WHERE circle_id=c.id) members_count
-     FROM circles c LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$1
+     FROM circles c JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$1
+     LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=w.user_id
      WHERE ($2::uuid IS NULL OR c.workspace_id=$2) AND ($3::uuid IS NULL OR c.id=$3)
+       AND (m.user_id IS NOT NULL OR ($2::uuid IS NOT NULL AND w.role IN ('owner','admin')))
      ORDER BY c.slug`,
     [scope.user.id, scope.workspaceId ?? null, scope.circleId ?? null],
   );
-  const circles = rows.filter((c) => c.role || admin);
   const ids = circles.map((c) => c.id);
   const data = new Set(circles.filter((c) => c.role).map((c) => c.id));
   const dataIds = [...data];
@@ -405,7 +404,7 @@ export function radarRoutes(app: Hono<Bindings>) {
       c.var.usage.workspace_id = w.id;
       return {
         workspace: { slug: w.slug, name: w.name, role: w.role },
-        ...(await radar(db, { user: p.user, workspaceId: w.id, workspaceRole: w.role })),
+        ...(await radar(db, { user: p.user, workspaceId: w.id })),
       };
     }),
   );

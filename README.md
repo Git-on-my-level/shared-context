@@ -6,7 +6,7 @@ The Cloudflare Worker serves a small control plane and a Streamable HTTP JSON-RP
 
 ## Set up Postgres 18
 
-Use a **fresh dedicated database** for the 001 baseline, which changes public schema privileges. On an existing 001 installation, run only the repeatable 002 migration before deploying the new Worker. It groups existing circles by creator and backfills workspace owners. Use the same trusted login for migration and Worker transactions. Keep its credentials out of agent configuration.
+Use a **fresh dedicated database** for the 001 baseline, which changes public schema privileges. For an existing installation, apply the remaining migrations in order before deploying the new Worker. Migration 002 groups existing circles by creator and backfills workspace owners. Migration 010 backfills workspace membership for existing circle members. Use the same trusted login for migration and Worker transactions. Keep its credentials out of agent configuration.
 
 Use the direct Neon URL for the following commands. On a fresh database, the first command runs a rollback-only smoke test with `CREATEROLE`. The remaining commands apply the migrations.
 
@@ -19,6 +19,9 @@ psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/004_workspa
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/005_token_seen.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/006_projections.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/007_webhooks.sql
+psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/008_table_activity.sql
+psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/009_concurrent_commit_seq.sql
+psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/010_membership_root.sql
 ```
 
 Migration 003 is re-runnable. It adds `circles.allow_agent_ddl` (existing circles keep `true`), the `bootstrap_tokens` table and a radar index. Migration 004 is additive and re-runnable: it adds nullable `agent_tokens.workspace_id` for workspace-wide tokens. Migration 007 is additive and re-runnable: it numbers each circle's commits (`commits.seq`, the `head` used by `changes`, backfilled in commit order and assigned by a trigger for commits from an older Worker) and adds the `circle_webhooks` table. Apply it before deploying the Worker that uses it.
@@ -50,7 +53,9 @@ The Worker adds a strict Content-Security-Policy to every HTML response, includi
 
 ## Workspaces and invites
 
-A workspace groups circles for administration and billing. Collaborators are free and unlimited. Owners and admins create circles, manage members and issue invites. They can list all workspace circles and add themselves to one. Reading data still requires direct circle membership. Remove circle grants separately when offboarding a workspace member.
+A workspace is the trust boundary for its circles. Each circle grants access to its own data. Adding someone to a circle also adds them to its workspace if needed. Workspace owners and admins can see and manage every circle and join any of them. Other workspace members see and count only the circles they belong to. Collaborators are free and unlimited.
+
+Removing someone from a workspace removes their circle memberships there, revokes their workspace tokens and pending invites, and deletes their webhooks there. Tokens that span circles keep any surviving grants and are revoked when their last grant is removed.
 
 Use `POST /api/workspaces/:slug/circles` to create a circle in a specific workspace. With more than one workspace, `POST /api/circles` requires `workspace_slug`.
 
@@ -177,7 +182,7 @@ Vitest runs offline through the Worker and a SQLite test adapter with simulated 
 
 `npm run dev:local` boots the real Worker app, the UI, `/mcp`, Postgres and file storage in one Node process in a few seconds. It needs only `npm install`: no Docker, root, Neon, S3 or Google credentials.
 
-- **Postgres** is [PGlite](https://pglite.dev) (Postgres compiled to WASM). It applies `migrations/001_init.sql` and `002_workspaces_invites_usage.sql` unmodified. Data is in memory by default. Set `DEV_PG_DIR=.dev-pg` to persist it.
+- **Postgres** is [PGlite](https://pglite.dev) (Postgres compiled to WASM). It applies the SQL migrations unmodified. Data is in memory by default. Set `DEV_PG_DIR=.dev-pg` to persist it.
 - **Files** go to a local S3 stand-in that serves the presigned PUT, GET and HEAD calls the Worker makes under `/__dev/s3/`. Files are in memory, or in `DEV_S3_DIR` (default `.dev-s3` when `DEV_PG_DIR` is set).
 - **Sign-in** uses a local account picker in place of Google. The Worker still runs its real OAuth callback, allowlist and invite checks. A fresh database is seeded with `owner@`, `admin@` and `member@dev.local` in a `dev` workspace, plus an email invite for `invitee@dev.local`. Its link is printed at startup. Any other email can be typed in.
 - Open `http://localhost:8787` (`DEV_PORT` changes the port). The MCP endpoint is `http://localhost:8787/mcp`. Mint a token on the Agents tab.
