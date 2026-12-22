@@ -50,9 +50,10 @@ const tools = [
   ),
   tool(
     'commit',
-    'Apply one atomic SQL batch in a circle. Use expected_head to detect conflicts. Guardrails: every table needs a PRIMARY KEY; additive DDL and row changes only (no DROP or TRUNCATE); no REFERENCES (foreign keys); name the column owned_by, not owner; DDL only where discover shows allow_agent_ddl: true. Shaping a new circle that only has the built-in files table: design 3-5 clean typed tables (not one blob table, not 15 micro-tables) with freshness columns (updated_at, verified_at, review_by) and optionally a v_stale_queue view, because the human radar tracks what is growing versus stale. Optional agent_label (or X-Agent-Label header) names the bot on a shared token in _commits. For bulk loads use multi-row INSERT ... VALUES (...), (...), ... ON CONFLICT (pk) DO UPDATE rather than one statement per row (sql up to 250,000 characters).',
+    'Apply one atomic SQL batch in a circle. Pass expected_head (from discover) when your change depends on what you last read, to get a 409 head_conflict if anyone committed since; omit it for independent writes and claims, which run concurrently under Postgres row locks and never 409 on the head. INSERT, UPDATE and DELETE may end in RETURNING; the rows come back in returning [{statement, rows, row_count, truncated}] (up to 500 rows / 32 KiB per commit). Claim work atomically with UPDATE t SET claimed_by=... WHERE id=(SELECT id FROM t WHERE claimed_by IS NULL ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING * (no row back means nothing was left to claim); a 409 lock_conflict with retryable: true can simply be retried. Guardrails: every table needs a PRIMARY KEY; additive DDL and row changes only (no DROP or TRUNCATE); no REFERENCES (foreign keys); name the column owned_by, not owner; DDL only where discover shows allow_agent_ddl: true. Shaping a new circle that only has the built-in files table: design 3-5 clean typed tables (not one blob table, not 15 micro-tables) with freshness columns (updated_at, verified_at, review_by) and optionally a v_stale_queue view, because the human radar tracks what is growing versus stale. Optional agent_label (or X-Agent-Label header) names the bot on a shared token in _commits. For bulk loads use multi-row INSERT ... VALUES (...), (...), ... ON CONFLICT (pk) DO UPDATE rather than one statement per row (sql up to 250,000 characters).',
     commit,
     (h, s) => h.commit(s),
+    fitCommit,
   ),
   tool(
     'history',
@@ -116,9 +117,38 @@ function result(id: RpcId, value: unknown, isError = false) {
     isError,
   });
 }
+// Count the entire serialized UTF-8 envelope, including escaped text.
+const fits = (response: unknown) => bytes(JSON.stringify(response)).length <= 32 * 1024;
+// Largest n in [0, max] whose response fits, assuming 0 always does.
+function largest(max: number, build: (n: number) => unknown) {
+  let low = 0,
+    high = max + 1;
+  while (high - low > 1) {
+    const mid = Math.floor((low + high) / 2);
+    if (fits(build(mid))) low = mid;
+    else high = mid;
+  }
+  return low;
+}
+// The commit already ran, so never fail here: keep the first RETURNING rows that fit and flag the rest.
+function fitCommit(id: RpcId, value: Awaited<ReturnType<Hub['commit']>>) {
+  const full = result(id, value);
+  const returned = value.returning;
+  if (!returned || fits(full)) return full;
+  const prefix = (n: number) => {
+    let left = n;
+    return result(id, {
+      ...value,
+      returning: returned.map((r) => {
+        const rows = r.rows.slice(0, left);
+        left -= rows.length;
+        return rows.length < r.rows.length ? { ...r, rows, truncated: true } : r;
+      }),
+    });
+  };
+  return prefix(largest(returned.reduce((n, r) => n + r.rows.length, 0), prefix));
+}
 function page(id: RpcId, value: Awaited<ReturnType<Hub['query']>>) {
-  // Count the entire serialized UTF-8 envelope, including escaped text.
-  const fits = (response: unknown) => bytes(JSON.stringify(response)).length <= 32 * 1024;
   const full = result(id, value);
   if (fits(full)) return full;
   const prefix = (size: number) =>
@@ -214,9 +244,11 @@ export function mcp(app: Hono<Bindings>) {
         e instanceof Error &&
         'code' in e &&
         typeof e.code === 'string' &&
-        /^(22|23|42|P0001|57014)/.test(e.code)
+        /^(22|23|40|42|55P03|P0001|57014)/.test(e.code)
       ) {
-        const conflict = e.code.startsWith('23');
+        // Lock waits that Postgres broke (deadlock, serialization failure, NOWAIT) are safe to retry.
+        const busy = /^(40|55P03)/.test(e.code);
+        const conflict = busy || e.code.startsWith('23');
         return c.json(
           result(
             id,
@@ -224,7 +256,8 @@ export function mcp(app: Hono<Bindings>) {
               error: e.message.slice(0, 500),
               status: conflict ? 409 : 400,
               // Stable machine-readable cause: a unique/foreign/check violation vs. other bad SQL or data.
-              code: conflict ? 'constraint_violation' : 'invalid_sql',
+              code: busy ? 'lock_conflict' : conflict ? 'constraint_violation' : 'invalid_sql',
+              ...(busy ? { retryable: true } : {}),
               sqlstate: e.code,
               // A failed commit is one transaction: nothing in it was applied and the head is unchanged.
               ...(request?.params?.name === 'commit' ? { rolled_back: true } : {}),

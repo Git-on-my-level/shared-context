@@ -174,6 +174,7 @@ type Statement = {
   sql: string;
   table: string;
   instrument?: boolean;
+  returning?: boolean;
   ddl?: boolean;
   params?: unknown[];
 };
@@ -241,6 +242,45 @@ async function revertPlan(q: Query, c: Circle, target: string) {
     statements: changes.map(inverse),
   };
 }
+// RETURNING rows are bounded inside Postgres, like query, so a huge DELETE ... RETURNING * never
+// reaches the Worker in full. The budget is shared by every statement in one commit.
+export const RETURNING_ROWS = 500;
+export const RETURNING_BYTES = 32768;
+function bounded(sql: string, rows: number, bytes: number) {
+  // A data-modifying WITH always runs to completion, whatever the outer LIMIT reads.
+  return `WITH sc_returning AS (${sql}) SELECT CASE WHEN sum(octet_length(payload)) OVER
+    (ORDER BY seq ROWS UNBOUNDED PRECEDING)<=${bytes} THEN payload END AS payload,
+    (SELECT count(*) FROM sc_returning)::float8 AS total
+    FROM (SELECT row_to_json(r.*)::text AS payload,row_number() OVER () AS seq
+      FROM sc_returning AS r LIMIT ${rows + 1}) AS bounded ORDER BY seq`;
+}
+const utf8 = new TextEncoder();
+export type Returned = { statement: number; rows: unknown[]; row_count: number; truncated: boolean };
+type Gate = { head_commit_id: string | null; allow_agent_ddl: boolean; writer: boolean };
+// Checks run twice: once unlocked to fail fast, and again under the circle row lock just before the
+// head moves, so a membership, allow_agent_ddl or head change that commits meanwhile still wins.
+function gate(g: Gate | undefined, p: Principal, expected: string | null | undefined, ddl?: Statement) {
+  const state = found(g);
+  check(state.writer, 403, 'Write access required');
+  if (expected !== undefined && expected !== state.head_commit_id)
+    throw new Problem(409, 'Head changed. Review history and retry.', {
+      code: 'head_conflict',
+      head_commit_id: state.head_commit_id,
+      expected_head: expected,
+    });
+  if (p.agent && ddl && !state.allow_agent_ddl) throw schemaLocked(ddl.sql);
+  return state;
+}
+const gateSql = `SELECT c.head_commit_id,c.allow_agent_ddl,EXISTS (SELECT 1 FROM circle_members m
+  WHERE m.circle_id=c.id AND m.user_id=$2 AND m.role IN ('owner','editor')) AS writer
+  FROM circles c WHERE c.id=$1`;
+// Concurrency: row changes from many agents run in parallel under Postgres row locks (claim with
+// UPDATE ... WHERE claimed_by IS NULL RETURNING *, or a FOR UPDATE SKIP LOCKED subquery). Only the
+// final head move takes the circle row lock, so the history stays one linear chain without
+// circle-wide 409s. With expected_head the head is compared under that same lock, so a commit that
+// landed in between is still a 409. Nothing holds the circle lock while waiting on user rows, so
+// claims and head moves cannot deadlock. Schema changes (they rebuild triggers and read views) and
+// shared-executor circles (they GRANT on the schema) are serialized per circle with an advisory lock.
 export async function write(
   q: Query,
   c: Circle,
@@ -249,48 +289,27 @@ export async function write(
   attribution = '',
 ) {
   const target = typeof input === 'string' ? input : null;
-  const locked = found(
-    (
-      await q<{ head_commit_id: string | null; allow_agent_ddl: boolean }>(
-        'SELECT head_commit_id,allow_agent_ddl FROM circles WHERE id=$1 FOR UPDATE',
-        [c.id],
-      )
-    )[0],
-  );
-  const head = locked.head_commit_id;
-  // Membership changes lock the same circle. Recheck after waiting for it.
-  const writer = await q(
-    "SELECT 1 FROM circle_members WHERE circle_id=$1 AND user_id=$2 AND role IN ('owner','editor')",
-    [c.id, p.user.id],
-  );
-  check(writer.length, 403, 'Write access required');
-  if (
-    typeof input !== 'string' &&
-    input.expected_head !== undefined &&
-    input.expected_head !== head
-  )
-    throw new Problem(409, 'Head changed. Review history and retry.', {
-      code: 'head_conflict',
-      head_commit_id: head,
-      expected_head: input.expected_head,
-    });
+  const expected = typeof input === 'string' ? undefined : input.expected_head;
+  gate((await q<Gate>(gateSql, [c.id, p.user.id]))[0], p, expected);
   const { message, statements }: { message: string; statements: Statement[] } =
     typeof input === 'string'
       ? await revertPlan(q, c, input)
       : { message: input.message, statements: guardCommit(input.sql) };
-  // Read under the circle lock so a concurrent settings change cannot race the batch.
   const ddl = statements.find((s) => s.ddl);
-  if (p.agent && ddl && !locked.allow_agent_ddl) throw schemaLocked(ddl.sql);
+  if (ddl || c.shared_executor) {
+    await lockSchema(q, c.id);
+    // Re-read after waiting so a commit or settings change that landed meanwhile is seen before DDL runs.
+    gate((await q<Gate>(gateSql, [c.id, p.user.id]))[0], p, expected, ddl);
+  }
   const id = crypto.randomUUID();
+  // parent_commit_id and created_at are set when the head moves, so history order matches the chain.
   await q(
     `INSERT INTO commits(id,circle_id,parent_commit_id,author_user_id,author_email,author_agent_label,
     message,sql_text,reverts_commit_id,tables_touched,created_at,seq)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,clock_timestamp(),
-      (SELECT coalesce(max(seq),0)+1 FROM commits WHERE circle_id=$2))`,
+    VALUES($1,$2,NULL,$3,$4,$5,$6,$7,$8,$9,clock_timestamp(),nextval('public.sc_commit_seq_tmp'))`,
     [
       id,
       c.id,
-      head,
       p.user.id,
       p.user.email,
       p.agent ? p.agent.label + (attribution ? ' (' + attribution + ')' : '') : null,
@@ -311,11 +330,30 @@ export async function write(
   // whole transaction (including the GRANT) is rolled back.
   if (c.shared_executor) await q(`GRANT USAGE,CREATE ON SCHEMA ${schema} TO ${shared}`);
   let active = false;
-  for (const s of statements) {
+  let rowsLeft = RETURNING_ROWS,
+    bytesLeft = RETURNING_BYTES;
+  const returning: Returned[] = [];
+  for (const [index, s] of statements.entries()) {
     if (!active) await enter(q, c.shared_executor ? shared : c.role_name, c.schema_name);
     active = true;
-    const rows = await q(s.sql, s.params);
-    if (target) check(rows.length === 1, 409, 'Revert conflict: the row has changed');
+    if (s.returning) {
+      const out = await q<{ payload: string | null; total: number }>(
+        bounded(s.sql, rowsLeft, bytesLeft),
+        s.params,
+      );
+      const rows: unknown[] = [];
+      for (const { payload } of out) {
+        if (payload === null || rows.length === rowsLeft) break;
+        bytesLeft -= utf8.encode(payload).length;
+        rows.push(JSON.parse(payload));
+      }
+      rowsLeft -= rows.length;
+      const total = Number(out[0]?.total ?? 0);
+      returning.push({ statement: index, rows, row_count: total, truncated: rows.length < total });
+    } else {
+      const rows = await q(s.sql, s.params);
+      if (target) check(rows.length === 1, 409, 'Revert conflict: the row has changed');
+    }
     if (s.instrument) {
       await leave(q);
       active = false;
@@ -324,15 +362,30 @@ export async function write(
   }
   if (active) await leave(q);
   if (c.shared_executor) await q(`REVOKE ALL ON SCHEMA ${schema} FROM ${shared}`);
-  await q('UPDATE circles SET head_commit_id=$1 WHERE id=$2', [id, c.id]);
-  // head is the circle's commit sequence number: pass it as since_head to the changes feed.
+  const head = gate(
+    (await q<Gate>(gateSql + ' FOR NO KEY UPDATE OF c', [c.id, p.user.id]))[0],
+    p,
+    expected,
+    ddl,
+  ).head_commit_id;
   const done = found(
     (
       await q<{ commit_id: string; head: number | string } & Record<string, unknown>>(
-        'SELECT id AS commit_id,parent_commit_id,seq AS head,tables_touched,row_changes_count,truncated,reverts_commit_id FROM commits WHERE id=$1',
-        [id],
+        `UPDATE commits SET parent_commit_id=$2,created_at=clock_timestamp(),
+          seq=(SELECT CASE WHEN coalesce(max(seq),0) > 0 THEN max(seq) + 1 ELSE 1 END FROM commits WHERE circle_id=$3)
+        WHERE id=$1
+        RETURNING id AS commit_id,parent_commit_id,seq AS head,tables_touched,row_changes_count,truncated,reverts_commit_id`,
+        [id, head, c.id],
       )
     )[0],
   );
-  return { ...done, head: Number(done.head) };
+  await q('UPDATE circles SET head_commit_id=$1 WHERE id=$2', [id, c.id]);
+  // returning is only present when a statement used RETURNING, so older callers see the same shape.
+  const out: Record<string, unknown> & { commit_id: string; head: number; returning?: Returned[] } = { ...done, head: Number(done.head) };
+  if (returning.length) out.returning = returning;
+  return out;
+}
+// Per-circle schema lock: transaction scoped, never visible to agent SQL (pg_ functions are blocked).
+export async function lockSchema(q: Query, circleId: string) {
+  await q("SELECT pg_advisory_xact_lock(hashtext('sc_schema:' || $1))", [circleId]);
 }

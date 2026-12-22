@@ -13,7 +13,7 @@ const forbidden = new Set(
   savepoint release listen notify unlisten vacuum analyze refresh reindex cluster discard explain
   temporary temp unlogged inherits partition tablespace owner enable disable trigger rule rename attach
   detach generated identity concurrently extension policy schema session_authorization operator
-  recursive lock lateral system current_user session_user current_role returning set_config`.split(
+  recursive lock lateral system current_user session_user current_role set_config`.split(
     /\s+/,
   ),
 );
@@ -64,7 +64,8 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
   const head = w[0];
   let target = -1,
     indexName = -1;
-  let instrument = false;
+  let instrument = false,
+    returning = false;
   if (read) {
     check(['select', 'with'].includes(head), 400, 'Only a read-only SELECT is allowed');
   } else if (head === 'create') {
@@ -134,11 +135,29 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
               (name === 'do' && ['nothing', 'update'].includes(next)) ||
               (name === 'update' && prev === 'do') ||
               (name === 'set' && prev === 'update'))) ||
-          (head === 'update' && name === 'set'));
+          (head === 'update' && name === 'set') ||
+          // Row-lock clause of a nested SELECT (FOR UPDATE / FOR NO KEY UPDATE [SKIP LOCKED]),
+          // so concurrent writers can claim different rows inside one commit.
+          (name === 'update' &&
+            depth > 0 &&
+            (prev === 'for' || (prev === 'key' && w[i - 2] === 'no' && w[i - 3] === 'for'))));
       check(ok, 400, 'Restricted SQL command: ' + name);
     }
     if (read && name === 'for')
       check(!['key', 'share', 'no', 'update'].includes(next), 400, 'Row locks are not allowed');
+    if (name === 'returning') {
+      // One top-level RETURNING list on a row change. Its expressions pass the same checks below.
+      check(
+        !read &&
+          ['insert', 'update', 'delete'].includes(head) &&
+          depth === 0 &&
+          !returning &&
+          !parts[i].startsWith('"'),
+        400,
+        'RETURNING is only allowed once, at the end of INSERT, UPDATE or DELETE in commit',
+      );
+      returning = true;
+    }
     if (name === '(') depth++;
     if (name === ')') {
       from.delete(depth);
@@ -197,6 +216,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
     sql: parts.join(' '),
     table: parts[target]?.startsWith('"') ? parts[target].slice(1, -1) : w[target],
     instrument,
+    returning,
     // Schema-changing statements, gated by circles.allow_agent_ddl for agents.
     ddl: ['create', 'alter', 'comment'].includes(head),
   };
