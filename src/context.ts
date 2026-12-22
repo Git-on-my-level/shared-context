@@ -122,7 +122,7 @@ export async function context(
       await q('SAVEPOINT register_file');
       try {
         const done = await write(q, c, p, { circle: c.id, message: 'Register file ' + file.filename, sql: registerSql(file, r), expected_head: commitControls.expected_head },
-          agentLabel(commitControls.agent_label ?? labelHeader),
+          commitControls.agent_label,
         );
         await q('RELEASE SAVEPOINT register_file');
         await committed(c, done);
@@ -233,7 +233,10 @@ export async function context(
     }
     check(input.action === 'finalize_upload', 400, 'Unsupported action');
     check(f.uploaded_by === actor, 403, 'Only the uploader can finalize');
-    const controls = { expected_head: input.expected_head, agent_label: input.agent_label };
+    const controls = {
+      expected_head: input.expected_head,
+      agent_label: agentLabel(input.agent_label ?? (input.register ? labelHeader : undefined)),
+    };
     if (f.status === 'ready' && input.register) {
       // A retry after a failed registration (for example a head conflict): the bytes are already verified, so only register.
       const again = await probeRegister(c, { id, filename: f.filename, mime_type: f.mime_type }, input.register, controls);

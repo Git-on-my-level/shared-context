@@ -9,7 +9,7 @@ import { bootstrap, exchangePath } from './bootstrap.ts';
 import { radarRoutes } from './radar.ts';
 import { discovery } from './discovery.ts';
 import { csp, isJsonContentType } from './http.ts';
-import { Problem, check, type Database } from './model.ts';
+import { Problem, check, validationIssues, type Database } from './model.ts';
 import { storage, type Storage } from './s3.ts';
 
 function staticAsset(served: Response, contentType: string, cache: string) {
@@ -89,14 +89,14 @@ export function createApp(
               : status === 500
                 ? 'server_error'
                 : 'invalid_request',
+          ...(error instanceof z.ZodError ? { error_description: validationIssues(error).map((i) => i.message).join('; ') } : {}),
         },
         status,
       );
-    if (error instanceof z.ZodError)
-      return c.json(
-        { error: 'Invalid input', fields: error.issues.map((issue) => issue.path.join('.')) },
-        400,
-      );
+    if (error instanceof z.ZodError) {
+      const issues = validationIssues(error);
+      return c.json({ error: issues.map((i) => i.message).join('; '), fields: issues.map((i) => i.field) }, 400);
+    }
     return c.json(
       {
         error:

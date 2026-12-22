@@ -99,6 +99,26 @@ test('email-bound preview is public, minimal and hash-only in storage and lists'
     await f.a(f.path, 'POST', input, 400);
 });
 
+test('invites expire in seven days by default and email or owner invites default to one use', async () => {
+  const f = await invitations();
+  const sevenDays = 7 * 86400000;
+  const start = Date.now();
+  for (const [input, maxUses] of [
+    [{}, null],
+    [{ email }, 1],
+    [{ circle_role: 'owner', circle_ids: [f.circle.id] }, 1],
+    [{ email, max_uses: 4 }, 4],
+  ] as const) {
+    const { invite } = await f.create(input);
+    assert.equal(invite.max_uses, maxUses);
+    const expiry = Date.parse(invite.expires_at);
+    assert.ok(expiry >= start + sevenDays && expiry <= Date.now() + sevenDays);
+  }
+  const { invite } = await f.create({ email, max_uses: null, expires_in_days: null });
+  assert.equal(invite.max_uses, null);
+  assert.equal(invite.expires_at, null);
+});
+
 test('Google callback binds the invite cookie, checks email and redeems once into selected circles', async () => {
   const f = await invitations();
   const i = await f.create({ email: email.toUpperCase(), workspace_role: 'admin',

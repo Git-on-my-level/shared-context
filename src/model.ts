@@ -21,8 +21,25 @@ export function found<T>(value: T | undefined | null): T {
   check(value != null, 404, 'Not found or inaccessible');
   return value;
 }
+export function validationIssues(error: z.ZodError) {
+  return error.issues.flatMap((issue) => {
+    const paths = issue.code === 'unrecognized_keys'
+      ? issue.keys.map((key) => [...issue.path, key].join('.'))
+      : [issue.path.join('.')];
+    return paths.map((field) => ({ field, message: field ? field + ': ' + issue.message : issue.message }));
+  });
+}
+
 export const id = z.uuid();
 const label = z.string().trim().min(1).max(80);
+const invalidAgentLabel = 'Must not contain @, control characters, or leading or trailing whitespace';
+function validAgentLabel(value: string, trim = false) {
+  return !/[@\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value.normalize('NFKC')) && (trim || value === value.trim());
+}
+export const tokenLabel = z.string().refine((value) => validAgentLabel(value), invalidAgentLabel);
+export function checkAgentLabel(value: unknown, field: string, trim = false) {
+  if (typeof value === 'string') check(validAgentLabel(value, trim), 400, field + ': ' + invalidAgentLabel);
+}
 export const slug = z
   .string()
   .regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/)
@@ -43,8 +60,8 @@ export const inviteInput = z.strictObject({
   workspace_role: workspaceRole.default('member'),
   circle_ids: z.array(id.toLowerCase()).refine(ids => new Set(ids).size === ids.length).default([]),
   circle_role: role.default('editor'),
-  max_uses: z.int().positive().max(2147483647).nullable().default(null),
-  expires_in_days: z.int().positive().max(3650).nullable().default(null),
+  max_uses: z.int().positive().max(2147483647).nullable().optional(),
+  expires_in_days: z.int().positive().max(3650).nullable().default(7),
 });
 export type Workspace = {
   id: string;
@@ -209,9 +226,14 @@ export const changesInput = z.strictObject({
   limit: z.int().min(1).max(100).default(50),
   tables: z.array(tableName).max(50).optional(),
 });
+export function isWebhookTable(name: string) {
+  return name.length <= 63 && /^[a-z_][a-z0-9_]*$/i.test(name);
+}
 export const webhookInput = z.strictObject({
   url: z.string().trim().min(1).max(2048),
-  tables_filter: z.array(tableName).max(50).optional(),
+  tables_filter: z.array(z.string().superRefine((name, ctx) => {
+    if (!isWebhookTable(name)) ctx.addIssue({ code: 'custom', message: 'Invalid SQL identifier ' + JSON.stringify(name.slice(0, 80)) });
+  })).max(50).optional(),
   ignore_self: z.boolean().optional(),
 });
 const webhookFields = {
@@ -262,13 +284,13 @@ export const grantReachError = 'Select circles or a whole workspace, not both';
 // every circle the user belongs to in that workspace, including circles created after the token.
 export const tokenInput = z
   .strictObject({
-    label,
+    label: tokenLabel.min(1).max(80),
     scopes,
     allowed_circle_ids: z.array(id).max(100).default([]),
     workspace_id: id.nullable().default(null),
     expires_at: z.iso.datetime({ offset: true }).nullable().default(null),
   })
-  .refine(validGrantReach, grantReachError);
+  .refine(validGrantReach, { path: ['workspace_id'], message: grantReachError });
 export type User = { id: string; email: string; display_name: string; avatar_url: string | null };
 export type Circle = {
   workspace_id: string;
@@ -351,6 +373,7 @@ export interface Database {
 // the token's own label, break log lines or smuggle markup, and short enough to scan in _commits.
 export function agentLabel(raw: unknown) {
   if (typeof raw !== 'string') return '';
+  checkAgentLabel(raw, 'agent_label', true);
   return raw
     .normalize('NFKC')
     .replace(/[\p{C}\p{Z}\u2066-\u2069]+/gu, ' ')

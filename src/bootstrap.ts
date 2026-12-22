@@ -2,7 +2,7 @@ import type { Hono } from 'hono';
 import { authorizeGrant, human, issue, type Bindings } from './auth.ts';
 import { hash, random } from './crypto.ts';
 import { scheduleUsage } from './usage.ts';
-import { Problem, check, cleanText, id as uuid, labelMax, reaches, tokenInput, type Store, type Token } from './model.ts';
+import { Problem, check, checkAgentLabel, cleanText, id as uuid, labelMax, reaches, tokenInput, type Store, type Token } from './model.ts';
 
 // Single-use setup codes. A human mints a 10-minute scb_ code; an agent's
 // machine exchanges it once for a real sc_ bearer token, so the long-lived
@@ -53,8 +53,9 @@ function field(body: unknown, ...keys: string[]) {
 // label wins; else name (· client) (host); else client (host); else the grant's own label,
 // with the host appended when that is all the agent said about itself.
 export function selfLabel(body: unknown, fallback: string) {
-  const own =
-    body && typeof body === 'object' ? cleanText((body as Record<string, unknown>).label, labelMax) : '';
+  const fields = body && typeof body === 'object' ? body as Record<string, unknown> : {};
+  for (const key of ['label', 'agent_name', 'name', 'client', 'host']) checkAgentLabel(fields[key], key, true);
+  const own = cleanText(fields.label, labelMax);
   if (own && !placeholder.test(own)) return own;
   const name = field(body, 'agent_name', 'name');
   const client = field(body, 'client');
@@ -191,6 +192,8 @@ export function bootstrap(app: Hono<Bindings>) {
       check(user, 401, 'User unavailable');
       const p = { user };
       const rotated = row.agent_token_id !== null;
+      if (rotated && body && typeof body === 'object')
+        checkAgentLabel((body as Record<string, unknown>).host, 'host', true);
       const token = rotated
         ? await reconnect(db, row, 'sc_' + random())
         : await issue(db, p, {

@@ -21,6 +21,7 @@ import {
   type Store,
   type Token,
   type TokenInput,
+  tokenLabel,
 } from './model.ts';
 import type { Storage, StorageConfig } from './s3.ts';
 
@@ -316,7 +317,7 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
   app.post('/oauth/register', async (c) => {
     const input = z
       .object({
-        client_name: z.string().trim().min(1).max(80).default('MCP client'),
+        client_name: tokenLabel.min(1).max(80).default('MCP client'),
         redirect_uris: z.array(redirect).min(1).max(10),
         token_endpoint_auth_method: z.literal('none').optional(),
       })

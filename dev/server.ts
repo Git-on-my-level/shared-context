@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { createApp } from '../src/app.ts';
 import type { Env } from '../src/auth.ts';
 import { openPglite } from './pglite.ts';
+import { nodeWebhookDeliver } from './webhooks.ts';
 import { devStorage } from './storage.ts';
 import { fakeGoogleFetch, handleGoogle, rewriteGoogleRedirect } from './google.ts';
 import { accounts, bootstrapEmails, seed } from './seed.ts';
@@ -102,7 +103,7 @@ export async function startDevServer(options: DevOptions = {}) {
     S3_SECRET_ACCESS_KEY: '',
     ASSETS: { fetch: assets },
   };
-  const app = createApp(() => database, () => objects.storage, fakeGoogleFetch(), options.deliver);
+  const app = createApp(() => database, () => objects.storage, fakeGoogleFetch(), options.deliver ?? nodeWebhookDeliver());
   const ctx = {
     waitUntil(task: Promise<unknown>) {
       const tracked = task.catch(() => {}).finally(() => pending.delete(tracked));

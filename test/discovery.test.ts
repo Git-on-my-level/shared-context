@@ -47,6 +47,11 @@ test('llms.txt and agents.md cover connecting, tools, concurrency, files and fre
     assert.match(doc, /Detect your runtime[\s\S]+MCP OAuth[\s\S]+SHARED_CONTEXT_TOKEN[\s\S]+mode 0600[\s\S]+session-only[\s\S]+fresh turn or container reset/);
     assert.match(doc, /Never reuse a consumed code/);
     assert.match(doc, /Never put permanent credentials in prompts, commits, logs, or circle file storage/);
+    assert.match(doc, /app\.token_id.*canonical durable agent identity/);
+    assert.match(doc, /app\.agent_name.*display-only/);
+    assert.match(doc, /creator token expired/);
+    assert.match(doc, /port 443 or ports 1024/);
+    assert.match(doc, /seven-day expiry/);
   }
   assert.ok(!/<script|javascript:/i.test(agents + llms));
 });

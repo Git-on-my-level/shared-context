@@ -3,10 +3,16 @@ import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { PGlite } from '@electric-sql/pglite';
 import { test } from './runner.ts';
-import { json, setup } from './fixture.ts';
+import { fixture, json, origin, setup } from './fixture.ts';
 import { local, migrateWebhooks } from './local.ts';
-import { startDevServer } from '../dev/server.ts';
-import { webhookUrl, openSecret, sealSecret, WEBHOOK_CAP } from '../src/webhooks.ts';
+import { openPglite } from '../dev/pglite.ts';
+import { seed } from '../dev/seed.ts';
+import { devStorage } from '../dev/storage.ts';
+import { createApp } from '../src/app.ts';
+import { issue } from '../src/auth.ts';
+import { tokenInput } from '../src/model.ts';
+import { nodeWebhookDeliver } from '../dev/webhooks.ts';
+import { blockedWebhookIp, webhookUrl, openSecret, sealSecret, WEBHOOK_CAP } from '../src/webhooks.ts';
 
 type Fixture = Awaited<ReturnType<typeof setup>>;
 type Delivery = Fixture['deliveries'][number];
@@ -27,10 +33,11 @@ test('webhook URLs must be public https without credentials (SSRF guard)', async
     'https://hooks.example.com/sc?token=abc',
     'https://8.8.8.8/hook',
     'https://[2606:4700:4700::1111]/hook',
+    'https://hooks.example.com:1024/x',
     'https://hooks.example.com:8443/x',
   ])
     assert.equal(webhookUrl(ok), new URL(ok).toString(), ok);
-  assert.equal(webhookUrl('https://Hooks.Example.com/a#frag'), 'https://hooks.example.com/a');
+  assert.equal(webhookUrl('HTTPS://Hooks.Example.com.:443/a#frag'), 'https://hooks.example.com/a');
   for (const bad of [
     'http://hooks.example.com/x',
     'file:///etc/passwd',
@@ -70,9 +77,39 @@ test('webhook URLs must be public https without credentials (SSRF guard)', async
     'https://[2002:7f00:1::]/x',
     'https://[2001:db8::1]/x',
     'https://hooks.example.com:22/x',
+    'https://hooks.example.com:80/x',
+    'https://hooks.example.com:1023/x',
+    ...[6379, 5432, 3306, 27017, 11211, 2375, 2379, 9200].map((port) => `https://hooks.example.com:${port}/x`),
     'https://hooks.example.com/' + 'x'.repeat(2048),
   ])
     assert.throws(() => webhookUrl(bad), /Invalid webhook url/, bad);
+});
+
+test('webhook IP guard blocks private and reserved IPv4 and IPv6 addresses', async () => {
+  for (const ip of [
+    '127.255.0.1', '10.1.2.3', '172.31.255.255', '192.168.1.2', '169.254.169.254',
+    '100.127.255.255', '0.1.2.3', '::1', 'fc00::1', 'fd00:ec2::254', 'fe80::1',
+    '::ffff:127.0.0.1', '::ffff:808:808', '2001:db8::1', '192.168.0.256', 'not-an-ip',
+  ]) assert.equal(blockedWebhookIp(ip), true, ip);
+  for (const ip of ['8.8.8.8', '100.128.0.1', '172.32.0.1', '2606:4700:4700::1111'])
+    assert.equal(blockedWebhookIp(ip), false, ip);
+});
+
+test('Node delivery rejects hostnames with any non-public DNS result', async () => {
+  const seen: string[] = [];
+  const deliver = nodeWebhookDeliver(async (host) => {
+    seen.push(host);
+    switch (host) {
+      case '127.0.0.1.nip.io': return [{ address: '127.0.0.1', family: 4 }];
+      case 'localtest.me': return [{ address: '8.8.8.8', family: 4 }, { address: '::1', family: 6 }];
+      case 'mapped.example.com': return [{ address: '::ffff:8.8.8.8', family: 6 }];
+      default: return [];
+    }
+  });
+  const hosts = ['127.0.0.1.nip.io', 'localtest.me', 'mapped.example.com', 'empty.example.com'];
+  for (const host of hosts)
+    await assert.rejects(deliver(`https://${host}./hook`, { method: 'POST' }), /DNS must resolve only to public IP/);
+  assert.deepEqual(seen, hosts);
 });
 
 test('signing secrets are sealed per webhook and unreadable under another key or id', async () => {
@@ -129,9 +166,83 @@ test('webhooks: read tokens subscribe, the secret is shown once, and only the cr
   assert.match(err.error.message, /url is required/);
 
   // Per-circle cap.
-  for (let i = 0; i < WEBHOOK_CAP; i++) await b.run('webhooks', { action: 'create', url: 'https://bob.example.com/' + i });
+  const atCap = await b.run('webhooks', { action: 'create', url: 'https://bob.example.com/0' });
+  for (let i = 1; i < WEBHOOK_CAP; i++) await b.run('webhooks', { action: 'create', url: 'https://bob.example.com/' + i });
   const capped = await b.run('webhooks', { action: 'create', url: 'https://bob.example.com/more' }, 409);
   assert.equal(capped.code, 'webhook_limit');
+  const renewed = await b.run('webhooks', { action: 'create', url: 'HTTPS://BOB.example.com.:443/0' });
+  assert.equal(renewed.webhook.id, atCap.webhook.id);
+  assert.notEqual(renewed.secret, atCap.secret);
+  assert.equal((await b.run('webhooks', { action: 'list' })).webhooks.length, WEBHOOK_CAP);
+});
+
+test('webhook re-registration updates the same row and re-anchors expired and revoked tokens', async () => {
+  const f = await setup();
+  const url = 'https://receiver.example.com/hook';
+  const hooks = '/circles/family/webhooks';
+  const one = await f.run('webhooks', { action: 'create', url, tables_filter: ['future'], ignore_self: false });
+  await f.commit('CREATE TABLE items(id int PRIMARY KEY)');
+  const mint = async () => f.a('/tokens', 'POST', { label: 'Receiver', scopes: ['read'], allowed_circle_ids: [f.circle.id] }, 201);
+  const writer = await f.a('/tokens', 'POST', {
+    label: 'Writer', scopes: ['read', 'write'], allowed_circle_ids: [f.circle.id],
+  }, 201);
+  const commit = (id: number) => f.call(writer.token, 'commit', { sql: `INSERT INTO items VALUES (${id})`, message: 'Add item' });
+  const expired = await f.run('webhooks', { action: 'create', url, ignore_self: false });
+  assert.equal(expired.webhook.id, one.webhook.id);
+  // Simulate both a pre-normalization stored URL and natural token expiry.
+  f.sql.prepare('UPDATE circle_webhooks SET url=? WHERE id=?').run('https://RECEIVER.example.com.:443/hook', one.webhook.id);
+  f.sql.prepare('UPDATE agent_tokens SET expires_at=? WHERE id=?').run('2000-01-01T00:00:00.000Z', f.token.id);
+  assert.equal((await f.a(hooks)).webhooks[0].paused, 'creator token expired');
+  assert.equal((await f.call(writer.token, 'webhooks', { action: 'list' })).webhooks[0].paused, 'creator token expired');
+  await commit(1);
+  assert.equal(f.deliveries.length, 0);
+
+  f.sql.prepare('UPDATE circle_webhooks SET enabled=false,failure_count=50 WHERE id=?').run(one.webhook.id);
+  const replacement = await mint();
+  const two = await f.call(replacement.token, 'webhooks', { action: 'create', url, tables_filter: ['items'] });
+  assert.equal(two.webhook.id, one.webhook.id);
+  assert.equal(two.webhook.url, url);
+  assert.equal(two.webhook.created_by_token_id, replacement.id);
+  assert.equal(two.webhook.enabled, true);
+  assert.equal(two.webhook.failure_count, 0);
+  assert.deepEqual(two.webhook.tables_filter, ['items']);
+  assert.deepEqual(two.warnings, []);
+  assert.equal((await f.a(hooks)).webhooks[0].paused, undefined);
+  await commit(2);
+  assert.equal(f.deliveries.length, 1);
+  assert.ok(verify(two.secret, f.deliveries[0]));
+  assert.ok(!verify(expired.secret, f.deliveries[0]));
+
+  await f.a('/tokens/' + replacement.id, 'DELETE');
+  assert.equal((await f.a(hooks)).webhooks[0].paused, undefined);
+  await commit(3);
+  assert.equal(f.deliveries.length, 1);
+  const next = await mint();
+  const three = await f.call(next.token, 'webhooks', { action: 'create', url });
+  assert.equal(three.webhook.id, one.webhook.id);
+  assert.equal(three.webhook.created_by_token_id, next.id);
+  await commit(4);
+  assert.equal(f.deliveries.length, 2);
+  assert.ok(verify(three.secret, f.deliveries[1]));
+});
+
+test('webhook filters report invalid entries and warn about missing tables', async () => {
+  const f = await setup();
+  await f.commit('CREATE TABLE items(id int PRIMARY KEY)');
+  const url = 'https://receiver.example.com/hooks';
+  const path = '/circles/family/webhooks';
+  const invalid = { url, tables_filter: ['items', 'other.table'] };
+  const bad = await f.a(path, 'POST', invalid, 400);
+  assert.match(bad.error, /tables_filter\.1:.*other\.table/);
+  assert.deepEqual(bad.fields, ['tables_filter.1']);
+  const rpc = await json(await f.rpc(f.token.token, 'tools/call', {
+    name: 'webhooks', arguments: { action: 'create', ...invalid },
+  }));
+  assert.equal(rpc.error.code, -32602);
+  assert.match(rpc.error.message, /tables_filter\.1:.*other\.table/);
+  const result = await f.a(path, 'POST', { url, tables_filter: ['items', 'future', 'future'] }, 201);
+  assert.deepEqual(result.webhook.tables_filter, ['items', 'future']);
+  assert.deepEqual(result.warnings, ['Table "future" does not exist in this circle yet']);
 });
 
 test('webhooks REST: session and bearer access, secret once, creator or admin deletes', async () => {
@@ -440,62 +551,63 @@ test('cascade cleanup in the offline fixture: deleting a circle drops its webhoo
 
 test('on real Postgres (PGlite): commit heads, changes with a tables filter and a signed delivery', async () => {
   const sent: Delivery[] = [];
-  const dev = await startDevServer({
-    port: 0,
-    quiet: true,
-    deliver: async (url, init) => {
-      sent.push({ url, headers: Object.fromEntries(new Headers(init.headers).entries()), body: String(init.body) });
-      return new Response(null, { status: 202 });
-    },
+  const { pg, database } = await openPglite();
+  const { env } = fixture();
+  const storage = devStorage(origin, env.SESSION_SECRET).storage;
+  const app = createApp(() => database, () => storage, fetch, async (url, init) => {
+    sent.push({ url, headers: Object.fromEntries(new Headers(init.headers)), body: String(init.body) });
+    return new Response(null, { status: 202 });
   });
   try {
-    const start = await fetch(dev.origin + '/auth/google', { redirect: 'manual' });
-    const pick = new URL('/__dev/google/pick', dev.origin);
-    pick.searchParams.set('state', new URL(start.headers.get('location')!, dev.origin).searchParams.get('state')!);
-    pick.searchParams.set('email', 'owner@dev.local');
-    const code = await fetch(pick, { redirect: 'manual' });
-    const callback = await fetch(new URL(code.headers.get('location')!), {
-      redirect: 'manual',
-      headers: { cookie: start.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ') },
-    });
-    const cookie = callback.headers.getSetCookie().find((c) => c.startsWith('__Host-sc='))!.split(';')[0];
-    const api = async (path: string, method = 'GET', body?: unknown, status = 200) => {
-      const r = await fetch(dev.origin + '/api' + path, {
-        method,
-        headers: { cookie, origin: dev.origin, ...(body ? { 'content-type': 'application/json' } : {}) },
-        body: body ? JSON.stringify(body) : undefined,
-      });
-      return json(r, status);
-    };
-    const { circle } = await api('/circles', 'POST', { name: 'Feed', slug: 'feed', template: 'blank' }, 201);
-    const tok = await api('/tokens', 'POST', { label: 'Feeder', scopes: ['read', 'write'], allowed_circle_ids: [circle.id] }, 201);
-    const call = async (name: string, args: unknown) => {
-      const r = await json(await fetch(dev.origin + '/mcp', {
-        method: 'POST',
-        headers: { authorization: 'Bearer ' + tok.token, 'content-type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    await seed(database, origin);
+    const tok = await database.transaction(async (db) => {
+      const [circle] = await db.query<{ id: string; created_by: string }>(
+        "SELECT id,created_by FROM circles WHERE slug='family'",
+      );
+      const user = (await db.user(circle.created_by))!;
+      return issue(db, { user }, tokenInput.parse({
+        label: 'Feeder', scopes: ['read', 'write'], allowed_circle_ids: [circle.id],
       }));
+    });
+    const request = async (path: string, method = 'GET', body?: unknown, status = 200) => {
+      const pending: Promise<unknown>[] = [];
+      const response = await app.request(origin + path, {
+        method,
+        headers: { authorization: 'Bearer ' + tok.token, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }, env, { waitUntil: (task) => pending.push(task), passThroughOnException() {}, props: {} });
+      await Promise.all(pending);
+      return json(response, status);
+    };
+    const call = async (name: string, args: unknown) => {
+      const r = await request('/mcp', 'POST', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
       assert.equal(r.result.isError, false, JSON.stringify(r));
       return r.result.structuredContent;
     };
     const hook = await call('webhooks', { action: 'create', url: 'https://receiver.example.com/sc', tables_filter: ['b'], ignore_self: false });
+    assert.deepEqual(hook.warnings, ['Table "b" does not exist in this circle yet']);
     const one = await call('commit', { message: 'Tables', sql: 'CREATE TABLE a(id int PRIMARY KEY); CREATE TABLE b(id int PRIMARY KEY)' });
+    const renewed = await request('/api/circles/family/webhooks', 'POST', {
+      url: 'https://Receiver.example.com.:443/sc', tables_filter: ['b'], ignore_self: false,
+    }, 201);
+    assert.equal(renewed.webhook.id, hook.webhook.id);
+    assert.deepEqual(renewed.warnings, []);
     const two = await call('commit', { message: 'Only a', sql: 'INSERT INTO a VALUES (1)' });
     const three = await call('commit', { message: 'Only b', sql: 'INSERT INTO b VALUES (1)' });
     assert.deepEqual([one.head, two.head, three.head], [1, 2, 3]);
-    const feed = await call('changes', { circle: 'feed', tables: ['b'] });
+    const feed = await call('changes', { circle: 'family', tables: ['b'] });
     assert.deepEqual(feed.commits.map((c: { head: number }) => c.head), [1, 3]);
     assert.deepEqual([feed.current_head, feed.has_more, feed.next_since_head], [3, false, 3]);
-    const paged = await call('changes', { circle: 'feed', since_head: 1, limit: 1 });
+    const paged = await call('changes', { circle: 'family', since_head: 1, limit: 1 });
     assert.deepEqual([paged.commits[0].summary, paged.has_more], ['Only a', true]);
 
-    await dev.idle();
     assert.deepEqual(sent.map((d) => JSON.parse(d.body).head), [1, 3]);
-    assert.ok(verify(hook.secret, sent[1]));
-    const [listed] = (await api('/circles/feed/webhooks')).webhooks;
+    assert.ok(verify(hook.secret, sent[0]));
+    assert.ok(verify(renewed.secret, sent[1]));
+    const [listed] = (await request('/api/circles/family/webhooks')).webhooks;
     assert.deepEqual([listed.last_status, listed.failure_count, listed.enabled], [202, 0, true]);
-    assert.equal((await api('/circles/feed/changes?since_head=2')).commits[0].commit_id, three.commit_id);
+    assert.equal((await request('/api/circles/family/changes?since_head=2')).commits[0].commit_id, three.commit_id);
   } finally {
-    await dev.close();
+    await pg.close();
   }
 });

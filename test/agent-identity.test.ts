@@ -8,7 +8,7 @@ import { read, write } from '../src/engine.ts';
 import { tokenInput, type Database, type Principal, type User } from '../src/model.ts';
 import type { Storage } from '../src/s3.ts';
 import { guardCommit, guardQuery } from '../src/sql-guard.ts';
-import { setup } from './fixture.ts';
+import { json, setup } from './fixture.ts';
 
 const identity =
   "SELECT current_setting('app.agent_name', true) AS agent_name, current_setting('app.token_id', true) AS token_id, current_setting('app.actor_type', true) AS actor_type";
@@ -172,4 +172,28 @@ test('SQLite fixture over MCP mirrors identity settings for offline tests', asyn
   assert.deepEqual(me.rows, [{ agent_name: 'Agent', token_id: f.token.id, actor_type: 'agent' }]);
   await f.run('query', { sql: "SELECT current_setting('app.read_ids', true)" }, 400);
   await f.commit("INSERT INTO claims (id, claimed_by) VALUES (2, set_config('app.agent_name','x',true))", 'Forge', 400);
+});
+
+test('renaming changes the display name while the SQL token identity stays stable', async () => {
+  const f = await setup();
+  await f.a('/tokens/' + f.token.id, 'PATCH', { label: 'Renamed agent' });
+  const me = await f.run('query', { sql: identity });
+  assert.deepEqual(me.rows, [{ agent_name: 'Renamed agent', token_id: f.token.id, actor_type: 'agent' }]);
+  const args = { sql: 'CREATE TABLE claims (id int PRIMARY KEY)', message: 'Create claims' };
+  for (const agent_label of ['agent@host', 'agent\u0000name', 'agent\nname']) {
+    const invalid = await f.run('commit', { ...args, agent_label }, 400);
+    assert.match(invalid.error, /^agent_label:/);
+  }
+  const header = await json(await f.request('/mcp', {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer ' + f.token.token,
+      'content-type': 'application/json',
+      'x-agent-label': 'agent@host',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'commit', arguments: args } }),
+  }));
+  assert.equal(header.result.structuredContent.status, 400);
+  assert.match(header.result.structuredContent.error, /^agent_label:/);
+  assert.ok((await f.run('commit', { ...args, agent_label: '  worker  ' })).commit_id);
 });

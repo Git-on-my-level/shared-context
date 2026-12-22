@@ -10,13 +10,13 @@ The public control tables hold users, circles, memberships, tokens, OAuth client
 
 Workspaces have unlimited free members. Workspace owners and admins can create circles and manage rosters and invites. Only owners can grant or change workspace ownership. Circle owners and workspace admins (including workspace owners) can manage a circle. Admin-only listings return metadata with null circle role and no data permissions. Admins can add themselves. SQL, files, token issuance and OAuth consent require direct circle membership, which is independent of workspace membership.
 
-`POST /api/circles` accepts `workspace_slug`. The default is the oldest membership in the highest role (owner, admin, member). Bootstrap login and unscoped creation provision a personal workspace if none exists.
+`POST /api/circles` accepts `workspace_slug` and defaults to the sole workspace for a user with one membership. With multiple memberships, pass `workspace_slug` or use `POST /api/workspaces/:slug/circles`. Bootstrap login and unscoped creation provision a personal workspace if none exists.
 
 `GET /invite/:token` serves the same SPA shell for every token without looking up the invite, setting cookies or redeeming it. The UI can fetch the public preview from `GET /api/invites/:token` and check sign-in separately through `GET /api/me`.
 
 `GET /invite/:token/join` redeems an active invite for a signed-in user and redirects to `/`. Signed-out users start Google login with a ten-minute signed HttpOnly invite cookie bound to the login state. For unknown or inactive invites, HTML requests redirect to the landing page. JSON requests receive 404 for unknown tokens or 410 for expired, revoked or exhausted invites.
 
-The callback checks the email and revalidates under a row lock. Account creation, linking, grants and the use increment commit together. A weaker grant preserves existing permissions. Only the SHA-256 hash persists in `invites`. Creation returns `{invite, url}` once. Omit `email` for a shareable link and set optional `max_uses` and `expires_in_days` to restrict it.
+The callback checks the email and revalidates under a row lock. Account creation, linking, grants and the use increment commit together. A weaker grant preserves existing permissions. Only the SHA-256 hash persists in `invites`. Creation returns `{invite, url}` once. Omit `email` for a shareable link. Invites default to a seven-day expiry. Email-bound invites and invites granting circle ownership default to one use, and other invites default to unlimited uses. Explicit `max_uses` and `expires_in_days` override the defaults. An explicit null removes the corresponding limit.
 
 | Route | Methods |
 | --- | --- |
