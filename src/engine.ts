@@ -272,8 +272,9 @@ export async function write(
   const id = crypto.randomUUID();
   await q(
     `INSERT INTO commits(id,circle_id,parent_commit_id,author_user_id,author_email,author_agent_label,
-    message,sql_text,reverts_commit_id,tables_touched,created_at)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,clock_timestamp())`,
+    message,sql_text,reverts_commit_id,tables_touched,created_at,seq)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,clock_timestamp(),
+      (SELECT coalesce(max(seq),0)+1 FROM commits WHERE circle_id=$2))`,
     [
       id,
       c.id,
@@ -311,12 +312,14 @@ export async function write(
   if (active) await leave(q);
   if (c.shared_executor) await q(`REVOKE ALL ON SCHEMA ${schema} FROM ${shared}`);
   await q('UPDATE circles SET head_commit_id=$1 WHERE id=$2', [id, c.id]);
-  return found(
+  // head is the circle's commit sequence number: pass it as since_head to the changes feed.
+  const done = found(
     (
-      await q(
-        'SELECT id AS commit_id,parent_commit_id,tables_touched,row_changes_count,truncated,reverts_commit_id FROM commits WHERE id=$1',
+      await q<{ commit_id: string; head: number | string } & Record<string, unknown>>(
+        'SELECT id AS commit_id,parent_commit_id,seq AS head,tables_touched,row_changes_count,truncated,reverts_commit_id FROM commits WHERE id=$1',
         [id],
       )
     )[0],
   );
+  return { ...done, head: Number(done.head) };
 }

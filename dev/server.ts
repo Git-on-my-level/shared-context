@@ -35,6 +35,8 @@ export type DevOptions = {
   s3Dir?: string;
   seed?: boolean;
   quiet?: boolean;
+  /** Outbound webhook fetch; defaults to the real network so you can test your own receiver. */
+  deliver?: (url: string, init: RequestInit) => Promise<Response>;
 };
 
 async function assets(request: Request) {
@@ -100,7 +102,7 @@ export async function startDevServer(options: DevOptions = {}) {
     S3_SECRET_ACCESS_KEY: '',
     ASSETS: { fetch: assets },
   };
-  const app = createApp(() => database, () => objects.storage, fakeGoogleFetch());
+  const app = createApp(() => database, () => objects.storage, fakeGoogleFetch(), options.deliver);
   const ctx = {
     waitUntil(task: Promise<unknown>) {
       const tracked = task.catch(() => {}).finally(() => pending.delete(tracked));
