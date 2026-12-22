@@ -407,7 +407,7 @@ export async function context(
       const tags = selected.map((c) => provenance(c));
       return {
         ...(tags.length === 1 ? tags[0] : { sources: tags, untrusted_content: true }),
-        ...(await read(q, selected, !!input.circles, input.sql, input.params)),
+        ...(await read(q, p, selected, !!input.circles, input.sql, input.params)),
       };
     },
     async commit(input: z.infer<typeof commit>) {

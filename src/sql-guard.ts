@@ -32,6 +32,10 @@ const callable = new Set(
   ),
 );
 
+// The only settings SQL may read: the gateway-set actor identity (see identify in engine.ts).
+// Each must be an exact literal, so app.read_ids, server settings or a dynamic name never pass.
+const identity = new Set(["'app.agent_name'", "'app.token_id'", "'app.actor_type'"]);
+
 function split(sql: string) {
   const statements: string[][] = [];
   let words: string[] = [];
@@ -146,7 +150,17 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
     check(depth >= 0 && depth <= 64, 400, 'Invalid SQL nesting');
     if (head === 'alter' && depth === 0 && name === ',')
       check(next === 'add' && w[i + 2] === 'column', 400, 'Only ADD COLUMN is allowed');
-    if (
+    if (name === 'current_setting' && next === '(')
+      check(
+        prev !== '.' &&
+          !parts[i].startsWith('"') &&
+          identity.has(parts[i + 2]) &&
+          (w[i + 3] === ')' ||
+            (w[i + 3] === ',' && ['true', 'false'].includes(w[i + 4]) && w[i + 5] === ')')),
+        400,
+        "current_setting may only read 'app.agent_name', 'app.token_id' or 'app.actor_type'",
+      );
+    else if (
       next === '(' &&
       ident.test(name) &&
       i !== target &&

@@ -97,6 +97,13 @@ export function local(legacy = false) {
   let seq = 0;
   sql.function('gen_random_uuid', () => crypto.randomUUID());
   sql.function('now', () => new Date().toISOString());
+  // Transaction-local settings from set_config(...,true), read back by current_setting.
+  const settings = new Map<string, string>();
+  sql.function('current_setting', { varargs: true }, (name, missing) => {
+    const value = settings.get(String(name));
+    if (value === undefined && !missing) throw Error('unrecognized configuration parameter ' + name);
+    return value ?? null;
+  });
   sql.function('clock_timestamp', () => new Date(Date.now() + ++seq).toISOString());
   const ddl = readFileSync('migrations/001_init.sql', 'utf8');
   for (const [create] of ddl.matchAll(/CREATE TABLE [^;]+;/g)) {
@@ -182,6 +189,7 @@ export function local(legacy = false) {
     let s = statement;
     if (s.startsWith('BEGIN')) {
       schema = '';
+      settings.clear();
       s = 'BEGIN';
     }
     if (s.startsWith('SET LOCAL search_path = "')) schema = s.split('"')[1].replace(/^r_/, '');
@@ -198,6 +206,8 @@ export function local(legacy = false) {
     }
     if (s.startsWith('SELECT set_config')) {
       if (s.includes('commit_id')) [cid, revision] = params as string[];
+      for (const [i, [, name]] of [...s.matchAll(/set_config\('([\w.]+)',\$\d/g)].entries())
+        settings.set(name, String(params[i]));
       return [];
     }
     if (s.startsWith('SELECT public.sc_instrument')) {
@@ -268,6 +278,7 @@ export function local(legacy = false) {
       .replaceAll(/(\w+) && (\$\d+)::text\[\]/g, 'EXISTS (SELECT 1 FROM json_each($1) a JOIN json_each($2) b ON a.value=b.value)')
       .replaceAll(/=ANY\((\$\d+)::\w+\[\]\)/g, ' IN (SELECT value FROM json_each($1))')
       .replaceAll(/DEFAULT now \( \)/gi, 'DEFAULT (now())')
+      .replaceAll(/DEFAULT (current_setting \( '[\w.]+' (?:, \w+ )?\))/gi, 'DEFAULT ($1)')
       .replaceAll(/::\w+/g, '')
       .replace(/ FOR (NO KEY )?(UPDATE|SHARE)(?: OF c)?/, '');
     if (s.includes('LIMIT $3') && params[2] === null) params[2] = -1;
