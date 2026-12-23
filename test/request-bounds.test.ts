@@ -75,10 +75,15 @@ test('history and changes bound legacy messages and continue after the last retu
   assert.ok(first.commits.length > 0 && first.commits.length < 21);
   assert.equal(first.next_since_head, first.commits.at(-1).head);
   for (const commit of first.commits) assert.equal(Buffer.byteLength(commit.summary), 2048);
-  const second = await f.run('changes', { since_head: first.next_since_head });
-  assert.equal(second.commits[0].head, first.next_since_head + 1);
-  assert.equal(second.next_since_head, first.current_head);
-  assert.equal(second.has_more, false);
+  let last = first;
+  while (last.has_more) {
+    const next = await f.run('changes', { since_head: last.next_since_head });
+    assert.ok(bytes(next) <= 32768);
+    assert.equal(next.commits[0].head, last.next_since_head + 1);
+    assert.deepEqual(next.changes, next.commits);
+    last = next;
+  }
+  assert.equal(last.next_since_head, first.current_head);
   const { circle } = await f.a('/circles', 'POST', { name: 'Other' }, 201);
   const multi = await f.a('/changes', 'POST', { circles: [f.circle.id, circle.id] });
   assert.equal(multi.truncated, true);

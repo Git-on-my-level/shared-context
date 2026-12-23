@@ -1,4 +1,5 @@
-import type { Circle, Query, Register } from './model.ts';
+import { Problem, type Circle, type Query, type Register } from './model.ts';
+import { clipText } from './bounds.ts';
 import type { Storage } from './s3.ts';
 
 const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"';
@@ -56,18 +57,61 @@ export async function registeredIds(q: Query, schema: string, ids: string[]): Pr
 }
 
 const literal = (s: string) => "'" + s.replaceAll("'", "''") + "'";
-// One upsert into the circle's built-in files table. Fields left out of register keep their stored value.
-export function registerSql(file: { id: string; filename: string; mime_type: string }, r: Register) {
-  const set: [string, string][] = [['mime_type', literal(file.mime_type)]];
+type FileColumn = { name: string; type: string; required: boolean; unique_key: boolean; generated: boolean };
+export function filesColumns(q: Query, schema: string) {
+  return q<FileColumn>(
+    `SELECT a.attname AS name,format_type(a.atttypid,a.atttypmod) AS type,
+      a.attnotnull AND NOT a.atthasdef AND a.attidentity='' AS required,
+      a.attgenerated<>'' OR a.attidentity='a' AS generated,
+      EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid=t.oid AND i.indisunique
+        AND i.indisvalid AND i.indimmediate AND i.indpred IS NULL
+        AND i.indnkeyatts=1 AND i.indkey[0]=a.attnum) AS unique_key
+    FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
+    JOIN pg_attribute a ON a.attrelid=t.oid
+    WHERE n.nspname=$1 AND t.relname='files' AND t.relkind='r' AND a.attnum>0 AND NOT a.attisdropped
+    ORDER BY a.attnum`,
+    [schema],
+  );
+}
+
+function registrationProblems(columns: FileColumn[], supplied: Set<string>) {
+  const problems = [...supplied].filter((name) => !columns.some((col) => col.name === name))
+    .map((name) => 'missing column ' + name);
+  for (const { name, type, required, unique_key, generated } of columns) {
+    if (!supplied.has(name)) {
+      if (required) problems.push(name + ' is NOT NULL without a default');
+      continue;
+    }
+    const textType = /^(?:text|character(?: varying)?(?:\(\d+\))?)$/;
+    const compatible = textType.test(type) || (name === 'file_id' && type === 'uuid') ||
+      (name === 'tags' && type.endsWith('[]') && textType.test(type.slice(0, -2)));
+    if (!compatible) problems.push(name + ' has incompatible type ' + type);
+    if (generated) problems.push(name + ' is generated');
+    if (name === 'file_id' && !unique_key) problems.push('file_id needs a non-deferrable unique key');
+  }
+  return problems;
+}
+
+// Fields left out of register keep their stored value.
+export function registerSql(columns: FileColumn[], file: { id: string; filename: string; mime_type: string }, r: Register) {
+  const set: [string, string][] = [];
+  if (columns.some((col) => col.name === 'mime_type')) set.push(['mime_type', literal(file.mime_type)]);
   if (r.title !== undefined) set.push(['title', literal(r.title)]);
-  if (r.tags !== undefined) set.push(['tags', literal(r.tags.join(','))]);
+  const tags = columns.find((col) => col.name === 'tags');
+  if (r.tags !== undefined && tags) set.push(['tags', tags.type.endsWith('[]')
+    ? 'ARRAY[' + r.tags.map(literal).join(',') + ']::text[]'
+    : literal(r.tags.join(','))]);
   if (r.owned_by !== undefined) set.push(['owned_by', literal(r.owned_by)]);
   if (r.notes !== undefined) set.push(['notes', literal(r.notes)]);
   const cols = [['file_id', literal(file.id)], ['title', literal(r.title ?? file.filename)], ...set.filter(([c]) => c !== 'title')];
-  return (
-    'INSERT INTO files(' + cols.map(([c]) => c).join(',') + ') VALUES (' + cols.map(([, v]) => v).join(',') + ')' +
-    ' ON CONFLICT (file_id) DO UPDATE SET ' + set.map(([c]) => c + '=EXCLUDED.' + c).join(',')
-  );
+  const problems = registrationProblems(columns, new Set(cols.map(([name]) => name)));
+  if (problems.length)
+    throw new Problem(400, 'Incompatible files table: ' + problems.join('; '), { code: 'files_table_incompatible' });
+  return {
+    sql: 'INSERT INTO files(' + cols.map(([c]) => c).join(',') + ') VALUES (' + cols.map(([, v]) => v).join(',') + ')' +
+      ' ON CONFLICT (file_id) DO ' + (set.length ? 'UPDATE SET ' + set.map(([c]) => c + '=EXCLUDED.' + c).join(',') : 'NOTHING'),
+    ...(r.tags !== undefined && !tags ? { register_note: 'Skipped tags because the files table has no tags column.' } : {}),
+  };
 }
 
 // Run a cheap probe in a savepoint; any failure (missing table, timeout) yields null instead of failing the request.
@@ -90,9 +134,9 @@ async function probe<T>(q: Query, name: string, fn: () => Promise<T>): Promise<T
 export type StaleReason = 'no_v_stale_queue' | 'unavailable';
 // stale_reason is present only when stale_count is null: no_v_stale_queue when the circle has no v_stale_queue view,
 // unavailable when the view exists but counting it failed or timed out.
-export type Freshness = { last_commit_at: string | null; stale_count: number | null; stale_reason?: StaleReason; unregistered_files_count: number | null };
+export type Freshness = { last_commit_at: string | null; stale_count: number | null; stale_reason?: StaleReason; unregistered_files_count: number | null; files_table_issue?: string };
 // What is growing versus stale, in three numbers per circle. Each is null when it cannot be known cheaply:
-// stale_count needs a v_stale_queue view, unregistered_files_count needs the built-in files table.
+// stale_count needs a v_stale_queue view, unregistered_files_count needs a files table.
 export async function freshness(q: Query, c: Circle, tables: { name: string; kind: string }[]): Promise<Freshness> {
   const schema = quote(c.schema_name);
   const has = (name: string, kind: string) => tables.some((t) => t.name === name && t.kind === kind);
@@ -121,10 +165,19 @@ export async function freshness(q: Query, c: Circle, tables: { name: string; kin
       )
     : null;
   const stale_reason: StaleReason | undefined = stale !== null ? undefined : has('v_stale_queue', 'view') ? 'unavailable' : 'no_v_stale_queue';
+  const problems = has('files', 'table') ? await probe(q, 'fresh_files_columns', async () => {
+    const columns = await filesColumns(q, c.schema_name);
+    const supplied = new Set(['file_id', 'title']);
+    for (const col of columns)
+      if (col.name === 'mime_type' || (col.required && ['tags', 'owned_by', 'notes'].includes(col.name)))
+        supplied.add(col.name);
+    return registrationProblems(columns, supplied);
+  }) : null;
   return {
     last_commit_at: last ? new Date(last).toISOString() : null,
     stale_count: stale,
     ...(stale_reason ? { stale_reason } : {}),
     unregistered_files_count: unregistered,
+    ...(problems?.length ? { files_table_issue: clipText(problems.join('; '), 160) } : {}),
   };
 }

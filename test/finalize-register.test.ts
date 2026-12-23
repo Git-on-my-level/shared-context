@@ -1,6 +1,7 @@
 import { test } from './runner.ts';
 import assert from 'node:assert/strict';
-import { setup, file } from './fixture.ts';
+import { appFixture, setupAgent, setup, file } from './fixture.ts';
+import { openPglite } from '../dev/pglite.ts';
 
 async function circles() {
   const s = await setup();
@@ -78,7 +79,8 @@ test('a failed registration still finalizes the upload and says why', async () =
   const done = await blank.run('files', { action: 'finalize_upload', file_id: id, register: { title: 'x' } });
   assert.equal(done.status, 'ready');
   assert.equal(done.registered, false);
-  assert.match(done.register_error, /^the circle files table rejected the row: .+/);
+  assert.equal(done.register_code, 'files_table_incompatible');
+  assert.match(done.register_error, /missing column file_id; missing column title/);
   assert.equal('commit_id' in done, false);
   assert.equal((await blank.run('files', { action: 'list' })).files[0].status, 'ready');
 });
@@ -202,4 +204,88 @@ test('legacy finalize reports whether the file is already registered; bad argume
   assert.match(body.error.message, /^Invalid arguments: .*bogus_field/);
   const wrongType = await (await t.rpc(docs.rw.token, 'tools/call', { name: 'files', arguments: { circle: 'docs', action: 'list', limit: 'many' } })).json();
   assert.match(wrongType.error.message, /limit/);
+});
+
+test('registration adapts to hand-made files tables and reports all preflight problems', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = await setupAgent(appFixture(database));
+    const custom = async (slug: string, sql: string) => {
+      const { circle } = await f.a('/circles', 'POST', { name: slug, slug, template: 'blank' }, 201);
+      const token = await f.a('/tokens', 'POST', {
+        label: 'Files', scopes: ['read', 'write'], allowed_circle_ids: [circle.id],
+      }, 201);
+      const run = (name: string, args: object) => f.call(token.token, name, args);
+      await run('commit', { sql, message: 'Create files table' });
+      return run;
+    };
+    const upload = async (run: Awaited<ReturnType<typeof custom>>, register: object) => {
+      const up = await run('files', { action: 'request_upload', ...file });
+      f.objects.set(up.upload_url.split('/put/')[1], file.size_bytes);
+      return run('files', { action: 'finalize_upload', file_id: up.file_id, register });
+    };
+    await f.commit('CREATE TABLE files(file_id uuid PRIMARY KEY, title text, tags text[])');
+    const tags = ["ops,runbook", "owner's notes"];
+    const array = await upload(f.run, { tags });
+    assert.equal(array.registered, true);
+    const empty = await upload(f.run, { tags: [] });
+    assert.equal(empty.registered, true);
+    const rows = (await f.run('query', { sql: 'SELECT file_id, tags FROM files' })).rows;
+    assert.deepEqual(rows.find((r: { file_id: string }) => r.file_id === array.file_id).tags, tags);
+    assert.deepEqual(rows.find((r: { file_id: string }) => r.file_id === empty.file_id).tags, []);
+
+    const minimal = await custom('minimal', 'CREATE TABLE files(file_id text PRIMARY KEY, title text)');
+    const noTags = await upload(minimal, { tags });
+    assert.equal(noTags.registered, true);
+    assert.match(noTags.register_note, /no tags column/);
+
+    const strict = await custom('strict',
+      'CREATE TABLE files(file_id uuid PRIMARY KEY, title int, kind text NOT NULL, category text NOT NULL)');
+    const discovery = await strict('discover', { detail: 'summary' });
+    assert.match(discovery.circles[0].freshness.files_table_issue, /kind is NOT NULL without a default/);
+    const incompatible = await upload(strict, { notes: 'Missing column' });
+    assert.equal(incompatible.status, 'ready');
+    assert.equal(incompatible.registered, false);
+    assert.equal(incompatible.register_code, 'files_table_incompatible');
+    for (const problem of ['missing column notes', 'title has incompatible type integer',
+      'kind is NOT NULL without a default', 'category is NOT NULL without a default'])
+      assert.ok(incompatible.register_error.includes(problem), incompatible.register_error);
+    assert.deepEqual((await strict('query', { sql: 'SELECT file_id FROM files' })).rows, []);
+  } finally {
+    await pg.close();
+  }
+});
+
+test('delete with unregister audits the row removal and rolls it back if storage fails', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = await setupAgent(appFixture(database));
+    await f.commit('CREATE TABLE files(file_id uuid PRIMARY KEY, title text)');
+    const up = await f.run('files', { action: 'request_upload', ...file });
+    f.objects.set(up.upload_url.split('/put/')[1], file.size_bytes);
+    const registered = await f.run('files', { action: 'finalize_upload', file_id: up.file_id, register: {} });
+    const input = { action: 'delete', file_id: up.file_id, unregister: true };
+    f.deleteStatus.value = 502;
+    await f.run('files', input, 502);
+    assert.deepEqual((await f.run('query', { sql: 'SELECT file_id FROM files' })).rows, [{ file_id: up.file_id }]);
+    assert.equal((await f.run('discover')).circles[0].head, registered.head);
+
+    f.deleteStatus.value = 204;
+    const removed = await f.run('files', input);
+    assert.equal(removed.unregistered, true);
+    assert.equal(removed.warning, undefined);
+    assert.deepEqual((await f.run('query', { sql: 'SELECT * FROM files' })).rows, []);
+    const log = await f.run('history', { action: 'log' });
+    assert.equal(log.commits[0].id, removed.commit_id);
+    assert.equal(log.commits[0].row_changes_count, 1);
+    assert.equal(log.commits[0].head, registered.head + 1);
+
+    const unregistered = await f.run('files', { action: 'request_upload', ...file });
+    const pending = await f.run('files', { ...input, file_id: unregistered.file_id });
+    assert.equal(pending.unregistered, false);
+    assert.equal(pending.commit_id, null);
+    assert.equal((await f.run('discover')).circles[0].head, log.commits[0].head);
+  } finally {
+    await pg.close();
+  }
 });

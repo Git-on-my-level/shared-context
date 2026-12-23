@@ -407,7 +407,7 @@ export function api(app: Hono<Bindings>) {
     const { circle, detail, include_archived, tables, tables_offset } = discoverRequest(c);
     const accessible = await db.memberships(p, !!circle || include_archived);
     const selected = circle ? [resolveCircle(accessible, circle)] : accessible;
-    return discoverCircles(db.query, selected, undefined, circle, detail, tables, tables_offset);
+    return discoverCircles(db.query, selected, undefined, circle, detail, tables, tables_offset, accessible);
   })));
 
   const me = route(async (c, db, p) => ({ user: p.user, circles: await listCircles(db, p, undefined, c.req.query('include_archived') === 'true') }));
@@ -502,7 +502,9 @@ export function api(app: Hono<Bindings>) {
       check(target.role === 'owner' || target.role === 'editor', 403, 'Write access to target circle required');
       c.var.usage.workspace_id = target.workspace_id;
       c.var.usage.circle_id = target.id;
-      const { projection, commits } = await createProjection(db.query, source, target, p, input.view_name, input.select_sql);
+      const { projection, commits } = await createProjection(db.query, source, target, p, input.view_name, input.select_sql,
+        { description: input.description },
+      );
       await queueCommitWebhooks(db.query, outbox, commits);
       c.var.usage.commits = commits.length;
       return { projection };

@@ -43,12 +43,13 @@ const identity = new Set(["'app.agent_name'", "'app.token_id'", "'app.actor_type
 
 const dollarQuote = /\$(?:[a-zA-Z_\u0080-\uFFFF][\w\u0080-\uFFFF]*)?\$/y;
 const regexOperator = /!?~\*?/y;
-function syntaxError(sql: string, offset: number, token: string, hint = ''): never {
+function syntaxError(sql: string, offset: number, token: string, hint = '', statement?: number): never {
   const position = Array.from(sql.slice(0, offset)).length + 1;
-  throw new Problem(400, `${token.slice(0, 40)} is not supported at character ${position}${hint ? '; ' + hint : ''}`);
+  throw new Problem(400, `${token.slice(0, 40)} is not supported at character ${position}${hint ? '; ' + hint : ''}`,
+    statement === undefined ? {} : { statement });
 }
 
-function split(sql: string) {
+function split(sql: string, indexed = false) {
   const nul = sql.indexOf('\0');
   if (nul !== -1) syntaxError(sql, nul, 'NUL');
   const statements: string[][] = [];
@@ -56,22 +57,25 @@ function split(sql: string) {
   for (let i = 0; i < sql.length;) {
     token.lastIndex = i;
     const value = token.exec(sql)?.[0];
+    function reject(token: string, hint?: string): never {
+      return syntaxError(sql, i, token, hint, indexed ? statements.length : undefined);
+    }
     if (!value) {
       dollarQuote.lastIndex = regexOperator.lastIndex = i;
       const dollar = dollarQuote.exec(sql)?.[0];
-      if (dollar) syntaxError(sql, i, dollar, "dollar-quoted strings are not supported; use '...' with doubled quotes");
+      if (dollar) reject(dollar, "dollar-quoted strings are not supported; use '...' with doubled quotes");
       const regex = regexOperator.exec(sql)?.[0];
       if (regex) {
         const match = regex.endsWith('*') ? 'ILIKE' : 'LIKE';
-        syntaxError(sql, i, regex, `use ${regex.startsWith('!') ? 'NOT ' : ''}${match} for wildcard matching`);
+        reject(regex, `use ${regex.startsWith('!') ? 'NOT ' : ''}${match} for wildcard matching`);
       }
-      syntaxError(sql, i, JSON.stringify(String.fromCodePoint(sql.codePointAt(i)!)),
+      reject(JSON.stringify(String.fromCodePoint(sql.codePointAt(i)!)),
         sql[i] === "'" ? "close the string and use doubled quotes for apostrophes" : '');
     }
     if (/^e$/i.test(value) && sql[token.lastIndex] === "'")
-      syntaxError(sql, i, value + "'", "use '...' with doubled quotes");
+      reject(value + "'", "use '...' with doubled quotes");
     if (sql.startsWith('/*', i) && (!value.startsWith('/*') || value.slice(2).includes('/*')))
-      syntaxError(sql, i, '/*', 'use a closed, non-nested block comment');
+      reject('/*', 'use a closed, non-nested block comment');
     i = token.lastIndex;
     if (/^\s|^--|^\/\*/.test(value)) continue;
     if (value === ';') {
@@ -327,14 +331,21 @@ export function guardQuery(sql: string, aliases = new Map<string, string>()) {
   check(statements.length === 1, 400, 'Supply one SELECT');
   return guard(statements[0], true, aliases).sql;
 }
-export function guardCommit(sql: string) {
-  const statements = split(sql);
+export function guardCommit(sql: string, indexed = false) {
+  const statements = split(sql, indexed);
   const received = statements.length;
   if (received === 0 || received > 250 ||
     statements.filter((s) => !isCommentOn(s)).length > 50)
     throw new Problem(400, `Supply 1–50 SQL statements (COMMENT ON statements do not count, up to 250 in total); received ${received}`,
       { limit: 50, received });
-  return statements.map((s) => guard(s, false, new Map()));
+  return statements.map((s, statement) => {
+    try {
+      return guard(s, false, new Map());
+    } catch (error) {
+      if (indexed && error instanceof Problem) error.details.statement = statement;
+      throw error;
+    }
+  });
 }
 export function hasSchemaStatements(sql: string) {
   try {

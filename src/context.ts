@@ -28,8 +28,8 @@ import {
   type commit,
 } from './model.ts';
 import { fileKey, gone, HASH_MAX_BYTES, ttl, type Storage } from './s3.ts';
-import { freshness, registeredIds, registerSql, sweepExpiredPendingFiles } from './files.ts';
-import { describe, diff, log, read, write } from './engine.ts';
+import { filesColumns, freshness, registeredIds, registerSql, sweepExpiredPendingFiles } from './files.ts';
+import { describe, diff, lockSchema, log, read, write } from './engine.ts';
 import { createProjection, boundProjections, formatProjection, revokeProjection, type ProjectionDetailRow } from './projections.ts';
 import {
   changes,
@@ -111,10 +111,12 @@ export async function listFiles(q: Store['query'], s3: Storage, c: Circle, input
 export type HubOptions = { sessionSecret?: string; outbox?: CommitEvent[] };
 export async function discoverCircles(
   q: Store['query'], circles: Circle[], agent: Principal['agent'], key?: string,
-  detail: 'summary' | 'full' = key ? 'full' : 'summary', names?: string[], tablesOffset = 0, caller?: DiscoverCaller,
+  detail: 'summary' | 'full' = key ? 'full' : 'summary', names?: string[], tablesOffset = 0,
+  readable = circles, caller?: DiscoverCaller,
 ) {
+  const readableById = new Map(readable.map((c) => [c.id, c]));
   async function describeCircle(c: Circle) {
-    const { tables, freshnessTables, truncated: clipped, ...schema } = await describe(q, c, detail, names, tablesOffset);
+    const { tables, freshnessTables, truncated: clipped, ...schema } = await describe(q, c, detail, names, tablesOffset, readableById);
     const entry = {
       ...visible(c, agent),
       ...(detail === 'summary' ? { description: previewText(c.description, 300) } : {}),
@@ -197,11 +199,11 @@ export async function context(
   // Queue a webhook event only when the circle has a live webhook, so plain commits open no extra connection.
   const committed = async (c: Circle, done: Awaited<ReturnType<typeof write>>) => {
     if (done.commit_id === null) return done;
-    usage.commits = 1;
-    track(() => touchTables(usage, c.id, done.tables_touched, 'writes'));
     await queueCommitWebhooks(q, outbox, [
       { circle_id: c.id, commit_id: done.commit_id, token_id: agent.id, user_id: p.user.id },
     ]);
+    usage.commits = 1;
+    track(() => touchTables(usage, c.id, done.tables_touched, 'writes'));
     return done;
   };
   const actor = 'agent:' + agent.id;
@@ -235,12 +237,14 @@ export async function context(
     try {
       await q('SAVEPOINT register_file');
       try {
-        const done = await write(q, c, p, { circle: c.id, message: 'Register file ' + file.filename, sql: registerSql(file, r), expected_head: commitControls.expected_head },
+        await lockSchema(q, c.id);
+        const { sql, ...notes } = registerSql(await filesColumns(q, c.schema_name), file, r);
+        const done = await write(q, c, p, { circle: c.id, message: 'Register file ' + file.filename, sql, expected_head: commitControls.expected_head },
           commitControls.agent_label,
         );
-        await q('RELEASE SAVEPOINT register_file');
         await committed(c, done);
-        return { registered: true as const, commit_id: done.commit_id, head: done.head };
+        await q('RELEASE SAVEPOINT register_file');
+        return { registered: true as const, commit_id: done.commit_id, head: done.head, ...notes };
       } catch (error) {
         await q('ROLLBACK TO SAVEPOINT register_file').catch(() => undefined);
         await q('RELEASE SAVEPOINT register_file').catch(() => undefined);
@@ -254,7 +258,7 @@ export async function context(
         : 'the circle files table rejected the row: ' + (error instanceof Error ? error.message : 'unknown error');
       return {
         registered: false as const,
-        register_error: why.slice(0, 300),
+        register_error: code === 'files_table_incompatible' ? why : why.slice(0, 300),
         ...(typeof code === 'string' ? { register_code: code } : {}),
         ...(typeof head_commit_id === 'string' || head_commit_id === null ? { head_commit_id } : {}),
         ...(typeof head === 'number' ? { head, commits_since } : {}),
@@ -287,7 +291,7 @@ export async function context(
     }
     if (input.action === 'list') return listFiles(q, s3, select(input.circle), input);
     const ids = input.circle ? [select(input.circle).id] : circles.map((c) => c.id);
-    const f = found(
+    let f = found(
       (
         await q<FileRow>(
           `SELECT ${fileFields} FROM files WHERE id=$1 AND circle_id=ANY($2::uuid[]) AND status<>'deleted'`,
@@ -295,20 +299,40 @@ export async function context(
         )
       )[0],
     );
-    const { s3_key, id, ...info } = f;
     const c = select(f.circle_id, input.action !== 'get_download_url');
-    if (input.action !== 'get_download_url') await lockActiveCircle(q, c.id);
+    if (input.action !== 'get_download_url') {
+      await lockActiveCircle(q, c.id);
+      // Serialize finalization, registration retries and deletion for this upload.
+      f = found((await q<FileRow>(
+        `SELECT ${fileFields} FROM files WHERE id=$1 AND circle_id=$2 AND status<>'deleted' FOR UPDATE`,
+        [f.id, c.id],
+      ))[0]);
+    }
+    const { s3_key, id, ...info } = f;
     if (input.action === 'delete') {
+      let removal: Awaited<ReturnType<typeof write>> | undefined;
+      if (input.unregister) {
+        await lockSchema(q, c.id);
+        const columns = await filesColumns(q, c.schema_name);
+        if (columns.some((col) => col.name === 'file_id')) {
+          removal = await write(q, c, p, {
+            message: 'Unregister file ' + f.filename,
+            sql: "DELETE FROM files WHERE file_id::text='" + id + "'",
+          }, agentLabel(labelHeader));
+        }
+      }
+      await q('DELETE FROM files WHERE id=$1 AND circle_id=$2', [id, c.id]);
+      if (removal) await committed(c, removal);
+      const registered = input.unregister ? null : await registeredIds(q, c.schema_name, [id]);
       const status = await s3.delete(s3_key);
       check(gone(status), 502, 'Storage delete failed (HTTP ' + status + ')');
-      await q('DELETE FROM files WHERE id=$1 AND circle_id=$2', [id, c.id]);
-      const registered = await registeredIds(q, c.schema_name, [id]);
       return {
         ...provenance(c, actor),
         deleted: true,
         file_id: id,
         filename: f.filename,
         status_was: f.status,
+        ...(input.unregister ? { unregistered: !!removal?.commit_id, commit_id: removal?.commit_id ?? null } : {}),
         ...(registered?.has(id)
           ? {
               warning:
@@ -416,7 +440,10 @@ export async function context(
       const target = select(input.target_circle, true);
       usage.workspace_id = target.workspace_id;
       usage.circle_id = target.id;
-      const { projection, commits } = await createProjection(q, source, target, p, input.view_name, input.select_sql);
+      const { projection, commits } = await createProjection(q, source, target, p, input.view_name, input.select_sql, {
+        description: input.description,
+        attribution: agentLabel(input.agent_label ?? labelHeader),
+      });
       await queueCommitWebhooks(q, outbox, commits);
       usage.commits = commits.length;
       return { projection, untrusted_content: true };
@@ -444,7 +471,7 @@ export async function context(
     const chosen = src ?? tgt!;
     usage.workspace_id = chosen.workspace_id;
     usage.circle_id = chosen.id;
-    const commits = await revokeProjection(q, proj, p);
+    const commits = await revokeProjection(q, proj, p, agentLabel(input.agent_label ?? labelHeader));
     await queueCommitWebhooks(q, outbox, commits);
     usage.commits = commits.length;
     return { ok: true, id: proj.id };
@@ -498,7 +525,7 @@ export async function context(
       };
       if (agent.workspace_id) {
         const [workspace] = await q<{ slug: string }>('SELECT slug FROM workspaces WHERE id=$1', [agent.workspace_id]);
-        return discoverCircles(q, selected, agent, key, detail, names, tablesOffset, {
+        return discoverCircles(q, selected, agent, key, detail, names, tablesOffset, circles, {
           ...caller, reach: { workspace: found(workspace).slug },
         });
       }
@@ -507,7 +534,7 @@ export async function context(
         'SELECT count(*)::int AS count FROM circles WHERE workspace_id=ANY($1::uuid[]) AND NOT (id=ANY($2::uuid[]))',
         [workspaceIds, agent.allowed_circle_ids],
       ) : [{ count: 0 }];
-      return discoverCircles(q, selected, agent, key, detail, names, tablesOffset, {
+      return discoverCircles(q, selected, agent, key, detail, names, tablesOffset, circles, {
         ...caller,
         reach: { circles: circles.map((c) => c.slug) },
         other_circles_count: count,
@@ -546,7 +573,7 @@ export async function context(
       check(input.commit_id, 400, 'Supply commit_id');
       if (input.action === 'diff')
         return historyDiff(db, c, input.commit_id, diffByteBudget);
-      const written = await write(q, c, p, input.commit_id, agentLabel(labelHeader));
+      const written = await write(q, c, p, input.commit_id, agentLabel(input.agent_label ?? labelHeader));
       const done = await committed(c, written);
       return { ...provenance(c, actor), ...done };
     },

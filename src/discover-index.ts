@@ -15,7 +15,7 @@ type Circ = {
   tables?: Table[];
   tables_total: number;
   tables_next_offset?: number;
-  freshness?: { last_commit_at: string | null; stale_count: number | null; stale_reason?: string; unregistered_files_count: number | null };
+  freshness?: { last_commit_at: string | null; stale_count: number | null; stale_reason?: string; unregistered_files_count: number | null; files_table_issue?: string };
 };
 export type DiscoverCaller = {
   token_id: string;
@@ -70,6 +70,7 @@ export function discoverIndex(v: DiscoverValue) {
         '  freshness: last_commit=' + (f.last_commit_at?.slice(0, 16) + 'Z' || 'none').replace('undefinedZ', 'none') +
           ' stale=' + staleText(f) + ' unregistered_files=' + (f.unregistered_files_count ?? 'n/a'),
       );
+    if (f?.files_table_issue) out.push('  files_table_issue=' + f.files_table_issue);
     const tables = c.tables ?? [];
     const base = tables.filter((t) => t.kind !== 'view');
     const views = tables.filter((t) => t.kind === 'view');
