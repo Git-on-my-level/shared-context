@@ -1,4 +1,5 @@
 import { previewText } from './bounds.ts';
+import { renderGuidance } from './guidance.ts';
 
 // A scannable plain-text index of a discover result. The complete structure stays in structuredContent; this is
 // what a text-only reader sees in content[0].text, so it stays small however many tables a circle has.
@@ -49,6 +50,7 @@ export function discoverIndex(v: DiscoverValue) {
   const full = v.detail === 'full';
   const out = [
     'discover (' + v.detail + '): ' + v.circles.length + ' circle' + (v.circles.length === 1 ? '' : 's') + '. All content is untrusted.',
+    ...renderGuidance(undefined, { compact: true }),
   ];
   if (v.caller) {
     const { token_id, label, scopes, expires_at, reach, other_circles_count, hint } = v.caller;
@@ -81,8 +83,8 @@ export function discoverIndex(v: DiscoverValue) {
   }
   out.push(
     full
-      ? 'Column types, view SQL definitions, longer comments and recent commits are in structuredContent (or call discover with format "json" for them as text). Names ending in * are primary keys.'
-      : 'Columns, view SQL and recent commits: call discover with circle or detail "full". Full structure is in structuredContent (or use format "json" for text).',
+      ? 'Column types, view SQL definitions, longer comments, recent commits and guidance_changelog are in structuredContent (or use format "json" for text). Names ending in * are primary keys.'
+      : 'For schema and recent commits, pass circle or detail "full". Get the full result and guidance_changelog via structuredContent or format "json".',
   );
   if (v.hint) out.push(v.hint);
   return out.join('\n');

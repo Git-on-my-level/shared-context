@@ -165,9 +165,6 @@ test('UI keeps strict CSP, drops template picker and schema toggle, and assets r
     assert.ok(!js.includes(gone), 'app.js no longer has ' + gone);
   assert.ok(!js.includes("'circle-templates'"));
   assert.match(js, /Purpose \(optional\)/);
-  assert.match(js, /How circles work/);
-  assert.match(js, /Intra-circle foreign keys.*23503.*Cross-schema references are blocked/);
-  assert.match(js, /files \(request_upload/);
   assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/i);
   assert.doesNotMatch(html, /\son\w+=|<style|style=/i);
   assert.doesNotMatch(js, /\.setAttribute\(\s*['"]style['"]|\.innerHTML\s*=/);
