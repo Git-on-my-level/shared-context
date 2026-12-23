@@ -19,6 +19,7 @@ UPDATE circles SET created_by=(SELECT id FROM users) WHERE slug='one';
 \ir ../migrations/002_workspaces_invites_usage.sql
 \ir ../migrations/010_membership_root.sql
 \ir ../migrations/012_workspace_slugs_archive.sql
+\ir ../migrations/013_session_epoch.sql
 DO $$
 BEGIN
   IF (SELECT count(*) FROM workspaces)<>2 OR

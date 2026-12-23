@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { PGlite } from '@electric-sql/pglite';
 import { migrations, openPglite } from '../dev/pglite.ts';
-import { appFixture, file } from './fixture.ts';
+import { appFixture, file, origin, setup } from './fixture.ts';
 import { test } from './runner.ts';
 
 test('012 preserves existing circles, scopes slug uniqueness and can be reapplied', async () => {
@@ -116,5 +116,23 @@ test('public discovery explains working with other teams', async () => {
     for (const phrase of ['## Working with other teams', 'trust boundary', 'unit of sharing', 'workspace/slug', 'head_conflict', 'circle_archived', 'app.token_id', 'FOR UPDATE SKIP LOCKED', 'RETURNING *']) {
       assert.ok(text.includes(phrase), path + ' is missing ' + phrase);
     }
+  }
+});
+
+test('human circle lists clip descriptions and empty lifecycle POSTs succeed', async () => {
+  const f = await setup();
+  const description = 'A'.repeat(300);
+  await f.a('/circles/family', 'PATCH', { description });
+  for (const path of ['/me', '/circles', '/workspaces/' + f.circle.workspace_slug + '/circles']) {
+    const { circles } = await f.a(path);
+    assert.equal(circles[0].description, description.slice(0, 200));
+  }
+  assert.equal((await f.a('/circles/family')).circle.description, description);
+  for (const action of ['archive', 'unarchive']) {
+    const response = await f.request('/api/circles/family/' + action, {
+      method: 'POST', headers: { cookie: f.cookie, origin },
+    });
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal(!!(await response.json()).circle.archived_at, action === 'archive');
   }
 });

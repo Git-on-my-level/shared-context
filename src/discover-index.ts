@@ -12,7 +12,7 @@ type Circ = {
   tables?: Table[];
   freshness?: { last_commit_at: string | null; stale_count: number | null; stale_reason?: string; unregistered_files_count: number | null };
 };
-export type DiscoverValue = { detail: 'summary' | 'full'; circles: Circ[] };
+export type DiscoverValue = { detail: 'summary' | 'full'; circles: Circ[]; hint?: string };
 
 const MAX_COLUMNS = 12;
 function staleText(f: NonNullable<Circ['freshness']>) {
@@ -55,5 +55,6 @@ export function discoverIndex(v: DiscoverValue) {
       ? 'Column types, view SQL definitions, comments and recent commits are in structuredContent (or call discover with format "json" for them as text). Names ending in * are primary keys.'
       : 'Columns, view SQL and recent commits: call discover with circle or detail "full". Full structure is in structuredContent (or use format "json" for text).',
   );
+  if (v.hint) out.push(v.hint);
   return out.join('\n');
 }

@@ -1,6 +1,6 @@
 import type { Hono } from 'hono';
 import { authorizeGrant, bearer, human, issue, type Bindings, type Ctx } from './auth.ts';
-import { context, historyDiff, visible, type Hub } from './context.ts';
+import { context, discoverCircles, historyDiff, visible, type Hub } from './context.ts';
 import {
   changes, multiChanges, createWebhook, deleteWebhook, formatWebhook, getWebhook, listWebhooks, queueCommitWebhooks,
   scheduleWebhooks,
@@ -15,7 +15,7 @@ import { createProjection, boundProjections, formatProjection, revokeProjection,
 import { seedSql, templateList, templateName, templates } from './templates.ts';
 import { z } from 'zod';
 import {
-  changesInput, validChangesSelection, circleInput, circleKey, resolveCircle, lockActiveCircle, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
+  discover, changesInput, validChangesSelection, circleInput, circleKey, resolveCircle, lockActiveCircle, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
   scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
@@ -56,7 +56,7 @@ async function circle(c: Ctx, db: Store, p: Principal, manage = true, lifecycle 
 }
 
 // Administrative visibility is deliberately separate from token and data authorization.
-async function listCircles(db: Store, p: Principal, workspaceId?: string, includeArchived = false) {
+async function listCircles(db: Store, p: Principal, workspaceId?: string, includeArchived = false, fullDescription = false) {
   const direct = (await db.memberships(p, includeArchived)).filter(c => !workspaceId || c.workspace_id === workspaceId);
   const managed = await db.query<{id: string; slug: string; workspace_slug: string; name: string; archived_at: Date | null; allow_agent_ddl: boolean}>(
     `SELECT c.id,c.slug,c.name,c.allow_agent_ddl,c.archived_at,w.slug AS workspace_slug FROM circles c
@@ -67,7 +67,7 @@ async function listCircles(db: Store, p: Principal, workspaceId?: string, includ
     [p.user.id, workspaceId ?? null, includeArchived],
   );
   return [
-    ...direct.map(c => visible(c)),
+    ...direct.map(c => visible(fullDescription ? c : { ...c, description: Array.from(c.description).slice(0, 200).join('') })),
     ...managed.map(c => ({ ...c, allow_agent_ddl: !!c.allow_agent_ddl, role: null, permissions: { read: false, write: false } })),
   ].sort((a, b) => a.slug.localeCompare(b.slug));
 }
@@ -348,8 +348,30 @@ export function api(app: Hono<Bindings>) {
   app.get(scope + '/circles', scoped(async (c, db, p, w) =>
     ({ circles: await listCircles(db, p, w.id, c.req.query('include_archived') === 'true') }), false));
   app.post(scope + '/circles', route(createCircle, 201));
+  function discoverRequest(c: Ctx) {
+    return discover.parse({
+      circle: c.req.query('circle'),
+      detail: c.req.query('detail'),
+      include_archived: c.req.query('include_archived') === 'true',
+      tables: c.req.queries('tables')?.flatMap(value => value.split(',')),
+    });
+  }
+  app.get('/api/discover', either(viaToken((hub, c) => {
+    const { circle, detail, include_archived, tables } = discoverRequest(c);
+    return hub.discover(circle, detail, include_archived, tables);
+  }, true), route(async (c, db, p) => {
+    const { circle, detail, include_archived, tables } = discoverRequest(c);
+    const accessible = await db.memberships(p, !!circle || include_archived);
+    const selected = circle ? [resolveCircle(accessible, circle)] : accessible;
+    return discoverCircles(db.query, selected, undefined, circle, detail, tables);
+  })));
+
   app.get('/api/me', route(async (c, db, p) => ({ user: p.user, circles: await listCircles(db, p, undefined, c.req.query('include_archived') === 'true') })));
   app.get('/api/circles', route(async (c, db, p) => ({ circles: await listCircles(db, p, undefined, c.req.query('include_archived') === 'true') })));
+  app.get('/api/circles/:slug', route(async (c, db, p) => {
+    const { id } = await circle(c, db, p, false);
+    return { circle: found((await listCircles(db, p, undefined, true, true)).find(entry => entry.id === id)) };
+  }));
   app.post('/api/circles', route(createCircle, 201));
   app.get('/api/circle-templates', route(async () => ({ templates: templateList() })));
   for (const action of ['archive', 'unarchive']) {
@@ -360,7 +382,7 @@ export function api(app: Hono<Bindings>) {
         'UPDATE circles SET archived_at=CASE WHEN $2 THEN coalesce(archived_at,now()) ELSE NULL END WHERE id=$1',
         [id, action === 'archive'],
       );
-      return { circle: found((await listCircles(db, p, undefined, true)).find((entry) => entry.id === id)) };
+      return { circle: found((await listCircles(db, p, undefined, true, true)).find((entry) => entry.id === id)) };
     }));
   }
   const patch = circleInput.omit({ slug: true }).partial().extend({ allow_agent_ddl: z.boolean().optional() });
@@ -376,12 +398,13 @@ export function api(app: Hono<Bindings>) {
           allow_agent_ddl=coalesce($4,allow_agent_ddl) WHERE id=$3`,
         [input.name ?? null, input.description ?? null, id, input.allow_agent_ddl ?? null],
       );
-      return { circle: found((await listCircles(db, p)).find(x => x.id === id)) };
+      return { circle: found((await listCircles(db, p, undefined, false, true)).find(x => x.id === id)) };
     }),
   );
   app.get(
     '/api/circles/:slug/projections',
     route(async (c, db, p) => {
+      const offset = z.coerce.number().int().min(0).default(0).parse(c.req.query('offset'));
       const target = await circle(c, db, p, false);
       const rows = await db.query<ProjectionDetailRow>(
         `SELECT p.id,p.source_circle_id,p.target_circle_id,p.view_name,p.select_sql,
@@ -393,7 +416,7 @@ export function api(app: Hono<Bindings>) {
          JOIN circles s ON s.id=p.source_circle_id
          JOIN circles t ON t.id=p.target_circle_id
          WHERE p.source_circle_id=$1 OR p.target_circle_id=$1
-         ORDER BY p.created_at DESC`,
+         ORDER BY p.created_at DESC,p.id`,
         [target.id],
       );
       const mine = new Map((await db.memberships(p, true)).map((m) => [m.id, m]));
@@ -405,7 +428,7 @@ export function api(app: Hono<Bindings>) {
           )
         ).map((w) => w.workspace_id),
       );
-      return boundProjections(rows.map((row) => {
+      return boundProjections(rows.slice(offset).map((row) => {
           const src = mine.get(row.source_circle_id);
           const tgt = mine.get(row.target_circle_id);
           const srcAdmin = adminWs.has(row.source_workspace_id);
@@ -417,7 +440,7 @@ export function api(app: Hono<Bindings>) {
             canSeeTarget: !!tgt || tgtAdmin || src?.role === 'owner',
             canRevoke: src?.role === 'owner' || srcAdmin || tgt?.role === 'owner' || tgtAdmin,
           });
-        }));
+        }), { total: rows.length });
     }),
   );
   app.post(

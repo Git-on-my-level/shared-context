@@ -931,9 +931,10 @@ async function viewCircle(seq, r) {
   const back = h('a', { href: href('circles'), class: 'back' }, icon('arrow'), 'Circles');
   if (!view.querySelector('.circle-detail')) mount(seq, back, skeleton(4));
   const circles = await fetchWsCircles();
-  const c = circles.find((x) => x.slug === r.sub)
+  const entry = circles.find((x) => x.slug === r.sub)
     ?? (await api('workspaces/' + enc(state.ws.slug) + '/circles?include_archived=true')).circles.find((x) => x.slug === r.sub);
-  if (!c) return mount(seq, back, emptyState('circles', 'Circle not found', 'It may have moved or you no longer have access.', h('a', { class: 'button secondary', href: href('circles') }, 'All circles')));
+  if (!entry) return mount(seq, back, emptyState('circles', 'Circle not found', 'It may have moved or you no longer have access.', h('a', { class: 'button secondary', href: href('circles') }, 'All circles')));
+  const { circle: c } = await api('circles/' + enc(entry.id));
   const manage = c.role === 'owner' || isAdmin();
   const actions = manage && !c.archived_at ? [h('button', { type: 'button', class: 'secondary', onclick: () => editCircle(c) }, icon('edit'), 'Settings')] : [];
   if (manage) {
@@ -2506,7 +2507,7 @@ async function renderInvite(token) {
   if (preview.email_bound) parts.push(h('p', { class: 'note center' }, icon('lock'), 'This invite works with one specific Google account.'));
   const actions = h('div', { class: 'invite-actions' });
   if (!me) {
-    const go = h('a', { class: 'button google lg', href: '/invite/' + enc(token) + '/join' }, googleMark(), 'Continue with Google to join');
+    const go = h('a', { class: 'button google lg', href: '/auth/google?invite=' + enc(token) }, googleMark(), 'Continue with Google');
     go.onclick = () => rememberJoin(preview);
     actions.append(go);
   } else {
@@ -2538,7 +2539,7 @@ function rememberJoin(preview) {
 async function switchAccount(token, preview) {
   rememberJoin(preview);
   await fetch('/auth/logout', { method: 'POST' }).catch(() => null);
-  location.assign('/invite/' + enc(token) + '/join');
+  location.assign('/auth/google?invite=' + enc(token));
 }
 
 async function acceptInvite(token, preview, me, card, button) {
@@ -2552,7 +2553,7 @@ async function acceptInvite(token, preview, me, card, button) {
     if (joined) safeSet(STORE_WS, joined.slug);
     setTimeout(() => location.assign('/' + (joined ? '#/' + enc(joined.slug) + '/circles' : '')), 700);
   } catch (e) {
-    if (e.status === 401) return location.assign('/invite/' + enc(token) + '/join');
+    if (e.status === 401) return location.assign('/auth/google?invite=' + enc(token));
     if (e.status === 403) return inviteState(card, 'mismatch', { preview, me, token });
     if (e.status === 410) return inviteState(card, 'gone', { preview, me });
     if (e.status === 404) return inviteState(card, 'unknown');

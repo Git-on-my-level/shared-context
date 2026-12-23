@@ -108,10 +108,21 @@ test('projection list and discover enforce byte budgets and the incoming project
     assert.match((await f.call(token.token, 'projections', { action: 'create', ...extra }, 400)).error, /50 active projections/);
     for (const page of [await a('/circles/' + target + '/projections'),
       await f.call(token.token, 'projections', { action: 'list', circle: target })]) {
+      assert.equal(page.total, 50);
       assert.equal(page.truncated, true);
       assert.ok(bytes(page) <= 32768);
       assert.ok(page.projections.length > 1 && page.projections.length < 50);
       assert.ok(page.projections.some((row: {select_sql: string}) => Buffer.byteLength(row.select_sql) === 4096));
+    }
+    for (const fetchPage of [
+      (offset: number) => a('/circles/' + target + '/projections?offset=' + offset),
+      (offset: number) => f.call(token.token, 'projections', { action: 'list', circle: target, offset }),
+    ]) {
+      const first = await fetchPage(0);
+      const next = await fetchPage(1);
+      assert.equal(next.total, 50);
+      assert.equal(next.projections[0].id, first.projections[1].id);
+      assert.deepEqual((await fetchPage(50)).projections, []);
     }
     await a('/projections/' + projection.id, 'DELETE');
     await a('/projections', 'POST', extra, 201);
@@ -122,7 +133,18 @@ test('projection list and discover enforce byte budgets and the incoming project
       CREATE VIEW "${schema_name}".zz_large AS SELECT '${'😀'.repeat(17000)}'::text AS info;`);
     const full = await f.call(token.token, 'discover', { circle: source });
     assert.equal(full.truncated, true);
-    assert.match(full.hint, /circle.*summary/);
+    assert.match(full.hint, /tables: \[\.\.\.\].*summary/);
+    assert.match((await f.call(token.token, 'discover', { detail: 'full' })).hint, /circle.*summary/);
+    for (const filtered of [
+      await f.call(token.token, 'discover', { circle: source, tables: ['a_comments'] }),
+      await a('/discover?circle=' + source + '&tables=a_comments'),
+      await json(await f.request('/api/discover?circle=' + source + '&tables=a_comments', {
+        headers: { authorization: 'Bearer ' + token.token },
+      })),
+    ]) {
+      assert.deepEqual(filtered.circles[0].tables.map((entry: {name: string}) => entry.name), ['a_comments']);
+      assert.equal(filtered.circles[0].tables[0].columns[0].name, 'id');
+    }
     assert.ok(bytes(full) <= 65536);
     const table = full.circles[0].tables.find((table: {name: string}) => table.name === 'a_comments');
     assert.equal(Buffer.byteLength(table.comment), 512);

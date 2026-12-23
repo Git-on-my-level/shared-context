@@ -53,6 +53,9 @@ test('llms.txt and agents.md cover connecting, tools, concurrency, files and fre
     assert.match(doc, /creator token expired/);
     assert.match(doc, /port 443 or ports 1024/);
     assert.match(doc, /seven-day expiry/);
+    assert.match(doc, /workspace owner\/admin access default to one use/);
+    assert.match(doc, /MCP OAuth access tokens are short-lived \(1 hour\)/);
+    assert.match(doc, /exchange a bootstrap code for a durable agent token/);
   }
   assert.ok(!/<script|javascript:/i.test(agents + llms));
 });

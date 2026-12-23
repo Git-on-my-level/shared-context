@@ -1,8 +1,7 @@
 import type { Activity } from './usage.ts';
-import { accepts } from 'hono/accepts';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import type { Context, Hono } from 'hono';
-import { activeInvite, redeem } from './invites.ts';
+import { activeInvite } from './invites.ts';
 import { lockMembership } from './offboard.ts';
 import { primaryWorkspace } from './workspaces.ts';
 import { z } from 'zod';
@@ -54,8 +53,8 @@ function secret(env: Env) {
     throw Error('Invalid session configuration');
   return bytes(env.SESSION_SECRET);
 }
-async function seal(env: Env, purpose: string, value: string, lifetime: number) {
-  const payload = base64(bytes(JSON.stringify({ value, exp: Date.now() + 1000 * lifetime })));
+async function seal(env: Env, purpose: string, value: string, lifetime: number, epoch?: number) {
+  const payload = base64(bytes(JSON.stringify({ value, exp: Date.now() + 1000 * lifetime, epoch })));
   return payload + '.' + base64(await hmac(secret(env), purpose + '.' + payload));
 }
 function decode(value: string) {
@@ -63,7 +62,7 @@ function decode(value: string) {
     ch.charCodeAt(0),
   );
 }
-async function open(env: Env, purpose: string, signed?: string): Promise<string | undefined> {
+async function openPayload(env: Env, purpose: string, signed?: string): Promise<{ value: string; epoch?: number } | undefined> {
   if (!signed) return;
   const key = await hmacKey(secret(env));
   try {
@@ -73,18 +72,22 @@ async function open(env: Env, purpose: string, signed?: string): Promise<string 
       !(await crypto.subtle.verify('HMAC', key, decode(sig), bytes(purpose + '.' + payload)))
     )
       return;
-    const { value, exp } = JSON.parse(new TextDecoder().decode(decode(payload)));
-    if (exp > Date.now()) return value;
+    const { value, exp, epoch } = JSON.parse(new TextDecoder().decode(decode(payload)));
+    if (exp > Date.now() && typeof value === 'string') return { value, epoch };
   } catch {
     return;
   }
 }
+async function open(env: Env, purpose: string, signed?: string) {
+  return (await openPayload(env, purpose, signed))?.value;
+}
 export async function human(c: Ctx, db: Store): Promise<Principal> {
-  const session = await open(c.env, cookie, getCookie(c, cookie));
-  const user = session && (await db.user(session.replace(/^bootstrap:/, '')));
-  check(user, 401, 'Login required');
+  const session = await openPayload(c.env, cookie, getCookie(c, cookie));
+  const account = session && await db.user(session.value.replace(/^bootstrap:/, ''));
+  check(account && account.session_epoch === (session?.epoch ?? 1), 401, 'Login required');
+  const { session_epoch, ...user } = account;
   // Require fresh Google verification if a bootstrap account was removed from the list.
-  if (session.startsWith('bootstrap:'))
+  if (session?.value.startsWith('bootstrap:'))
     check(bootstrap(c.env, user.email), 403, 'Sign in again');
   return { user };
 }
@@ -204,8 +207,8 @@ const exchange = z.object({
 export function auth(app: Hono<Bindings>, send: typeof fetch) {
   async function startGoogle(c: Ctx, invite?: string) {
     const state = random();
-    const next = invite ? '/' : c.req.query('next') ?? '/';
-    check(next === '/' || next.startsWith('/oauth/authorize?'), 400, 'Invalid return path');
+    const next = invite ? '/invite/' + encodeURIComponent(invite) : c.req.query('next') ?? '/';
+    check(invite || next === '/' || next.startsWith('/oauth/authorize?'), 400, 'Invalid return path');
     const verifier = random();
     if (invite)
       setCookie(c, inviteCookie, await seal(c.env, inviteCookie, invite, 600), { ...options, maxAge: 600 });
@@ -226,25 +229,12 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
     });
     return c.redirect('https://accounts.google.com/o/oauth2/v2/auth?' + params);
   }
-  app.get('/auth/google', (c) => startGoogle(c));
-  app.get('/invite/:token/join', async (c) => {
-    const token = c.req.param('token');
-    const session = await open(c.env, cookie, getCookie(c, cookie));
-    try {
-      await c.var.db.transaction(async db => {
-        if (session) await redeem(db, token, (await human(c, db)).user);
-        else await activeInvite(db, token);
-      });
-    } catch (error) {
-      if (!(error instanceof Problem) || (error.status !== 404 && error.status !== 410)) throw error;
-      const format = accepts(c, {
-        header: 'Accept', supports: ['application/json', 'text/html'], default: 'application/json',
-      });
-      if (format === 'text/html') return c.redirect('/invite/' + encodeURIComponent(token));
-      throw error;
-    }
-    return session ? c.redirect('/') : startGoogle(c, token);
+  app.get('/auth/google', async (c) => {
+    const invite = c.req.query('invite');
+    if (invite !== undefined) await c.var.db.transaction(db => activeInvite(db, invite), true);
+    return startGoogle(c, invite);
   });
+  app.get('/invite/:token/join', (c) => c.redirect('/invite/' + encodeURIComponent(c.req.param('token'))));
   app.get('/auth/google/callback', async (c) => {
     const login = await open(c.env, stateCookie, getCookie(c, stateCookie));
     const code = c.req.query('code');
@@ -287,17 +277,30 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
     const email = u.email.toLowerCase();
     const admin = bootstrap(c.env, email);
     const user = await c.var.db.transaction(async db => {
+      if (invite) {
+        const invitation = await activeInvite(db, invite);
+        check(!invitation.email || invitation.email === email, 403, 'Invite is for a different account');
+      }
       const account = await db.login(
         { email, display_name: u.name || email, avatar_url: u.picture ?? null }, admin || !!invite);
-      if (invite) await redeem(db, invite, account);
       if (admin) await primaryWorkspace(db, account);
       return account;
     });
     const maxAge = 7 * 86400;
-    setCookie(c, cookie, await seal(c.env, cookie, admin ? 'bootstrap:' + user.id : user.id, maxAge), { ...options, maxAge });
+    setCookie(c, cookie, await seal(c.env, cookie, admin ? 'bootstrap:' + user.id : user.id, maxAge, user.session_epoch), { ...options, maxAge });
     return c.redirect(next);
   });
-  app.post('/auth/logout', (c) => {
+  app.post('/auth/logout', async (c) => {
+    if (getCookie(c, cookie)) {
+      await c.var.db.transaction(async db => {
+        const principal = await human(c, db).catch(error => {
+          if (error instanceof Problem && (error.status === 401 || error.status === 403)) return;
+          throw error;
+        });
+        if (principal)
+          await db.query('UPDATE users SET session_epoch = session_epoch + 1 WHERE id=$1', [principal.user.id]);
+      });
+    }
     deleteCookie(c, cookie, options);
     return c.json({ ok: true });
   });
@@ -378,7 +381,7 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
           <h1>Connect ${escape(client.name)}?</h1><p>Account ${escape(p.user.email)}</p>
           <p>Return to ${escape(req.redirect_uri)}</p><p>Permissions requested &mdash; ${escape(req.scope)}</p>
           <form method="post"><label>Circle <select name="circle_id" required>
-          ${circles.map((circle) => '<option value="' + circle.id + '">' + escape(circle.name) + ' (' + circle.role + ')</option>').join('')}
+          ${circles.map((circle) => '<option value="' + circle.id + '">' + escape(circle.workspace_name + ' / ' + circle.name) + ' (' + circle.role + ')</option>').join('')}
           </select></label><button name="approve" value="yes">Allow for one hour</button></form><a href="/">Cancel</a></main>`);
       }
       const form = await c.req.parseBody();

@@ -14,7 +14,7 @@ async function invitations() {
     return { url, invite, token, link: '/invite/' + token, api: '/invites/' + token };
   }
   async function begin(link: string) {
-    const start = await f.request(link + '/join');
+    const start = await f.request('/auth/google?invite=' + link.split('/').pop());
     assert.equal(start.status, 302);
     const google = new URL(start.headers.get('location')!);
     assert.equal(google.origin, 'https://accounts.google.com');
@@ -31,19 +31,17 @@ async function invitations() {
         { headers: { cookie: login + '; ' + proof } });
     };
   }
-  async function unavailable(link: string, status: 404 | 410) {
+  async function assertJoinRedirect(link: string) {
     for (const cookie of ['', f.cookie]) {
-      const join = link + '/join';
-      const error = await f.request(join, { headers: { cookie, accept: 'application/json' } });
-      assert.equal(error.headers.has('set-cookie'), false);
-      await json(error, status);
-      const page = await f.request(join, { headers: { cookie, accept: 'text/html,*/*;q=0.8' } });
+      const before = f.calls.length;
+      const page = await f.request(link + '/join', { headers: { cookie, accept: 'application/json' } });
       assert.equal(page.status, 302);
       assert.equal(page.headers.get('location'), link);
       assert.equal(page.headers.has('set-cookie'), false);
+      assert.equal(f.calls.length, before);
     }
   }
-  return { ...f, create, path, begin, unavailable };
+  return { ...f, create, path, begin, assertJoinRedirect };
 }
 
 test('invite landing serves the same SPA shell without looking up or redeeming any token', async () => {
@@ -91,7 +89,7 @@ test('email-bound preview is public, minimal and hash-only in storage and lists'
   assert.deepEqual(await f.a(i.api), preview);
   for (const token of ['bad', 'z'.repeat(43)]) {
     await json(await f.request('/api/invites/' + token), 404);
-    await f.unavailable('/invite/' + token, 404);
+    await f.assertJoinRedirect('/invite/' + token);
     await f.a('/invites/' + token + '/accept', 'POST', {}, 404);
   }
   for (const input of [{ max_uses: 0 }, { expires_in_days: -1 }, { workspace_role: 'editor' },
@@ -123,7 +121,7 @@ test('invites expire in seven days by default and email, owner or workspace admi
   assert.equal(invite.expires_at, null);
 });
 
-test('Google callback binds the invite cookie, checks email and redeems once into selected circles', async () => {
+test('Google callback binds the invite cookie, checks email and leaves redemption to the Origin-checked POST', async () => {
   const f = await invitations();
   const i = await f.create({ email: email.toUpperCase(), workspace_role: 'admin',
     circle_role: 'reader', circle_ids: [f.circle.id], max_uses: 1, expires_in_days: 1 });
@@ -135,34 +133,43 @@ test('Google callback binds the invite cookie, checks email and redeems once int
   assert.equal((await f.a(f.path)).invites[0].uses_count, 0);
   const response = await complete(email);
   assert.equal(response.status, 302);
-  assert.equal(response.headers.get('location'), '/');
+  assert.equal(response.headers.get('location'), i.link);
   const session = response.headers.getSetCookie().find(c => c.startsWith('__Host-sc='))!;
   const b = f.api(session.split(';')[0]);
+  assert.deepEqual((await b('/workspaces')).workspaces, []);
+  assert.equal((await f.a(f.path)).invites[0].uses_count, 0);
+  await json(await f.request('/api' + i.api + '/accept', {
+    method: 'POST', headers: { cookie: session.split(';')[0], origin: 'https://other.test',
+      'content-type': 'application/json' }, body: '{}',
+  }), 403);
+  await b(i.api + '/accept', 'POST', {});
   const [workspace] = (await b('/workspaces')).workspaces;
   assert.equal(workspace.slug, f.circle.workspace_slug);
   assert.equal(workspace.role, 'admin');
   assert.equal((await b('/circles')).circles[0].role, 'reader');
   assert.equal((await f.a(f.path)).invites[0].uses_count, 1);
   assert.equal((await f.a(i.api)).state, 'used_up');
-  await f.unavailable(i.link, 410);
+  await f.assertJoinRedirect(i.link);
   await b(i.api + '/accept', 'POST', {}, 410);
   await f.login(email);
 });
 
-test('copyable links support Google, session POST and signed-in join with finite uses', async () => {
+test('legacy join redirects for anonymous and signed-in requests without using the invite', async () => {
   const f = await invitations();
   const i = await f.create({ max_uses: 3, circle_ids: [f.circle.id] });
   assert.equal((await f.a(i.api)).email_bound, false);
   assert.equal((await (await f.begin(i.link))(email)).status, 302);
-  assert.equal((await f.api(await f.login(email))('/me')).circles[0].role, 'editor');
+  const guest = f.api(await f.login(email));
+  assert.deepEqual((await guest('/me')).circles, []);
+  await guest(i.api + '/accept', 'POST', {});
   const accept = i.api + '/accept';
   await f.api('')(accept, 'POST', {}, 401);
   const bob = f.api(await f.login('bob@example.test'));
   assert.deepEqual(await bob(accept, 'POST', {}), { ok: true, workspace_slug: f.circle.workspace_slug });
   assert.equal((await bob('/workspaces')).workspaces.length, 2);
-  const response = await f.request(i.link + '/join', { headers: { cookie: f.cookie } });
-  assert.equal(response.status, 302);
-  assert.equal(response.headers.get('location'), '/');
+  await f.assertJoinRedirect(i.link);
+  assert.equal((await f.a(f.path)).invites[0].uses_count, 2);
+  await f.a(accept, 'POST', {});
   assert.equal((await f.a('/me')).circles[0].role, 'owner');
   assert.equal((await f.a('/workspaces')).workspaces[0].role, 'owner');
   assert.equal((await f.a(f.path)).invites[0].uses_count, 3);
@@ -179,7 +186,7 @@ test('revocation and expiry between join and callback block enrollment and leave
     else await f.a(f.path + '/' + i.invite.id, 'DELETE');
     assert.equal((await f.a(i.api)).state, state);
     await json(await complete(email), 410);
-    await f.unavailable(i.link, 410);
+    await f.assertJoinRedirect(i.link);
     await f.a(i.api + '/accept', 'POST', {}, 410);
     await f.login(email, 403);
   }
@@ -193,6 +200,7 @@ test('all chosen circles must still belong to the inviting workspace at redempti
   const good = await f.create(input);
   assert.equal((await (await f.begin(good.link))(email)).status, 302);
   const guest = f.api(await f.login(email));
+  await guest(good.api + '/accept', 'POST', {});
   assert.deepEqual((await guest('/me')).circles.map((c: { role: string }) => c.role), ['reader', 'reader']);
   const stale = await f.create(input);
   f.sql.prepare('UPDATE circles SET workspace_id=? WHERE id=?').run(workspace.id, circle.id);

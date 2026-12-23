@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from './runner.ts';
 import { fixture, json, origin, setup } from './fixture.ts';
 import { csp } from '../src/http.ts';
+import { guardQuery } from '../src/sql-guard.ts';
 import { createApp } from '../src/app.ts';
 
 test('HTML from static assets gets the strict CSP, other responses do not', async () => {
@@ -121,3 +122,14 @@ test('radar counts a DDL-only commit as activity even though it changes no rows'
   assert.equal(c.trend, 'new');
 });
 
+
+test('SQL guard validates qualified relations inside grouped joins', async () => {
+  const join = 'SELECT a.id FROM (other_schema.t AS a JOIN b ON a.id = b.id)';
+  for (const sql of [join, join.replace('FROM (', 'FROM ((') + ')',
+    'SELECT a.id FROM (other_schema.t a JOIN b AS other_schema ON a.id = other_schema.id)',
+    'SELECT a.id FROM x, (other_schema.t a JOIN b ON a.id = b.id)']) {
+    assert.throws(() => guardQuery(sql), /Cross-schema references/);
+  }
+  assert.doesNotThrow(() => guardQuery(join.replace('other_schema.t', 't')));
+  assert.doesNotThrow(() => guardQuery(join, new Map([['other_schema', 'c_000000000000']])));
+});

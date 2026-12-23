@@ -47,10 +47,10 @@ function store(query: Query, readOnly: boolean): Store {
         check(await one(`SELECT 1 FROM users WHERE email=$1
           UNION ALL SELECT 1 FROM workspace_members WHERE email=$1 LIMIT 1`, [u.email]),
           403, 'Account not allowed');
-      const user = (await one<User>(
+      const user = (await one<User & { session_epoch: number }>(
         `INSERT INTO users(email,display_name,avatar_url) VALUES($1,$2,$3)
         ON CONFLICT(email) DO UPDATE SET display_name=excluded.display_name,avatar_url=excluded.avatar_url
-        RETURNING id,email,display_name,avatar_url`,
+        RETURNING id,email,display_name,avatar_url,session_epoch`,
         [u.email, u.display_name, u.avatar_url],
       ))!;
       await query('UPDATE circle_members SET user_id=$1 WHERE email=$2 AND user_id IS NULL', [
@@ -63,7 +63,7 @@ function store(query: Query, readOnly: boolean): Store {
       ]);
       return user;
     },
-    user: (id) => one<User>('SELECT id,email,display_name,avatar_url FROM users WHERE id=$1', [id]),
+    user: (id) => one<User & { session_epoch: number }>('SELECT id,email,display_name,avatar_url,session_epoch FROM users WHERE id=$1', [id]),
     authenticate: (hash, seen) =>
       one<Token>(
         readOnly
@@ -154,7 +154,7 @@ function store(query: Query, readOnly: boolean): Store {
       ),
     async memberships(p, includeArchived = false) {
       return query<Circle>(
-        `SELECT c.workspace_id,w.slug workspace_slug,c.id,c.name,c.slug,c.description,c.head_commit_id,c.schema_name,c.role_name,c.shared_executor,c.allow_agent_ddl,c.archived_at,m.role,
+        `SELECT c.workspace_id,w.slug workspace_slug,w.name workspace_name,c.id,c.name,c.slug,c.description,c.head_commit_id,c.schema_name,c.role_name,c.shared_executor,c.allow_agent_ddl,c.archived_at,m.role,
         coalesce(h.seq,0) AS head,
         (SELECT count(*)::int FROM circle_members WHERE circle_id=c.id) members_count
         FROM circles c JOIN workspaces w ON w.id=c.workspace_id JOIN circle_members m ON m.circle_id=c.id
