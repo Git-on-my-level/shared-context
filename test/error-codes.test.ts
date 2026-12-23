@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from './runner.ts';
+import { sqlError } from '../src/sql-errors.ts';
 import { appFixture, json, setup } from './fixture.ts';
 
 test('failed commits carry a stable code: head_conflict vs constraint_violation, and report the rollback', async () => {
@@ -41,10 +42,38 @@ test('REST returns SQLSTATE for a constraint violation and masks internal databa
   assert.equal(conflict.sqlstate, '23505');
   assert.equal(conflict.error, 'Already exists');
 
-  const broken = appFixture({
-    async transaction() {
-      throw Object.assign(new Error('Internal database diagnostic'), { code: 'XX000' });
-    },
-  });
-  assert.deepEqual(await json(await broken.request('/api/me'), 500), { error: 'Internal error' });
+  for (const [code, status, message] of [
+    ['XX000', 500, 'Internal error'],
+    ['53200', 400, 'Invalid request'],
+    [undefined, 500, 'Internal error'],
+  ] as const) {
+    const broken = appFixture({
+      async transaction() {
+        throw Object.assign(new Error(code ? 'Internal database diagnostic' : 'out of memory'), { code });
+      },
+    });
+    const body = await json(await broken.request('/api/me'), status);
+    assert.equal(body.error, message);
+  }
+});
+
+test('sqlError recognizes resource limits and narrowly matches uncoded SQL driver errors', async () => {
+  for (const code of ['53200', '54001']) {
+    const result = sqlError(Object.assign(new Error('Resource limit reached'), { code }));
+    assert.equal(result?.status, 400);
+    assert.equal(result?.code, 'invalid_sql');
+    assert.equal(result?.sqlstate, code);
+  }
+  // Infrastructure failures in class 53 stay 500s.
+  for (const code of ['53100', '53300']) assert.equal(sqlError(Object.assign(new Error('Server limit'), { code })), undefined);
+  for (const message of [
+    'out of memory',
+    'stack depth limit exceeded',
+    'unnamed prepared statement does not exist',
+    'bind message supplies 0 parameters, but prepared statement "" requires 1',
+  ]) {
+    assert.equal(sqlError(new Error(message))?.code, 'invalid_sql');
+    assert.equal(sqlError(new Error(message), false), undefined);
+  }
+  assert.equal(sqlError(Object.assign(new Error('out of memory'), { code: 'XX000' })), undefined);
 });

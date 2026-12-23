@@ -529,3 +529,61 @@ test('Shared views UI in public/app.js keeps strict CSP and uses confirmModal fo
   assert.ok(js.includes("confirmModal"), 'uses modal confirmation for revoke');
   assert.ok(!/innerHTML|javascript:|on[a-z]+s*=s*['"]/i.test(js.slice(js.indexOf('function loadCircleProjections'), js.indexOf('function circleMemberRow'))));
 });
+
+test('REST and MCP report caller SQL errors and late projection cardinality failures', { timeout: 30_000 }, async () => {
+  const dev = await projectionFixture();
+  try {
+    const owner = dev.api(await dev.login('owner@dev.local'));
+    const { circle: source } = await owner('/circles/family');
+    const { circle: target } = await owner('/circles/japan-trip');
+    const token = await owner('/tokens', 'POST', {
+      label: 'Both circles', scopes: ['read', 'write'], allowed_circle_ids: [source.id, target.id],
+    }, 201);
+    const call = (name: string, args: object, status = 200) => dev.call(token.token, name, args, status);
+    const commit = (sql: string, status = 200) =>
+      call('commit', { circle: 'family', sql, message: 'Exercise SQL errors' }, status);
+    const assertInvalid = (body: { code: string; sqlstate: string; error: string }, state: string, message: RegExp) => {
+      assert.equal(body.code, 'invalid_sql');
+      assert.equal(body.sqlstate, state);
+      assert.match(body.error, message);
+    };
+    const checkQuery = async (circle: string, input: { sql: string; params?: number[] }, state: string, message: RegExp) => {
+      assertInvalid(await owner('/circles/' + circle + '/query', 'POST', input, 400), state, message);
+      assertInvalid(await call('query', { circle, ...input }, 400), state, message);
+    };
+
+    await commit('CREATE TABLE cardinality_probe(id int PRIMARY KEY); INSERT INTO cardinality_probe VALUES (1)');
+    const projection = {
+      source_circle: source.id, target_circle: target.id, view_name: 'scalar_probe',
+      select_sql: 'SELECT (SELECT id FROM cardinality_probe) AS id FROM cardinality_probe',
+    };
+    await owner('/projections', 'POST', projection, 201);
+    await commit('INSERT INTO cardinality_probe VALUES (2)');
+
+    const cardinality = /more than one row returned/;
+    await checkQuery('family', { sql: projection.select_sql }, '21000', cardinality);
+    await checkQuery('japan-trip', { sql: 'SELECT id FROM scalar_probe' }, '21000', cardinality);
+    const failedCommit = await commit(
+      'INSERT INTO cardinality_probe VALUES ((SELECT id FROM cardinality_probe))', 400,
+    );
+    assertInvalid(failedCommit, '21000', cardinality);
+    assert.equal(failedCommit.rolled_back, true);
+
+    const unsupported = { sql: 'SELECT 1 WHERE generate_series(1,2) = 1' };
+    const setReturning = /set-returning functions are not allowed in WHERE/;
+    await checkQuery('family', unsupported, '0A000', setReturning);
+    const invalidProjection = { ...projection, view_name: 'invalid_probe', select_sql: unsupported.sql };
+    assertInvalid(await owner('/projections', 'POST', invalidProjection, 400), '0A000', setReturning);
+    assertInvalid(await call('projections', { action: 'create', ...invalidProjection }, 400), '0A000', setReturning);
+
+    for (const params of [[], [1, 2]]) {
+      await checkQuery('family', { sql: 'SELECT $1::int AS id', params }, '08P01',
+        new RegExp('bind message supplies ' + params.length + ' parameters'));
+    }
+    await checkQuery('family', { sql: 'SELECT ' + Array(5000).fill('1').join('+') + ' AS id' },
+      '26000', /unnamed prepared statement does not exist/);
+    await checkQuery('family', { sql: "SELECT repeat('x',1000000000) AS value" }, '53200', /out of memory/);
+  } finally {
+    await dev.pg.close();
+  }
+});
