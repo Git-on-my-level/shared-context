@@ -170,21 +170,22 @@ export function formatCommit(r: CommitRow) {
     at: new Date(r.created_at).toISOString(),
   };
 }
-export type ChangesInput = { since_head: number; limit: number; tables?: string[] };
+export type ChangesInput = { since_head?: number; limit: number; tables?: string[] };
 export async function changes(q: Query, c: Pick<Circle, 'id' | 'slug'>, input: ChangesInput) {
+  const sinceHead = input.since_head ?? 0;
   // Pin the page to the head read first, so a commit landing mid-request is never skipped.
   const [state] = await q<{ head: number | string }>(
     'SELECT coalesce(h.seq,0) AS head FROM circles c LEFT JOIN commits h ON h.id=c.head_commit_id WHERE c.id=$1',
     [c.id],
   );
   const current = Number(found(state).head);
-  if (input.since_head > current)
-    throw new Problem(400, 'since_head exceeds the current head', { current_head: current, since_head: input.since_head });
-  const params: unknown[] = [c.id, input.since_head, current, input.limit + 1];
+  if (sinceHead > current)
+    throw new Problem(400, 'since_head exceeds the current head', { current_head: current, since_head: sinceHead });
+  const params: unknown[] = [c.id, sinceHead, current, input.limit + 1];
   const tables = input.tables?.length ? input.tables : undefined;
   if (tables) params.push(tables);
-  const rows = await q<ChangeRow>(
-    `SELECT ${commitFields},row_changes_count,sql_text FROM commits WHERE circle_id=$1 AND seq>$2 AND seq<=$3` +
+  const rows = await q<ChangeRow & { author_token_id: string | null }>(
+    `SELECT ${commitFields},author_token_id,row_changes_count,sql_text FROM commits WHERE circle_id=$1 AND seq>$2 AND seq<=$3` +
       (tables ? ' AND tables_touched && $5::text[]' : '') +
       ' ORDER BY seq LIMIT $4',
     params,
@@ -192,6 +193,7 @@ export async function changes(q: Query, c: Pick<Circle, 'id' | 'slug'>, input: C
   const has_more = rows.length > input.limit;
   const commits = rows.slice(0, input.limit).map((row) => ({
     ...formatCommit(row),
+    author_token_id: row.author_token_id,
     row_changes_count: row.row_changes_count,
     schema: !row.reverts_commit_id && hasSchemaStatements(row.sql_text),
   }));
@@ -199,12 +201,31 @@ export async function changes(q: Query, c: Pick<Circle, 'id' | 'slug'>, input: C
     circle: c.slug,
     circle_id: c.id,
     current_head: current,
-    since_head: input.since_head,
+    since_head: sinceHead,
     has_more,
     // Pass this back as since_head. With a tables filter it can skip past non-matching commits.
     next_since_head: has_more ? commits[commits.length - 1].head : current,
     commits,
     untrusted_content: true,
+  };
+}
+
+export async function multiChanges(
+  q: Query,
+  resolve: (key: string) => Pick<Circle, 'id' | 'slug'> | Promise<Pick<Circle, 'id' | 'slug'>>,
+  input: ChangesInput & { circles: string[]; since_heads?: Record<string, number> },
+) {
+  const resolved = [];
+  for (const key of new Set(input.circles)) resolved.push({ key, circle: await resolve(key) });
+  const circles = [];
+  for (const { key, circle } of resolved) {
+    const since_head = input.since_heads && Object.hasOwn(input.since_heads, key) ? input.since_heads[key] : 0;
+    const { commits, ...page } = await changes(q, circle, { ...input, since_head });
+    circles.push({ ...page, circle: key, head: page.current_head, changes: commits });
+  }
+  return {
+    circles,
+    next_since_heads: Object.fromEntries(circles.map((page) => [page.circle, page.next_since_head])),
   };
 }
 

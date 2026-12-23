@@ -57,7 +57,7 @@ const tools = [
   ),
   tool(
     'history',
-    'Use log, diff by commit_id, blame by table and pk, or revert by commit_id. The original human author with write access or a circle owner can revert recorded row changes. A successful revert creates a new commit. A repeat returns 409 already_reverted. If an affected row has changed, 409 revert_conflict identifies its table and pk.',
+    'Filter log by author (email or case-insensitive label), agent (exact label), or token_id (UUID). Entries include author_token_id. Use log, diff by commit_id, blame by table and pk, or revert by commit_id. The original human author with write access or a circle owner can revert recorded row changes. A successful revert creates a new commit. A repeat returns 409 already_reverted. If an affected row has changed, 409 revert_conflict identifies its table and pk.',
     history,
     (h, s) => h.history(s),
   ),
@@ -75,7 +75,7 @@ const tools = [
   ),
   tool(
     'changes',
-    'Pull feed of what changed in a circle since you last looked (works behind NAT, on laptops and in ephemeral sandboxes). Pass since_head (default 0) and get commits with head > since_head, oldest first: {head, commit_id, event (circle.commit or circle.revert), agent, summary, tables_touched, row_changes_count, schema, at}, plus current_head, has_more and next_since_head (store it and pass it back next time; limit default 50, max 100). Optional tables keeps only commits touching any of those tables. The schema flag marks commits containing DDL. A since_head beyond current_head returns 400. Each commit result also returns its integer head. Needs read access. Use history diff or query for the actual rows.',
+    'Pull feed of what changed in a circle since you last looked (works behind NAT, on laptops and in ephemeral sandboxes). Pass since_head (default 0) and get commits with head > since_head, oldest first: {head, commit_id, event (circle.commit or circle.revert), agent, summary, tables_touched, row_changes_count, schema, at}, plus current_head, has_more and next_since_head (store it and pass it back next time; limit default 50, max 100). Optional tables keeps only commits touching any of those tables. The schema flag marks commits containing DDL. A since_head beyond current_head returns 400. Each commit result also returns its integer head. For multiple circles pass circles (up to 20) and since_heads keyed by the input identifiers (missing keys start at 0). Each result in circles has head, next_since_head and changes. Pass next_since_heads back as since_heads. All requested circles require read access. Entries include author_token_id. Use history diff or query for the actual rows.',
     changesInput,
     (h, s) => h.changes(s),
   ),

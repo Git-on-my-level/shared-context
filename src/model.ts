@@ -113,6 +113,8 @@ export const history = z.strictObject({
   table: z.string().min(1).max(63).optional(),
   pk: z.record(z.string(), z.unknown()).optional(),
   author: z.string().max(254).optional(),
+  agent: z.string().optional(),
+  token_id: z.string().describe('Author token UUID').optional(),
   limit: z.int().min(1).max(500).optional(),
 });
 // One flat object (no top-level oneOf) because strict function-calling bridges reject unions; each action's
@@ -222,10 +224,14 @@ export type ProjectionAction =
 const tableName = z.string().trim().min(1).max(63);
 export const changesInput = z.strictObject({
   ...selector,
-  since_head: z.int().min(0).default(0),
+  circles: z.array(circleKey).min(1).max(20).optional(),
+  since_heads: z.record(circleKey, z.int().min(0)).optional(),
+  since_head: z.int().min(0).optional(),
   limit: z.int().min(1).max(100).default(50),
   tables: z.array(tableName).max(50).optional(),
 });
+export const validChangesSelection = (input: z.infer<typeof changesInput>) =>
+  input.circles ? input.circle === undefined && input.since_head === undefined : input.since_heads === undefined;
 export function isWebhookTable(name: string) {
   return name.length <= 63 && /^[a-z_][a-z0-9_]*$/i.test(name);
 }

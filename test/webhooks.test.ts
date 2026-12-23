@@ -429,7 +429,7 @@ test('changes feed pages by head with has_more, tables filter and read permissio
   assert.deepEqual([page1.commits[0].row_changes_count, page1.commits[0].schema], [0, true]);
   assert.deepEqual(page1.commits[1], {
     head: 2, commit_id: page1.commits[1].commit_id, event: 'circle.commit', agent: 'Agent',
-    summary: 'One a', tables_touched: ['a'], at: page1.commits[1].at, row_changes_count: 1, schema: false,
+    author_token_id: f.token.id, summary: 'One a', tables_touched: ['a'], at: page1.commits[1].at, row_changes_count: 1, schema: false,
   });
   const page2 = await f.run('changes', { since_head: page1.next_since_head, limit: 2 });
   assert.deepEqual(page2.commits.map((c: { head: number }) => c.head), [3, 4]);

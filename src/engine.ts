@@ -1,6 +1,7 @@
 import {
   check,
   found,
+  id as uuid,
   Problem,
   type Circle,
   type ExpectedHead,
@@ -15,7 +16,7 @@ import type { z } from 'zod';
 const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"';
 const shared = 'shared_context_sql_exec';
 const summary =
-  'id,parent_commit_id,author_email,author_agent_label,message,tables_touched,row_changes_count,truncated,reverts_commit_id,created_at';
+  'id,parent_commit_id,author_email,author_agent_label,author_token_id,message,tables_touched,row_changes_count,truncated,reverts_commit_id,created_at';
 
 const EXACT_ROWS_LIMIT = 1000;
 const commitsComment =
@@ -161,11 +162,13 @@ export function log(q: Query, c: Circle, input: History) {
     400,
     'Supply table and pk',
   );
-  const params: unknown[] = [c.id, input.author ?? null, input.limit ?? (blame ? null : 30)];
+  check(input.token_id === undefined || uuid.safeParse(input.token_id).success, 400, 'Invalid token_id UUID');
+  const params: unknown[] = [c.id, input.author ?? null, input.limit ?? (blame ? null : 30), input.agent ?? null, input.token_id ?? null];
   if (blame) params.push(input.table, JSON.stringify(input.pk));
   return q(
-    `SELECT ${summary} FROM commits h WHERE circle_id=$1 AND ($2::text IS NULL OR author_email=$2)
-    ${blame ? 'AND EXISTS (SELECT 1 FROM commit_changes d WHERE d.circle_id=$1 AND d.commit_id=h.id AND d.table_name=$4 AND d.pk=$5::jsonb)' : ''}
+    `SELECT ${summary} FROM commits h WHERE circle_id=$1 AND ($2::text IS NULL OR author_email=$2 OR lower(author_agent_label)=lower($2))
+    AND ($4::text IS NULL OR author_agent_label=$4) AND ($5::uuid IS NULL OR author_token_id=$5)
+    ${blame ? 'AND EXISTS (SELECT 1 FROM commit_changes d WHERE d.circle_id=$1 AND d.commit_id=h.id AND d.table_name=$6 AND d.pk=$7::jsonb)' : ''}
     ORDER BY created_at DESC LIMIT $3`,
     params,
   );
@@ -472,15 +475,16 @@ async function insertCommit(q: Query, circleId: string, p: Principal, meta: Comm
   const id = crypto.randomUUID();
   // parent_commit_id and created_at are set when the head moves, so history order matches the chain.
   await q(
-    `INSERT INTO commits(id,circle_id,parent_commit_id,author_user_id,author_email,author_agent_label,
+    `INSERT INTO commits(id,circle_id,parent_commit_id,author_user_id,author_email,author_agent_label,author_token_id,
     message,sql_text,reverts_commit_id,tables_touched,created_at,seq)
-    VALUES($1,$2,NULL,$3,$4,$5,$6,$7,$8,$9,clock_timestamp(),nextval('public.sc_commit_seq_tmp'))`,
+    VALUES($1,$2,NULL,$3,$4,$5,$6,$7,$8,$9,$10,clock_timestamp(),nextval('public.sc_commit_seq_tmp'))`,
     [
       id,
       circleId,
       p.user.id,
       p.user.email,
       p.agent ? p.agent.label + (meta.attribution ? ' (' + meta.attribution + ')' : '') : null,
+      p.agent?.id ?? null,
       meta.message,
       meta.sqlText,
       meta.reverts ?? null,
