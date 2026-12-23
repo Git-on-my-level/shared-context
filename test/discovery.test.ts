@@ -65,6 +65,18 @@ test('llms.txt and agents.md cover connecting, tools, concurrency, files and fre
   assert.match(agents, /file_id uuid.*title text.*mime_type text.*tags text.*owned_by text.*notes text.*created_at timestamptz.*comma-joined/);
   assert.match(agents, /pk` object containing every primary-key column and its value/);
   assert.match(agents, /first configured source.*`--token-file`.*`SHARED_CONTEXT_TOKEN_FILE`.*`SHARED_CONTEXT_TOKEN`.*`--workspace`.*`SHARED_CONTEXT_WORKSPACE`/);
+  const rules = agents.match(/^## 5\. Working rules\n\n([\s\S]+?)\n\n## 6\. Safety$/m)?.[1];
+  assert.ok(rules, 'agents.md missing Working rules');
+  for (const rule of [
+    /Query live for every task.*Local copies go stale.*keep only the `head` and a timestamp.*re-check the head/,
+    /Extend existing tables and files instead of creating duplicates/,
+    /one logical change per commit.*say what changed and why/,
+    /Set a status instead of deleting rows unless the circle conventions say otherwise/,
+    /Check `history` blame and diff before reverting/,
+    /Select only the columns you need.*`LIMIT`.*large content.*`files` tool.*Never loop over unbounded queries/,
+    /only the built-in `files` table.*read its purpose in `discover`.*design a few typed tables/,
+    /Do not copy these rules into memory or instruction files\. Re-read `\/agents\.md` each session/,
+  ]) assert.match(rules, rule);
   assert.ok(!/<script|javascript:/i.test(agents + llms));
 });
 

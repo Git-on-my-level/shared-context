@@ -2119,7 +2119,7 @@ function promptGuidance(origin, circle) {
   const guide = origin + '/agents.md';
   return [
     'Follow the server’s MCP initialize instructions. Re-read ' + guide + ' at the start of each session and whenever your saved notes mention an older guidance_version.',
-    'Do not copy rules, tool lists, or guidance into memory, AGENTS.md, CLAUDE.md, or other saved notes. If you save anything, keep only the following pointer line.',
+    'Do not copy rules, tool lists, or guidance into memory or instruction files. If you save anything, keep only the following pointer line.',
     '',
     'Shared Context at ' + origin + '/mcp. Follow the server’s instructions and re-read ' + guide + ' each session.',
     '',

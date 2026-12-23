@@ -125,7 +125,7 @@ test('setup and reconnect prompts point to live guidance and allow only a saved 
     const prompt = load<(input: typeof options) => string>(name)(options);
     assert.match(prompt, /Follow the server’s MCP initialize instructions/);
     assert.match(prompt, /Re-read https:\/\/hub\.test\/agents\.md at the start of each session.*older guidance_version/);
-    assert.match(prompt, /Do not copy rules, tool lists, or guidance into memory, AGENTS\.md, CLAUDE\.md, or other saved notes/);
+    assert.match(prompt, /Do not copy rules, tool lists, or guidance into memory or instruction files/);
     assert.match(prompt, /^Shared Context at https:\/\/hub\.test\/mcp\. Follow the server’s instructions and re-read https:\/\/hub\.test\/agents\.md each session\.$/m);
     assert.match(prompt, /Call discover and follow its output\. Confirm you can connect by replying with the circle names and one-line summaries\.$/);
     assert.doesNotMatch(prompt, /Add one paragraph|## (Tools|How circles work|SQL guardrails|Working rules|First run)/);
