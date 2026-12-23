@@ -1,3 +1,4 @@
+import { dispatchEvents } from './mcp-event-webhook.ts';
 import { clipText, jsonBytes, LIST_BYTES, takeWithin } from './bounds.ts';
 // Agent-to-agent change notification: a pull feed (changes) and push webhooks on every commit.
 // Deliveries carry commit metadata only, never row data: receivers pull details with their own
@@ -422,9 +423,9 @@ export async function createWebhook(
 // Delivery. Commits record an event in a per-request outbox; it is delivered only after the
 // request's transaction commits, off the response path (waitUntil), in its own transactions.
 export type CommitEvent = { circle_id: string; commit_id: string; token_id: string | null; user_id: string };
-export async function queueCommitWebhooks(q: Query, outbox: CommitEvent[], events: CommitEvent[]) {
+export async function queueCommitWebhooks(q: Query, outbox: CommitEvent[], events: CommitEvent[], eventDelivery = false) {
   const hooks = await q<{ circle_id: string }>(
-    'SELECT DISTINCT circle_id FROM circle_webhooks WHERE circle_id=ANY($1::uuid[]) AND enabled',
+    'SELECT DISTINCT circle_id FROM circle_webhooks WHERE circle_id=ANY($1::uuid[]) AND enabled' + (eventDelivery ? ' UNION SELECT circle_id FROM mcp_event_subscriptions WHERE circle_id=ANY($1::uuid[]) AND expires_at>now()' : ''),
     [events.map((event) => event.circle_id)],
   );
   const enabled = new Set(hooks.map((hook) => hook.circle_id));
@@ -438,7 +439,8 @@ type Attempt = { id: string; signing_secret: string; ok: boolean; status: number
 
 export function scheduleWebhooks(c: Ctx, events: CommitEvent[]) {
   if (!events.length) return;
-  const task = deliverWebhooks(c.var.db, c.env.SESSION_SECRET, c.var.deliver, events).catch((e) =>
+  const native = c.var.eventTransport ? dispatchEvents(c.var.db,c.var.eventTransport,c.env.SESSION_SECRET,[...new Set(events.map(e=>e.circle_id))]) : Promise.resolve();
+  const task = Promise.all([deliverWebhooks(c.var.db, c.env.SESSION_SECRET, c.var.deliver, events),native]).catch((e) =>
     console.warn('Webhook delivery failed', e instanceof Error ? e.name + ': ' + e.message.slice(0, 200) : typeof e),
   );
   try {
