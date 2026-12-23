@@ -1,4 +1,4 @@
-import { check, Problem, type Circle, type Query } from './model.ts';
+import { check, Problem, type Circle, type Database, type Query, type Store } from './model.ts';
 import { isTrashName, trashPrefix, type Refactor } from './sql-guard.ts';
 
 export const identifier = (s: string) => '"' + s.replaceAll('"', '""') + '"';
@@ -6,14 +6,14 @@ const qualified = (schema: string, name: string) => identifier(schema) + '.' + i
 const shared = 'shared_context_sql_exec';
 
 type Undo =
-  | (Refactor & { relationId?: string })
+  | (Refactor & { relationId?: string; columnId?: number })
   | { kind: 'restore_trash'; id: string }
   | { kind: 'set_not_null'; column: string; relationId: string; columnId: number }
   | { kind: 'restore_view'; expected: View | null; prior: View | null };
 
 type View = { definition: string; comment: string | null };
 export type SchemaChange = { table: string; undo: Undo; at: number };
-type Run = (sql: string, visibleColumns?: boolean) => Promise<void>;
+type Run = (sql: string) => Promise<void>;
 type Relation = { id: string; kind: string; definition: string | null; comment: string | null };
 type Column = { id: number; name: string; not_null: boolean };
 type TrashItem = {
@@ -23,7 +23,7 @@ type TrashItem = {
 };
 const trashFields = 'id,kind,original_table,current_table,original_column,trash_name,was_not_null,restored_at,purged_at';
 
-async function relation(q: Query, schema: string, table: string) {
+export async function relation(q: Query, schema: string, table: string) {
   const [row] = await q<Relation>(
     `SELECT t.oid::text AS id,t.relkind::text AS kind,
       CASE WHEN t.relkind='v' THEN pg_get_viewdef(t.oid) END AS definition,
@@ -48,6 +48,7 @@ function view(row: Relation | undefined): View | null {
 }
 
 async function detach(q: Query, c: Circle, table: string, writable = true) {
+  if (writable) await repairWritableViewDependents(q, c.schema_name, [table]);
   await q('DROP VIEW IF EXISTS ' + qualified('r_' + c.schema_name, table));
   if (writable) await q('DROP VIEW IF EXISTS ' + qualified('w_' + c.schema_name, table));
 }
@@ -55,10 +56,26 @@ async function detach(q: Query, c: Circle, table: string, writable = true) {
 async function syncWritableView(q: Query, c: Circle, table: string) {
   if (isTrashName(table)) return;
   const cols = await columns(q, c.schema_name, table);
-  if (!cols.some(col => isTrashName(col.name))) return;
-  const names = cols.filter(col => !isTrashName(col.name)).map(col => identifier(col.name)).join(',');
   const schema = 'w_' + c.schema_name;
   const target = qualified(schema, table);
+  const current = await relation(q, schema, table);
+  if (!cols.some(col => isTrashName(col.name))) {
+    if (!current) return;
+    const [dependent] = await q(
+      `SELECT 1 AS dependency FROM pg_depend d JOIN pg_rewrite r ON r.oid=d.objid
+       WHERE d.classid='pg_rewrite'::regclass AND d.refclassid='pg_class'::regclass
+         AND d.refobjid=$1::oid AND r.ev_class<>d.refobjid LIMIT 1`, [current.id],
+    );
+    if (!dependent) {
+      await q('DROP VIEW ' + target);
+      return;
+    }
+  }
+  // Keep an existing mirror's column order so CREATE OR REPLACE can append new columns.
+  const visible = new Set(cols.filter(col => !isTrashName(col.name)).map(col => col.name));
+  const previous = current ? await columns(q, schema, table) : [];
+  const names = [...previous.map(col => col.name).filter(name => visible.delete(name)), ...visible]
+    .map(identifier).join(',');
   const gate = c.shared_executor ? ` WHERE current_setting('app.circle_id',true)='${c.id}' WITH LOCAL CHECK OPTION` : '';
   const role = identifier(c.shared_executor ? shared : c.role_name);
   await q('CREATE SCHEMA IF NOT EXISTS ' + identifier(schema));
@@ -67,11 +84,17 @@ async function syncWritableView(q: Query, c: Circle, table: string) {
   await q(`GRANT SELECT,INSERT,UPDATE,DELETE ON ${target} TO ${role}`);
 }
 
+// pg_depend can omit a relation-level dependency when a view uses both a whole row
+// and individual columns. PostgreSQL's selectedCols bitmap uses bit 7 for the whole row.
+const wholeRowDependency = `r.ev_action::text ~ (
+  '[{]RTEPERMISSIONINFO :relid ' || d.refobjid::text || ' [^{}]* :selectedCols [(]b( [0-9]+)* 7[ )]'
+)`;
+
 async function protectDependencies(q: Query, id: string, column?: Column) {
   const [dependent] = await q(
-    `SELECT 1 AS dependency FROM pg_depend d
+    `SELECT 1 AS dependency FROM pg_depend d JOIN pg_rewrite r ON d.objid=r.oid
      WHERE d.refclassid='pg_class'::regclass AND d.refobjid=$1::oid
-       AND d.classid='pg_rewrite'::regclass AND ($2::integer IS NULL OR d.refobjsubid IN (0,$2))
+       AND d.classid='pg_rewrite'::regclass AND ($2::integer IS NULL OR d.refobjsubid=$2 OR ${wholeRowDependency})
      UNION ALL
      SELECT 1 FROM pg_constraint c WHERE
        (c.contype='f' AND c.confrelid=$1::oid AND ($2::integer IS NULL OR $2=ANY(c.confkey))
@@ -83,10 +106,138 @@ async function protectDependencies(q: Query, id: string, column?: Column) {
   check(!dependent, 409, 'Remove dependent views or constraints before moving this data to trash');
 }
 
+export async function protectProjectionSource(q: Query, schema: string, table: string) {
+  const [dependent] = await q(
+    `WITH RECURSIVE view_dependents(oid) AS (
+       SELECT t.oid FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
+       WHERE n.nspname=$1 AND t.relname=$2
+       UNION
+       SELECT r.ev_class FROM view_dependents v
+       JOIN pg_depend d ON d.refobjid=v.oid AND d.refclassid='pg_class'::regclass
+       JOIN pg_rewrite r ON r.oid=d.objid AND d.classid='pg_rewrite'::regclass
+     )
+     SELECT 1 FROM view_dependents v JOIN pg_class t ON t.oid=v.oid
+     JOIN pg_namespace n ON n.oid=t.relnamespace JOIN circles c ON c.schema_name=n.nspname
+     JOIN circle_projections p ON p.target_circle_id=c.id AND p.view_name=t.relname
+     WHERE n.nspname<>$1 OR t.relname<>$2 LIMIT 1`, [schema, table],
+  );
+  check(!dependent, 409, 'Revoke dependent projections before changing this view');
+}
+
 async function protectManagedView(q: Query, c: Circle, table: string) {
   const [projection] = await q('SELECT 1 FROM circle_projections WHERE target_circle_id=$1 AND view_name=$2',
     [c.id, table]);
   check(!projection, 403, 'Use the projections tool to manage published views');
+  await protectProjectionSource(q, c.schema_name, table);
+}
+
+export async function validateViewDependencies(q: Query, schema: string, name: string) {
+  const [hidden] = await q(
+    `SELECT 1 AS dependency FROM pg_class v JOIN pg_namespace n ON n.oid=v.relnamespace
+     JOIN pg_rewrite r ON r.ev_class=v.oid
+     JOIN pg_depend d ON d.objid=r.oid AND d.classid='pg_rewrite'::regclass AND d.refclassid='pg_class'::regclass
+     JOIN pg_class t ON t.oid=d.refobjid AND t.oid<>v.oid
+     LEFT JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=d.refobjsubid
+     WHERE n.nspname=$1 AND v.relname=$2 AND (
+       left(lower(t.relname),11)=$3 OR left(lower(a.attname),11)=$3 OR
+       (${wholeRowDependency} AND EXISTS (
+         SELECT 1 FROM pg_attribute col WHERE col.attrelid=t.oid AND NOT col.attisdropped
+           AND left(lower(col.attname),11)=$3
+       ))
+     ) LIMIT 1`, [schema, name, trashPrefix],
+  );
+  check(!hidden, 400, 'This view references a column or table that is in trash. Select the visible columns explicitly.');
+}
+
+// A deparsed definition has explicit column lists for expanded stars. Rewrite the schema
+// qualifier while preserving quoted identifiers and literals in the rest of the definition.
+function rebindMirror(definition: string, schema: string) {
+  const mirror = 'w_' + schema;
+  return definition.replace(/E'(?:''|\\[\s\S]|[^'\\])*'|'(?:''|[^'])*'|"(?:""|[^"])*"|[a-z_][a-z_0-9$]*/gi,
+    (word, offset: number) => ((word === mirror || word === identifier(mirror)) &&
+      definition[offset + word.length] === '.') ? schema : word);
+}
+
+async function repairWritableViewDependents(q: Query, schema: string, tables: string[]) {
+  const views = await q<{ schema_name: string; name: string; definition: string }>(
+    `SELECT DISTINCT n.nspname AS schema_name,v.relname AS name,pg_get_viewdef(v.oid) AS definition
+     FROM pg_class w JOIN pg_namespace wn ON wn.oid=w.relnamespace
+     JOIN pg_depend d ON d.refobjid=w.oid AND d.refclassid='pg_class'::regclass
+     JOIN pg_rewrite r ON r.oid=d.objid AND d.classid='pg_rewrite'::regclass
+     JOIN pg_class v ON v.oid=r.ev_class AND v.oid<>w.oid JOIN pg_namespace n ON n.oid=v.relnamespace
+     WHERE wn.nspname=$1 AND w.relname=ANY($2::text[])
+       AND (n.nspname=$3 OR EXISTS (
+         SELECT 1 FROM circle_projections p JOIN circles c ON c.id=p.target_circle_id
+         WHERE c.schema_name=n.nspname AND p.view_name=v.relname
+       ))`, ['w_' + schema, tables, schema],
+  );
+  for (const view of views) {
+    const target = qualified(view.schema_name, view.name);
+    const definition = rebindMirror(view.definition, schema);
+    if (definition === view.definition) continue;
+    // Keep the same view OID, grants, comments and downstream dependencies.
+    await q('SAVEPOINT rebind_view');
+    try {
+      await q(`CREATE OR REPLACE VIEW ${target} WITH (security_barrier=true) AS ${definition}`);
+      await validateViewDependencies(q, view.schema_name, view.name);
+    } catch (error) {
+      await q('ROLLBACK TO SAVEPOINT rebind_view');
+      if (!(error instanceof Problem) && !(error instanceof Error && 'code' in error &&
+        typeof error.code === 'string' && /^(?:0A|42)/.test(error.code))) throw error;
+      throw new Problem(409, 'An older view depends on the trash mirror. Replace the view or revoke and republish the projection.');
+    }
+    await q('RELEASE SAVEPOINT rebind_view');
+  }
+}
+
+type MirrorSource = { id: string; schema_name: string; tables: string[] };
+
+class LegacyViews extends Error {
+  constructor(readonly sources: MirrorSource[]) {
+    super('Legacy writable view dependencies');
+  }
+}
+
+export async function checkLegacyViews(q: Query, schemas: string[], tables: string[]) {
+  if (!tables.length) return;
+  const sources = await q<MirrorSource>(
+    `WITH RECURSIVE view_sources(oid) AS (
+       SELECT t.oid FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
+       WHERE n.nspname=ANY($1::text[]) AND t.relname=ANY($2::text[]) AND t.relkind='v'
+       UNION
+       SELECT d.refobjid FROM view_sources v JOIN pg_rewrite r ON r.ev_class=v.oid
+       JOIN pg_depend d ON d.objid=r.oid AND d.classid='pg_rewrite'::regclass AND d.refclassid='pg_class'::regclass
+     )
+     SELECT c.id,c.schema_name,array_agg(DISTINCT t.relname::text) AS tables FROM view_sources v JOIN pg_class t ON t.oid=v.oid
+     JOIN pg_namespace n ON n.oid=t.relnamespace JOIN circles c ON n.nspname='w_'||c.schema_name
+     GROUP BY c.id,c.schema_name ORDER BY c.id`, [schemas, tables],
+  );
+  if (sources.length) throw new LegacyViews(sources);
+}
+
+export async function withViewRepair<T>(db: Database, run: (db: Store) => Promise<T>, readOnly = false) {
+  try {
+    return await db.transaction(run, readOnly);
+  } catch (error) {
+    if (!(error instanceof LegacyViews)) throw error;
+    // The read transaction has ended. Repair under the same locks as schema refactors
+    // and projection creation, then retry with fresh authorization.
+    await db.transaction(async ({ query }) => {
+      await query("SET LOCAL statement_timeout = '5000ms'");
+      for (const source of error.sources) await lockSchema(query, source.id);
+      for (const source of error.sources) await repairWritableViewDependents(query, source.schema_name, source.tables);
+    });
+    return db.transaction(run, readOnly).catch(error => {
+      if (!(error instanceof LegacyViews)) throw error;
+      throw new Problem(409, 'An older view still depends on the trash mirror. Replace the view or revoke and republish the projection.');
+    });
+  }
+}
+
+// Per-circle schema lock. The SQL guard blocks agents from calling advisory lock functions.
+export async function lockSchema(q: Query, circleId: string, sharedLock = false) {
+  const lock = sharedLock ? 'pg_advisory_xact_lock_shared' : 'pg_advisory_xact_lock';
+  await q(`SELECT ${lock}(hashtext('sc_schema:' || $1))`, [circleId]);
 }
 
 async function moveTable(q: Query, c: Circle, run: Run, from: string, to: string) {
@@ -107,7 +258,8 @@ export async function applyRefactor(
     );
     check(item && !item.restored_at && !item.purged_at && !item.expired, 409, 'This trash item is no longer restorable');
     if (item.kind === 'table') {
-      await moveTable(q, c, run, item.trash_name, item.original_table);
+      table = item.original_table;
+      await moveTable(q, c, run, item.trash_name, table);
       await syncWritableView(q, c, item.original_table);
     } else {
       table = item.current_table;
@@ -120,8 +272,12 @@ export async function applyRefactor(
       await syncWritableView(q, c, table);
     }
     await q('UPDATE circle_trash SET restored_at=now() WHERE id=$1', [item.id]);
-    return { table, undo: item.kind === 'table' ? { kind: 'drop_table', ifExists: false } :
-      { kind: 'drop_column', column: item.original_column!, ifExists: false } };
+    const rel = await relation(q, c.schema_name, table);
+    check(rel, 409, 'Restored table is unavailable');
+    if (item.kind === 'table') return { table, undo: { kind: 'drop_table', ifExists: false, relationId: rel.id } };
+    const column = (await columns(q, c.schema_name, table)).find(col => col.name === item.original_column);
+    check(column, 409, 'Restored column is unavailable');
+    return { table, undo: { kind: 'drop_column', column: column.name, ifExists: false, relationId: rel.id, columnId: column.id } };
   }
 
   const rel = await relation(q, c.schema_name, table);
@@ -131,12 +287,16 @@ export async function applyRefactor(
     check(!rel || rel.kind === 'v', reverting ? 409 : 400, 'Expected a view named ' + table);
     if (op.kind === 'drop_view' && !rel && op.ifExists) return;
     if (op.kind === 'restore_view') {
-      check(previousView?.definition === op.expected?.definition &&
+      const expected = op.expected?.definition;
+      const actual = previousView?.definition;
+      check((actual === expected || (expected !== undefined && actual === rebindMirror(expected, c.schema_name))) &&
         previousView?.comment === op.expected?.comment, 409, 'The view has changed since this commit');
     }
-    const definition = op.kind === 'replace_view' ? op.select : op.kind === 'restore_view' ? op.prior?.definition : undefined;
+    const definition = op.kind === 'replace_view' ? op.select
+      : op.kind === 'restore_view' && op.prior ? rebindMirror(op.prior.definition, c.schema_name) : undefined;
     if (definition !== undefined) {
-      await run(`CREATE OR REPLACE VIEW ${qualifiedTarget} AS ${definition}`, true);
+      await run(`CREATE OR REPLACE VIEW ${qualifiedTarget} WITH (security_barrier=true) AS ${definition}`);
+      await validateViewDependencies(q, c.schema_name, table);
       if (op.kind === 'restore_view' && op.prior?.comment !== previousView?.comment) {
         const comment = op.prior?.comment;
         await run(`COMMENT ON VIEW ${qualifiedTarget} IS ${comment == null ? 'NULL' : "'" + comment.replaceAll("'", "''") + "'"}`);
@@ -153,6 +313,10 @@ export async function applyRefactor(
 
   if (!rel && op.kind === 'drop_table' && op.ifExists) return;
   check(rel?.kind === 'r', reverting ? 409 : 400, 'Table not found: ' + table);
+  if (reverting && (op.kind === 'drop_table' || op.kind === 'drop_column' || op.kind === 'rename_column'))
+    check('relationId' in op && op.relationId &&
+      (op.kind === 'drop_table' || ('columnId' in op && op.columnId !== undefined)),
+    409, 'This commit has no recorded identity for the table or column');
   if ('relationId' in op && op.relationId)
     check(rel.id === op.relationId, 409, 'The table has changed since this commit');
 
@@ -168,18 +332,20 @@ export async function applyRefactor(
     if (op.kind === 'drop_column' && op.ifExists) return;
     throw new Problem(reverting ? 409 : 400, 'Column not found: ' + op.column);
   }
+  if (col && 'columnId' in op && op.columnId !== undefined)
+    check(col.id === op.columnId, 409, 'The column has changed since this commit');
   if (op.kind === 'rename_column') {
     await detach(q, c, table);
     await run(`ALTER TABLE ${target} RENAME COLUMN ${identifier(op.column)} TO ${identifier(op.to)}`);
     await syncWritableView(q, c, table);
-    return { table, undo: { kind: 'rename_column', column: op.to, to: op.column, relationId: rel.id } };
+    return { table, undo: { kind: 'rename_column', column: op.to, to: op.column, relationId: rel.id, columnId: col!.id } };
   }
   if (op.kind === 'drop_not_null' || op.kind === 'set_not_null') {
     if (op.kind === 'drop_not_null' && !col!.not_null) return;
     if (op.kind === 'set_not_null')
       check(col!.id === op.columnId && !col!.not_null, 409, 'Column nullability has changed since this commit');
     await run(`ALTER TABLE ${target} ALTER COLUMN ${identifier(op.column)} ${op.kind === 'set_not_null' ? 'SET' : 'DROP'} NOT NULL`);
-    return { table, undo: op.kind === 'set_not_null' ? { kind: 'drop_not_null', column: op.column, relationId: rel.id } :
+    return { table, undo: op.kind === 'set_not_null' ? { kind: 'drop_not_null', column: op.column, relationId: rel.id, columnId: col!.id } :
       { kind: 'set_not_null', column: op.column, relationId: rel.id, columnId: col!.id } };
   }
 
@@ -240,6 +406,7 @@ export async function purgeExpiredTrash(q: Query, c: Circle) {
           AND kind='column' AND restored_at IS NULL AND purged_at IS NULL`, [c.id, item.trash_name]);
       } else {
         await q(`ALTER TABLE IF EXISTS ${qualified(c.schema_name, item.current_table)} DROP COLUMN IF EXISTS ${identifier(item.trash_name)}`);
+        await syncWritableView(q, c, item.current_table);
       }
       await q('UPDATE circle_trash SET purged_at=now() WHERE id=$1', [item.id]);
       purged.push(item.id);

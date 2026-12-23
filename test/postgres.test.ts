@@ -248,9 +248,9 @@ test('multi-circle joins require all memberships and token grants, writes stay s
     circles: ['family', 'japan-trip'],
     sql: 'SELECT c.name, g.flight FROM family.contacts c JOIN japan_trip.guests g ON c.id=g.id',
   };
-  await run('query', input, 404);
-  await run('query', { circle: 'japan-trip', sql: 'SELECT 1' }, 404);
-  await run('commit', { circle: other.id, message: 'no', sql: 'DELETE FROM guests' }, 404);
+  assert.equal((await run('query', input, 403)).code, 'token_not_scoped');
+  assert.equal((await run('query', { circle: 'japan-trip', sql: 'SELECT 1' }, 403)).code, 'token_not_scoped');
+  assert.equal((await run('commit', { circle: other.id, message: 'no', sql: 'DELETE FROM guests' }, 403)).code, 'token_not_scoped');
   await call(token, 'query', { sql: 'SELECT 1' }, 400);
   await call(token, 'query', { ...input, circles: ['family'] }, 400);
   await call(

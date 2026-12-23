@@ -34,6 +34,8 @@ const description =
   'SQL-native and S3-backed shared context hub for families, teams and AI agent fleets, reachable over Streamable HTTP MCP.';
 const circleManagement =
   'Use proposals to suggest circles or description edits. Workspace owners or admins approve or decline in the web app. Approved circles start with allow_agent_ddl off, including after optional guarded SQL seeding.';
+export const tokenScopeGuidance =
+  'An unambiguous circle lookup returns 403 token_not_scoped when the token owner has circle access and the token grant excludes it. The token owner can add the circle or choose Entire workspace under Agents in the web UI.';
 export const trustMarkers =
   'In your own tables, use source (TEXT) to record provenance and verified_at (TIMESTAMPTZ) to record when a human or agent independently checked a row. Leave verified_at NULL on import until verification.';
 export const refactoring =
@@ -42,7 +44,7 @@ export const initializeGuidance = [
   circleManagement,
   refactoring,
   trustMarkers,
-  'Bearer tokens also work on REST GET /api/me and POST /api/circles/:slug/query and /commit with the same MCP scopes.',
+  'Bearer tokens also work on REST GET /api/me and POST /api/circles/:slug/query and /commit with the same MCP scopes. ' + tokenScopeGuidance,
 ];
 const responseBudget =
   'The 32 KiB MCP budget for query and commit counts the whole JSON envelope, including the structuredContent copy. The usable payload is about half.';
@@ -74,8 +76,9 @@ const workingWithOtherTeams = [
   '## Working with other teams',
   '',
   '- A workspace is the trust boundary. Workspace admins are root and can grant themselves circle access. Teams that need a hard boundary use separate workspaces. A circle is the unit of sharing.',
-  '- Circle owners manage access, editors write, and readers can read and register webhooks. Reverting a commit requires write access and either authorship or circle ownership.',
+  '- Circle owners manage access, editors write, and readers can read and register webhooks. The human author with write access, circle owners and workspace admins with circle access can revert a commit.',
   '- A token has a strict subset of its human’s authority. Workspace tokens follow that human’s circle memberships within one workspace. Revoking a token deletes its webhooks.',
+  '- ' + tokenScopeGuidance,
   '- Use the integer `head` from `discover` and `commit` as a cursor. Pass it as `since_head` to `changes` or as `expected_head` for dependent writes. A 409 `head_conflict` or `head_ahead` includes the latest integer head. Empty non-DDL commits are skipped.',
   '- Intra-circle foreign keys (REFERENCES / FOREIGN KEY) are supported and enforced. Violations return 409 constraint_violation (23503), including when reverting a parent row that a child still references. Cross-schema references are blocked. Referential actions (ON DELETE/ON UPDATE) are not supported. Delete child rows explicitly.',
   '- Projections are published views owned by the target circle. Use `workspace/slug` or the circle ID when a bare slug is ambiguous.',
@@ -221,7 +224,7 @@ export function agentsMd(origin: string) {
     '',
     'For `history` blame, pass `table` and a scalar `pk` for a single-column key or a `pk` object containing every primary-key column and its value, such as `{"id":1}` or `{"project_id":2,"key":"status"}`.',
     '',
-    '`history` supports `log`, `diff`, `blame`, `revert`, `trash` and `purge_trash`. Log and diff commits include the integer `head` and `author_token_id`. The `agent` filter matches a complete bot, token or combined label without regard to case. A miss returns up to 10 recent `known_agent_labels`. Revert accepts `agent_label` or `X-Agent-Label` like commit. The human author with write access, circle owners and workspace admins can reverse recorded row changes and supported schema refactors. Agent tokens also need write scope and circle access. A successful revert creates a new commit. Diffs have a 32 KiB response budget and values over 8 KiB become `$truncated_bytes` markers. A repeat returns 409 `already_reverted` with `reverted_by`. A revert leaves additive DDL outside the supported refactors in place and reports `schema_not_reverted: true`. Commits that exceed the 500-row audit capture limit report `revertable: false`. If an affected row has changed, 409 `revert_conflict` includes its `table` and `pk`.',
+    '`history` supports `log`, `diff`, `blame`, `revert`, `trash` and `purge_trash`. Log and diff commits include the integer `head` and `author_token_id`. The `agent` filter matches a complete bot, token or combined label without regard to case. A miss returns up to 10 recent `known_agent_labels`. Revert accepts `agent_label` or `X-Agent-Label` like commit. The human author with write access, circle owners and workspace admins can reverse recorded row changes and supported schema refactors. Agent tokens also need write scope and circle access. A successful revert creates a new commit. Diffs have a 32 KiB response budget and values over 8 KiB become `$truncated_bytes` markers. A repeat returns 409 `already_reverted` with `reverted_by`. When a revert leaves schema changes in place, it reports `schema_not_reverted: true`. Commits that exceed the 500-row audit capture limit report `revertable: false`. If an affected row has changed, 409 `revert_conflict` includes its `table` and `pk`.',
     '',
     refactoring,
     'Trashed data is hidden from discovery and live queries. History trash returns id, kind, original_table, original_column, commit_id, dropped_at and expires_at. Page with limit and offset. Restore conflicting names or dependent objects to a compatible state before retrying a revert. If new rows lack values needed to restore NOT NULL, the revert fails atomically. Resolve those rows before retrying.',

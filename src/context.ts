@@ -213,6 +213,7 @@ export async function context(
   const circles = memberships.filter(
     (c) => agent.scopes.includes('read') && reaches(agent, c),
   );
+  const circleScope = { agent, memberships };
   // Radar telemetry must never fail the call it describes.
   function track(fn: () => void) {
     try {
@@ -224,7 +225,7 @@ export async function context(
   function select(key?: string, edit = false) {
     const active = key ? circles : circles.filter((c) => !c.archived_at);
     check(key || active.length === 1, 400, 'Select a circle by slug, workspace/slug, or id from discover');
-    const c = key ? resolveCircle(active, key) : foundCircle(active[0]);
+    const c = key ? resolveCircle(active, key, circleScope) : foundCircle(active[0]);
     if (edit) requireActiveCircle(c.archived_at);
     check(!edit || visible(c, agent).permissions.write, 403, 'Write access required');
     usage.workspace_id ??= c.workspace_id;
@@ -521,7 +522,7 @@ export async function context(
       return { user, token: { id, label, scopes, workspace_id, expires_at, allowed_circle_ids: agent.allowed_circle_ids } };
     },
     proposals(input: z.output<typeof proposalInput>) {
-      return propose(db, p, input);
+      return propose(db, p, input, usage, memberships);
     },
     files,
     projections,
@@ -549,7 +550,7 @@ export async function context(
         ...caller,
         reach: { circles: circles.map((c) => c.slug) },
         other_circles_count: count,
-        ...(count ? { hint: 'ask the human to re-issue this token with access to the circles you need' } : {}),
+        ...(count ? { hint: 'ask the token owner to edit its circle access under Agents in the web UI' } : {}),
       });
     },
     async query(input: z.infer<typeof query>) {
@@ -582,8 +583,10 @@ export async function context(
       if (input.action === 'trash')
         return { ...provenance(c), ...await listTrash(q, c, Math.min(input.limit ?? 50, 100), input.offset ?? 0) };
       if (input.action === 'purge_trash') {
+        requireActiveCircle(c.archived_at);
         check(agent.scopes.includes('write'), 403, 'Write scope required');
         await lockSchema(q, c.id);
+        await lockActiveCircle(q, c.id);
         const [access] = await q<{ allowed: boolean }>(
           `SELECT (m.role='owner' OR w.role IN ('owner','admin')) AS allowed FROM circles c
            JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2

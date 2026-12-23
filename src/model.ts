@@ -84,13 +84,28 @@ export function foundCircle<T>(value: T | undefined): T {
 export function matchesCircle(c: Pick<Circle, 'id' | 'slug' | 'workspace_slug'>, key: string) {
   return c.id === key || c.slug === key || c.workspace_slug + '/' + c.slug === key;
 }
-export function resolveCircle<T extends Pick<Circle, 'id' | 'slug' | 'workspace_slug'>>(circles: T[], key: string): T {
+export function resolveCircle<T extends Pick<Circle, 'id' | 'slug' | 'workspace_slug'>>(
+  circles: T[], key: string, scope?: { agent: Token; memberships: Circle[] },
+): T {
   const byId = circles.find((c) => c.id === key);
   if (byId) return byId;
   const matches = circles.filter((c) => matchesCircle(c, key));
   if (matches.length > 1) {
     const handles = matches.map((c) => c.workspace_slug + '/' + c.slug).sort();
     throw new Problem(400, 'Ambiguous circle "' + key + '". Disambiguate with workspace/slug: ' + handles.join(', '));
+  }
+  // Diagnose a scope miss only after token resolution fails and the human can resolve the key.
+  if (!matches.length && scope) {
+    const { agent, memberships } = scope;
+    const humanMatches = memberships.filter((c) => matchesCircle(c, key));
+    const circle = humanMatches.find((c) => c.id === key) ?? (humanMatches.length === 1 ? humanMatches[0] : undefined);
+    if (circle && !reaches(agent, circle)) {
+      const sameWorkspace = memberships.some(c => c.workspace_id === circle.workspace_id && reaches(agent, c));
+      const guidance = sameWorkspace
+        ? 'The token owner can add it or choose Entire workspace under Agents in the web UI.'
+        : 'The token owner can connect a token for this circle or choose Entire workspace under Agents in the web UI.';
+      throw new Problem(403, 'This token is not scoped to this circle. ' + guidance, { code: 'token_not_scoped' });
+    }
   }
   return foundCircle(matches[0]);
 }

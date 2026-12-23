@@ -186,8 +186,8 @@ test('agent flows over real HTTP: MCP tools, SQL history, files, usage and error
     assert.equal(oversize.body.error.code, -32602);
     const malformed = await agent.rpc('tools/call', { name: 'query', arguments: { circle: 'family' } });
     assert.equal(malformed.body.error.code, -32602);
-    await agent.call('discover', { circle: 'japan-trip' }, 404);
-    await agent.call('query', { circle: trip.id, sql: 'SELECT 1' }, 404);
+    assert.equal((await agent.call('discover', { circle: 'japan-trip' }, 403)).code, 'token_not_scoped');
+    assert.equal((await agent.call('query', { circle: trip.id, sql: 'SELECT 1' }, 403)).code, 'token_not_scoped');
     assert.equal((await mcp(dev, 'sc_' + 'x'.repeat(43)).rpc('ping')).status, 401);
     // Usage counters reflect committed MCP work once the best-effort writes land.
     await dev.idle();

@@ -2989,6 +2989,11 @@ summary.tree-row:focus-visible {
   margin-block: 0.25rem;
   white-space: pre-wrap;
 }
+.proposal-seed {
+  white-space: pre-wrap;
+  max-height: 16rem;
+  overflow: auto;
+}
 .proposal-actions {
   display: flex;
   gap: 0.5rem;

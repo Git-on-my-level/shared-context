@@ -1,6 +1,7 @@
 import { clipText, jsonBytes, LIST_BYTES, takeWithin } from './bounds.ts';
 import { lockActiveCircle, check, Problem, type Circle, type Principal, type Query } from './model.ts';
 import { guardQuery, hasSelectWildcard } from './sql-guard.ts';
+import { protectProjectionSource, validateViewDependencies } from './schema-refactor.ts';
 import { lockSchema, recordMetaCommit } from './engine.ts';
 
 const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"';
@@ -129,11 +130,12 @@ export async function createProjection(
 
   // Create the security_barrier view owned by the runtime login, resolving unqualified
   // table/view references strictly against source.schema_name.
-  await q('SET LOCAL search_path = ' + quote('w_' + source.schema_name) + ',' + quote(source.schema_name));
+  await q('SET LOCAL search_path = ' + quote(source.schema_name));
   await q(
     `CREATE VIEW ${quote(target.schema_name)}.${quote(viewName)} WITH (security_barrier=true) AS ${guarded}`,
   );
   await q('SET LOCAL search_path = public');
+  await validateViewDependencies(q, target.schema_name, viewName);
   if (description !== undefined)
     await q(`COMMENT ON VIEW ${quote(target.schema_name)}.${quote(viewName)} IS '${description.replaceAll("'", "''")}'`);
 
@@ -187,6 +189,7 @@ export async function revokeProjection(q: Query, proj: ProjectionDetailRow, p: P
   const [existing] = await q('SELECT id FROM circle_projections WHERE id=$1', [proj.id]);
   check(existing, 404, 'Projection not found');
   for (const id of ordered) await lockActiveCircle(q, id);
+  await protectProjectionSource(q, proj.target_schema, proj.view_name);
   await q(`DROP VIEW IF EXISTS ${quote('r_' + proj.target_schema)}.${quote(proj.view_name)} CASCADE`);
   await q(`DROP VIEW IF EXISTS ${quote(proj.target_schema)}.${quote(proj.view_name)} CASCADE`);
   await q('DELETE FROM circle_projections WHERE id=$1', [proj.id]);

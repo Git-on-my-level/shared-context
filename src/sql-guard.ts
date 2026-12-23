@@ -182,9 +182,9 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
   } else if (command) {
     target = command.target;
     instrument = true;
-    check(!w[target].startsWith('_') && !(w[target] === 'files' &&
-      ['drop_table', 'rename_table'].includes(command.refactor.kind)) &&
-      !(command.refactor.kind === 'rename_table' && command.refactor.to.startsWith('_')),
+    check(!w[target].startsWith('_') && w[target] !== 'files' &&
+      !(command.refactor.kind === 'rename_table' &&
+        (command.refactor.to.startsWith('_') || command.refactor.to.toLowerCase() === 'files')),
     400, 'System relations are protected from schema refactoring');
   } else if (head === 'create') {
     const k = w[1] === 'unique' ? 2 : 1;
@@ -319,7 +319,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
       from.delete(depth);
     check(depth >= 0 && depth <= 64, 400, 'Invalid SQL nesting');
     if (head === 'alter' && depth === 0 && name === ',' && !(next === 'add' && w[i + 2] === 'column'))
-      unsupported('ALTER TABLE ' + alterCommand(w.slice(i + 1)), 'Only ADD COLUMN is allowed.');
+      unsupported('ALTER TABLE ' + alterCommand(w.slice(i + 1)), 'Only ADD COLUMN can be chained in one ALTER TABLE statement.');
     if (name === 'current_setting' && next === '(')
       check(
         prev !== '.' &&
@@ -373,7 +373,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
     // Schema-changing statements, gated by circles.allow_agent_ddl for agents.
     ddl: isDdl(head),
     refactor: command?.refactor,
-    createView: !command && head === 'create' && w[1] === 'view' ? parts.slice(target + 2).join(' ') : undefined,
+    createView: !command && head === 'create' && w[1] === 'view' ? { select: parts.slice(target + 2).join(' '), ifNotExists: target === 5 } : undefined,
   };
 }
 
