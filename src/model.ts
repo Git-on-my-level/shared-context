@@ -110,7 +110,9 @@ export async function lockActiveCircle(q: Query, id: string) {
   if (row) requireActiveCircle(row.archived_at);
 }
 
-const sql = z.string().trim().min(1).max(250_000);
+// Keep leading whitespace so guard diagnostics use the caller's character positions.
+const sql = z.string().refine((value) => value.trim().length <= 250_000, 'SQL must be at most 250,000 characters');
+const sqlParams = z.array(z.unknown()).max(100).optional();
 // format "json" also puts the full JSON in content[0].text, for clients that show only text and ignore structuredContent.
 export const discover = z.strictObject({
   ...selector,
@@ -126,7 +128,7 @@ export const query = z.strictObject({
   ...selector,
   circles: z.array(circleKey).min(1).max(100).optional(),
   sql,
-  params: z.array(z.unknown()).max(100).optional(),
+  params: sqlParams,
 });
 const expectedHead = z.union([
   z.int().min(0),
@@ -138,6 +140,7 @@ export const commit = z.strictObject({
   ...selector,
   message: z.string().trim().min(1).max(500).describe('Required commit message'),
   sql,
+  params: sqlParams,
   expected_head: expectedHead.optional(),
   agent_label: z.string().max(200).optional(),
 });

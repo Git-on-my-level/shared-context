@@ -1,0 +1,177 @@
+import assert from 'node:assert/strict';
+import { openPglite } from '../dev/pglite.ts';
+import { guardCommit, guardQuery } from '../src/sql-guard.ts';
+import { appFixture, setup } from './fixture.ts';
+import { test } from './runner.ts';
+
+test('soft words can name columns and aliases throughout the supported SQL statements', async () => {
+  const words = [
+    'role', 'grant', 'reset', 'listen', 'copy', 'lock', 'call', 'vacuum', 'cluster', 'notify',
+    'execute', 'prepare', 'schema', 'policy', 'function', 'procedure', 'security', 'definer',
+    'comment', 'release', 'commit', 'begin', 'rollback', 'savepoint', 'refresh', 'reindex',
+    'discard', 'explain', 'analyze', 'deallocate', 'unlisten', 'extension', 'operator', 'public',
+  ];
+  for (const word of words) {
+    for (const name of [word, '"' + word.toUpperCase() + '"']) {
+      for (const sql of [`SELECT 'x' AS ${name}`, `SELECT t.${name} FROM t`])
+        assert.doesNotThrow(() => guardQuery(sql), sql);
+      for (const sql of [
+        `CREATE TABLE t (id int PRIMARY KEY, ${name} text)`,
+        `CREATE VIEW v AS SELECT ${name} FROM t`,
+        `CREATE INDEX idx ON t (${name})`,
+        `INSERT INTO t (${name}) VALUES ('x')`,
+        `UPDATE t SET ${name} = 'x' WHERE t.${name} = 'y'`,
+        `COMMENT ON COLUMN t.${name} IS 'example'`,
+      ]) assert.doesNotThrow(() => guardCommit(sql), sql);
+      for (const sql of [
+        `SELECT ${name}()`, `SELECT * FROM ${name}`, `SELECT * FROM ${name}.t`,
+        `SELECT * FROM t, ${name}`, `SELECT * FROM (${name} JOIN t ON true)`,
+      ]) assert.throws(() => guardQuery(sql), { status: 400 }, sql);
+      assert.throws(() => guardCommit(`CREATE TABLE ${name} (id int PRIMARY KEY)`), { status: 400 });
+      assert.throws(() => guardCommit(name), { status: 400 });
+    }
+  }
+  assert.doesNotThrow(() => guardQuery("SELECT role IS DISTINCT FROM comment FROM t"));
+});
+
+test('soft words do not open command, catalog, or schema access', async () => {
+  for (const sql of [
+    'GRANT SELECT ON t TO someone', 'SET ROLE someone', 'COPY t TO STDOUT', 'CALL f()',
+    'EXECUTE p', 'LOCK TABLE t', "COMMENT ON SCHEMA t IS 'description'",
+    'CREATE FUNCTION f() RETURNS int', 'CREATE POLICY p ON t', 'CREATE EXTENSION ext',
+    'CREATE SCHEMA s', 'CREATE TABLE t (id int GENERATED ALWAYS AS (1) STORED)',
+    'CREATE TABLE t (id int REFERENCES public.t(id))', 'UPDATE public.t SET id = 1',
+  ]) {
+    assert.throws(() => guardCommit(sql), { status: 400 }, sql);
+    assert.throws(() => guardQuery(sql), { status: 400 }, sql);
+  }
+  for (const word of [
+    'drop', 'truncate', 'revoke', 'search_path', 'session_authorization', 'system',
+    'current_user', 'session_user', 'current_role', 'set_config', 'recursive', 'lateral',
+    'temporary', 'temp', 'unlogged', 'inherits', 'tablespace', 'generated', 'identity',
+    'concurrently', 'pg_class', 'sc_internal', 'c_123456789abc', 'information_schema',
+  ]) {
+    for (const name of [word, '"' + word + '"'])
+      assert.throws(() => guardQuery(`SELECT 1 AS ${name}`), { status: 400 }, name);
+  }
+  assert.throws(() => guardQuery('SELECT * FROM public.t', new Map([['public', '"r_c_123456789abc"']])), { status: 400 });
+  assert.throws(() => guardQuery('SELECT * FROM team.comment', new Map([['team', '"r_c_123456789abc"']])), { status: 400 });
+});
+
+test('scalar-to-array comparisons accept ANY, SOME, ALL and ILIKE', async () => {
+  for (const condition of [
+    "id = any(array['a','b'])", 'id = ANY($1)', 'id <> ALL($1)',
+    'id <= SOME($1)', "id ILIKE ANY(ARRAY['a%'])",
+  ]) assert.doesNotThrow(() => guardQuery('SELECT id FROM t WHERE ' + condition), condition);
+  for (const sql of ['SELECT any($1)', 'SELECT some($1)', 'SELECT id = "any"($1) FROM t'])
+    assert.throws(() => guardQuery(sql), /Unsupported SQL function/, sql);
+});
+
+test('search and tag functions pass the allowlist while regex and trigram functions stay blocked', async () => {
+  for (const expression of [
+    "position('a' IN 'abc')",
+    "to_tsvector('english', text) @@ to_tsquery('english', 'word')",
+    "ARRAY['one'] && ARRAY['one', 'two']",
+    ...[
+      'plainto_tsquery', 'phraseto_tsquery', 'websearch_to_tsquery', 'ts_rank', 'ts_rank_cd',
+      'ts_headline', 'setweight', 'string_to_array', 'array_to_string', 'array_position',
+      'array_cat', 'array_append', 'array_remove', 'unnest', 'lpad', 'rpad', 'translate',
+      'md5', 'jsonb_extract_path_text', 'jsonb_object_keys', 'jsonb_array_elements_text',
+      'jsonb_each_text', 'to_json', 'json_build_array', 'date_part', 'make_interval',
+      'justify_days', 'isfinite', 'nullif',
+    ].map((fn) => fn + '(x)'),
+  ]) assert.doesNotThrow(() => guardQuery('SELECT ' + expression), expression);
+  for (const fn of ['regexp_like', 'regexp_replace', 'regexp_split_to_table', 'similarity', 'word_similarity'])
+    assert.throws(() => guardQuery(`SELECT ${fn}('a', 'b')`), /Unsupported SQL function/, fn);
+});
+
+test('PGlite runs full-text indexing and search, soft column names and array parameters through MCP', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = appFixture(database);
+    const api = f.api(await f.login());
+    const { circle } = await api('/circles', 'POST', { name: 'Search', template: 'blank' }, 201);
+    const { token } = await api('/tokens', 'POST', {
+      label: 'Search', scopes: ['read', 'write'], allowed_circle_ids: [circle.id],
+    }, 201);
+    await f.call(token, 'commit', {
+      message: 'Index searchable documents',
+      sql: `CREATE TABLE docs (id text PRIMARY KEY, role text, "grant" text, comment text, tags text[]);
+        CREATE INDEX docs_search ON docs USING gin (to_tsvector('english', comment));
+        CREATE VIEW docs_summary AS SELECT role, "grant", comment, tags FROM docs;
+        COMMENT ON COLUMN docs.comment IS 'Searchable text';
+        INSERT INTO docs (id, role, "grant", comment, tags) VALUES
+          ('a', 'reader', 'read', 'The otters swim', ARRAY['river']),
+          ('b', 'writer', 'write', 'An eagle flies', ARRAY['sky']);`,
+    });
+    await f.call(token, 'commit', {
+      message: 'Update the matching role',
+      sql: "UPDATE docs SET role = 'editor' WHERE id = ANY($1)",
+      params: [['a', 'missing']],
+    });
+    const matched = await f.call(token, 'query', {
+      sql: 'SELECT id FROM docs WHERE id = ANY($1)',
+      params: [['b', 'missing']],
+    });
+    assert.deepEqual(matched.rows, [{ id: 'b' }]);
+    const result = await f.call(token, 'query', {
+      sql: `SELECT role AS public, "grant" AS release, comment FROM docs_summary
+        WHERE to_tsvector('english', comment) @@ websearch_to_tsquery('english', $1)
+          AND tags && $2 AND comment ILIKE ANY(ARRAY['%otter%'])`,
+      params: ['otter', ['river', 'ocean']],
+    });
+    assert.deepEqual(result.rows, [{ public: 'editor', release: 'read', comment: 'The otters swim' }]);
+    const invalid = await f.call(token, 'commit', {
+      message: 'Reject ambiguous bindings', sql: 'UPDATE docs SET role = $1; DELETE FROM docs', params: ['writer'],
+    }, 400);
+    assert.equal(invalid.error, 'Commit params require a single SQL statement');
+  } finally {
+    await pg.close();
+  }
+});
+
+test('lexical errors report the token and its position without echoing literals', async () => {
+  for (const [sql, message] of [
+    [" SELECT '🔎' ~* 'private'", '~* is not supported at character 13; use ILIKE'],
+    ["SELECT 'a' !~* 'b'", '!~* is not supported at character 12; use NOT ILIKE'],
+    ["SELECT 'a' ~ 'b'", '~ is not supported at character 12; use LIKE'],
+    ["SELECT 'a' !~ 'b'", '!~ is not supported at character 12; use NOT LIKE'],
+    ['SELECT $$private$$', "$$ is not supported at character 8; dollar-quoted strings are not supported; use '...' with doubled quotes"],
+    ['SELECT $' + 'x'.repeat(60) + '$private$' + 'x'.repeat(60) + '$', '$' + 'x'.repeat(39) + ' is not supported at character 8'],
+    ["SELECT E'private'", "E' is not supported at character 8; use '...' with doubled quotes"],
+    ['SELECT @', '"@" is not supported at character 8'],
+  ]) {
+    assert.throws(() => guardQuery(sql), (error: Error) =>
+      error.message.startsWith(message) && !error.message.includes('private'), sql);
+  }
+});
+
+test('foreign keys reject referential actions with a precise diagnostic', async () => {
+  for (const sql of [
+    'CREATE TABLE t(id int PRIMARY KEY, child int REFERENCES parent(id) ON DELETE SET NULL)',
+    'CREATE TABLE t(id int PRIMARY KEY, FOREIGN KEY (id) REFERENCES parent ON DELETE CASCADE)',
+    'ALTER TABLE t ADD COLUMN child int REFERENCES parent(id) ON UPDATE NO ACTION',
+  ]) assert.throws(() => guardCommit(sql), {
+    status: 400,
+    message: 'Referential actions (ON DELETE/ON UPDATE) are not supported; delete child rows explicitly',
+  }, sql);
+  assert.doesNotThrow(() => guardCommit(
+    "CREATE TABLE t(id int PRIMARY KEY, child int REFERENCES parent(id), note text DEFAULT 'ON DELETE CASCADE')",
+  ));
+});
+
+test('commit counts COMMENT ON separately and reports the total sent over MCP', async () => {
+  const insert = 'INSERT INTO t VALUES (1);';
+  const comment = "/* metadata */ CoMmEnT ON COLUMN t.comment IS 'note; note';";
+  assert.equal(guardCommit(insert.repeat(50) + comment.repeat(200)).length, 250);
+  assert.equal(guardCommit(comment.repeat(250)).length, 250);
+  assert.throws(() => guardQuery('SELECT 1; SELECT 2'), { status: 400, message: 'Supply one SELECT' });
+  const { commit } = await setup();
+  for (const [sql, received] of [[insert.repeat(51) + comment, 52], [comment.repeat(251), 251], ['', 0]] as const) {
+    const result = await commit(sql, 'Invalid batch size', 400);
+    assert.deepEqual(result, {
+      error: `Supply 1–50 SQL statements (COMMENT ON statements do not count, up to 250 in total); received ${received}`,
+      status: 400, limit: 50, received,
+    });
+  }
+});
