@@ -52,7 +52,7 @@ const tools = [
   ),
   tool(
     'commit',
-    'Apply one atomic SQL batch in a circle. The message field is required. Pass the integer head from discover as expected_head when your change depends on what you last read. A commit UUID or null for empty history also works. A stale head returns 409 head_conflict with head, head_commit_id and commits_since, even when the batch changes no rows. Omit expected_head for independent writes and claims, which run concurrently under Postgres row locks. INSERT, UPDATE and DELETE may end in RETURNING; the rows come back in returning [{statement, rows, row_count, truncated}] (shared 500-row / 32 KiB budget after replacing values over 8 KiB with a $truncated_bytes marker, with the first match always returned per statement). Claim work atomically with UPDATE t SET claimed_by=current_setting(\'app.token_id\', true) WHERE id=(SELECT id FROM t WHERE claimed_by IS NULL ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING * (row_count: 0 means no row was available to claim). A row-write batch with no audited row changes, or a DDL-only batch that leaves the schema unchanged, returns skipped: true, commit_id: null, the current head and head_commit_id, and returning. Retry a 409 lock_conflict when retryable is true. Guardrails: every table needs a PRIMARY KEY; additive DDL and row changes only (no DROP or TRUNCATE); no REFERENCES (foreign keys); DDL only where discover shows allow_agent_ddl: true. Shaping a new circle that only has the built-in files table: design 3-5 clean typed tables (not one blob table, not 15 micro-tables) with freshness columns (updated_at, verified_at, review_by) and optionally a v_stale_queue view, because the human radar tracks what is growing versus stale. Optional agent_label (or X-Agent-Label header) names the bot on a shared token in _commits. For bulk loads use multi-row INSERT ... VALUES (...), (...), ... ON CONFLICT (pk) DO UPDATE rather than one statement per row (sql up to 250,000 characters).',
+    'Apply one atomic SQL batch in a circle. The message field is required. Pass the integer head from discover as expected_head when your change depends on what you last read. A commit UUID or null for empty history also works. A stale head returns 409 head_conflict with head, head_commit_id and commits_since, even when the batch changes no rows. Omit expected_head for independent writes and claims, which run concurrently under Postgres row locks. INSERT, UPDATE and DELETE may end in RETURNING; the rows come back in returning [{statement, rows, row_count, truncated}] (shared 500-row / 32 KiB budget after replacing values over 8 KiB with a $truncated_bytes marker, with the first match always returned per statement). Claim work atomically with UPDATE t SET claimed_by=current_setting(\'app.token_id\', true) WHERE id=(SELECT id FROM t WHERE claimed_by IS NULL ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING * (row_count: 0 means no row was available to claim). A row-write batch with no audited row changes, or a DDL-only batch that leaves the schema unchanged, returns skipped: true, commit_id: null, the current head and head_commit_id, and returning. Retry a 409 lock_conflict when retryable is true. Guardrails: every table needs a PRIMARY KEY; additive DDL and row changes only (no DROP or TRUNCATE); DDL only where discover shows allow_agent_ddl: true. Intra-circle foreign keys (REFERENCES / FOREIGN KEY) are supported and enforced. Violations return 409 constraint_violation (23503), including when reverting a parent row that a child still references. Cross-schema references are blocked. Shaping a new circle that only has the built-in files table: design 3-5 clean typed tables (not one blob table, not 15 micro-tables) with freshness columns (updated_at, verified_at, review_by) and optionally a v_stale_queue view, because the human radar tracks what is growing versus stale. Optional agent_label (or X-Agent-Label header) names the bot on a shared token in _commits. For bulk loads use multi-row INSERT ... VALUES (...), (...), ... ON CONFLICT (pk) DO UPDATE rather than one statement per row (sql up to 250,000 characters).',
     commit,
     (h, s) => h.commit(s),
     fitCommit,
@@ -263,13 +263,17 @@ export function mcp(app: Hono<Bindings>) {
         );
       if (e instanceof Problem)
         return c.json(result(id, { error: e.message, status: e.status, ...e.details }, true));
-      const sql = sqlError(e);
+      const name = request?.params?.name;
+      const callerSql = request?.method === 'tools/call' &&
+        (name === 'query' || name === 'commit' || name === 'projections');
+      const sql = sqlError(e, callerSql);
       if (sql) {
         return c.json(
           result(
             id,
             {
               ...sql,
+              ...(!callerSql ? { error: sql.status === 409 ? 'Already exists' : 'Invalid request' } : {}),
               // A failed commit is one transaction: nothing in it was applied and the head is unchanged.
               ...(request?.params?.name === 'commit' ? { rolled_back: true } : {}),
             },

@@ -82,7 +82,8 @@ export function createApp(
     }
   });
   app.onError((error, c) => {
-    const sql = sqlError(error);
+    const callerSql = /^\/api\/(projections|circles\/[^/]+\/(?:query|commit))(\/|$)/.test(c.req.path);
+    const sql = sqlError(error, callerSql);
     const status =
       error instanceof Problem
         ? error.status
@@ -114,7 +115,7 @@ export function createApp(
     if (sql) {
       const { status, ...body } = sql;
       // Only routes that execute caller-supplied SQL show Postgres' message; others keep constraint and function names private.
-      if (!/^\/api\/(projections|circles\/[^/]+\/query)(\/|$)/.test(c.req.path))
+      if (!callerSql)
         return c.json({ ...body, error: status === 409 ? 'Already exists' : 'Invalid request' }, status);
       return c.json(body, status);
     }
