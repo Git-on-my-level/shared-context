@@ -45,6 +45,9 @@ test('llms.txt and agents.md cover connecting, tools, concurrency, files and fre
     ...publicTools.map((t) => t.name),
   ]) assert.ok(agents.includes(needle), 'agents.md missing ' + needle);
   for (const doc of [agents, llms]) {
+    assert.match(doc, /People create and edit circles and their descriptions in the web app/);
+    assert.match(doc, /32 KiB.*whole JSON envelope.*structuredContent.*about half/);
+    assert.match(doc, /expires_at or review_by alongside short-lived numbers/);
     assert.match(doc, /Detect your runtime[\s\S]+MCP OAuth[\s\S]+SHARED_CONTEXT_TOKEN[\s\S]+mode 0600[\s\S]+session-only[\s\S]+fresh turn or container reset/);
     assert.match(doc, /Never reuse a consumed code/);
     assert.match(doc, /Never put permanent credentials in prompts, commits, logs, or circle file storage/);
@@ -57,6 +60,11 @@ test('llms.txt and agents.md cover connecting, tools, concurrency, files and fre
     assert.match(doc, /MCP OAuth access tokens are short-lived \(1 hour\)/);
     assert.match(doc, /exchange a bootstrap code for a durable agent token/);
   }
+  assert.match(agents, /\| POST \| `\/api\/circles\/:slug\/query` \| Circle readers \|/);
+  assert.match(agents, /\| GET \| `\/api\/discover` \| Read-scoped token or signed-in person \|/);
+  assert.match(agents, /file_id uuid.*title text.*mime_type text.*tags text.*owned_by text.*notes text.*created_at timestamptz.*comma-joined/);
+  assert.match(agents, /pk` object containing every primary-key column and its value/);
+  assert.match(agents, /first configured source.*`--token-file`.*`SHARED_CONTEXT_TOKEN_FILE`.*`SHARED_CONTEXT_TOKEN`.*`--workspace`.*`SHARED_CONTEXT_WORKSPACE`/);
   assert.ok(!/<script|javascript:/i.test(agents + llms));
 });
 

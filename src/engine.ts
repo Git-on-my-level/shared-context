@@ -1,4 +1,4 @@
-import { clipText, jsonBytes, LIST_BYTES, takeWithin } from './bounds.ts';
+import { clipText, jsonBytes, LIST_BYTES, previewText, takeWithin } from './bounds.ts';
 import {
   check,
   found,
@@ -32,8 +32,8 @@ type Described = {
   columns_total?: number;
   comment: string | null;
 };
-// summary: table and view names, kinds and row counts only, small enough to list every circle on turn 1.
-// full: adds columns, view definitions and comments, plus the five latest commits.
+// Summary gives names, kinds, row counts and comment previews. Full adds columns,
+// view definitions, longer comments and the five latest commits.
 export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' = 'full', names?: string[], offset = 0) {
   const catalog = await q<Described>(
     `SELECT t.relname AS name,CASE t.relkind WHEN 'v' THEN 'view' ELSE 'table' END AS kind,
@@ -60,7 +60,9 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
   // _commits is a view over the circle's own history, so it is counted too. Other views have no cheap
   // row estimate (reltuples is always 0 for them), so they report null rather than a misleading 0.
   for (const t of tables) if (t.kind === 'view' && t.name !== '_commits') t.approx_rows = null;
-  const small = tables.filter(
+  // A 2 KiB summary page cannot include more than 50 table entries.
+  const counted = detail === 'summary' ? tables.slice(0, 50) : tables;
+  const small = counted.filter(
     (t) => (t.kind === 'table' || t.name === '_commits') && Number(t.approx_rows) <= EXACT_ROWS_LIMIT,
   );
   if (small.length) {
@@ -90,7 +92,12 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
       t.comment = commitsComment;
     }
   if (detail === 'summary')
-    return { tables: tables.map(({ name, kind, approx_rows }) => ({ name, kind, approx_rows })), tables_total, freshnessTables, truncated: undefined };
+    return {
+      tables: tables.map(({ name, kind, approx_rows, comment }) => ({
+        name, kind, approx_rows, ...(comment ? { comment: previewText(comment, 80) } : {}),
+      })),
+      tables_total, freshnessTables, truncated: undefined,
+    };
   // pg_get_viewdef qualifies names with the internal schema; agents query with search_path set to it.
   let truncated = false;
   function clipComment(comment: string) {
@@ -150,8 +157,8 @@ export async function read(
     await q("SELECT set_config('app.read_ids',$1,true)", [selected.map((c) => c.id).join(',')]);
   await identify(q, p);
   await enter(q, mirror ? shared : first.role_name, (mirror ? 'r_' : '') + first.schema_name);
-  const { rows, truncated } = await boundRows(q, statement, params);
-  return { rows, truncated };
+  const { bytes: _, row_count, ...result } = await boundRows(q, statement, params);
+  return { ...result, ...(result.truncated ? { matched_at_least: row_count } : {}) };
 }
 
 async function checkAmbiguousTables(q: Query, circles: Circle[], statement: string) {
@@ -435,23 +442,32 @@ async function boundRows(
   );
   const rows: unknown[] = [];
   let bytes = 0;
-  let clipped = false;
+  let clippedBytes = false;
   for (const { payload } of out) {
     if (payload === null) break;
     // Preserve the existing first-match behavior for RETURNING even after an earlier statement
     // spends the shared budget, while keeping each individual row bounded.
     const ceiling = Math.min(RETURNING_BYTES, rows.length === 0 && byteBudget < 4
       ? RETURNING_BYTES - 2 : byteBudget - bytes - (rows.length ? 1 : 2));
-    if (ceiling < 2) break;
+    if (ceiling < 2) {
+      clippedBytes = true;
+      break;
+    }
     const bounded = boundRow(JSON.parse(payload), ceiling);
     bytes += bounded.bytes + (rows.length ? 1 : 2);
     rows.push(bounded.row);
-    clipped ||= bounded.truncated;
+    clippedBytes ||= bounded.truncated;
   }
   const row_count = returning ? Number(out[0]?.total ?? 0) : out.length;
-  return { rows, bytes, row_count, truncated: clipped || rows.length < row_count };
+  const truncated_by = clippedBytes || (rows.length < row_count && rows.length < Math.max(1, rowBudget))
+    ? 'bytes' as const
+    : rows.length < row_count ? 'rows' as const : undefined;
+  return {
+    rows, bytes, row_count, truncated: truncated_by !== undefined,
+    ...(truncated_by ? { truncated_by, returned: rows.length } : {}),
+  };
 }
-export type Returned = { statement: number; rows: unknown[]; row_count: number; truncated: boolean };
+type Returned = Omit<Awaited<ReturnType<typeof boundRows>>, 'bytes'> & { statement: number };
 type Gate = {
   archived_at: Circle['archived_at'];
   head: number | string;
@@ -576,14 +592,14 @@ export async function write(
     active = true;
     if (s.returning) {
       // Share the remaining budget across statements, with one row guaranteed for each match.
-      const { rows, bytes, row_count, truncated } = await boundRows(q, s.sql, s.params, {
+      const { bytes, ...sample } = await boundRows(q, s.sql, s.params, {
         rows: rowsLeft,
         bytes: bytesLeft,
         returning: true,
       });
-      rowsLeft = Math.max(0, rowsLeft - rows.length);
+      rowsLeft = Math.max(0, rowsLeft - sample.rows.length);
       bytesLeft = Math.max(0, bytesLeft - bytes);
-      returning.push({ statement: index, rows, row_count, truncated });
+      returning.push({ statement: index, ...sample });
     } else {
       const pk = s.revertPk;
       const rows = await q(s.sql, s.params).catch((error) => {

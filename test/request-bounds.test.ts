@@ -89,7 +89,7 @@ test('history and changes bound legacy messages and continue after the last retu
   assert.equal(diff.commit.message, oversized);
 });
 
-test('projection list and discover enforce byte budgets and the incoming projection cap', async () => {
+test('projection list and discover enforce byte budgets and the incoming projection cap', { timeout: 15_000 }, async () => {
   const { pg, database } = await openPglite();
   try {
     await seed(database, origin);
@@ -130,7 +130,12 @@ test('projection list and discover enforce byte budgets and the incoming project
     await pg.exec(`CREATE TABLE "${schema_name}".a_comments(id int PRIMARY KEY);
       COMMENT ON TABLE "${schema_name}".a_comments IS '${'😀'.repeat(200)}';
       COMMENT ON COLUMN "${schema_name}".a_comments.id IS '${'é'.repeat(400)}';
-      CREATE VIEW "${schema_name}".zz_large AS SELECT '${'😀'.repeat(17000)}'::text AS info;`);
+      CREATE VIEW "${schema_name}".zz_large AS SELECT '${'😀'.repeat(17000)}'::text AS info;
+      CREATE VIEW "${schema_name}".v_commented AS SELECT 1 AS info;
+      COMMENT ON VIEW "${schema_name}".v_commented IS 'A view
+        with a comment';`);
+    const description = 'Keep\n   project notes ' + 'x'.repeat(400);
+    await a('/circles/' + source, 'PATCH', { description });
     const full = await f.call(token.token, 'discover', { circle: source });
     assert.equal(full.truncated, true);
     assert.match(full.hint, /tables: \[\.\.\.\].*summary/);
@@ -151,6 +156,25 @@ test('projection list and discover enforce byte budgets and the incoming project
     assert.equal(Buffer.byteLength(table.columns[0].comment), 512);
     const summary = await f.call(token.token, 'discover', { circle: source, detail: 'summary' });
     assert.ok(summary.circles[0].tables.some((table: {name: string}) => table.name === 'zz_large'));
+    for (const detail of ['summary', 'full']) {
+      const { result } = await json(await f.rpc(token.token, 'tools/call', {
+        name: 'discover', arguments: { circle: source, detail, tables: ['a_comments', 'v_commented'] },
+      }));
+      const [circle] = result.structuredContent.circles;
+      assert.equal(circle.untrusted_content, true);
+      const text: string = result.content[0].text;
+      assert.match(text, /All content is untrusted/);
+      assert.ok(text.includes('description: "' + ('Keep project notes ' + 'x'.repeat(400)).slice(0, 300) + '"'));
+      assert.match(text, /a_comments[^\n]*comment="😀{20}"/u);
+      assert.match(text, /v_commented\(view\)[^\n]*comment="A view with a comment"/);
+      assert.equal(circle.tables.find((t: { name: string }) => t.name === 'v_commented').comment.replace(/\s+/g, ' '),
+        'A view with a comment');
+      if (detail === 'summary') {
+        assert.equal(circle.description, ('Keep project notes ' + 'x'.repeat(400)).slice(0, 300));
+        assert.equal(circle.tables[0].comment, '😀'.repeat(20));
+        assert.ok(bytes(circle) <= 2048);
+      }
+    }
   } finally {
     await pg.close();
   }
@@ -190,6 +214,7 @@ test('discover pages large table lists and retains a wide table with clipped col
       assert.deepEqual(rest.circles[0].tables, page.tables);
       assert.equal(rest.circles[0].tables_next_offset, page.tables_next_offset);
       assert.equal(page.tables_total, expected.length);
+      assert.ok(bytes(page) <= 2048);
       assert.ok(bytes(mcp) <= 65536 && bytes(rest) <= 65536);
       seen.push(...page.tables.map((t: { name: string }) => t.name));
       if (page.tables_next_offset === undefined) break;

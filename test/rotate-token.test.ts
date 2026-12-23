@@ -142,7 +142,8 @@ test('rotate is human-only, owner-only and refuses revoked, expired or unknown t
   // No session, cross-site and bearer-token callers cannot rotate.
   assert.equal((await post({ origin: 'https://hub.test' })).status, 401);
   assert.equal((await post({ cookie: f.cookie, origin: 'https://evil.test' })).status, 403);
-  assert.equal((await post({ authorization: 'Bearer ' + f.token.token, origin: 'https://hub.test' })).status, 401);
+  assert.equal((await json(await post({ authorization: 'Bearer ' + f.token.token, origin: 'https://hub.test' }), 403)).code,
+    'use_mcp_or_token_route');
   // Nothing was touched by the refused attempts.
   await f.call(made.token, 'discover');
   assert.equal(f.sql.prepare('SELECT count(*) n FROM bootstrap_tokens').get()?.n, 0);

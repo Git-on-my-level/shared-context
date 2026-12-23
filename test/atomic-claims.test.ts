@@ -216,6 +216,7 @@ test('RETURNING output is capped by rows and bytes while the row change still ru
     const [r] = big.value.returning;
     assert.equal(r.row_count, 2000);
     assert.equal(r.truncated, true);
+    assert.deepEqual([r.truncated_by, r.returned], ['rows', r.rows.length]);
     assert.ok(r.rows.length > 0 && r.rows.length <= RETURNING_ROWS);
     assert.deepEqual(r.rows.slice(0, 3), [{ id: 1 }, { id: 2 }, { id: 3 }]);
     assert.equal((await h.query('SELECT count(*)::int AS n FROM tasks'))[0].n, 0, 'every row was deleted');
@@ -232,10 +233,24 @@ test('RETURNING output is capped by rows and bytes while the row change still ru
     const [a, b] = wide.value.returning;
     assert.deepEqual([a.statement, a.row_count, a.truncated, b.statement, b.row_count, b.truncated], [0, 20, true, 1, 20, true]);
     assert.ok(wide.size <= 32 * 1024, 'MCP envelope stays within 32 KiB: ' + wide.size);
+    assert.deepEqual([a.truncated_by, a.returned, b.truncated_by, b.returned],
+      ['bytes', a.rows.length, 'bytes', b.rows.length]);
     assert.ok(a.rows.length >= 2);
     assert.equal(b.rows[0].id, 21);
     assert.equal(b.rows.length, 1, 'the first row survives the remaining shared byte budget');
     assert.equal((await h.query("SELECT count(*)::int AS n FROM tasks WHERE claimed_by IS NOT NULL"))[0].n, 40);
+
+    const columns = "id, payload, repeat('y', 4000) AS extra, repeat('z', 4000) AS more";
+    const firstRows = await h.raw('commit', {
+      circle: 'family', message: 'Return two wide first rows',
+      sql: "UPDATE tasks SET claimed_by='c' WHERE id=1 RETURNING " + columns +
+        "; UPDATE tasks SET claimed_by='d' WHERE id=21 RETURNING " + columns,
+    });
+    assert.equal(firstRows.isError, false);
+    assert.ok(firstRows.size <= 32768);
+    assert.deepEqual(firstRows.value.returning.map((entry: { rows: Array<{ id: number }> }) => entry.rows[0].id), [1, 21]);
+    assert.ok(firstRows.value.returning.some((entry: { truncated_by?: string; returned?: number }) =>
+      entry.truncated_by === 'bytes' && entry.returned === 1));
   } finally {
     await h.close();
   }
@@ -252,6 +267,7 @@ test('query and RETURNING cap a 60 KiB column and preserve the first row', async
     assert.deepEqual(result.rows, [{ id: 1, payload, status: 'open' }]);
     assert.deepEqual(Object.keys(result.rows[0]), ['id', 'payload', 'status']);
     assert.equal(result.truncated, true);
+    assert.deepEqual([result.truncated_by, result.returned, result.matched_at_least], ['bytes', 1, 1]);
 
     const claimed = await commit("UPDATE tasks SET status='claimed' WHERE id=1 RETURNING *");
     assert.deepEqual(claimed.returning, [{
@@ -259,6 +275,8 @@ test('query and RETURNING cap a 60 KiB column and preserve the first row', async
       rows: [{ id: 1, payload, status: 'claimed' }],
       row_count: 1,
       truncated: true,
+      truncated_by: 'bytes',
+      returned: 1,
     }]);
     const { isError, size, value: wide } = await raw('query', {
       circle: 'family',
@@ -278,6 +296,7 @@ test('query and RETURNING cap a 60 KiB column and preserve the first row', async
     assert.ok(Object.values(wide.rows[0]).some((value) => JSON.stringify(value) === '{"$truncated_bytes":2002}'));
     assert.ok(size <= 32768);
     assert.equal(wide.truncated, true);
+    assert.deepEqual([wide.truncated_by, wide.returned, wide.matched_at_least], ['bytes', 1, 1]);
 
   } finally {
     await close();
@@ -296,6 +315,8 @@ test('bulk RETURNING keeps 500 rows and counts the whole change', async () => {
       rows: Array.from({ length: 500 }, (_, i) => ({ id: i + 1 })),
       row_count: 600,
       truncated: true,
+      truncated_by: 'rows',
+      returned: 500,
     }]);
     assert.deepEqual(await query('SELECT count(*)::int AS n FROM tasks'), [{ n: 600 }]);
   } finally {
@@ -315,9 +336,33 @@ test('matching statements still return their first row after the shared row budg
     assert.equal(result.returning[0].rows.length, 500);
     assert.equal(result.returning[0].truncated, false);
     assert.deepEqual(result.returning.slice(1), [
-      { statement: 1, rows: [{ id: 501 }], row_count: 2, truncated: true },
+      { statement: 1, rows: [{ id: 501 }], row_count: 2, truncated: true, truncated_by: 'rows', returned: 1 },
       { statement: 2, rows: [], row_count: 0, truncated: false },
     ]);
+  } finally {
+    await close();
+  }
+});
+
+test('query truncation reports row limits and MCP envelope byte limits', async () => {
+  const { raw, close } = await hub();
+  try {
+    const page = async (sql: string) => {
+      const { isError, size, value } = await raw('query', { circle: 'family', sql });
+      assert.equal(isError, false);
+      assert.ok(size <= 32768);
+      assert.equal(value.truncated, true);
+      assert.equal(value.returned, value.rows.length);
+      assert.equal(value.rows[0].id, 1);
+      return value;
+    };
+    const rows = await page('SELECT id FROM generate_series(1,600) AS id ORDER BY id');
+    assert.deepEqual([rows.truncated_by, rows.returned, rows.matched_at_least], ['rows', 500, 501]);
+    // Five 4 KiB rows fit the engine budget but their duplicated MCP payload does not.
+    const bytes = await page("SELECT id, repeat('x',4000) AS payload FROM generate_series(1,5) AS id ORDER BY id");
+    assert.equal(bytes.truncated_by, 'bytes');
+    assert.equal(bytes.matched_at_least, 5);
+    assert.ok(bytes.returned > 0 && bytes.returned < 5);
   } finally {
     await close();
   }
