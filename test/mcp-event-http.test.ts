@@ -15,7 +15,8 @@ test('modern HTTP discovery, events, headers and legacy fallbacks on actual Hono
       const [u]=await s.query<User>("SELECT id,email,display_name,avatar_url FROM users WHERE email='owner@dev.local'");
       const [family]=await s.query<{id:string}>("SELECT id FROM circles WHERE slug='family'");
       const [japan]=await s.query<{id:string}>("SELECT id FROM circles WHERE slug='japan-trip'");
-      const mint=(scopes:string[])=>issue(s,{user:u},tokenInput.parse({label:'test',scopes,allowed_circle_ids:[family.id]}));
+      const [member]=await s.query<User>("SELECT id,email,display_name,avatar_url FROM users WHERE email='member@dev.local'");
+      const mint=(scopes:string[])=>issue(s,{user:scopes.includes('write')?u:member},tokenInput.parse({label:'test',scopes,allowed_circle_ids:[family.id]}));
       return {circle:family.id,other:japan.id,writer:await mint(['read','write']),reader:await mint(['read'])};
     });
     const app=createApp(()=>database,()=>({} as Storage),async()=>{throw Error('external network disabled')},async()=>{throw Error('external callback disabled')});
@@ -63,6 +64,10 @@ test('modern HTTP discovery, events, headers and legacy fallbacks on actual Hono
     const blocked=await req('events/subscribe',{...args,delivery:{mode:'webhook',url:'https://callback.example.com',secret:'ignored'}});
     assert.equal(blocked.status,404);
     assert.equal(blocked.body.error.code,-32601);
+    await database.transaction(s=>s.query('DELETE FROM circle_members WHERE circle_id=$1 AND user_id=$2',[circle,reader.user_id]));
+    assert.equal((await req('events/poll',args)).body.error.code,-32024);
+    await database.transaction(s=>s.query("INSERT INTO circle_members(circle_id,email,user_id,role,invited_by) SELECT $1,email,id,'editor',$2 FROM users WHERE id=$3",[circle,writer.user_id,reader.user_id]));
+    assert.equal((await req('events/poll',args)).status,200);
     await database.transaction(s=>s.query('UPDATE agent_tokens SET revoked_at=now() WHERE id=$1',[reader.id]));
     assert.equal((await req('events/poll',args)).status,401);
   } finally {await pg.close();}
@@ -78,7 +83,8 @@ test('opt-in HTTP callbacks verify, deliver both profiles, retry with stable ide
     const {circle,writer,reader}=await database.transaction(async s=>{
       const [u]=await s.query<User>("SELECT id,email,display_name,avatar_url FROM users WHERE email='owner@dev.local'");
       const [family]=await s.query<{id:string}>("SELECT id FROM circles WHERE slug='family'");
-      const mint=(scopes:string[])=>issue(s,{user:u},tokenInput.parse({label:'test',scopes,allowed_circle_ids:[family.id]}));
+      const [member]=await s.query<User>("SELECT id,email,display_name,avatar_url FROM users WHERE email='member@dev.local'");
+      const mint=(scopes:string[])=>issue(s,{user:scopes.includes('write')?u:member},tokenInput.parse({label:'test',scopes,allowed_circle_ids:[family.id]}));
       return {circle:family.id,writer:await mint(['read','write']),reader:await mint(['read'])};
     });
     const secret='whsec_'+btoa('x'.repeat(32));
@@ -99,9 +105,9 @@ test('opt-in HTTP callbacks verify, deliver both profiles, retry with stable ide
     const env={APP_ORIGIN:'https://sc.example.com',SESSION_SECRET:'x'.repeat(40),GOOGLE_CLIENT_ID:'test',GOOGLE_CLIENT_SECRET:'test',
       DATABASE_URL:'',S3_ENDPOINT:'',S3_REGION:'local',S3_BUCKET:'test',S3_ACCESS_KEY_ID:'',S3_SECRET_ACCESS_KEY:'',
       ASSETS:{fetch:async()=>new Response(null,{status:404})}} as Env;
-    const req=async(method:string,params:Record<string,unknown>={},token=reader.token,modern=true)=>{
+    const req=async(method:string,params:Record<string,unknown>={},token=reader.token,modern=true,finalProfile=true)=>{
       const version='2026-07-28';
-      const body={jsonrpc:'2.0',id:1,method,params:{...params,...(modern?{_meta:{'io.modelcontextprotocol/protocolVersion':version,'io.modelcontextprotocol/clientCapabilities':{extensions:{'io.modelcontextprotocol/events':{}}}}}:{})}};
+      const body={jsonrpc:'2.0',id:1,method,params:{...params,...(modern?{_meta:{'io.modelcontextprotocol/protocolVersion':version,'io.modelcontextprotocol/clientCapabilities':finalProfile?{extensions:{'io.modelcontextprotocol/events':{}}}:{}}}:{})}};
       const response=await app.request('https://sc.example.com/mcp',{method:'POST',headers:{
         'Content-Type':'application/json','Authorization':'Bearer '+token,
         ...(modern?{'MCP-Protocol-Version':version,'Mcp-Method':method,...(params.name?{'Mcp-Name':String(params.name)}:{})}:{})},body:JSON.stringify(body)},env,execution);
@@ -113,12 +119,19 @@ test('opt-in HTTP callbacks verify, deliver both profiles, retry with stable ide
     const finalList=await req('events/list');
     assert.deepEqual(finalList.body.result.events[0].delivery,['poll','webhook']);
     const draftList=await req('events/list',{},reader.token,false);
+    const modernDraft=await req('events/list',{},reader.token,true,false);
+    assert.deepEqual(modernDraft.body.result.events[0].delivery,['webhook']);
+    const modernDraftDiscovery=await req('server/discover',{},reader.token,true,false);
+    assert.ok('events' in modernDraftDiscovery.body.result.capabilities);
+    assert.equal((await req('events/poll',{name:'circle.commit',arguments:{circle_id:circle}},reader.token,true,false)).body.result.resultType,'complete');
     assert.deepEqual(draftList.body.result.events[0].delivery,['webhook']);
     const args={name:'circle.commit',arguments:{circle_id:circle}};
     const delivery=(url:string)=>({mode:'webhook',url,secret});
+    assert.equal((await req('events/subscribe',{...args,delivery:{mode:'poll'}})).body.error.code,-32026);
+    assert.equal((await req('events/unsubscribe',{...args,delivery:{url:'https://missing.example.com/callback'}})).body.error.code,-32023);
     const bad=await req('events/subscribe',{...args,delivery:delivery('https://bad.example.com/callback')});
     assert.equal(bad.body.error.code,-32027);
-    const badDot=await req('events/subscribe',{...args,delivery:delivery('https://bad.example.com/callback')},reader.token,false);
+    const badDot=await req('events/subscribe',{...args,delivery:delivery('https://bad.example.com/callback')},reader.token,true,false);
     assert.equal(badDot.body.error.code,-32015);
     const final=await req('events/subscribe',{...args,delivery:delivery('https://final.example.com/callback')});
     assert.ok(final.body.result.id,JSON.stringify(final));
@@ -129,6 +142,16 @@ test('opt-in HTTP callbacks verify, deliver both profiles, retry with stable ide
     const refresh=await req('events/subscribe',{...args,delivery:delivery('https://final.example.com/callback'),cursor:final.body.result.cursor});
     assert.equal(refresh.body.result.id,final.body.result.id);
     assert.equal(seen.length,checks,'live same-secret refresh must not repeat challenge');
+    const rotate=await req('events/subscribe',{...args,delivery:{...delivery('https://final.example.com/callback'),secret:'whsec_'+btoa('y'.repeat(32))}});
+    assert.equal(rotate.body.error.code,-32602);
+    assert.match(rotate.body.error.message,/rotation is unsupported/);
+    assert.equal(seen.length,checks,'unsupported rotation must not contact the receiver');
+    const leaseId=crypto.randomUUID();
+    await database.transaction(s=>s.query("UPDATE mcp_event_subscriptions SET lease_id=$2,lease_until=now()+interval '10 seconds' WHERE id=$1",[final.body.result.id,leaseId]));
+    await req('events/subscribe',{...args,delivery:delivery('https://final.example.com/callback'),cursor:final.body.result.cursor});
+    const [held]=await database.transaction(s=>s.query<{lease_id:string}>('SELECT lease_id FROM mcp_event_subscriptions WHERE id=$1',[final.body.result.id]),true);
+    assert.equal(held.lease_id,leaseId,'refresh must preserve live lease');
+    await database.transaction(s=>s.query('UPDATE mcp_event_subscriptions SET lease_id=NULL,lease_until=NULL WHERE id=$1',[final.body.result.id]));
     const commit=await req('tools/call',{name:'commit',arguments:{circle,sql:'CREATE TABLE event_test(id int PRIMARY KEY)',message:'private body'}},writer.token);
     assert.equal(commit.body.result.isError,false,JSON.stringify(commit));
     const events=seen.filter(d=>d.body.eventId);
@@ -140,8 +163,27 @@ test('opt-in HTTP callbacks verify, deliver both profiles, retry with stable ide
     assert.notEqual(finals[0].headers.get('webhook-id'),finals[0].body.eventId);
     const repeated=events.filter(e=>e.url===events[0].url);
     assert.equal(repeated[0].headers.get('webhook-id'),repeated[1].headers.get('webhook-id'));
+    // Fill the cap with synthetic same-circle records without sending any additional callbacks.
+    await database.transaction(async s=>{
+      for(let n=0;n<18;n++)await s.query(`INSERT INTO mcp_event_subscriptions(id,circle_id,token_id,user_id,profile,event_name,url,signing_secret,ignore_self,delivered_head,expires_at)
+        SELECT $1,circle_id,token_id,user_id,profile,event_name,url,signing_secret,ignore_self,delivered_head,expires_at FROM mcp_event_subscriptions WHERE id=$2`,['test_cap_'+n,final.body.result.id]);
+    });
+    assert.equal((await req('events/subscribe',{...args,delivery:delivery('https://cap.example.com/callback')})).body.error.code,-32025);
+    await database.transaction(s=>s.query("DELETE FROM mcp_event_subscriptions WHERE id LIKE 'test_cap_%'"));
     const del=await req('events/unsubscribe',{...args,delivery:{url:'https://dot.example.com/callback'}},reader.token,false);
     assert.deepEqual(del.body.result,{});
+    assert.deepEqual((await req('events/unsubscribe',{...args,delivery:{url:'https://dot.example.com/callback'}},reader.token,false)).body.result,{});
+    const hidden=await req('tools/call',{name:'query',arguments:{circle,sql:'SELECT * FROM public.mcp_event_subscriptions'}});
+    assert.equal(hidden.body.result.isError,true,'agent SQL must not expose the subscription store');
+    await database.transaction(s=>s.query('DELETE FROM circle_members WHERE circle_id=$1 AND user_id=$2',[circle,reader.user_id]));
+    const [removed]=await database.transaction(s=>s.query<{n:number}>('SELECT count(*)::int AS n FROM mcp_event_subscriptions WHERE token_id=$1',[reader.id]),true);
+    assert.equal(removed.n,0);
+    await database.transaction(s=>s.query("INSERT INTO circle_members(circle_id,email,user_id,role,invited_by) SELECT $1,email,id,'editor',$2 FROM users WHERE id=$3",[circle,writer.user_id,reader.user_id]));
+    const beforeRegrant=seen.length;
+    await req('tools/call',{name:'commit',arguments:{circle,sql:'INSERT INTO event_test VALUES(2)',message:'private'}},writer.token);
+    assert.equal(seen.length,beforeRegrant,'membership regrant must not resurrect callback');
+    const renewed=await req('events/subscribe',{...args,delivery:delivery('https://final.example.com/callback')});
+    assert.ok(renewed.body.result.id);
     await database.transaction(s=>s.query('UPDATE agent_tokens SET revoked_at=now() WHERE id=$1',[reader.id]));
     const prior=seen.length;
     await req('tools/call',{name:'commit',arguments:{circle,sql:'INSERT INTO event_test VALUES(1)',message:'private'}},writer.token);
