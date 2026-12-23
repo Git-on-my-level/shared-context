@@ -14,6 +14,11 @@ export const WEBHOOK_CAP = 20;
 export const DISABLE_AFTER = 50;
 const TIMEOUT_MS = 10_000;
 const RETRY_DELAYS_MS = [500, 2_000];
+// Share 25 s from the start of the batch across all webhooks and their serial events.
+// Each attempt needs a full 10 s slot plus any retry delay. Reserve the rest of the
+// Worker's 30 s waitUntil window for the outcome transaction.
+const DELIVERY_BUDGET_MS = 25_000;
+const DEADLINE_ERROR = 'Webhook delivery deadline reached';
 
 // ---------------------------------------------------------------------------------------------
 // URL and SSRF validation. The URL parser already canonicalizes IPv4 shorthand (2130706433,
@@ -449,6 +454,10 @@ export type Deliver = (input: string, init: RequestInit) => Promise<Response>;
 type Target = WebhookRow & { slug: string; workspace_id: string; signing_secret: string; auth_header_sealed: string | null };
 type Attempt = { id: string; signing_secret: string; ok: boolean; status: number | null; error: string | null };
 
+function failedAttempt(w: Target, error: string): Attempt {
+  return { id: w.id, signing_secret: w.signing_secret, ok: false, status: null, error };
+}
+
 export function scheduleWebhooks(c: Ctx, events: CommitEvent[]) {
   if (!events.length) return;
   const native = c.var.eventTransport ? dispatchEvents(c.var.db,c.var.eventTransport,c.env.SESSION_SECRET,[...new Set(events.map(e=>e.circle_id))]) : Promise.resolve();
@@ -462,14 +471,17 @@ export function scheduleWebhooks(c: Ctx, events: CommitEvent[]) {
   }
 }
 
-async function post(send: Deliver, w: Target, secret: string, authHeader: string | null, event: ReturnType<typeof formatCommit>): Promise<Attempt> {
+async function post(
+  send: Deliver, w: Target, secret: string, authHeader: string | null,
+  event: ReturnType<typeof formatCommit>, hasTime: (delay?: number) => boolean,
+): Promise<Attempt> {
   const { event: name, ...rest } = event;
   const body = JSON.stringify({ event: name, circle: w.slug, circle_id: w.circle_id, ...rest });
   let url: string;
   try {
     url = webhookUrl(w.url);
   } catch {
-    return { id: w.id, signing_secret: w.signing_secret, ok: false, status: null, error: 'Invalid webhook URL' };
+    return failedAttempt(w, 'Invalid webhook URL');
   }
   const headers = new Headers({
     'Content-Type': 'application/json',
@@ -479,12 +491,24 @@ async function post(send: Deliver, w: Target, secret: string, authHeader: string
     'X-Shared-Context-Webhook': w.id,
     'X-Shared-Context-Signature': await signature(secret, body),
   });
-  if (w.auth_header_name && authHeader !== null) headers.set(w.auth_header_name, authHeader);
+  if (w.auth_header_name && authHeader !== null) {
+    try {
+      headers.set(w.auth_header_name, authHeader);
+    } catch {
+      return failedAttempt(w, 'Invalid webhook auth header. Re-register with a valid auth_header or null');
+    }
+  }
 
   let status: number | null = null;
-  let error: string | null = null;
+  let error: string | null = DEADLINE_ERROR;
   for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
-    if (attempt) await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt - 1] * (0.8 + Math.random() * 0.4)));
+    if (attempt) {
+      const delay = RETRY_DELAYS_MS[attempt - 1] * (0.8 + Math.random() * 0.4);
+      if (!hasTime(delay)) break;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+    // Signing the request or waiting for the retry timer can use up the remaining time.
+    if (!hasTime()) break;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     // Bound the wait even if a transport is still resolving DNS or misses the abort signal.
@@ -516,8 +540,16 @@ async function post(send: Deliver, w: Target, secret: string, authHeader: string
   return { id: w.id, signing_secret: w.signing_secret, ok: error === null, status, error };
 }
 
-export async function deliverWebhooks(db: Database, sessionSecret: string, send: Deliver, events: CommitEvent[]) {
-  const circleIds = [...new Set(events.map((e) => e.circle_id))];
+export async function deliverWebhooks(db: Database, sessionSecret: string, send: Deliver, events: CommitEvent[], now = Date.now) {
+  const deadline = now() + DELIVERY_BUDGET_MS;
+  const hasTime = (delay = 0) => now() + delay + TIMEOUT_MS <= deadline;
+  const byCircle = new Map<string, CommitEvent[]>();
+  for (const event of events) {
+    const pending = byCircle.get(event.circle_id);
+    if (pending) pending.push(event);
+    else byCircle.set(event.circle_id, [event]);
+  }
+  const circleIds = [...byCircle.keys()];
   const loaded = await db.transaction(async (s) => {
     // Only webhooks whose creator is still a circle member; token reach is checked below.
     const hooks = await s.query<Target>(
@@ -549,7 +581,7 @@ export async function deliverWebhooks(db: Database, sessionSecret: string, send:
     return (
       !!t &&
       !t.revoked_at &&
-      (!t.expires_at || Date.parse(String(t.expires_at)) > Date.now()) &&
+      (!t.expires_at || Date.parse(String(t.expires_at)) > now()) &&
       reaches(t, { id: w.circle_id, workspace_id: w.workspace_id })
     );
   });
@@ -559,29 +591,40 @@ export async function deliverWebhooks(db: Database, sessionSecret: string, send:
       let secret: string | null | undefined;
       let authHeader: string | null = null;
       let error: string | null = null;
-      for (const e of events) {
-        const row = loaded.commits.get(e.commit_id);
-        if (!row || e.circle_id !== w.circle_id) continue;
-        const self = w.created_by_token_id
-          ? w.created_by_token_id === e.token_id
-          : !e.token_id && w.created_by_user_id === e.user_id;
-        if (w.ignore_self && self) continue;
-        const filter = w.tables_filter ?? [];
-        if (filter.length && !(row.tables_touched ?? []).some((t) => filter.includes(t))) continue;
-        if (secret === undefined) {
-          secret = await openSecret(sessionSecret, w.id, w.signing_secret);
-          if (!secret) error = 'Signing secret unreadable (server key changed). Re-register this webhook';
-          else if (w.has_auth_header) {
-            if (w.auth_header_name && w.auth_header_sealed)
-              authHeader = await openSecret(sessionSecret, authHeaderBinding(w.id), w.auth_header_sealed);
-            if (authHeader === null) error = 'Auth header unreadable. Re-register this webhook with a new auth_header or null';
+      try {
+        for (const e of byCircle.get(w.circle_id) ?? []) {
+          const row = loaded.commits.get(e.commit_id);
+          if (!row) continue;
+          const self = w.created_by_token_id
+            ? w.created_by_token_id === e.token_id
+            : !e.token_id && w.created_by_user_id === e.user_id;
+          if (w.ignore_self && self) continue;
+          const filter = w.tables_filter ?? [];
+          if (filter.length && !(row.tables_touched ?? []).some((t) => filter.includes(t))) continue;
+          if (!hasTime()) {
+            done.push(failedAttempt(w, DEADLINE_ERROR));
+            break;
           }
+          if (secret === undefined) {
+            secret = await openSecret(sessionSecret, w.id, w.signing_secret);
+            if (!secret) {
+              error = 'Signing secret unreadable (server key changed). Re-register this webhook';
+              if (w.has_auth_header) error += ' with a new auth_header or null';
+            } else if (w.has_auth_header) {
+              if (w.auth_header_name && w.auth_header_sealed)
+                authHeader = await openSecret(sessionSecret, authHeaderBinding(w.id), w.auth_header_sealed);
+              if (authHeader === null) error = 'Auth header unreadable. Re-register this webhook with a new auth_header or null';
+            }
+          }
+          const outcome = secret && !error
+            ? await post(send, w, secret, authHeader, formatCommit(row), hasTime)
+            : failedAttempt(w, error ?? 'Webhook delivery failed');
+          done.push(outcome);
+          // Record the first skipped event and stop processing this webhook's backlog.
+          if (outcome.error === DEADLINE_ERROR) break;
         }
-        done.push(
-          secret && !error
-            ? await post(send, w, secret, authHeader, formatCommit(row))
-            : { id: w.id, signing_secret: w.signing_secret, ok: false, status: null, error },
-        );
+      } catch {
+        done.push(failedAttempt(w, 'Webhook delivery failed'));
       }
       return done;
     }),

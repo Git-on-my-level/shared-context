@@ -1,4 +1,5 @@
--- Optional outbound webhook credentials. The Worker seals the value with AES-GCM.
+-- Additive and re-runnable. The Worker seals optional outbound webhook credentials with AES-GCM.
+SET LOCAL search_path = public;
 ALTER TABLE circle_webhooks ADD COLUMN IF NOT EXISTS auth_header_name text;
 ALTER TABLE circle_webhooks ADD COLUMN IF NOT EXISTS auth_header_sealed text;
 

@@ -158,6 +158,7 @@ export function local(legacy = false) {
       .replace(/^REVOKE .*;$/gm, ''));
     migrateProposalsTrash(sql);
     sql.exec(readFileSync('migrations/016_webhook_auth_header.sql', 'utf8')
+      .replace(/^SET LOCAL .*;$/gm, '')
       .replaceAll('ADD COLUMN IF NOT EXISTS', 'ADD COLUMN')
       .replace(/^REVOKE .*;$/gm, ''));
   }

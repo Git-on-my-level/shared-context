@@ -312,6 +312,7 @@ export function isWebhookTable(name: string) {
 }
 const blockedWebhookHeaders = new Set([
   'host', 'content-length', 'content-type', 'transfer-encoding', 'connection', 'keep-alive', 'upgrade', 'te', 'trailer',
+  'content-encoding', 'expect',
 ]);
 export const webhookInput = z.strictObject({
   url: z.string().trim().min(1).max(2048),
@@ -323,7 +324,8 @@ export const webhookInput = z.strictObject({
     name: z.string().regex(/^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/, 'Use an HTTP header name up to 64 characters')
       .refine((name) => !blockedWebhookHeaders.has(name.toLowerCase()) && !/^(proxy-|x-shared-context-|sec-|cf-)/i.test(name),
         'This header is reserved'),
-    value: z.string().regex(/^[\x20-\x7e\xa0-\xff]{1,2048}$/, 'Use 1 to 2048 Latin-1 characters without control characters'),
+    value: z.string().regex(/^[\x20-\x7e\xa0-\xff]{1,2048}$/, 'Use 1 to 2048 Latin-1 characters without control characters')
+      .refine((value) => value === value.trim(), 'Remove leading or trailing whitespace'),
   }).nullable().optional(),
 });
 export type WebhookInput = z.infer<typeof webhookInput>;
