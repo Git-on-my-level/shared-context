@@ -36,6 +36,7 @@ export function createApp(
   objects: (env: Env) => Storage = storage,
   send = fetch,
   deliver: (url: string, init: RequestInit) => Promise<Response> = (url, init) => fetch(url, init),
+  eventTransport?: import('./mcp-event-webhook.ts').VerifiedEventTransport,
 ) {
   const app = new Hono<Bindings>();
   app.use(
@@ -89,6 +90,7 @@ export function createApp(
     c.set('usage', {});
     c.set('s3', objects(c.env));
     c.set('deliver', deliver);
+    c.set('eventTransport', eventTransport);
     await next();
     // Routes that set their own CSP (the OAuth consent page) keep it.
     if (c.res.headers.get('content-type')?.startsWith('text/html') && !c.res.headers.has('content-security-policy')) {
