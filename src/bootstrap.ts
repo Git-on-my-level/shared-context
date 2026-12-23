@@ -17,6 +17,7 @@ type Row = Pick<Token, 'label' | 'scopes' | 'allowed_circle_ids' | 'workspace_id
   token_expires_at: string | null;
   // Set when the code was minted by Rotate: the exchange swaps this live token's secret in place.
   agent_token_id: string | null;
+  setup_code: string | null;
 };
 
 // Rotation: the token keeps its id, name, access, expiry and history; only the secret changes.
@@ -70,33 +71,44 @@ export function selfLabel(body: unknown, fallback: string) {
 }
 
 export function bootstrap(app: Hono<Bindings>) {
-  // Rotate a live token. The old secret dies in this same transaction (its hash is replaced by one
-  // nobody holds), and the person gets a fresh single-use code. When the agent trades it at the exchange
-  // URL, the same token row receives its new secret. Grants and name are never taken from the request.
+  // Serialize rotation requests on the live token row.
   app.post('/api/tokens/:id/rotate', async (c) => {
     const tokenId = uuid.parse(c.req.param('id'));
     const { result, p } = await c.var.db.transaction(async (db) => {
       const p = await human(c, db);
-      const token = (await db.tokens(p.user.id)).find((t) => t.id === tokenId && !t.revoked_at);
+      const [locked] = await db.query(
+        'SELECT id FROM agent_tokens WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL FOR UPDATE',
+        [p.user.id, tokenId],
+      );
+      check(locked, 404, 'Token not found');
+      const token = (await db.tokens(p.user.id)).find((t) => t.id === tokenId);
       check(token, 404, 'Token not found');
       check(!token.expires_at || Date.parse(token.expires_at) > Date.now(), 409, 'Token expired. Create a new one.');
-      await db.rekey(p.user.id, tokenId, await hash('retired:' + random()));
-      // Only the newest reconnect code may work.
-      await db.query('UPDATE bootstrap_tokens SET used_at=now() WHERE agent_token_id=$1 AND used_at IS NULL', [tokenId]);
-      const now = Date.now();
-      await db.query('DELETE FROM bootstrap_tokens WHERE user_id=$1 AND expires_at<$2', [
-        p.user.id,
-        new Date(now - 86400000).toISOString(),
-      ]);
-      const code = 'scb_' + random();
-      const expires_at = new Date(now + BOOTSTRAP_TTL_SECONDS * 1000).toISOString();
-      const row = crypto.randomUUID();
-      await db.query(
-        `INSERT INTO bootstrap_tokens(id,token_hash,user_id,workspace_id,label,allowed_circle_ids,scopes,
-          token_expires_at,expires_at,agent_token_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-        [row, await hash(code), p.user.id, token.workspace_id, token.label, token.allowed_circle_ids,
-          token.scopes, token.expires_at, expires_at, token.id],
+      const [pending] = await db.query<{ id: string; setup_code: string; expires_at: string | Date }>(
+        `SELECT id,setup_code,expires_at FROM bootstrap_tokens
+         WHERE agent_token_id=$1 AND used_at IS NULL AND expires_at>clock_timestamp() AND setup_code IS NOT NULL
+         ORDER BY created_at DESC LIMIT 1`,
+        [tokenId],
       );
+      const now = Date.now();
+      const code = pending?.setup_code ?? 'scb_' + random();
+      const expires_at = pending
+        ? new Date(pending.expires_at).toISOString()
+        : new Date(now + BOOTSTRAP_TTL_SECONDS * 1000).toISOString();
+      const row = pending?.id ?? crypto.randomUUID();
+      if (!pending) {
+        await db.query('DELETE FROM bootstrap_tokens WHERE agent_token_id=$1 AND expires_at<$2',
+          [tokenId, new Date(now - 86400000).toISOString()]);
+        // Retire any unexpired reconnect code minted by the previous Worker.
+        await db.query(`UPDATE bootstrap_tokens SET used_at=now()
+          WHERE agent_token_id=$1 AND used_at IS NULL AND setup_code IS NULL AND expires_at>clock_timestamp()`, [tokenId]);
+        await db.query(
+          `INSERT INTO bootstrap_tokens(id,token_hash,user_id,workspace_id,label,allowed_circle_ids,scopes,
+            token_expires_at,expires_at,agent_token_id,setup_code) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+          [row, await hash(code), p.user.id, token.workspace_id, token.label, token.allowed_circle_ids,
+            token.scopes, token.expires_at, expires_at, token.id, code],
+        );
+      }
       c.var.usage.tokenCircles = token.allowed_circle_ids;
       c.var.usage.workspace_id = token.workspace_id ?? undefined;
       return {
@@ -106,14 +118,16 @@ export function bootstrap(app: Hono<Bindings>) {
           token,
           bootstrap_token: code,
           expires_at,
-          expires_in: BOOTSTRAP_TTL_SECONDS,
+          expires_in: Math.max(0, Math.ceil((Date.parse(expires_at) - now) / 1000)),
           single_use: true,
           exchange_url: c.env.APP_ORIGIN + exchangePath,
+          reused: !!pending,
+          message: 'The current secret works until this code is exchanged, even if the code expires unused. To disable a leaked secret immediately, revoke the token and connect again.',
         },
       };
     });
     scheduleUsage(c, p);
-    return c.json(result, 201);
+    return c.json(result, result.reused ? 200 : 201);
   });
 
   app.post('/api/bootstrap-tokens', async (c) => {
@@ -170,12 +184,18 @@ export function bootstrap(app: Hono<Bindings>) {
     const body: unknown = text.trim() ? JSON.parse(text) : {};
     const digest = await hash(presented(c.req.header('authorization'), body));
     const { result, p } = await c.var.db.transaction(async (db) => {
+      // Take the same token lock as Rotate before claiming an existing rotation code.
+      await db.query(
+        `SELECT t.id FROM agent_tokens t JOIN bootstrap_tokens b ON b.agent_token_id=t.id
+         WHERE b.token_hash=$1 AND b.used_at IS NULL FOR UPDATE OF t`,
+        [digest],
+      );
       // Conditional UPDATE is the single-use gate: a concurrent exchange blocks on
       // the row lock, re-checks used_at and matches nothing.
       const [row] = await db.query<Row>(
         `UPDATE bootstrap_tokens SET used_at=now()
-         WHERE token_hash=$1 AND used_at IS NULL AND expires_at>now()
-         RETURNING id,user_id,label,allowed_circle_ids,workspace_id,scopes,token_expires_at,agent_token_id`,
+         WHERE token_hash=$1 AND used_at IS NULL AND expires_at>clock_timestamp()
+         RETURNING id,user_id,label,allowed_circle_ids,workspace_id,scopes,token_expires_at,agent_token_id,setup_code`,
         [digest],
       );
       if (!row) {
@@ -191,6 +211,7 @@ export function bootstrap(app: Hono<Bindings>) {
       const user = await db.user(row.user_id);
       check(user, 401, 'User unavailable');
       const p = { user };
+      check(!row.setup_code || row.agent_token_id, 409, 'This agent was revoked. Ask your human to connect it again.');
       const rotated = row.agent_token_id !== null;
       if (rotated && body && typeof body === 'object')
         checkAgentLabel((body as Record<string, unknown>).host, 'host', true);
@@ -204,7 +225,9 @@ export function bootstrap(app: Hono<Bindings>) {
             expires_at:
               row.token_expires_at == null ? null : new Date(row.token_expires_at).toISOString(),
           });
-      if (!rotated)
+      if (rotated)
+        await db.query('UPDATE bootstrap_tokens SET setup_code=NULL WHERE id=$1', [row.id]);
+      else
         await db.query('UPDATE bootstrap_tokens SET agent_token_id=$1 WHERE id=$2', [token.id, row.id]);
       // Show the machine in the Agents list right away, before the token's first request.
       const host = field(body, 'host');

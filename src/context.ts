@@ -17,6 +17,8 @@ import {
   type ProjectionAction,
   type Register,
   type history,
+  type changesInput,
+  validChangesSelection,
   type query,
   type commit,
 } from './model.ts';
@@ -34,6 +36,7 @@ import {
   listWebhooks,
   type ChangesInput,
   queueCommitWebhooks,
+  multiChanges,
   type CommitEvent,
   WEBHOOK_CAP,
 } from './webhooks.ts';
@@ -399,7 +402,9 @@ export async function context(
     files,
     projections,
     webhooks,
-    async changes(input: ChangesInput & { circle?: string }) {
+    async changes(input: z.infer<typeof changesInput>) {
+      check(validChangesSelection(input), 400, 'Use circle and since_head or circles and since_heads');
+      if (input.circles) return multiChanges(q, select, { ...input, circles: input.circles });
       return changes(q, select(input.circle), input);
     },
     // Without a circle the default is a compact summary of every circle; naming one returns its full schema.

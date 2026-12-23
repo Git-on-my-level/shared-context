@@ -41,6 +41,7 @@ test('llms.txt and agents.md cover connecting, tools, concurrency, files and fre
   for (const needle of [
     origin + '/mcp', origin + '/sc-mcp.mjs', origin + '/api/tokens/exchange', 'expected_head',
     'request_upload', 'finalize_upload', 'register', 'sha256', 'v_stale_queue', 'review_by',
+    'author_token_id', 'since_heads', 'next_since_heads', '/api/changes', 'current secret works until exchange',
     ...publicTools.map((t) => t.name),
   ]) assert.ok(agents.includes(needle), 'agents.md missing ' + needle);
   for (const doc of [agents, llms]) {

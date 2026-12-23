@@ -44,7 +44,7 @@ export function createApp(
       path !== exchangePath;
     // Agents may manage webhooks and read changes with a bearer token and no cookie (no ambient credential).
     const token = /^Bearer sc_/i.test(c.req.header('authorization') ?? '') && !c.req.header('cookie') &&
-      /^\/api\/circles\/[^/]+\/(webhooks|changes)(\/|$)/.test(path);
+      (path === '/api/changes' || /^\/api\/circles\/[^/]+\/(webhooks|changes)(\/|$)/.test(path));
     if (path === '/mcp' || form)
       check(
         (!origin && (!form || c.req.method === 'GET' || token)) || origin === c.env.APP_ORIGIN,

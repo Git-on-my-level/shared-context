@@ -135,6 +135,9 @@ export function local(legacy = false) {
     migrateProjections(sql);
     migrateWebhooks(sql);
     migrateTableActivity(sql);
+    sql.exec(readFileSync('migrations/011_token_history_rotation.sql', 'utf8')
+      .replaceAll('ADD COLUMN IF NOT EXISTS', 'ADD COLUMN')
+      .replace(/^REVOKE .*;$/gm, ''));
   }
   const calls: string[] = [];
   let schema = '',

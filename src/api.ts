@@ -2,7 +2,8 @@ import type { Hono } from 'hono';
 import { authorizeGrant, bearer, human, issue, type Bindings, type Ctx } from './auth.ts';
 import { context, visible, type Hub } from './context.ts';
 import {
-  changes, createWebhook, deleteWebhook, formatWebhook, getWebhook, listWebhooks, queueCommitWebhooks, scheduleWebhooks,
+  changes, multiChanges, createWebhook, deleteWebhook, formatWebhook, getWebhook, listWebhooks, queueCommitWebhooks,
+  scheduleWebhooks,
   WEBHOOK_CAP, type CommitEvent,
 } from './webhooks.ts';
 import { createInvite, listInvites, preview, redeem } from './invites.ts';
@@ -14,7 +15,7 @@ import { createProjection, formatProjection, revokeProjection, type ProjectionDe
 import { seedSql, templateList, templateName, templates } from './templates.ts';
 import { z } from 'zod';
 import {
-  circleInput, circleKey, foundCircle, matchesCircle, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
+  changesInput, validChangesSelection, circleInput, circleKey, foundCircle, matchesCircle, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
   scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
@@ -153,15 +154,16 @@ const either = (token: ReturnType<typeof viaToken>, session: ReturnType<typeof r
   /^Bearer /i.test(c.req.header('authorization') ?? '') ? token(c) : session(c);
 
 type CircleAccess = { id: string; slug: string; workspace_id: string; schema_name: string; role: string | null; admin: string | null };
-// Circle by slug or ID for a signed-in human: a member (data access) or a workspace admin (oversight only).
-async function circleAccess(c: Ctx, db: Store, p: Principal) {
-  const key = c.req.param('id') ?? '';
-  check(key.length >= 1 && key.length <= 63, 400, 'Invalid circle');
+// Circle by slug, workspace/slug or ID for a signed-in human: a member (data access) or a workspace admin (oversight only).
+async function circleAccess(c: Ctx, db: Store, p: Principal, key = c.req.param('id') ?? '') {
+  circleKey.parse(key);
   const row = found((await db.query<CircleAccess>(
     `SELECT c.id,c.slug,c.workspace_id,c.schema_name,m.role,CASE WHEN w.role IN ('owner','admin') THEN w.role END AS admin
-      FROM circles c JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
+      FROM circles c JOIN workspaces ws ON ws.id=c.workspace_id
+      JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
       LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$2
-      WHERE (c.slug=$1 OR c.id::text=$1) AND (m.user_id IS NOT NULL OR w.role IN ('owner','admin'))`,
+      WHERE (c.slug=$1 OR c.id::text=$1 OR ws.slug || '/' || c.slug=$1)
+        AND (m.user_id IS NOT NULL OR w.role IN ('owner','admin'))`,
     [key, p.user.id],
   ))[0]);
   c.var.usage.workspace_id = row.workspace_id;
@@ -194,6 +196,20 @@ function circleWebhookRoutes(app: Hono<Bindings>) {
     route(async (c, db, p) => {
       const row = reader(await circleAccess(c, db, p));
       return changes(db.query, row, changesArgs(c));
+    }),
+  ));
+  // A JSON body carries the per-circle cursor map. The single-circle GET stays unchanged.
+  app.post('/api/changes', either(
+    viaToken(async (hub, c) => {
+      const input = changesInput.parse(await c.req.json());
+      check(input.circles, 400, 'Supply circles');
+      return hub.changes(input);
+    }, true),
+    route(async (c, db, p) => {
+      const input = changesInput.parse(await c.req.json());
+      check(input.circles && validChangesSelection(input), 400, 'Use circles and since_heads');
+      return multiChanges(db.query, async (key) => reader(await circleAccess(c, db, p, key)),
+        { ...input, circles: input.circles });
     }),
   ));
   app.get(hooks, either(

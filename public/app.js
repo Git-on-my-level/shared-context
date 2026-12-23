@@ -2105,7 +2105,7 @@ function buildReconnectPrompt({ origin, workspaceName, workspaceSlug = '', boots
   return [
     '# Shared Context: reconnect your agent',
     '',
-    'Your human rotated your Shared Context token for ' + one(workspaceName) + ' (' + origin + '/mcp). The previous token is revoked. Your name and access are unchanged.',
+    'Your human rotated your Shared Context token for ' + one(workspaceName) + ' (' + origin + '/mcp). The current secret works until you exchange the reconnect code. Your name and access are unchanged.',
     '',
     ...setupCredentialSteps({ origin, file, bootstrap, rotated: true }),
     '',
@@ -2307,15 +2307,14 @@ function renameToken(t) {
   });
 }
 // Rotate: give an agent that lost its token a new one without losing its name, access or history. The
-// confirmation comes first because the current token dies the moment this is accepted. Then one
-// prompt to copy: it carries a single-use code, never the long-lived token itself.
+// reconnect prompt carries a single-use code that replaces the old secret on exchange.
 function rotateToken(t) {
   const ws = state.ws;
   openModal({
     title: 'Rotate ' + t.label + '?',
     size: 'sm',
     body: [
-      h('p', { class: 'modal-text' }, 'The current token stops working immediately. The agent stays offline until you paste a new prompt into it.'),
+      h('p', { class: 'modal-text' }, 'The current secret works until the agent exchanges the reconnect code. To disable a leaked secret immediately, revoke the token and connect again.'),
       h('p', { class: 'modal-text' }, 'Its name, access and expiry stay the same.'),
     ],
     footer: footer('Cancel', 'Rotate token', { danger: true }),
@@ -2341,7 +2340,7 @@ function rotateToken(t) {
         title: 'New token for ' + t.label,
         size: 'md',
         body: [
-          h('p', { class: 'modal-text' }, 'The old token no longer works. Paste this prompt into the agent before ' + timeFmt.format(new Date(rotated.expires_at)) + '. It works once.'),
+          h('p', { class: 'modal-text' }, 'Paste this prompt into the agent before ' + timeFmt.format(new Date(rotated.expires_at)) + '. It works once.'),
           h('div', { class: 'token-prompt' }, copyBtn, live, fallback),
         ],
         footer: [h('button', { type: 'submit' }, 'Done')],

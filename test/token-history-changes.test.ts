@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict';
+import { test } from './runner.ts';
+import { json, setup } from './fixture.ts';
+
+test('history records agent tokens, including reverts, and preserves attribution after deletion', async () => {
+  const f = await setup();
+  const { circle } = await f.a('/circles', 'POST', { name: 'Notes', template: 'starter' }, 201);
+  const token = await f.a('/tokens', 'POST', {
+    label: 'Writer', scopes: ['read', 'write'], allowed_circle_ids: [circle.id],
+  }, 201);
+  const run = (name: string, args: object, status = 200) => f.call(token.token, name, args, status);
+  await run('commit', { sql: 'CREATE TABLE items(id int PRIMARY KEY)', message: 'Create items' });
+  const insert = await run('commit', { sql: 'INSERT INTO items VALUES (1)', message: 'Insert item' });
+  const revert = await run('history', { action: 'revert', commit_id: insert.commit_id });
+  const log = async (filters = {}) => (await run('history', { action: 'log', ...filters })).commits;
+  const rows = await log();
+  assert.deepEqual(rows.map((r: { author_token_id: string | null }) => r.author_token_id),
+    [token.id, token.id, token.id, null]);
+  assert.equal(rows[0].id, revert.commit_id);
+  assert.equal(rows[3].author_agent_label, null);
+  assert.deepEqual(await log({ author: f.user.email }), rows);
+  for (const filters of [{ token_id: token.id }, { agent: 'Writer' }, { author: 'wRiTeR' }])
+    assert.deepEqual(await log(filters), rows.slice(0, 3));
+  assert.deepEqual(await log({ agent: 'writer' }), []);
+  assert.deepEqual(await log({ token_id: f.token.id }), []);
+  await run('history', { action: 'log', token_id: 'invalid' }, 400);
+  const feed = await run('changes', {});
+  assert.deepEqual(feed.commits.map((r: { author_token_id: string | null }) => r.author_token_id),
+    [null, token.id, token.id, token.id]);
+
+  const reader = await f.a('/tokens', 'POST', { label: 'Reader', scopes: ['read'], allowed_circle_ids: [circle.id] }, 201);
+  const readHistory = async () => (await f.call(reader.token, 'history', { action: 'log', token_id: token.id })).commits;
+  await f.a('/tokens/' + token.id, 'DELETE');
+  assert.deepEqual(await readHistory(), rows.slice(0, 3));
+  f.sql.prepare('DELETE FROM agent_tokens WHERE id=?').run(token.id);
+  assert.deepEqual(await readHistory(), rows.slice(0, 3));
+});
+
+test('multi-circle changes pages independently and uses the supplied identifiers as cursor keys', async () => {
+  const f = await setup();
+  const { circle } = await f.a('/circles', 'POST', { name: 'Work', template: 'blank' }, 201);
+  const token = await f.a('/tokens', 'POST', {
+    label: 'Poller', scopes: ['read', 'write'], allowed_circle_ids: [f.circle.id, circle.id],
+  }, 201);
+  const run = (name: string, args: object, status = 200) => f.call(token.token, name, args, status);
+  for (const key of ['family', circle.id]) {
+    await run('commit', { circle: key, sql: 'CREATE TABLE items(id int PRIMARY KEY)', message: 'Create items' });
+    await run('commit', { circle: key, sql: 'INSERT INTO items VALUES (1)', message: 'Insert item' });
+  }
+  const input = { circles: ['family', circle.id, 'family'], since_heads: { family: 1 }, limit: 1 };
+  const first = await run('changes', input);
+  assert.deepEqual(first.next_since_heads, { family: 2, [circle.id]: 1 });
+  const [family, work] = first.circles;
+  assert.equal(first.circles.length, 2);
+  assert.deepEqual([family.circle, family.head, family.changes[0].head, family.has_more], ['family', 2, 2, false]);
+  assert.deepEqual([work.circle, work.head, work.changes[0].head, work.has_more], [circle.id, 2, 1, true]);
+  assert.deepEqual(await f.a('/changes', 'POST', input), first);
+  assert.deepEqual(await json(await f.request('/api/changes', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + token.token, 'content-type': 'application/json' },
+    body: JSON.stringify(input),
+  })), first);
+  const next = await run('changes', { circles: input.circles, since_heads: first.next_since_heads });
+  assert.deepEqual(next.next_since_heads, { family: 2, [circle.id]: 2 });
+  assert.deepEqual(next.circles[0].changes, []);
+  assert.equal(next.circles[1].changes[0].head, 2);
+
+  const single = await run('changes', { circle: 'family', since_head: 1 });
+  assert.deepEqual(single, {
+    circle: 'family', circle_id: f.circle.id, current_head: 2, since_head: 1,
+    has_more: false, next_since_head: 2, commits: family.changes, untrusted_content: true,
+  });
+  await f.run('changes', { circles: ['family', 'work'] }, 404);
+  await run('changes', { circles: ['family', 'missing'] }, 404);
+  await f.a('/circles/family/members', 'POST', { email: 'guest@example.test', role: 'reader' }, 201);
+  const guest = f.api(await f.login('guest@example.test'));
+  await guest('/changes', 'POST', { circles: ['family', 'work'] }, 404);
+  const oversized = await json(await f.rpc(token.token, 'tools/call', {
+    name: 'changes', arguments: { circles: Array(21).fill('family') },
+  }));
+  assert.equal(oversized.error.code, -32602);
+  await f.a('/changes', 'POST', { circles: Array(21).fill('family') }, 400);
+  await run('changes', { circles: ['family'], since_head: 0 }, 400);
+  await run('changes', { circle: 'family', since_heads: {} }, 400);
+});
