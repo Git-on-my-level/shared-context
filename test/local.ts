@@ -209,6 +209,22 @@ export function local(legacy = false) {
       const relName = String(params[1]);
       return sql.prepare('SELECT 1 FROM "' + targetSchema + '".sqlite_schema WHERE name=?').all(relName);
     }
+    if (s.startsWith('SELECT c.relname AS name,array_agg(n.nspname ORDER BY n.nspname) AS schemas')) {
+      const [schemas, names] = params as [string[], string[]];
+      const matches = new Map<string, string[]>();
+      for (const mirror of schemas) {
+        const physical = mirror.replace(/^r_/, '');
+        const rows = sql.prepare(`SELECT name FROM "${physical}".sqlite_schema
+          WHERE type IN ('table','view') AND name IN (SELECT value FROM json_each(?))`).all(JSON.stringify(names));
+        for (const { name } of rows) {
+          const table = String(name);
+          matches.set(table, [...(matches.get(table) ?? []), mirror]);
+        }
+      }
+      return [...matches].sort(([a], [b]) => a.localeCompare(b))
+        .filter(([, schemas]) => schemas.length > 1)
+        .map(([name, schemas]) => ({ name, schemas: schemas.sort() }));
+    }
     if (s.startsWith('SELECT c.relname FROM pg_class c JOIN pg_namespace')) {
       const [targetSchema, names] = params as [string, string[]];
       return sql.prepare('SELECT name AS relname FROM "' + targetSchema +

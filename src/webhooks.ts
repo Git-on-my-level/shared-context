@@ -346,6 +346,15 @@ export async function createWebhook(
 // Delivery. Commits record an event in a per-request outbox; it is delivered only after the
 // request's transaction commits, off the response path (waitUntil), in its own transactions.
 export type CommitEvent = { circle_id: string; commit_id: string; token_id: string | null; user_id: string };
+export async function queueCommitWebhooks(q: Query, outbox: CommitEvent[], events: CommitEvent[]) {
+  const hooks = await q<{ circle_id: string }>(
+    'SELECT DISTINCT circle_id FROM circle_webhooks WHERE circle_id=ANY($1::uuid[]) AND enabled',
+    [events.map((event) => event.circle_id)],
+  );
+  const enabled = new Set(hooks.map((hook) => hook.circle_id));
+  outbox.push(...events.filter((event) => enabled.has(event.circle_id)));
+}
+
 export type Deliver = (input: string, init: RequestInit) => Promise<Response>;
 
 type Target = WebhookRow & { slug: string; workspace_id: string; signing_secret: string };

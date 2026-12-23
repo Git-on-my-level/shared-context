@@ -16,7 +16,7 @@ const counts = (a: Activity) => [a.reads_7d, a.writes_7d];
 test('readTables finds FROM/JOIN relations and qualifiers, skipping CTEs, subqueries and functions', async () => {
   const refs = (sql: string) => readTables(sql).map((r) => (r.qualifier ? r.qualifier + '.' : '') + r.table).sort();
   assert.deepEqual(refs('SELECT * FROM notes'), ['notes']);
-  assert.deepEqual(refs('SELECT n.id FROM "Notes" n JOIN tags t ON t.id=n.tag LEFT JOIN people USING (id)'), ['notes', 'people', 'tags']);
+  assert.deepEqual(refs('SELECT n.id FROM "Notes" n JOIN tags t ON t.id=n.tag LEFT JOIN people USING (id)'), ['Notes', 'people', 'tags']);
   assert.deepEqual(refs('SELECT * FROM a, b WHERE a.id=b.id'), ['a', 'b']);
   assert.deepEqual(refs('WITH recent AS (SELECT * FROM notes), x AS (SELECT 1) SELECT * FROM recent, x'), ['notes']);
   assert.deepEqual(refs('SELECT * FROM (SELECT id FROM inner_t) AS s JOIN work.tasks t ON t.id=s.id'), ['inner_t', 'work.tasks']);

@@ -33,6 +33,7 @@ import {
   getWebhook,
   listWebhooks,
   type ChangesInput,
+  queueCommitWebhooks,
   type CommitEvent,
   WEBHOOK_CAP,
 } from './webhooks.ts';
@@ -88,8 +89,9 @@ export async function context(
     if (done.commit_id === null) return done;
     usage.commits = 1;
     track(() => touchTables(usage, c.id, done.tables_touched, 'writes'));
-    const [hook] = await q('SELECT 1 FROM circle_webhooks WHERE circle_id=$1 AND enabled LIMIT 1', [c.id]);
-    if (hook) outbox.push({ circle_id: c.id, commit_id: done.commit_id, token_id: agent.id, user_id: p.user.id });
+    await queueCommitWebhooks(q, outbox, [
+      { circle_id: c.id, commit_id: done.commit_id, token_id: agent.id, user_id: p.user.id },
+    ]);
     return done;
   };
   const actor = 'agent:' + agent.id;
@@ -294,6 +296,7 @@ export async function context(
       const rows = await q<ProjectionDetailRow>(
         `SELECT p.id,p.source_circle_id,p.target_circle_id,p.view_name,p.select_sql,
           p.created_by_email,p.created_by_token_id,p.created_at,
+          (SELECT label FROM agent_tokens WHERE id=p.created_by_token_id) AS created_by_agent,
           s.slug AS source_slug,s.name AS source_name,s.schema_name AS source_schema,s.workspace_id AS source_workspace_id,
           t.slug AS target_slug,t.name AS target_name,t.schema_name AS target_schema,t.workspace_id AS target_workspace_id
          FROM circle_projections p
@@ -315,7 +318,7 @@ export async function context(
             perspectiveCircleId: perspective,
             canSeeSource: !!src,
             canReadSource: !!src,
-            canSeeTarget: !!tgt,
+            canSeeTarget: !!tgt || src?.role === 'owner',
             canRevoke,
           });
         }),
@@ -327,12 +330,15 @@ export async function context(
       const target = select(input.target_circle, true);
       usage.workspace_id = target.workspace_id;
       usage.circle_id = target.id;
-      const projection = await createProjection(q, source, target, p, input.view_name, input.select_sql);
+      const { projection, commits } = await createProjection(q, source, target, p, input.view_name, input.select_sql);
+      await queueCommitWebhooks(q, outbox, commits);
+      usage.commits = commits.length;
       return { projection, untrusted_content: true };
     }
     const [row] = await q<ProjectionDetailRow>(
       `SELECT p.id,p.source_circle_id,p.target_circle_id,p.view_name,p.select_sql,
         p.created_by_email,p.created_by_token_id,p.created_at,
+        (SELECT label FROM agent_tokens WHERE id=p.created_by_token_id) AS created_by_agent,
         s.slug AS source_slug,s.name AS source_name,s.schema_name AS source_schema,s.workspace_id AS source_workspace_id,
         t.slug AS target_slug,t.name AS target_name,t.schema_name AS target_schema,t.workspace_id AS target_workspace_id
        FROM circle_projections p
@@ -352,7 +358,9 @@ export async function context(
     const chosen = src ?? tgt!;
     usage.workspace_id = chosen.workspace_id;
     usage.circle_id = chosen.id;
-    await revokeProjection(q, proj);
+    const commits = await revokeProjection(q, proj, p);
+    await queueCommitWebhooks(q, outbox, commits);
+    usage.commits = commits.length;
     return { ok: true, id: proj.id };
   }
   // Deleting a webhook takes its creating token, or a write-scoped token of a circle owner or workspace admin.

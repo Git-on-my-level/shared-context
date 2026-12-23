@@ -261,6 +261,14 @@ test('multi-circle joins require all memberships and token grants, writes stay s
   const result = await call(token, 'query', input);
   assert.equal(result.sources.length, 2);
   assert.deepEqual(result.rows, [{ name: 'Alice', flight: 'Tokyo' }]);
+  await call(token, 'commit', {
+    circle: 'japan-trip', message: 'Duplicate table name',
+    sql: 'CREATE TABLE contacts (id int PRIMARY KEY)',
+  });
+  const ambiguous = await call(token, 'query', {
+    circles: input.circles, sql: 'SELECT * FROM contacts',
+  }, 400);
+  assert.match(ambiguous.error, /Table "contacts" exists in circles family and japan_trip/);
   assert.ok(calls.includes('SET LOCAL ROLE "shared_context_sql_exec"'));
 });
 

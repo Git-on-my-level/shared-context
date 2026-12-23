@@ -2,7 +2,7 @@ import type { Hono } from 'hono';
 import { authorizeGrant, bearer, human, issue, type Bindings, type Ctx } from './auth.ts';
 import { context, visible, type Hub } from './context.ts';
 import {
-  changes, createWebhook, deleteWebhook, formatWebhook, getWebhook, listWebhooks, scheduleWebhooks,
+  changes, createWebhook, deleteWebhook, formatWebhook, getWebhook, listWebhooks, queueCommitWebhooks, scheduleWebhooks,
   WEBHOOK_CAP, type CommitEvent,
 } from './webhooks.ts';
 import { createInvite, listInvites, preview, redeem } from './invites.ts';
@@ -18,14 +18,16 @@ import {
   scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
-type Operation = (c: Ctx, db: Store, p: Principal) => Promise<unknown>;
+type Operation = (c: Ctx, db: Store, p: Principal, outbox: CommitEvent[]) => Promise<unknown>;
 function route(fn: Operation, status: 200 | 201 = 200) {
   return async (c: Ctx) => {
+    const outbox: CommitEvent[] = [];
     const { result, p } = await c.var.db.transaction(async (db) => {
       const p = await human(c, db);
-      return { result: await fn(c, db, p), p };
+      return { result: await fn(c, db, p, outbox), p };
     });
     scheduleUsage(c, p);
+    scheduleWebhooks(c, outbox);
     return c.json(result, status);
   };
 }
@@ -362,6 +364,7 @@ export function api(app: Hono<Bindings>) {
       const rows = await db.query<ProjectionDetailRow>(
         `SELECT p.id,p.source_circle_id,p.target_circle_id,p.view_name,p.select_sql,
           p.created_by_email,p.created_by_token_id,p.created_at,
+          (SELECT label FROM agent_tokens WHERE id=p.created_by_token_id) AS created_by_agent,
           s.slug AS source_slug,s.name AS source_name,s.schema_name AS source_schema,s.workspace_id AS source_workspace_id,
           t.slug AS target_slug,t.name AS target_name,t.schema_name AS target_schema,t.workspace_id AS target_workspace_id
          FROM circle_projections p
@@ -390,7 +393,7 @@ export function api(app: Hono<Bindings>) {
             perspectiveCircleId: target.id,
             canSeeSource: !!src || srcAdmin,
             canReadSource: !!src,
-            canSeeTarget: !!tgt || tgtAdmin,
+            canSeeTarget: !!tgt || tgtAdmin || src?.role === 'owner',
             canRevoke: src?.role === 'owner' || srcAdmin || tgt?.role === 'owner' || tgtAdmin,
           });
         }),
@@ -399,7 +402,7 @@ export function api(app: Hono<Bindings>) {
   );
   app.post(
     '/api/projections',
-    route(async (c, db, p) => {
+    route(async (c, db, p, outbox) => {
       const input = projectionInput.parse(await c.req.json());
       const mine = await db.memberships(p);
       const source = foundCircle(mine.find((x) => matchesCircle(x, input.source_circle)));
@@ -407,19 +410,22 @@ export function api(app: Hono<Bindings>) {
       check(target.role === 'owner' || target.role === 'editor', 403, 'Write access to target circle required');
       c.var.usage.workspace_id = target.workspace_id;
       c.var.usage.circle_id = target.id;
-      const projection = await createProjection(db.query, source, target, p, input.view_name, input.select_sql);
+      const { projection, commits } = await createProjection(db.query, source, target, p, input.view_name, input.select_sql);
+      await queueCommitWebhooks(db.query, outbox, commits);
+      c.var.usage.commits = commits.length;
       return { projection };
     }, 201),
   );
   app.delete(
     '/api/projections/:id',
-    route(async (c, db, p) => {
+    route(async (c, db, p, outbox) => {
       const projId = id.parse(c.req.param('id'));
       const proj = found(
         (
           await db.query<ProjectionDetailRow>(
             `SELECT p.id,p.source_circle_id,p.target_circle_id,p.view_name,p.select_sql,
               p.created_by_email,p.created_by_token_id,p.created_at,
+              (SELECT label FROM agent_tokens WHERE id=p.created_by_token_id) AS created_by_agent,
               s.slug AS source_slug,s.name AS source_name,s.schema_name AS source_schema,s.workspace_id AS source_workspace_id,
               t.slug AS target_slug,t.name AS target_name,t.schema_name AS target_schema,t.workspace_id AS target_workspace_id
              FROM circle_projections p
@@ -447,7 +453,9 @@ export function api(app: Hono<Bindings>) {
       check(canRevoke, 403, 'Circle owner or workspace admin required');
       c.var.usage.workspace_id = proj.source_workspace_id;
       c.var.usage.circle_id = proj.source_circle_id;
-      await revokeProjection(db.query, proj);
+      const commits = await revokeProjection(db.query, proj, p);
+      await queueCommitWebhooks(db.query, outbox, commits);
+      c.var.usage.commits = commits.length;
       return { ok: true };
     }),
   );

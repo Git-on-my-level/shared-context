@@ -3,7 +3,7 @@ import { check, Problem } from './model.ts';
 // Parse a deliberately small lexical subset. Emit the token stream we checked,
 // never splice replacements into raw SQL (comments, escapes and dollar quotes).
 const token =
-  /\s+|--[^\r\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'\0])*'|"[a-zA-Z_][a-zA-Z_0-9]*"|[a-zA-Z_][a-zA-Z_0-9]*|\$[1-9]\d*|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|::|->>|->|#>>|#>|<>|!=|<=|>=|\|\||@>|<@|[.,;()\[\]*%=<>+\-/?:]/y;
+  /\s+|--[^\r\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'\0])*'|"[a-zA-Z_][a-zA-Z_0-9-]*"|[a-zA-Z_][a-zA-Z_0-9]*|\$[1-9]\d*|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|::|->>|->|#>>|#>|<>|!=|<=|>=|\|\||@>|<@|[.,;()\[\]*%=<>+\-/?:]/y;
 const ident = /^[a-z_][a-z0-9_]*$/;
 const blocked =
   /^(pg_|r_c_[a-f0-9]{12}$|c_[a-f0-9]{12}$|sc_|reg(class|proc|procedure|type|namespace|role|oper|operator|config|dictionary|collation)$)/;
@@ -11,8 +11,7 @@ const forbidden = new Set(
   `public information_schema drop truncate grant revoke copy role reset search_path
   function procedure security definer execute prepare deallocate call begin rollback commit
   savepoint release listen notify unlisten vacuum analyze refresh reindex cluster discard explain
-  temporary temp unlogged inherits partition tablespace owner enable disable trigger rule rename attach
-  detach generated identity concurrently extension policy schema session_authorization operator
+  temporary temp unlogged inherits tablespace generated identity concurrently extension policy schema session_authorization operator
   recursive lock lateral system current_user session_user current_role set_config`.split(
     /\s+/,
   ),
@@ -61,6 +60,40 @@ function split(sql: string) {
 
 const isDdl = (head: string) => ['create', 'alter', 'comment'].includes(head);
 
+function unsupported(command: string, hint = ''): never {
+  throw new Problem(400, command.toUpperCase() + ' is not supported' + (hint ? '. ' + hint : ''));
+}
+
+function alterCommand(words: string[]) {
+  const [action, object, clause] = words;
+  if (action === 'owner' && object === 'to') return 'owner to';
+  if (['enable', 'disable'].includes(action)) {
+    return words.slice(0, ['always', 'replica'].includes(object) ? 3 : 2).join(' ');
+  }
+  if (['attach', 'detach'].includes(action) && object === 'partition') return action + ' partition';
+  if (action === 'rename') return action;
+  return [action, object, clause].filter(Boolean).join(' ');
+}
+
+function statementName(w: string[]) {
+  const [head, kind] = w;
+  if (head === 'alter' && kind === 'table') {
+    let table = w[2] === 'if' && w[3] === 'exists' ? 4 : 2;
+    if (w[table] === 'only') table++;
+    const action = table + (w[table + 1] === '*' ? 2 : 1);
+    return 'alter table ' + alterCommand(w.slice(action));
+  }
+  if (head === 'create' && kind === 'table') {
+    const table = w[2] === 'if' ? 5 : 2;
+    if (w[table + 1] === 'partition' && w[table + 2] === 'of') return 'create table partition of';
+  }
+  if (head === 'create' && kind === 'or' && w[2] === 'replace')
+    return w.slice(0, 4).join(' ');
+  if (['create', 'alter', 'drop', 'truncate'].includes(head))
+    return w.slice(0, ['constraint', 'foreign', 'materialized'].includes(kind) ? 3 : 2).join(' ');
+  return head;
+}
+
 function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
   const w = parts.map((x) => x.replaceAll('"', '').toLowerCase());
   const head = w[0];
@@ -69,7 +102,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
   let instrument = false,
     returning = false;
   if (read) {
-    check(['select', 'with'].includes(head), 400, 'Only a read-only SELECT is allowed');
+    if (!['select', 'with'].includes(head)) unsupported(statementName(w), 'Use a read-only SELECT.');
   } else if (head === 'create') {
     const k = w[1] === 'unique' ? 2 : 1;
     const pos = k + 1 + (w.slice(k + 1, k + 4).join(' ') === 'if not exists' ? 3 : 0);
@@ -91,15 +124,9 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
   } else if (head === 'insert' && w[1] === 'into') target = 2;
   else if (head === 'update') target = 1;
   else if (head === 'delete' && w[1] === 'from') target = 2;
-  check(
-    read ||
-      (target >= 0 &&
-        ident.test(w[target] ?? '') &&
-        w[target] !== '_commits' &&
-        w[target] !== 'only'),
-    400,
-    'Use CREATE TABLE/INDEX/VIEW, ALTER TABLE ADD COLUMN, COMMENT ON or INSERT/UPDATE/DELETE',
-  );
+  if (!read && (target < 0 || !ident.test(w[target] ?? '') || ['_commits', 'only'].includes(w[target]))) {
+    unsupported(statementName(w), 'Use CREATE TABLE/INDEX/VIEW, ALTER TABLE ADD COLUMN, COMMENT ON or INSERT/UPDATE/DELETE.');
+  }
 
   let depth = 0;
   const from = new Set<number>();
@@ -119,6 +146,14 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
     const name = w[i],
       prev = w[i - 1],
       next = w[i + 1];
+    if (parts[i].startsWith('"') && name.includes('-')) {
+      const alias = name.replaceAll('-', '_');
+      if (read && aliases.has(alias) && next === '.' && ident.test(w[i + 2]))
+        throw new Problem(400, `Circle aliases use underscores: write ${alias}.${parts[i + 2]} instead of ${parts[i]}.${parts[i + 2]}`);
+      throw new Problem(400, 'Unsupported SQL identifier: ' + parts[i]);
+    }
+    if (head === 'create' && w[1] === 'table' && depth === 0 && parts[i].toLowerCase() === 'partition')
+      unsupported('CREATE TABLE PARTITION ' + next);
     check(
       !blocked.test(name) && !forbidden.has(name) && (!ident.test(name) || name.length <= 63),
       400,
@@ -143,7 +178,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
           (name === 'update' &&
             depth > 0 &&
             (prev === 'for' || (prev === 'key' && w[i - 2] === 'no' && w[i - 3] === 'for'))));
-      check(ok, 400, 'Restricted SQL command: ' + name);
+      if (!ok) unsupported(name, read ? 'Use a read-only SELECT.' : 'Use a supported commit statement.');
     }
     if (read && name === 'for')
       check(!['key', 'share', 'no', 'update'].includes(next), 400, 'Row locks are not allowed');
@@ -169,8 +204,8 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
     if (['where', 'group', 'order', 'having', 'limit', 'union', 'select'].includes(name))
       from.delete(depth);
     check(depth >= 0 && depth <= 64, 400, 'Invalid SQL nesting');
-    if (head === 'alter' && depth === 0 && name === ',')
-      check(next === 'add' && w[i + 2] === 'column', 400, 'Only ADD COLUMN is allowed');
+    if (head === 'alter' && depth === 0 && name === ',' && !(next === 'add' && w[i + 2] === 'column'))
+      unsupported('ALTER TABLE ' + alterCommand(w.slice(i + 1)), 'Only ADD COLUMN is allowed.');
     if (name === 'current_setting' && next === '(')
       check(
         prev !== '.' &&
@@ -234,7 +269,7 @@ export function guardCommit(sql: string) {
 }
 export function hasSchemaStatements(sql: string) {
   try {
-    return split(sql).some(([head]) => isDdl(head.toLowerCase()));
+    return split(sql).some(([head]) => (isDdl(head.toLowerCase()) || head.toLowerCase() === 'drop'));
   } catch (error) {
     // Legacy entries can contain empty or unrecognized SQL.
     if (error instanceof Problem) return false;
@@ -242,37 +277,105 @@ export function hasSchemaStatements(sql: string) {
   }
 }
 
-export type TableRef = { qualifier: string | null; table: string };
-// Relations a guarded SELECT reads, from the same token stream the guard checked. Best effort
-// for telemetry: CTE names are skipped and callers keep only names that exist in the catalog.
-export function readTables(sql: string): TableRef[] {
-  const w = split(sql)[0].map((x) => x.replaceAll('"', '').toLowerCase());
-  const ctes = new Set<string>();
-  for (let i = 0; i < w.length; i++)
-    if (w[i + 1] === 'as' && w[i + 2] === '(' && (w[i - 1] === 'with' || w[i - 1] === ','))
-      ctes.add(w[i]);
-  const found = new Map<string, TableRef>();
-  const from = new Set<number>();
-  let depth = 0;
-  for (let i = 0; i < w.length; i++) {
-    const name = w[i];
-    if (name === '(') depth++;
-    if (name === ')') {
-      from.delete(depth);
-      depth--;
+export function hasSelectWildcard(sql: string) {
+  return split(sql).some((parts) => {
+    const selectLists = new Set<number>();
+    let depth = 0;
+    for (let i = 0; i < parts.length; i++) {
+      const word = parts[i].toLowerCase();
+      if (word === '(') depth++;
+      if (word === ')') {
+        selectLists.delete(depth);
+        depth--;
+      }
+      if (word === 'select') selectLists.add(depth);
+      if (['from', 'where', 'group', 'having', 'order', 'limit', 'union', 'intersect', 'except'].includes(word))
+        selectLists.delete(depth);
+      if (word === '*' && selectLists.has(depth) &&
+        ['select', 'all', 'distinct', ',', '.', ')'].includes(parts[i - 1]?.toLowerCase()) &&
+        (i === parts.length - 1 || [',', ')', 'from', 'where', 'group', 'having', 'order', 'limit',
+          'union', 'intersect', 'except', 'offset', 'fetch', 'window'].includes(parts[i + 1].toLowerCase())))
+        return true;
     }
-    if (['where', 'group', 'order', 'having', 'limit', 'union', 'select', 'on', 'using'].includes(name))
-      from.delete(depth);
-    const relation =
-      (name === 'from' && w[i - 1] !== 'distinct') || name === 'join' || (name === ',' && from.has(depth));
-    if (name === 'from' || name === 'join') from.add(depth);
-    if (!relation) continue;
-    const qualified = w[i + 2] === '.';
-    const table = w[i + (qualified ? 3 : 1)];
-    const after = w[i + (qualified ? 4 : 2)];
-    if (!table || !ident.test(table) || after === '(' || (!qualified && ctes.has(table))) continue;
-    const ref = { qualifier: qualified ? w[i + 1] : null, table };
-    found.set(ref.qualifier + '.' + table, ref);
+    return false;
+  });
+}
+
+export type TableRef = { qualifier: string | null; table: string };
+// Collect relation names from SELECTs, including nested queries and parenthesized joins.
+export function readTables(sql: string): TableRef[] {
+  const parts = split(sql)[0];
+  const keywords = parts.map((part) => part.toLowerCase());
+  const name = (i: number) => parts[i]?.startsWith('"') ? parts[i].slice(1, -1) : keywords[i];
+  const closing = new Map<number, number>();
+  const opens: number[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i] === '(') opens.push(i);
+    if (parts[i] === ')') closing.set(opens.pop()!, i);
   }
+  const found = new Map<string, TableRef>();
+
+  function scan(start: number, end: number, inherited: Set<string>, relation = false) {
+    let i = start;
+    let inFrom = relation;
+    let inSelect = false;
+    const ctes = new Set(inherited);
+    if (keywords[i] === 'with') {
+      do {
+        const cte = name(++i);
+        i++;
+        if (parts[i] === '(') i = (closing.get(i) ?? end) + 1;
+        if (keywords[i++] !== 'as') return;
+        if (keywords[i] === 'not') i++;
+        if (keywords[i] === 'materialized') i++;
+        const close = closing.get(i);
+        if (close === undefined) return;
+        scan(i + 1, close, ctes);
+        ctes.add(cte);
+        i = close + 1;
+      } while (parts[i] === ',');
+    }
+
+    for (; i < end; i++) {
+      const word = keywords[i];
+      if (word === 'select') {
+        inSelect = true;
+        relation = false;
+      }
+      if (relation && (word === 'only' || word === 'lateral')) continue;
+      if (word === '(') {
+        const close = closing.get(i);
+        if (close === undefined) return;
+        scan(i + 1, close, ctes, relation && !['select', 'with', 'values'].includes(keywords[i + 1]));
+        i = close;
+        relation = false;
+        continue;
+      }
+      if (relation) {
+        const qualified = parts[i + 1] === '.';
+        const table = name(i + (qualified ? 2 : 0));
+        const after = parts[i + (qualified ? 3 : 1)];
+        if (table && ident.test(table.toLowerCase()) && after !== '(' && (qualified || !ctes.has(table))) {
+          const qualifier = qualified ? name(i) : null;
+          found.set(JSON.stringify([qualifier, table]), { qualifier, table });
+        }
+        if (qualified) i += 2;
+        relation = false;
+        continue;
+      }
+      if (['where', 'group', 'order', 'having', 'limit', 'union', 'intersect', 'except',
+        'offset', 'fetch', 'window', 'for', 'select'].includes(word))
+        inFrom = false;
+      if (word === 'table' && ['union', 'intersect', 'except', 'all', 'distinct'].includes(keywords[i - 1]))
+        relation = true;
+      if ((word === 'from' && inSelect && keywords[i - 1] !== 'distinct') || word === 'join') {
+        inFrom = true;
+        relation = true;
+      }
+      if (word === ',' && inFrom) relation = true;
+    }
+  }
+
+  scan(0, parts.length, new Set());
   return [...found.values()];
 }
