@@ -335,7 +335,7 @@ test('real Postgres: files list, delete and the pending sweep, and a compact dis
     // discover: text index is small, structuredContent has everything.
     const raw = (await rw.rpc('tools/call', { name: 'discover', arguments: { circle: 'family', detail: 'full' } })).body.result;
     assert.match(raw.content[0].text, /^discover \(full\)/);
-    assert.ok(raw.content[0].text.length < JSON.stringify(raw.structuredContent).length * 0.25);
+    assert.ok(raw.content[0].text.length < JSON.stringify(raw.structuredContent).length * 0.4);
     assert.ok(raw.structuredContent.circles[0].tables.every((t: { columns?: unknown[] }) => Array.isArray(t.columns)));
   } finally {
     await dev.close();

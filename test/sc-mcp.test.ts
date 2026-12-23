@@ -198,7 +198,7 @@ test('stdio round trip: JSON, SSE, 202 notifications, batches, blank lines and s
       ],
     );
     assert.equal(result.code, 0, result.stderr);
-    assert.equal(result.stderr, '');
+    assert.equal(result.stderr, 'sc-mcp: Token source: --token-file\n');
     // One compact JSON object per line, nothing else on stdout.
     for (const line of result.stdout.split('\n').filter(Boolean)) assert.ok(!line.includes('\n') && line.startsWith('{'));
     const byId = (id: unknown) => result.out.find((m) => m.id === id && !m.method);
