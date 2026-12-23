@@ -1,6 +1,6 @@
 import type { Hono } from 'hono';
 import { authorizeGrant, bearer, human, issue, type Bindings, type Ctx } from './auth.ts';
-import { context, visible, type Hub } from './context.ts';
+import { context, historyDiff, visible, type Hub } from './context.ts';
 import {
   changes, multiChanges, createWebhook, deleteWebhook, formatWebhook, getWebhook, listWebhooks, queueCommitWebhooks,
   scheduleWebhooks,
@@ -11,7 +11,7 @@ import { lockMembership, offboard, offboardCircle, revokePendingInvites } from '
 import { createWorkspace, freeSlug, makeSlug, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
 import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
 import { write } from './engine.ts';
-import { createProjection, formatProjection, revokeProjection, type ProjectionDetailRow } from './projections.ts';
+import { createProjection, boundProjections, formatProjection, revokeProjection, type ProjectionDetailRow } from './projections.ts';
 import { seedSql, templateList, templateName, templates } from './templates.ts';
 import { z } from 'zod';
 import {
@@ -182,8 +182,8 @@ function circleWebhookRoutes(app: Hono<Bindings>) {
     viaToken((hub, c) => hub.history({ circle: key(c), action: 'diff', commit_id: id.parse(c.req.param('commitId')) }), true),
     route(async (c, db, p) => {
       const row = reader(await circleAccess(c, db, p));
-      const hub = await context(db, p, c.var.s3, c.var.usage);
-      return hub.history({ circle: row.id, action: 'diff', commit_id: id.parse(c.req.param('commitId')) });
+      const member = found((await db.memberships(p, true)).find((c) => c.id === row.id));
+      return historyDiff(db, member, id.parse(c.req.param('commitId')));
     }),
   ));
   app.get('/api/circles/:id/changes', either(
@@ -330,10 +330,10 @@ export function api(app: Hono<Bindings>) {
     return c.json(info);
   });
   app.post('/api/invites/:token/accept', route(async (c, db, p) => {
-    const workspace_id = await redeem(db, c.req.param('token')!, p.user);
+    const { workspace_id, ...details } = await redeem(db, c.req.param('token')!, p.user);
     c.var.usage.workspace_id = workspace_id;
     const [w] = await db.query<{ slug: string }>('SELECT slug FROM workspaces WHERE id=$1', [workspace_id]);
-    return { ok: true, workspace_slug: w.slug };
+    return { ok: true, workspace_slug: w.slug, ...details };
   }));
   app.get(scope + '/usage', scoped((_, db, p, w) => usageReport(db, w, p.user), false));
   app.get(scope + '/usage/daily', scoped((_, db, _p, w) => usageDaily(db, w), false));
@@ -405,8 +405,7 @@ export function api(app: Hono<Bindings>) {
           )
         ).map((w) => w.workspace_id),
       );
-      return {
-        projections: rows.map((row) => {
+      return boundProjections(rows.map((row) => {
           const src = mine.get(row.source_circle_id);
           const tgt = mine.get(row.target_circle_id);
           const srcAdmin = adminWs.has(row.source_workspace_id);
@@ -418,8 +417,7 @@ export function api(app: Hono<Bindings>) {
             canSeeTarget: !!tgt || tgtAdmin || src?.role === 'owner',
             canRevoke: src?.role === 'owner' || srcAdmin || tgt?.role === 'owner' || tgtAdmin,
           });
-        }),
-      };
+        }));
     }),
   );
   app.post(

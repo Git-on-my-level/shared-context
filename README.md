@@ -63,7 +63,7 @@ Use `POST /api/workspaces/:slug/circles` to create a circle in a specific worksp
 
 Add a pending member by email or create an email-bound or shareable link with `POST /api/workspaces/:slug/invites`. Copy the returned `url` immediately and send it yourself. The Worker stores a hash and sends no email. Invites expire in seven days by default. Email-bound invites, circle owner invites, and workspace owner or admin invites default to one use. Other invites default to unlimited uses. Explicit `expires_in_days` and `max_uses` override those defaults, and null removes the corresponding limit.
 
-Opening the link loads the invite landing page without signing in or using the invite. The page can preview the invite through `GET /api/invites/:token`. Following `/invite/:token/join` joins the workspace and selected circles, starting Google sign-in if needed.
+Opening the link loads the invite landing page without signing in or using the invite. The page can preview the invite through `GET /api/invites/:token`. Following `/invite/:token/join` joins the workspace and selected active circles, starting Google sign-in if needed. If selected circles were archived after the invite was created, redemption skips them and the accept API reports their IDs and slugs in `skipped_archived_circles`.
 
 `GET /api/workspaces/:slug/usage` reports storage, 30-day activity and monthly operations. The free plan defaults to 512 MiB and 100,000 operations each month. Both limits are informational while accounting is best effort. The per-file 25 MiB cap still applies.
 
@@ -135,7 +135,7 @@ Call `discover` first. Use each circle's conventions, permissions, schema and in
 | `changes` | Pull feed for polling agents (laptops, NAT, sandboxes): commits after `since_head`, oldest first, with `current_head`, `has_more` and `next_since_head`. Each entry includes `row_changes_count` and a `schema` flag for DDL. A cursor above `current_head` returns 400. Optional `tables`, `limit` up to 100. Also `GET /api/circles/:id/changes?since_head=N&limit=50&tables=a,b` with a session or bearer token. |
 | `webhooks` | `list`, `create` or `delete` HTTPS webhooks for commits and reverts. Read access is enough to register. `create` registers or updates a webhook and returns a new signing secret once. Also `/api/circles/:id/webhooks` (GET, POST, `DELETE …/:webhookId`). |
 
-For multi-circle polling, send `{"circles":["family","work"],"since_heads":{"family":12}}` to MCP `changes` or `POST /api/changes`. Missing cursors start at 0. Reuse the returned `next_since_heads` as `since_heads`. The request supports up to 20 circles and requires read access to each one.
+For multi-circle polling, send `{"circles":["family","work"],"since_heads":{"family":12}}` to MCP `changes` or `POST /api/changes`. Circle aliases resolve to the same circle and duplicate selections produce one page. Cursor keys must resolve to a requested circle. Missing cursors start at 0. Reuse the returned `next_since_heads` as `since_heads`. The request supports up to 20 circles and requires read access to each one. Byte-bounded changes pages report `truncated: true` and advance only through the last returned commit when more matching commits remain. Signed-in circle readers can fetch commit diffs at `GET /api/circles/:id/history/:commitId`.
 
 Example arguments for the first `commit` in a new circle follow.
 
@@ -150,7 +150,7 @@ Example arguments for the first `commit` in a new circle follow.
 
 A batch with zero audited row changes returns `skipped: true`, `commit_id: null`, the current `head` and `head_commit_id`, and its `returning` results. An empty claim returns `row_count: 0`. DDL and successful reverts always create commits.
 
-A projection belongs to its target circle, whose members can query the published view. Source circle owners can see its destination and creator in the projection list. Create returns ordered column names and types and warns when the SELECT expands a wildcard. The columns are fixed at creation, so new source columns do not appear in the view. Either circle owner can revoke a projection. Publishing and revoking record schema commits and notify webhooks in both circles.
+A projection belongs to its target circle, whose members can query the published view. Each target supports up to 50 active projections. Source circle owners can see its destination and creator in the projection list. Create returns ordered column names and types and warns when the SELECT expands a wildcard. The columns are fixed at creation, so new source columns do not appear in the view. Either circle owner can revoke a projection. Publishing and revoking record schema commits and notify webhooks in both circles.
 
 For a cross-circle `query`, authorize every circle on the same token. Replace hyphens with underscores in SQL qualifiers. Qualify table names that occur in multiple selected circles. Assuming a trip circle has a `guests` table, the following joins it to the directory.
 

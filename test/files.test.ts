@@ -238,7 +238,7 @@ test('upload boundaries, MIME policy and unsupported actions fail before signing
   const nul = await rpc(token.token, 'tools/call', {
     name: 'files', arguments: { action: 'request_upload', ...file, filename: 'bad\0.csv' },
   });
-  assert.match((await nul.json()).error?.message, /Filename cannot contain NUL bytes/);
+  assert.match((await nul.json()).error?.message, /Input must not contain NUL bytes/);
   const deleted = await rpc(token.token, 'tools/call', {
     name: 'files',
     arguments: { action: 'purge', file_id: crypto.randomUUID() },

@@ -100,8 +100,12 @@ export function requireActiveCircle(archivedAt: Date | string | null) {
 }
 
 // Serialize non-commit writes against archive without taking the commit head lock.
-export async function lockActiveCircle(q: Query, id: string) {
+export async function lockCircleArchive(q: Query, id: string) {
   await q('SELECT pg_advisory_xact_lock_shared(hashtext($1))', ['circle_archive:' + id]);
+}
+
+export async function lockActiveCircle(q: Query, id: string) {
+  await lockCircleArchive(q, id);
   const [row] = await q<Pick<Circle, 'archived_at'>>('SELECT archived_at FROM circles WHERE id=$1', [id]);
   if (row) requireActiveCircle(row.archived_at);
 }

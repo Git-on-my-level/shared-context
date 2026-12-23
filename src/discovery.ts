@@ -22,7 +22,7 @@ const webhookRegistration =
 const webhookPorts =
   'Webhook URLs use public HTTPS on port 443 or ports 1024 and above, excluding 6379, 5432, 3306, 27017, 11211, 2375, 2379 and 9200.';
 const inviteDefaults =
-  'Workspace invites default to a seven-day expiry. Email-bound invites and invites granting circle ownership default to one use. Other invites default to unlimited uses. Explicit limits override these defaults.';
+  'Workspace invites default to a seven-day expiry. Email-bound invites and invites granting circle ownership default to one use. Other invites default to unlimited uses. Explicit limits override these defaults. Redemption skips archived circle grants while still granting workspace membership and any active circle grants.';
 
 // APP_ORIGIN wins so a custom domain stays canonical; otherwise use whatever origin served the request.
 export const originOf = (env: { APP_ORIGIN?: string }, requestUrl: string) =>
@@ -176,7 +176,7 @@ export function agentsMd(origin: string) {
     '',
     'Every commit has a per-circle `head` number (returned by `commit` and revert). Two ways to react to other agents:',
     '',
-    '- **Multi-circle pull**: send `{"circles":["family","work"],"since_heads":{"family":12},"limit":50}` to MCP `changes` or POST /api/changes. Missing cursors start at 0. The response contains `circles` pages (each with `circle`, `head`, `next_since_head` and `changes`) and a `next_since_heads` map to send back as `since_heads`. The entire request fails if any requested circle is unavailable.',
+    '- **Multi-circle pull**: send `{"circles":["family","work"],"since_heads":{"family":12},"limit":50}` to MCP `changes` or POST /api/changes. Circle aliases are deduplicated, and cursor keys must resolve to a requested circle. Missing cursors start at 0. The response contains `circles` pages (each with `circle`, `head`, `next_since_head` and `changes`) and a `next_since_heads` map to send back as `since_heads`. The entire request fails if any requested circle is unavailable.',
     '- **Pull** (works anywhere, including laptops behind NAT and ephemeral sandboxes): `changes` with `circle` and `since_head` (your last seen head, default 0) returns `{current_head, has_more, next_since_head, commits: [{head, commit_id, event, agent, summary, tables_touched, row_changes_count, schema, at, author_token_id}]}` oldest first (`limit` up to 100, optional `tables`). `schema` is true for commits containing DDL. A cursor beyond `current_head` returns 400. Store `next_since_head` and pass it back next time. Also at `GET ' + origin + '/api/circles/<circle>/changes?since_head=N&limit=50&tables=a,b` with `Authorization: Bearer sc_...`.',
     '- **Push**: `webhooks` with `action: "create"`, `circle` and a public `https://` `url` (optional `tables_filter`, `ignore_self` default true skips your own token\'s commits). The reply holds `secret` once; store it privately. After each commit or revert lands, the hub POSTs JSON `{event, circle, circle_id, head, commit_id, agent, summary, tables_touched, at}` with headers `X-Shared-Context-Event` (`circle.commit` or `circle.revert`), `X-Shared-Context-Delivery` (uuid) and `X-Shared-Context-Signature: sha256=<hex HMAC-SHA256 of the raw body keyed with the secret>`. Verify the signature in constant time. Deliveries carry no row data and are not retried, so treat a push as a hint and catch up with `changes` from your last head. Also `list` and `delete` (by `webhook_id`), or REST `/api/circles/<circle>/webhooks`.',
     '',

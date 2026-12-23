@@ -8,7 +8,7 @@ import { mcp } from './mcp.ts';
 import { bootstrap, exchangePath } from './bootstrap.ts';
 import { radarRoutes } from './radar.ts';
 import { discovery } from './discovery.ts';
-import { csp, isJsonContentType } from './http.ts';
+import { containsNul, csp, isJsonContentType, nulInput } from './http.ts';
 import { Problem, check, validationIssues, type Database } from './model.ts';
 import { storage, type Storage } from './s3.ts';
 
@@ -55,6 +55,16 @@ export function createApp(
     const bare = path === exchangePath && !c.req.header('content-type');
     if (path.startsWith('/api/') && ['POST', 'PATCH'].includes(c.req.method) && !bare)
       check(isJsonContentType(c.req.header('content-type')), 415, 'JSON required');
+    const url = new URL(c.req.url);
+    if (url.pathname.includes('%00') || [...url.searchParams].some(containsNul))
+      return c.json({ error: nulInput }, 400);
+    // Some existing DELETE routes accept JSON without a Content-Type.
+    if (path !== '/mcp' && (isJsonContentType(c.req.header('content-type')) ||
+        (path.startsWith('/api/') && c.req.method === 'DELETE'))) {
+      const text = await c.req.text();
+      const parsed: unknown = await c.req.json().catch(() => undefined);
+      if (text.includes('\0') || containsNul(parsed)) return c.json({ error: nulInput }, 400);
+    }
     c.set('usage', {});
     c.set('db', connect(c.env));
     c.set('s3', objects(c.env));

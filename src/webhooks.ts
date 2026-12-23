@@ -1,3 +1,4 @@
+import { clipText, jsonBytes, LIST_BYTES, takeWithin } from './bounds.ts';
 // Agent-to-agent change notification: a pull feed (changes) and push webhooks on every commit.
 // Deliveries carry commit metadata only, never row data: receivers pull details with their own
 // token (changes, history diff, query). Push is a hint; the head-ordered changes feed is the
@@ -171,7 +172,7 @@ export function formatCommit(r: CommitRow) {
   };
 }
 export type ChangesInput = { since_head?: number; limit: number; tables?: string[] };
-export async function changes(q: Query, c: Pick<Circle, 'id' | 'slug'>, input: ChangesInput) {
+export async function changes(q: Query, c: Pick<Circle, 'id' | 'slug'>, input: ChangesInput, byteBudget = LIST_BYTES) {
   const sinceHead = input.since_head ?? 0;
   // Pin the page to the head read first, so a commit landing mid-request is never skipped.
   const [state] = await q<{ head: number | string }>(
@@ -190,23 +191,47 @@ export async function changes(q: Query, c: Pick<Circle, 'id' | 'slug'>, input: C
       ' ORDER BY seq LIMIT $4',
     params,
   );
-  const has_more = rows.length > input.limit;
-  const commits = rows.slice(0, input.limit).map((row) => ({
-    ...formatCommit(row),
-    author_token_id: row.author_token_id,
-    row_changes_count: row.row_changes_count,
-    schema: !row.reverts_commit_id && hasSchemaStatements(row.sql_text),
-  }));
-  return {
+  const base = {
     circle: c.slug,
     circle_id: c.id,
     current_head: current,
     since_head: sinceHead,
-    has_more,
-    // Pass this back as since_head. With a tables filter it can skip past non-matching commits.
-    next_since_head: has_more ? commits[commits.length - 1].head : current,
-    commits,
     untrusted_content: true,
+  };
+  let clipped = false;
+  const candidates = rows.slice(0, input.limit).map((row) => {
+    const summary = clipText(row.message, 2048);
+    clipped ||= summary !== row.message;
+    return {
+      ...formatCommit(row),
+      summary,
+      author_token_id: row.author_token_id,
+      row_changes_count: row.row_changes_count,
+      schema: !row.reverts_commit_id && hasSchemaStatements(row.sql_text),
+    };
+  });
+  const overhead = jsonBytes({ ...base, has_more: false, next_since_head: current, commits: [], truncated: true });
+  const budget = byteBudget - overhead;
+  if (candidates.length && jsonBytes(candidates[0]) > budget) {
+    const first = candidates[0];
+    first.tables_touched = [];
+    first.agent = first.agent === null ? null : clipText(first.agent, 64);
+    const summary = first.summary;
+    first.summary = '';
+    // JSON escaping can expand a byte of text into six bytes.
+    const available = Math.max(0, budget - jsonBytes(first));
+    first.summary = clipText(summary, Math.floor(available / 6));
+    clipped = true;
+  }
+  const { kept: commits, truncated } = takeWithin(candidates, budget);
+  const has_more = rows.length > commits.length;
+  return {
+    ...base,
+    has_more,
+    // A filtered feed can advance past non-matching commits once the page is exhausted.
+    next_since_head: has_more ? (commits.at(-1)?.head ?? sinceHead) : current,
+    commits,
+    ...(clipped || truncated ? { truncated: true } : {}),
   };
 }
 
@@ -215,17 +240,36 @@ export async function multiChanges(
   resolve: (key: string) => Pick<Circle, 'id' | 'slug'> | Promise<Pick<Circle, 'id' | 'slug'>>,
   input: ChangesInput & { circles: string[]; since_heads?: Record<string, number> },
 ) {
-  const resolved = [];
-  for (const key of new Set(input.circles)) resolved.push({ key, circle: await resolve(key) });
+  const requested = new Map<string, { key: string; circle: Pick<Circle, 'id' | 'slug'> }>();
+  for (const key of new Set(input.circles)) {
+    const circle = await resolve(key);
+    if (!requested.has(circle.id)) requested.set(circle.id, { key, circle });
+  }
+  const cursors = new Map<string, number>();
+  for (const [key, head] of Object.entries(input.since_heads ?? {})) {
+    const circle = await Promise.resolve().then(() => resolve(key)).catch((error: unknown) => {
+      if (error instanceof Problem && [403, 404].includes(error.status))
+        throw new Problem(400, `since_heads key "${key}" does not resolve to a readable circle`);
+      throw error;
+    });
+    check(requested.has(circle.id), 400, `since_heads key "${key}" does not match a requested circle`);
+    check(!cursors.has(circle.id) || cursors.get(circle.id) === head, 400,
+      `Conflicting since_heads cursors for circle "${key}"`);
+    cursors.set(circle.id, head);
+  }
+  // Reserve space for the outer envelope and the alias and cursor overhead on each page.
+  const budget = Math.floor((LIST_BYTES - 64) / requested.size);
   const circles = [];
-  for (const { key, circle } of resolved) {
-    const since_head = input.since_heads && Object.hasOwn(input.since_heads, key) ? input.since_heads[key] : 0;
-    const { commits, ...page } = await changes(q, circle, { ...input, since_head });
+  for (const { key, circle } of requested.values()) {
+    const since_head = cursors.get(circle.id) ?? 0;
+    const pageBudget = budget - 64 - 2 * jsonBytes(key);
+    const { commits, ...page } = await changes(q, circle, { ...input, since_head }, pageBudget);
     circles.push({ ...page, circle: key, head: page.current_head, changes: commits });
   }
   return {
     circles,
     next_since_heads: Object.fromEntries(circles.map((page) => [page.circle, page.next_since_head])),
+    ...(circles.some((page) => page.truncated) ? { truncated: true } : {}),
   };
 }
 
