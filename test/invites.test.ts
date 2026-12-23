@@ -125,7 +125,6 @@ test('Google callback binds the invite cookie, checks email and leaves redemptio
   const f = await invitations();
   const i = await f.create({ email: email.toUpperCase(), workspace_role: 'admin',
     circle_role: 'reader', circle_ids: [f.circle.id], max_uses: 1, expires_in_days: 1 });
-  await f.login(email, 403);
   const complete = await f.begin(i.link);
   await json(await complete(email, '__Host-sc-invite=invalid'), 410);
   await json(await complete('wrong@example.test'), 403);
@@ -188,7 +187,7 @@ test('revocation and expiry between join and callback block enrollment and leave
     await json(await complete(email), 410);
     await f.assertJoinRedirect(i.link);
     await f.a(i.api + '/accept', 'POST', {}, 410);
-    await f.login(email, 403);
+    assert.equal(f.sql.prepare('SELECT count(*) n FROM users WHERE email=?').get(email)?.n, 0);
   }
 });
 

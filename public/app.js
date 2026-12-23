@@ -450,15 +450,14 @@ async function boot() {
   const invite = location.pathname.match(/^\/invite\/([^/]+)\/?$/);
   if (invite) return renderInvite(decodeURIComponent(invite[1]));
   try {
-    const me = await api('me');
+    const me = await api('me', 'GET', undefined, { quiet401: true });
     state.user = me.user;
     state.circles = me.circles;
     await loadWorkspaces();
   } catch (e) {
-    if (e.status !== 401) {
-      showOnly('signin');
-      fail(e);
-    }
+    if (e.status === 401) return showSignin();
+    showOnly('signin');
+    fail(e);
     return;
   }
   showOnly('app');
@@ -499,7 +498,7 @@ function pickInitialWorkspace() {
     null;
   setWorkspace(pick, false);
   if (joined) setTimeout(() => toast('Welcome to ' + joined.name), 300);
-  if (pick && fromHash !== pick.slug) history.replaceState(null, '', href('circles'));
+  if (pick && (fromHash !== pick.slug || location.pathname !== '/')) history.replaceState(null, '', '/' + href('circles'));
 }
 function safeGet(key) {
   try {

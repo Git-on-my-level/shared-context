@@ -170,7 +170,8 @@ test('radar respects workspace and circle access', async () => {
   await carol('/circles/notes/summary', 'GET', undefined, 404);
 
   // Outsiders and signed-out callers get nothing.
-  await f.login('dave@example.test', 403);
+  const dave = f.api(await f.login('dave@example.test'));
+  await dave(path + '/radar', 'GET', undefined, 404);
   await bob('/workspaces/' + workspace.slug + '/radar', 'GET', undefined, 404);
   const anonymous = await f.request('/api' + path + '/radar');
   assert.equal(anonymous.status, 401);

@@ -108,10 +108,15 @@ async function rpc(token: string, method: string, params: unknown = {}) {
 // ---------- signed-out landing and dev sign-in ----------
 const ownerCtx = await context();
 const owner = await ownerCtx.newPage();
-await step('signed-out landing shows the sign-in gate', async () => {
+await step('signed-out landing shows the public landing page and opens /signin', async () => {
   await owner.goto(origin + '/');
+  await owner.waitForSelector('#showcase');
+  assert.match(await owner.title(), /^Shared Context/);
+  const cta = owner.getByRole('link', { name: 'Get started' });
+  assert.ok(await cta.isVisible());
+  await cta.click();
+  await owner.waitForURL(/\/signin$/);
   await owner.waitForSelector('#signin:not([hidden])');
-  assert.equal(await owner.title(), 'Sign in · Shared Context');
   assert.ok(await owner.getByRole('link', { name: 'Continue with Google' }).isVisible());
 });
 await step('dev sign-in as the owner lands on the dev workspace', async () => {
@@ -358,8 +363,8 @@ await step('screens render at 1280/390 in light/dark with no overflow', async ()
     const ctx = await context(config);
     const page = await ctx.newPage();
     await page.goto(origin + '/');
-    await page.waitForSelector('#signin:not([hidden])');
-    await shot(page, config.name + '-signin');
+    await page.waitForSelector('#showcase');
+    await shot(page, config.name + '-landing');
     await page.goto(dev.seeded!.invite_url.replace(seededToken, 'y'.repeat(43)));
     await page.getByRole('heading', { name: 'Invite not found' }).waitFor();
     const live = await invite(owner, { circle_ids: [] });

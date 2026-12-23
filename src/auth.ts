@@ -45,9 +45,8 @@ const inviteCookie = '__Host-sc-invite';
 const stateCookie = '__Host-sc-login';
 const options = { secure: true, httpOnly: true, sameSite: 'Lax' as const, path: '/' };
 const future = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString();
-function bootstrap(env: Env, email: string) {
-  return env.ALLOWED_EMAILS?.toLowerCase().split(',').some(x => x.trim() === email) ?? false;
-}
+// Presence only: picks the landing page or the app shell. human() is what verifies a session.
+export const hasSessionCookie = (c: Ctx) => !!getCookie(c, cookie);
 function secret(env: Env) {
   if (!env.SESSION_SECRET || env.SESSION_SECRET.length < 32)
     throw Error('Invalid session configuration');
@@ -83,12 +82,10 @@ async function open(env: Env, purpose: string, signed?: string) {
 }
 export async function human(c: Ctx, db: Store): Promise<Principal> {
   const session = await openPayload(c.env, cookie, getCookie(c, cookie));
+  // Sessions issued before open signups carry a bootstrap: prefix; keep accepting them.
   const account = session && await db.user(session.value.replace(/^bootstrap:/, ''));
   check(account && account.session_epoch === (session?.epoch ?? 1), 401, 'Login required');
   const { session_epoch, ...user } = account;
-  // Require fresh Google verification if a bootstrap account was removed from the list.
-  if (session?.value.startsWith('bootstrap:'))
-    check(bootstrap(c.env, user.email), 403, 'Sign in again');
   return { user };
 }
 // What an agent says about itself, shown beside its token so a human can tell which machine holds it.
@@ -275,26 +272,26 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
       .parse(await profile.json());
     check(u.email_verified, 403, 'Verified email required');
     const email = u.email.toLowerCase();
-    const admin = bootstrap(c.env, email);
     const user = await c.var.db.transaction(async db => {
       if (invite) {
         const invitation = await activeInvite(db, invite);
         check(!invitation.email || invitation.email === email, 403, 'Invite is for a different account');
       }
       const account = await db.login(
-        { email, display_name: u.name || email, avatar_url: u.picture ?? null }, admin || !!invite);
-      if (admin) await primaryWorkspace(db, account);
+        { email, display_name: u.name || email, avatar_url: u.picture ?? null }, true);
+      // Pending memberships are linked by login, so only someone with no workspace gets a Personal one.
+      if (!invite) await primaryWorkspace(db, account);
       return account;
     });
     const maxAge = 7 * 86400;
-    setCookie(c, cookie, await seal(c.env, cookie, admin ? 'bootstrap:' + user.id : user.id, maxAge, user.session_epoch), { ...options, maxAge });
+    setCookie(c, cookie, await seal(c.env, cookie, user.id, maxAge, user.session_epoch), { ...options, maxAge });
     return c.redirect(next);
   });
   app.post('/auth/logout', async (c) => {
     if (getCookie(c, cookie)) {
       await c.var.db.transaction(async db => {
         const principal = await human(c, db).catch(error => {
-          if (error instanceof Problem && (error.status === 401 || error.status === 403)) return;
+          if (error instanceof Problem && error.status === 401) return;
           throw error;
         });
         if (principal)

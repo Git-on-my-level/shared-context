@@ -48,11 +48,11 @@ Run the migration as `hub_runtime`. The fallback grants the shared executor acce
 
 1. Use Node 22.13+ and install dependencies with `npm install`. Copy `.dev.vars.example` to `.dev.vars` for local secrets.
 2. Set `DATABASE_URL`, a random `SESSION_SECRET` of at least 32 characters, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Register `${APP_ORIGIN}/auth/google/callback` with Google. Set `APP_ORIGIN` without a trailing slash. The local default is `http://localhost:8787`.
-3. Set `ALLOWED_EMAILS` to comma-separated bootstrap Google accounts. Existing users, pending members and holders of active invites can also sign in. A blank list admits no new strangers.
+3. Signups are open: any verified Google account can sign in. A new user gets a `Personal` workspace unless they already belong to one or are following an invite. `ALLOWED_EMAILS` no longer has any effect and can be left unset.
 4. Configure a private Neon S3 bucket. Set `S3_ENDPOINT` to its HTTPS endpoint before the bucket path, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`. The Worker signs path-style PUT, HEAD and GET requests.
-5. Run `npm run dev`. For production, set `APP_ORIGIN` and `ALLOWED_EMAILS` in the Cloudflare dashboard (they are deliberately absent from `wrangler.toml`, which also sets `keep_vars = true`, so a plain `wrangler deploy` cannot overwrite them) and store sensitive values with `wrangler secret put`. Keep local credentials and signed URLs private.
+5. Run `npm run dev`. For production, set `APP_ORIGIN` in the Cloudflare dashboard (it is deliberately absent from `wrangler.toml`, which also sets `keep_vars = true`, so a plain `wrangler deploy` cannot overwrite it) and store sensitive values with `wrangler secret put`. Keep local credentials and signed URLs private.
 
-The Worker adds a strict Content-Security-Policy to every HTML response, including ones served from static assets, and exposes `GET /api/health` (`{ ok, db }`, 503 when the database is unreachable) for uptime checks. `public/robots.txt` disallows crawlers.
+The Worker adds a strict Content-Security-Policy to every HTML response, including ones served from static assets, and exposes `GET /api/health` (`{ ok, db }`, 503 when the database is unreachable) for uptime checks. `GET /` serves `public/landing.html` to visitors without a session cookie and the app to everyone else. `public/robots.txt` lets crawlers index the landing page and agent docs, and keeps them out of `/api/`, `/auth/`, `/invite/`, `/oauth/` and `/mcp`.
 
 ## Workspaces and invites
 
@@ -195,7 +195,7 @@ Vitest runs offline through the Worker and a SQLite test adapter with simulated 
 
 - **Postgres** is [PGlite](https://pglite.dev) (Postgres compiled to WASM). It applies the SQL migrations unmodified. Data is in memory by default. Set `DEV_PG_DIR=.dev-pg` to persist it.
 - **Files** go to a local S3 stand-in that serves the presigned PUT, GET and HEAD calls the Worker makes under `/__dev/s3/`. Files are in memory, or in `DEV_S3_DIR` (default `.dev-s3` when `DEV_PG_DIR` is set).
-- **Sign-in** uses a local account picker in place of Google. The Worker still runs its real OAuth callback, allowlist and invite checks. A fresh database is seeded with `owner@`, `admin@` and `member@dev.local` in a `dev` workspace, plus an email invite for `invitee@dev.local`. Its link is printed at startup. Any other email can be typed in.
+- **Sign-in** uses a local account picker in place of Google. The Worker still runs its real OAuth callback and invite checks. A fresh database is seeded with `owner@`, `admin@` and `member@dev.local` in a `dev` workspace, plus an email invite for `invitee@dev.local`. Its link is printed at startup. Any other email can be typed in.
 - Open `http://localhost:8787` (`DEV_PORT` changes the port). The MCP endpoint is `http://localhost:8787/mcp`. Mint a token on the Agents tab.
 
 The dev entrypoint lives in `dev/` and binds to loopback only. It rejects foreign `Host` headers and refuses to start with `NODE_ENV=production`. `src/index.ts` never imports it, so the deployed bundle contains none of it. `test/dev-local.test.ts` builds the Worker and checks this.

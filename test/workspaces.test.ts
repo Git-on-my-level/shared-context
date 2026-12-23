@@ -46,7 +46,7 @@ test('membership roles, pending linking, scoped admin visibility and direct data
   const b = f.api(await f.login(email));
   const me = await b('/me');
   assert.equal((await f.a(members)).members[1].user_id, me.user.id);
-  assert.equal((await b('/workspaces')).workspaces[0].role, 'member');
+  assert.deepEqual((await b('/workspaces')).workspaces.map((w: { role: string }) => w.role), ['member']);
   assert.deepEqual((await b(path + '/circles')).circles, []);
   await b(members, 'GET', undefined, 403);
   await b(members, 'POST', { email: 'friend@example.test', role: 'member' }, 403);
@@ -86,17 +86,16 @@ test('last signed-in workspace owner survives deletion, demotion and pending own
   assert.equal((await b(path)).members.length, 1);
 });
 
-test('with an empty bootstrap list, existing accounts and pending circle members can sign in', async () => {
+test('pending circle members sign in without an extra Personal workspace', async () => {
   const f = fixture();
-  await f.login();
-  f.env.ALLOWED_EMAILS = '';
-  await f.login(email, 403);
   const a = f.api(await f.login());
   await a('/circles', 'POST', { name: 'Shared' }, 201);
   await a('/circles/shared/members', 'POST', { email, role: 'reader' }, 201);
   const guest = f.api(await f.login(email));
   assert.equal((await guest('/me')).circles[0].role, 'reader');
-  const [workspace] = (await guest('/workspaces')).workspaces;
+  const { workspaces } = await guest('/workspaces');
+  assert.equal(workspaces.length, 1);
+  const [workspace] = workspaces;
   assert.equal(workspace.role, 'member');
   assert.equal(workspace.circles_count, 1);
   await guest('/circles', 'POST', { name: 'Mine' }, 403);

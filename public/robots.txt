@@ -1,6 +1,14 @@
 User-agent: *
+Allow: /
+Allow: /landing.css
+Allow: /landing.js
 Allow: /llms.txt
 Allow: /agents.md
 Allow: /.well-known/mcp.json
 Allow: /sc-mcp.mjs
-Disallow: /
+Disallow: /api/
+Disallow: /auth/
+Disallow: /signin
+Disallow: /invite/
+Disallow: /oauth/
+Disallow: /mcp

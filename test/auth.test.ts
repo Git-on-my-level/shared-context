@@ -3,11 +3,27 @@ import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
 import { fixture, setup, origin, json } from './fixture.ts';
 
-test('verified Google email, allowlist, state and cookie integrity', async () => {
+test('any verified Google account signs up and owns one Personal workspace', async () => {
   const f = fixture();
-  await f.login('stranger@example.test', 403);
+  for (const allowed of ['someone@example.test', '', undefined]) {
+    f.env.ALLOWED_EMAILS = allowed;
+    const email = 'stranger-' + (allowed ?? 'unset').length + '@example.test';
+    for (let visit = 0; visit < 2; visit++) {
+      const stranger = f.api(await f.login(email));
+      const { workspaces } = await stranger('/workspaces');
+      assert.deepEqual(workspaces.map((w: { name: string; role: string }) => [w.name, w.role]), [['Personal', 'owner']]);
+      assert.deepEqual((await stranger('/circles')).circles, []);
+    }
+  }
+  const cookie = await f.login('stranger-0@example.test');
+  const { value } = JSON.parse(Buffer.from(cookie.split('=')[1].split('.')[0], 'base64url').toString());
+  assert.equal(value, (await f.api(cookie)('/me')).user.id);
+});
+test('verified Google email, state and cookie integrity', async () => {
+  const f = fixture();
   f.profile.email_verified = false;
-  await f.login(undefined, 403);
+  await f.login('stranger@example.test', 403);
+  assert.equal(f.sql.prepare('SELECT count(*) n FROM users').get()?.n, 0);
   f.profile.email_verified = true;
   const start = await f.request('/auth/google');
   const state = start.headers.get('set-cookie')!.split(';')[0];
@@ -18,8 +34,6 @@ test('verified Google email, allowlist, state and cookie integrity', async () =>
   const cookie = await f.login('ALICE@example.test');
   assert.equal((await f.api(cookie)('/me')).user.email, 'alice@example.test');
   await f.api(cookie + 'invalid')('/me', 'GET', undefined, 401);
-  f.env.ALLOWED_EMAILS = 'someone@example.test';
-  await f.api(cookie)('/me', 'GET', undefined, 403);
   await json(await f.request('/auth/google?next=https://attacker.test'), 400);
 });
 test('cookie mutations require same origin and JSON', async () => {
@@ -202,7 +216,9 @@ test('logout increments the session epoch and revokes copied and legacy cookies'
   const payload = Buffer.from(JSON.stringify({ value: 'bootstrap:' + f.user.id, exp: Date.now() + 60000 })).toString('base64url');
   const signature = createHmac('sha256', f.env.SESSION_SECRET).update('__Host-sc.' + payload).digest('base64url');
   const legacy = '__Host-sc=' + payload + '.' + signature;
-  await f.api(legacy)('/me');
+  // A bootstrap: session from before open signups works whatever ALLOWED_EMAILS says.
+  f.env.ALLOWED_EMAILS = 'someone@example.test';
+  assert.equal((await f.api(legacy)('/me')).user.id, f.user.id);
   const logout = await f.request('/auth/logout', { method: 'POST', headers: { origin, cookie: f.cookie } });
   assert.deepEqual(await json(logout), { ok: true });
   assert.match(logout.headers.get('set-cookie')!, /Max-Age=0/);

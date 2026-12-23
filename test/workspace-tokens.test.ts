@@ -111,7 +111,7 @@ test('UI keeps strict CSP, drops template picker and schema toggle, and assets r
   const page = await f.request('/');
   assert.equal(page.headers.get('content-security-policy'), csp);
   assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval/);
-  assert.equal(page.headers.get('cache-control'), 'no-cache');
+  assert.equal(page.headers.get('cache-control'), 'private, no-cache');
   f.env.ASSETS.fetch = async () => new Response('x', { headers: { 'content-type': 'application/javascript', 'cache-control': 'public, max-age=3600' } });
   assert.equal((await f.request('/app.js')).headers.get('cache-control'), 'no-cache');
   assert.equal((await f.request('/app.css')).headers.get('cache-control'), 'no-cache');
