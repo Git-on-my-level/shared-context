@@ -1,6 +1,18 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-23.3',
+    date: '2026-12-23',
+    title: 'Webhook delivery deadline and header validation',
+    summary: 'Webhook attempts share a 25-second delivery budget. Auth headers reject reserved Content-Encoding and Expect names and values with leading or trailing whitespace. If a stored header becomes unreadable after key rotation, re-register with an explicit auth_header or null.',
+  },
+  {
+    version: '2026-12-23.2',
+    date: '2026-12-23',
+    title: 'Webhook authentication and retries',
+    summary: 'Signed circle webhooks can send an optional sealed auth_header such as Authorization. Transient delivery failures get up to three attempts with the same delivery ID. The agent guide shows how to poll from scheduled runs or receive a signed webhook.',
+  },
+  {
     version: '2026-12-23.1',
     date: '2026-12-23',
     title: 'Live guidance and thin setup prompts',

@@ -8,7 +8,7 @@ import { bytes } from './crypto.ts';
 import { containsNul, nulInput, isJsonContentType } from './http.ts';
 import { context, type Hub } from './context.ts';
 import { discoverIndex } from './discover-index.ts';
-import { reaches as reachesForEvent, Problem, check, validationIssues, discover, query, commit, history, fileAction, projectionAction, changesInput, webhookAction } from './model.ts';
+import { reaches as reachesForEvent, Problem, check, validationIssues, discover, query, commit, history, fileAction, projectionAction, changesInput, webhookAction, webhookInput } from './model.ts';
 import { scheduleWebhooks, type CommitEvent } from './webhooks.ts';
 import { sqlError } from './sql-errors.ts';
 import { proposalInput } from './proposals.ts';
@@ -124,7 +124,7 @@ const tools = [
   tool(
     'webhooks',
     'Manage webhooks', destructive,
-    'Receive signed JSON summaries {event, circle, circle_id, head, commit_id, agent, summary, tables_touched, at} after commits and reverts. Read access is enough to register. Actions are list, create (url, optional tables_filter and ignore_self) and delete (webhook_id, for the creating token or a circle owner or workspace admin with write scope). Create upserts by circle, user and normalized URL. Re-registration returns the same ID and a new signing secret, replaces the filters, re-enables delivery and attaches it to the calling token. Only new rows count toward the 20-per-circle limit. Use SQL identifiers for tables_filter. Missing tables produce warnings. ignore_self defaults to true and skips commits from the creating token. List reports paused: "creator token expired" for naturally expired creator tokens. Public HTTPS is required on port 443 or ports 1024 and above, excluding internal service ports 6379, 5432, 3306, 27017, 11211, 2375, 2379 and 9200. Headers include X-Shared-Context-Event, X-Shared-Context-Delivery (UUID) and X-Shared-Context-Signature (sha256=<hex HMAC-SHA256 of the raw body keyed with the secret>). Verify the signature before processing. Delivery is best effort without retries. Use changes to catch up after a gap. Delivery disables after 50 consecutive failures.',
+    'Receive signed JSON summaries {event, circle, circle_id, head, commit_id, agent, summary, tables_touched, at} after commits and reverts. Read access is enough to register. Actions are list, create (url, optional tables_filter, ignore_self and auth_header) and delete (webhook_id, for the creating token or a circle owner or workspace admin with write scope). Create upserts by circle, user and normalized URL. Re-registration returns the same ID and a new signing secret, replaces the filters, re-enables delivery and attaches it to the calling token. Pass auth_header {name, value} to set or replace a static receiver header, omit it to keep the stored header, or pass null to clear it. If a server key rotation makes the stored header unreadable, re-register with an explicit auth_header {name, value} or null. Create and list show only has_auth_header and auth_header_name for this credential. Only new rows count toward the 20-per-circle limit. Use SQL identifiers for tables_filter. Missing tables produce warnings. ignore_self defaults to true and skips commits from the creating token. List reports paused: "creator token expired" for naturally expired creator tokens. Public HTTPS is required on port 443 or ports 1024 and above, excluding internal service ports 6379, 5432, 3306, 27017, 11211, 2375, 2379 and 9200. Headers include X-Shared-Context-Event, X-Shared-Context-Delivery (UUID) and X-Shared-Context-Signature (sha256=<hex HMAC-SHA256 of the raw body keyed with the secret>). Verify the signature before processing and deduplicate by delivery ID. Delivery is best effort with up to three attempts on transient failures within a shared 25-second delivery budget, using the same delivery ID and signature. Use changes to catch up after a gap. Delivery disables after 50 consecutive failures.',
     webhookAction,
     (h, s) => h.webhooks(s),
   ),
@@ -349,6 +349,10 @@ export function mcp(app: Hono<Bindings>) {
           case 'tools/list':
             return reply(id, { tools: tools.map((t) => t.definition), ...(modern ? { ttlMs: 300000, cacheScope: 'private' } : {}) });
           case 'tools/call': {
+            if (makeWebhook && 'auth_header' in args) {
+              check(webhookInput.shape.auth_header.safeParse(args.auth_header).success, 400,
+                'Invalid auth_header. Use an allowed HTTP header name and 1 to 2048 Latin-1 characters without control characters or leading or trailing whitespace, or null to clear it');
+            }
             if (containsNul(params.arguments)) return failure(id, -32602, nulInput);
             const t = tools.find((t) => t.definition.name === params.name);
             if (!t) return failure(id, -32602, 'Unknown tool');
