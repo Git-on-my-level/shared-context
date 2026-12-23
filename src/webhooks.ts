@@ -172,7 +172,7 @@ export function formatCommit(r: CommitRow) {
   };
 }
 export type ChangesInput = { since_head?: number; limit: number; tables?: string[] };
-export async function changes(q: Query, c: Pick<Circle, 'id' | 'slug'>, input: ChangesInput, byteBudget = LIST_BYTES) {
+export async function changes(q: Query, c: Pick<Circle, 'id' | 'slug'> & Partial<Pick<Circle, 'workspace_slug'>>, input: ChangesInput, byteBudget = LIST_BYTES) {
   const sinceHead = input.since_head ?? 0;
   // Pin the page to the head read first, so a commit landing mid-request is never skipped.
   const [state] = await q<{ head: number | string }>(
@@ -181,7 +181,7 @@ export async function changes(q: Query, c: Pick<Circle, 'id' | 'slug'>, input: C
   );
   const current = Number(found(state).head);
   if (sinceHead > current)
-    throw new Problem(400, 'since_head exceeds the current head', { current_head: current, since_head: sinceHead });
+    throw new Problem(400, `since_head exceeds the current head for circle "${c.workspace_slug ? c.workspace_slug + "/" : ""}${c.slug}" (current_head: ${current})`, { current_head: current, since_head: sinceHead });
   const params: unknown[] = [c.id, sinceHead, current, input.limit + 1];
   const tables = input.tables?.length ? input.tables : undefined;
   if (tables) params.push(tables);
@@ -237,10 +237,10 @@ export async function changes(q: Query, c: Pick<Circle, 'id' | 'slug'>, input: C
 
 export async function multiChanges(
   q: Query,
-  resolve: (key: string) => Pick<Circle, 'id' | 'slug'> | Promise<Pick<Circle, 'id' | 'slug'>>,
+  resolve: (key: string) => Pick<Circle, 'id' | 'slug' | 'workspace_slug'> | Promise<Pick<Circle, 'id' | 'slug' | 'workspace_slug'>>,
   input: ChangesInput & { circles: string[]; since_heads?: Record<string, number> },
 ) {
-  const requested = new Map<string, { key: string; circle: Pick<Circle, 'id' | 'slug'> }>();
+  const requested = new Map<string, { key: string; circle: Pick<Circle, 'id' | 'slug' | 'workspace_slug'> }>();
   for (const key of new Set(input.circles)) {
     const circle = await resolve(key);
     if (!requested.has(circle.id)) requested.set(circle.id, { key, circle });
@@ -302,7 +302,7 @@ export type Creator = { user_id: string; token_id: string | null };
 export const createdBy = (w: Pick<WebhookRow, 'created_by_token_id' | 'created_by_user_id'>, by: Creator) =>
   by.token_id ? w.created_by_token_id === by.token_id : w.created_by_user_id === by.user_id;
 // Only the creator sees the full URL (it may carry a receiver token); others see its origin.
-export function formatWebhook(w: WebhookRow, c: Pick<Circle, 'id' | 'slug'>, access: { can_delete: boolean; mine: boolean }) {
+export function formatWebhook(w: WebhookRow, c: Pick<Circle, 'id' | 'slug'> & Partial<Pick<Circle, 'workspace_slug'>>, access: { can_delete: boolean; mine: boolean }) {
   return {
     id: w.id,
     circle: c.slug,

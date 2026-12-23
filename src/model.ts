@@ -116,6 +116,7 @@ export const discover = z.strictObject({
   ...selector,
   detail: z.enum(['summary', 'full']).optional(),
   include_archived: z.boolean().optional(),
+  tables: z.array(z.string().trim().min(1).max(63)).max(100).optional(),
   format: z.enum(['index', 'json']).optional(),
 });
 export const query = z.strictObject({
@@ -216,7 +217,7 @@ export const projectionInput = z.strictObject({
   select_sql: z.string().trim().min(1).max(50_000),
 });
 const projectionFields = {
-  list: ['circle'],
+  list: ['circle', 'offset'],
   create: ['source_circle', 'target_circle', 'view_name', 'select_sql'],
   revoke: ['projection_id'],
 } as const;
@@ -230,6 +231,7 @@ export const projectionAction = z
     view_name: viewName.optional(),
     select_sql: z.string().trim().min(1).max(50_000).optional(),
     projection_id: id.optional(),
+    offset: z.int().min(0).optional(),
   })
   .superRefine((v, ctx) => {
     const used: readonly string[] = projectionFields[v.action];
@@ -242,13 +244,13 @@ export const projectionAction = z
   })
   .transform((v): ProjectionAction =>
     v.action === 'list'
-      ? { action: 'list', circle: v.circle }
+      ? { action: 'list', circle: v.circle, offset: v.offset }
       : v.action === 'create'
         ? { action: 'create', source_circle: v.source_circle!, target_circle: v.target_circle!, view_name: v.view_name!, select_sql: v.select_sql! }
         : { action: 'revoke', projection_id: v.projection_id! },
   );
 export type ProjectionAction =
-  | { action: 'list'; circle?: string }
+  | { action: 'list'; circle?: string; offset?: number }
   | { action: 'create'; source_circle: string; target_circle: string; view_name: string; select_sql: string }
   | { action: 'revoke'; projection_id: string };
 // Pull feed of commits after a head (the circle's commit sequence number), oldest first.
@@ -332,6 +334,7 @@ export type User = { id: string; email: string; display_name: string; avatar_url
 export type Circle = {
   workspace_id: string;
   workspace_slug: string;
+  workspace_name: string;
   id: string;
   slug: string;
   name: string;
@@ -387,8 +390,8 @@ export type Seen = { host?: string; client?: string };
 export type Grant = Pick<Token, 'scopes' | 'allowed_circle_ids' | 'workspace_id'>;
 export interface Store {
   query: Query;
-  login(profile: Omit<User, 'id'>, admitted: boolean): Promise<User>;
-  user(id: string): Promise<User | undefined>;
+  login(profile: Omit<User, 'id'>, admitted: boolean): Promise<User & { session_epoch: number }>;
+  user(id: string): Promise<(User & { session_epoch: number }) | undefined>;
   authenticate(hash: string, seen?: Seen): Promise<Token | undefined>;
   register(c: ClientInfo): Promise<void>;
   client(id: string): Promise<ClientInfo | undefined>;

@@ -99,6 +99,9 @@ test('multi-circle changes canonicalizes aliases and rejects invalid or conflict
       assert.equal(page.circles[0].changes[0].head, 2);
       assert.deepEqual(page.next_since_heads, { [handle]: 2 });
     }
+    const future = await call({ circles: [handle], since_heads: { [handle]: 99 } }, 400);
+    assert.ok(future.error.includes(handle));
+    assert.match(future.error, /current_head: 2/);
     assert.match((await call({ circles: [handle], since_heads: { missing: 1 } }, 400)).error, /does not resolve/);
     assert.match((await call({ circles: [handle], since_heads: { family: 1, [f.circle.id]: 2 } }, 400)).error, /Conflicting/);
   }

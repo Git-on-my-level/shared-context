@@ -131,6 +131,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
 
   let depth = 0;
   const from = new Set<number>();
+  const relationGroups = new Set<number>();
   const qualifiers = new Set<string>();
   // A dot outside a relation position is only a table/alias-qualified column.
   if (target >= 0) qualifiers.add(w[target]);
@@ -196,7 +197,15 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
       );
       returning = true;
     }
-    if (name === '(') depth++;
+    if (name === '(') {
+      const grouped = ['from', 'join', 'using', 'only', 'lateral'].includes(prev) ||
+        relationGroups.has(i - 1) || (prev === ',' && from.has(depth));
+      depth++;
+      if (grouped && !['select', 'with', 'values'].includes(next)) {
+        relationGroups.add(i);
+        from.add(depth);
+      }
+    }
     if (name === ')') {
       from.delete(depth);
       depth--;
@@ -234,7 +243,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
         ['from', 'join', 'into', 'update', 'references', 'table', 'view', 'only', 'using'].includes(
           w[i - 2],
         ) ||
-        i - 1 === target ||
+        i - 1 === target || relationGroups.has(i - 2) ||
         (w[i - 2] === ',' && from.has(depth));
       if (read && aliases.has(prev) && relation) parts[i - 1] = aliases.get(prev)!;
       else

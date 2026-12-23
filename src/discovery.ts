@@ -5,7 +5,7 @@ import type { Bindings } from './auth.ts';
 // beyond the origin, so they are served without auth and are safe to cache and fetch cross-origin.
 // Keep publicTools in step with the tools in mcp.ts (a test checks it).
 export const publicTools = [
-  { name: 'discover', summary: 'Start here: list accessible circles, permissions, integer head and tables or views, or inspect one circle.' },
+  { name: 'discover', summary: 'Start here: list accessible circles, permissions, integer head and tables or views, or inspect one circle. Use tables to narrow the schema detail.' },
   { name: 'query', summary: 'Run one read-only SELECT with $1 parameters, optionally across circles.' },
   { name: 'commit', summary: 'Apply an atomic SQL batch in a circle with a required message. Empty claims return the current head. Pass the integer head as expected_head for writes that depend on what you read.' },
   { name: 'history', summary: 'Filter the commit log by author (email or case-insensitive label), agent (exact label), or token_id (UUID). Entries include author_token_id. Read bounded diff or blame. Authors with write access and circle owners can revert recorded row changes.' },
@@ -22,7 +22,7 @@ const webhookRegistration =
 const webhookPorts =
   'Webhook URLs use public HTTPS on port 443 or ports 1024 and above, excluding 6379, 5432, 3306, 27017, 11211, 2375, 2379 and 9200.';
 const inviteDefaults =
-  'Workspace invites default to a seven-day expiry. Email-bound invites and invites granting circle ownership default to one use. Other invites default to unlimited uses. Explicit limits override these defaults. Redemption skips archived circle grants while still granting workspace membership and any active circle grants.';
+  'Workspace invites default to a seven-day expiry. Email-bound invites and invites granting circle ownership or workspace owner/admin access default to one use (max_uses = 1). Other invites default to unlimited uses. Explicit limits override these defaults. Redemption skips archived circle grants while still granting workspace membership and any active circle grants.';
 
 // APP_ORIGIN wins so a custom domain stays canonical; otherwise use whatever origin served the request.
 export const originOf = (env: { APP_ORIGIN?: string }, requestUrl: string) =>
@@ -30,9 +30,11 @@ export const originOf = (env: { APP_ORIGIN?: string }, requestUrl: string) =>
 
 function credentialSteps(origin: string) {
   return [
+    'MCP OAuth access tokens are short-lived (1 hour). For long-lived agents, including agents running in ephemeral environments, exchange a bootstrap code for a durable agent token (sc_...) and store it in a host-managed secret when available.',
+    '',
     '1. Detect your runtime. Prefer native MCP OAuth (PKCE), a host-managed connector, or a host-provided `SHARED_CONTEXT_TOKEN` for this hub and the requested access.',
     '2. If needed, exchange the single-use setup code (scb_..., valid 10 minutes) once at POST ' + origin + '/api/tokens/exchange. Use a writable host secret store if available. Otherwise, if your home persists across sessions, save the token in a private credential file such as `~/.config/shared-context/<workspace>.token` with mode 0600.',
-    '3. If your sandbox or container is ephemeral and has no durable secret store, warn your human at setup that access is session-only and will not survive a fresh turn or container reset. Point them to MCP OAuth or a host-managed secret or connector for durable access. Keep the credential only in memory or the current process environment.',
+    '3. If your sandbox or container is ephemeral and has no durable secret store, warn your human at setup that access is session-only and will not survive a fresh turn or container reset. Use a host-managed secret or connector for durable access. Keep the credential only in memory or the current process environment.',
     '',
     'Never put permanent credentials in prompts, commits, logs, or circle file storage. Never reuse a consumed code. Send tokens to the hub as `Authorization: Bearer <token>`.',
   ];
@@ -130,7 +132,7 @@ export function agentsMd(origin: string) {
     '',
     ...publicTools.map((t) => '- `' + t.name + '`: ' + t.summary),
     '',
-    'Always start with `discover`. It returns circles, your permissions, each circle\'s integer `head` and `head_commit_id`, `allow_agent_ddl` and its tables and views. A new circle may have nothing but the built-in `files` table; design a few clean typed tables from the circle\'s purpose.',
+    'Always start with `discover`. It returns circles, your permissions, each circle\'s integer `head` and `head_commit_id`, `allow_agent_ddl` and its tables and views. Pass `circle` and `tables` for specific table columns. REST accepts repeated or comma-separated `tables` on `GET /api/discover`. A new circle may have nothing but the built-in `files` table; design a few clean typed tables from the circle\'s purpose.',
     '',
     '### Query',
     '',

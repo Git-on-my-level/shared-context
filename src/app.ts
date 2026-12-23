@@ -52,8 +52,11 @@ export function createApp(
         'Invalid origin',
       );
     // A bare curl -X POST to the exchange sends no body and no Content-Type; any body it does send must be JSON.
-    const bare = path === exchangePath && !c.req.header('content-type');
-    if (path.startsWith('/api/') && ['POST', 'PATCH'].includes(c.req.method) && !bare)
+    const bareExchange = path === exchangePath && !c.req.header('content-type');
+    const emptyLifecycle = c.req.method === 'POST' &&
+      /^\/api\/circles\/[^/]+\/(archive|unarchive)$/.test(path) &&
+      !isJsonContentType(c.req.header('content-type')) && !(await c.req.text());
+    if (path.startsWith('/api/') && ['POST', 'PATCH'].includes(c.req.method) && !bareExchange && !emptyLifecycle)
       check(isJsonContentType(c.req.header('content-type')), 415, 'JSON required');
     const url = new URL(c.req.url);
     if (url.pathname.includes('%00') || [...url.searchParams].some(containsNul))
