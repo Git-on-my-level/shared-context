@@ -23,6 +23,7 @@ psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/008_table_a
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/009_concurrent_commit_seq.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/010_membership_root.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/011_token_history_rotation.sql
+psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/012_workspace_slugs_archive.sql
 ```
 
 Migration 003 is re-runnable. It adds `circles.allow_agent_ddl` (existing circles keep `true`), the `bootstrap_tokens` table and a radar index. Migration 004 is additive and re-runnable: it adds nullable `agent_tokens.workspace_id` for workspace-wide tokens. Migration 007 is additive and re-runnable: it numbers each circle's commits (`commits.seq`, the `head` used by `changes`, backfilled in commit order and assigned by a trigger for commits from an older Worker) and adds the `circle_webhooks` table. Apply it before deploying the Worker that uses it. Migration 011 is additive and re-runnable. It adds durable commit attribution by token ID and stores reusable pending rotation codes in the private bootstrap table.
@@ -112,6 +113,10 @@ A new circle is just a name and an optional one-sentence purpose. Humans only co
 The `template` field on `POST /api/workspaces/:slug/circles` is optional and defaults to `starter` (the files table above). The older names `core`, `family`, `team-knowledge`, `agent-fleet` and `blank` still work for API callers, and `allow_agent_ddl` can still be set explicitly with `POST` or `PATCH /api/circles/:slug`. The web app no longer exposes either. A circle where it is `false` stays locked for agents and returns a 403 tool error that says how to change it. `GET /api/circle-templates` lists the templates.
 
 Static assets are served with `Cache-Control: no-cache`, so browsers revalidate on every load and a normal reload picks up a new deploy.
+
+Circle slugs are unique within a workspace. Use `workspace/slug` or the circle ID when a bare slug matches multiple accessible circles. Circle owners and workspace admins can archive or unarchive through `POST /api/circles/:slug/archive` and `POST /api/circles/:slug/unarchive` with a human session. Archived circles remain readable by explicit reference and return `409 circle_archived` for writes. Pass `include_archived=true` to circle listings or `include_archived: true` to MCP `discover` to see them alongside active circles.
+
+Radar reports `commits_7d` for commits, `rows_written_7d` for audited row changes, and `table_writes_7d` for table write activity alongside `reads_7d`.
 
 **Overview** (`GET /api/workspaces/:slug/radar`) is a read-only map of the workspace: a treemap sized by storage and colored by last write, a storage tree per circle and table with row counts and overdue `review_by` rows, and a feed of recent commits. Each circle page shows the same shapes through `GET /api/circles/:slug/summary`. Neither returns row contents.
 

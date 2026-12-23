@@ -149,10 +149,10 @@ test('circle status never renders a literal "null" when the trend is quiet', asy
   }
 });
 
-test('the setup prompt calls discover with the selected circle when supplied', async () => {
+test('the setup prompt calls discover with the selected circle ID when supplied', async () => {
   const buildPrompt = load<(o: Record<string, unknown>) => string>('buildPrompt');
   const options = { origin: 'https://hub.test', workspaceName: 'Personal', bootstrap: { code: 'scb_CODE' } };
   assert.match(buildPrompt(options), /^1\. Call discover\.$/m);
-  assert.match(buildPrompt({ ...options, circle: { slug: 'family', name: 'Family' } }),
-    /^1\. Call discover \{"circle":"family"\}\.$/m);
+  assert.match(buildPrompt({ ...options, circle: { id: 'a7f45f89-4a75-4e8f-91fb-5ff15643b627', slug: 'family', name: 'Family' } }),
+    /^1\. Call discover \{"circle":"a7f45f89-4a75-4e8f-91fb-5ff15643b627"\}\.$/m);
 });

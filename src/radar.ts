@@ -2,7 +2,7 @@ import type { Hono } from 'hono';
 import { human, type Bindings, type Ctx } from './auth.ts';
 import { scheduleUsage } from './usage.ts';
 import { workspace } from './workspaces.ts';
-import { circleKey, found, foundCircle, matchesCircle, slug, type Principal, type Store } from './model.ts';
+import { circleKey, found, resolveCircle, slug, type Principal, type Store } from './model.ts';
 
 // High-level, read-only "disk usage tree" for humans: footprint, momentum and
 // freshness per circle and table. Never returns row contents. Table names,
@@ -64,7 +64,7 @@ function fileKind(mime: string) {
   return 'other';
 }
 
-type Activity = { reads_7d: number; writes_7d: number; reads_30d: number; writes_30d: number };
+type Activity = { reads_7d: number; table_writes_7d: number; reads_30d: number; table_writes_30d: number };
 type Lean = 'read' | 'write' | 'mixed' | 'idle';
 // Which way recent agent traffic leans: two-thirds or more of one kind reads as that kind.
 export function lean(reads: number, writes: number): Lean {
@@ -74,15 +74,15 @@ export function lean(reads: number, writes: number): Lean {
   if (writes * 3 >= total * 2) return 'write';
   return 'mixed';
 }
-const emptyActivity = (): Activity => ({ reads_7d: 0, writes_7d: 0, reads_30d: 0, writes_30d: 0 });
+const emptyActivity = (): Activity => ({ reads_7d: 0, table_writes_7d: 0, reads_30d: 0, table_writes_30d: 0 });
 function addActivity(into: Activity, from: Activity) {
   into.reads_7d += from.reads_7d;
-  into.writes_7d += from.writes_7d;
+  into.table_writes_7d += from.table_writes_7d;
   into.reads_30d += from.reads_30d;
-  into.writes_30d += from.writes_30d;
+  into.table_writes_30d += from.table_writes_30d;
   return into;
 }
-const withLean = (a: Activity) => ({ ...a, lean: lean(a.reads_7d, a.writes_7d) });
+const withLean = (a: Activity) => ({ ...a, lean: lean(a.reads_7d, a.table_writes_7d) });
 
 async function guarded<T>(db: Store, name: string, fallback: T, fn: () => Promise<T>) {
   // A failing catalog probe must not abort the surrounding transaction.
@@ -154,6 +154,7 @@ export type RadarScope = {
   workspaceId?: string;
   circleId?: string;
   pulse?: number;
+  includeArchived?: boolean;
 };
 
 export async function radar(db: Store, scope: RadarScope) {
@@ -166,9 +167,10 @@ export async function radar(db: Store, scope: RadarScope) {
      FROM circles c JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$1
      LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=w.user_id
      WHERE ($2::uuid IS NULL OR c.workspace_id=$2) AND ($3::uuid IS NULL OR c.id=$3)
+       AND ($4 OR c.archived_at IS NULL)
        AND (m.user_id IS NOT NULL OR ($2::uuid IS NOT NULL AND w.role IN ('owner','admin')))
      ORDER BY c.slug`,
-    [scope.user.id, scope.workspaceId ?? null, scope.circleId ?? null],
+    [scope.user.id, scope.workspaceId ?? null, scope.circleId ?? null, scope.includeArchived ?? false],
   );
   const ids = circles.map((c) => c.id);
   const data = new Set(circles.filter((c) => c.role).map((c) => c.id));
@@ -181,8 +183,8 @@ export async function radar(db: Store, scope: RadarScope) {
         `SELECT circle_id,count(*)::float8 AS commits_total,max(created_at) AS last_commit_at,
           sum(CASE WHEN created_at>$2 THEN 1 ELSE 0 END)::float8 AS commits_7d,
           sum(CASE WHEN created_at>$3 THEN 1 ELSE 0 END)::float8 AS commits_30d,
-          sum(CASE WHEN created_at>$2 THEN row_changes_count ELSE 0 END)::float8 AS writes_7d,
-          sum(CASE WHEN created_at>$3 THEN row_changes_count ELSE 0 END)::float8 AS writes_30d
+          sum(CASE WHEN created_at>$2 THEN row_changes_count ELSE 0 END)::float8 AS rows_written_7d,
+          sum(CASE WHEN created_at>$3 THEN row_changes_count ELSE 0 END)::float8 AS rows_written_30d
          FROM commits WHERE circle_id=ANY($1::uuid[]) GROUP BY circle_id`,
         [ids, recent, month],
       )
@@ -190,8 +192,8 @@ export async function radar(db: Store, scope: RadarScope) {
   const tableStats = dataIds.length
     ? await db.query<Record<string, unknown>>(
         `SELECT circle_id,table_name,max(created_at) AS last_write_at,
-          sum(CASE WHEN created_at>$2 THEN 1 ELSE 0 END)::float8 AS writes_7d,
-          sum(CASE WHEN created_at>$3 THEN 1 ELSE 0 END)::float8 AS writes_30d
+          sum(CASE WHEN created_at>$2 THEN 1 ELSE 0 END)::float8 AS table_writes_7d,
+          sum(CASE WHEN created_at>$3 THEN 1 ELSE 0 END)::float8 AS table_writes_30d
          FROM commit_changes WHERE circle_id=ANY($1::uuid[]) GROUP BY circle_id,table_name`,
         [dataIds, recent, month],
       )
@@ -222,8 +224,8 @@ export async function radar(db: Store, scope: RadarScope) {
         db.query<Record<string, unknown>>(
           `SELECT circle_id,table_name,
             sum(CASE WHEN day>=$2 THEN reads ELSE 0 END)::float8 AS reads_7d,
-            sum(CASE WHEN day>=$2 THEN writes ELSE 0 END)::float8 AS writes_7d,
-            sum(reads)::float8 AS reads_30d,sum(writes)::float8 AS writes_30d
+            sum(CASE WHEN day>=$2 THEN writes ELSE 0 END)::float8 AS table_writes_7d,
+            sum(reads)::float8 AS reads_30d,sum(writes)::float8 AS table_writes_30d
            FROM table_activity_daily WHERE circle_id=ANY($1::uuid[]) AND day>=$3
            GROUP BY circle_id,table_name`,
           [ids, day(RECENT_DAYS - 1), day(TREND_DAYS - 1)],
@@ -234,9 +236,9 @@ export async function radar(db: Store, scope: RadarScope) {
   for (const r of activityRows)
     activity.set(String(r.circle_id) + '\0' + String(r.table_name), {
       reads_7d: n(r.reads_7d),
-      writes_7d: n(r.writes_7d),
+      table_writes_7d: n(r.table_writes_7d),
       reads_30d: n(r.reads_30d),
-      writes_30d: n(r.writes_30d),
+      table_writes_30d: n(r.table_writes_30d),
     });
   const pulse = dataIds.length
     ? await db.query<Record<string, unknown>>(
@@ -282,8 +284,8 @@ export async function radar(db: Store, scope: RadarScope) {
         rows: rowsCount,
         rows_exact: !!count,
         last_write_at: iso(lastWrite),
-        writes_7d: n(changes.writes_7d),
-        writes_30d: n(changes.writes_30d),
+        table_writes_7d: n(changes.table_writes_7d),
+        table_writes_30d: n(changes.table_writes_30d),
         activity: withLean(activity.get(c.id + '\0' + t.name) ?? emptyActivity()),
         freshness: lastWrite ? freshness(lastWrite, now) : rowsCount ? 'quiet' : 'empty',
         review:
@@ -314,8 +316,8 @@ export async function radar(db: Store, scope: RadarScope) {
       commits_total: n(stats.commits_total),
       commits_7d: n(stats.commits_7d),
       commits_30d: n(stats.commits_30d),
-      writes_7d: n(stats.writes_7d),
-      writes_30d: n(stats.writes_30d),
+      rows_written_7d: n(stats.rows_written_7d),
+      rows_written_30d: n(stats.rows_written_30d),
       activity: withLean(circleActivity),
       last_commit_at: iso(lastCommit),
       last_activity_at: iso(last),
@@ -344,7 +346,7 @@ export async function radar(db: Store, scope: RadarScope) {
   const result: Awaited<ReturnType<typeof build>>[] = [];
   for (const c of circles) result.push(await build(c));
   result.sort((a, b) => b.bytes - a.bytes || a.slug.localeCompare(b.slug));
-  const sum = (k: 'bytes' | 'postgres_bytes' | 's3_bytes' | 'rows' | 'tables_count' | 'commits_7d' | 'commits_30d' | 'writes_7d' | 'writes_30d') =>
+  const sum = (k: 'bytes' | 'postgres_bytes' | 's3_bytes' | 'rows' | 'tables_count' | 'commits_7d' | 'commits_30d' | 'rows_written_7d' | 'rows_written_30d') =>
     result.reduce((s, c) => s + c[k], 0);
   const names = new Map(circles.map((c) => [c.id, c]));
   return {
@@ -360,8 +362,8 @@ export async function radar(db: Store, scope: RadarScope) {
       files: result.reduce((s, c) => s + c.files.count, 0),
       commits_7d: sum('commits_7d'),
       commits_30d: sum('commits_30d'),
-      writes_7d: sum('writes_7d'),
-      writes_30d: sum('writes_30d'),
+      rows_written_7d: sum('rows_written_7d'),
+      rows_written_30d: sum('rows_written_30d'),
       activity: withLean(result.reduce((s, c) => addActivity(s, c.activity), emptyActivity())),
       stale_rows: result.reduce((s, c) => s + (c.review?.stale ?? 0), 0),
       freshness: Object.fromEntries(
@@ -404,7 +406,7 @@ export function radarRoutes(app: Hono<Bindings>) {
       c.var.usage.workspace_id = w.id;
       return {
         workspace: { slug: w.slug, name: w.name, role: w.role },
-        ...(await radar(db, { user: p.user, workspaceId: w.id })),
+        ...(await radar(db, { user: p.user, workspaceId: w.id, includeArchived: c.req.query('include_archived') === 'true' })),
       };
     }),
   );
@@ -414,10 +416,10 @@ export function radarRoutes(app: Hono<Bindings>) {
     '/api/circles/:slug/summary',
     read(async (c, db, p) => {
       const key = circleKey.parse(c.req.param('slug'));
-      const meta = foundCircle((await db.memberships(p)).find((entry) => matchesCircle(entry, key)));
+      const meta = resolveCircle(await db.memberships(p, true), key);
       c.var.usage.workspace_id = meta.workspace_id;
       c.var.usage.circle_id = meta.id;
-      const report = await radar(db, { user: p.user, circleId: meta.id, pulse: 15 });
+      const report = await radar(db, { user: p.user, circleId: meta.id, pulse: 15, includeArchived: true });
       const circle = found(report.circles[0]);
       return { circle: { ...circle, head_commit_id: meta.head_commit_id }, pulse: report.pulse, windows: report.windows, generated_at: report.generated_at };
     }),

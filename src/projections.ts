@@ -1,4 +1,4 @@
-import { check, Problem, type Circle, type Principal, type Query } from './model.ts';
+import { lockActiveCircle, check, Problem, type Circle, type Principal, type Query } from './model.ts';
 import { guardQuery, hasSelectWildcard } from './sql-guard.ts';
 import { lockSchema, recordMetaCommit } from './engine.ts';
 
@@ -78,6 +78,8 @@ export async function createProjection(
   const guarded = validateProjectionSql(selectSql);
 
   const ordered = await lockProjectionCircles(q, source.id, target.id);
+
+  for (const id of ordered) await lockActiveCircle(q, id);
 
   const [lockedTarget] = await q<{ allow_agent_ddl: boolean }>(
     'SELECT allow_agent_ddl FROM circles WHERE id=$1',
@@ -171,6 +173,7 @@ export async function revokeProjection(q: Query, proj: ProjectionDetailRow, p: P
   const ordered = await lockProjectionCircles(q, proj.source_circle_id, proj.target_circle_id);
   const [existing] = await q('SELECT id FROM circle_projections WHERE id=$1', [proj.id]);
   check(existing, 404, 'Projection not found');
+  for (const id of ordered) await lockActiveCircle(q, id);
   await q(`DROP VIEW IF EXISTS ${quote('r_' + proj.target_schema)}.${quote(proj.view_name)} CASCADE`);
   await q(`DROP VIEW IF EXISTS ${quote(proj.target_schema)}.${quote(proj.view_name)} CASCADE`);
   await q('DELETE FROM circle_projections WHERE id=$1', [proj.id]);

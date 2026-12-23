@@ -152,16 +152,16 @@ function store(query: Query, readOnly: boolean): Store {
          WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL RETURNING ${tokenFields}`,
         [user, id, hash, prefix ?? null],
       ),
-    async memberships(p) {
+    async memberships(p, includeArchived = false) {
       return query<Circle>(
-        `SELECT c.workspace_id,w.slug workspace_slug,c.id,c.name,c.slug,c.description,c.head_commit_id,c.schema_name,c.role_name,c.shared_executor,c.allow_agent_ddl,m.role,
+        `SELECT c.workspace_id,w.slug workspace_slug,c.id,c.name,c.slug,c.description,c.head_commit_id,c.schema_name,c.role_name,c.shared_executor,c.allow_agent_ddl,c.archived_at,m.role,
         coalesce(h.seq,0) AS head,
         (SELECT count(*)::int FROM circle_members WHERE circle_id=c.id) members_count
         FROM circles c JOIN workspaces w ON w.id=c.workspace_id JOIN circle_members m ON m.circle_id=c.id
         LEFT JOIN commits h ON h.id=c.head_commit_id
         JOIN workspace_members wm ON wm.workspace_id=c.workspace_id AND wm.user_id=m.user_id
-        WHERE m.user_id=$1 ORDER BY c.slug`,
-        [p.user.id],
+        WHERE m.user_id=$1 AND ($2 OR c.archived_at IS NULL) ORDER BY c.slug,w.slug`,
+        [p.user.id, includeArchived],
       );
     },
   };

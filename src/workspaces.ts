@@ -12,9 +12,10 @@ export function makeSlug(name: string, fallback: string) {
  * Explicit slugs are the caller's choice, so a clash is a clear 409. A slug derived from a display name
  * gets -2, -3, ... so two people can both create "Family" without thinking about handles.
  */
-export async function freeSlug(db: Store, table: 'circles' | 'workspaces', base: string, explicit: boolean) {
+export async function freeSlug(db: Store, table: 'circles' | 'workspaces', base: string, explicit: boolean, workspaceId?: string) {
   const rows = await db.query<{ slug: string }>(
-    'SELECT slug FROM ' + table + ' WHERE slug=$1 OR slug LIKE $2', [base, base + '-%']);
+    'SELECT slug FROM ' + table + ' WHERE (slug=$1 OR slug LIKE $2)' + (workspaceId ? ' AND workspace_id=$3' : ''),
+    workspaceId ? [base, base + '-%', workspaceId] : [base, base + '-%']);
   const taken = new Set(rows.map((r) => r.slug));
   if (!taken.has(base)) return base;
   if (explicit)
@@ -40,7 +41,7 @@ export function workspaces(db: Store, user: User, key?: string) {
   return db.query<Workspace>(
     `SELECT w.id,w.slug,w.name,w.plan,w.storage_limit_bytes::float8 AS storage_limit_bytes,
       w.monthly_ops_limit::float8 AS monthly_ops_limit,m.role,
-      (SELECT count(*)::int FROM circles c WHERE c.workspace_id=w.id
+      (SELECT count(*)::int FROM circles c WHERE c.workspace_id=w.id AND c.archived_at IS NULL
         AND (m.role IN ('owner','admin') OR EXISTS (
           SELECT 1 FROM circle_members cm WHERE cm.circle_id=c.id AND cm.user_id=m.user_id
         ))) circles_count

@@ -4,7 +4,9 @@ import {
   check,
   found,
   foundCircle,
-  matchesCircle,
+  resolveCircle,
+  requireActiveCircle,
+  lockActiveCircle,
   Problem,
   type Circle,
   type ExpectedHead,
@@ -49,7 +51,7 @@ export function visible(c: Circle, agent?: Principal['agent']) {
     ...info,
     permissions: {
       read: true,
-      write: c.role !== 'reader' && (!agent || agent.scopes.includes('write')),
+      write: !c.archived_at && c.role !== 'reader' && (!agent || agent.scopes.includes('write')),
     },
   };
 }
@@ -98,7 +100,7 @@ export async function context(
     return done;
   };
   const actor = 'agent:' + agent.id;
-  const circles = (await db.memberships(p)).filter(
+  const circles = (await db.memberships(p, true)).filter(
     (c) => agent.scopes.includes('read') && reaches(agent, c),
   );
   // Radar telemetry must never fail the call it describes.
@@ -110,8 +112,10 @@ export async function context(
     }
   }
   function select(key?: string, edit = false) {
-    check(key || circles.length === 1, 400, 'Select a circle by slug, workspace/slug, or id from discover');
-    const c = foundCircle(circles.find((c) => !key || matchesCircle(c, key)));
+    const active = key ? circles : circles.filter((c) => !c.archived_at);
+    check(key || active.length === 1, 400, 'Select a circle by slug, workspace/slug, or id from discover');
+    const c = key ? resolveCircle(active, key) : foundCircle(active[0]);
+    if (edit) requireActiveCircle(c.archived_at);
     check(!edit || visible(c, agent).permissions.write, 403, 'Write access required');
     usage.workspace_id ??= c.workspace_id;
     usage.circle_id ??= c.id;
@@ -155,6 +159,7 @@ export async function context(
   async function files(input: FileAction) {
     if (input.action === 'request_upload') {
       const c = select(input.circle, true);
+      await lockActiveCircle(q, c.id);
       const id = crypto.randomUUID();
       const { filename, mime_type, size_bytes } = input;
       const key = fileKey(c.id, id, filename);
@@ -177,7 +182,7 @@ export async function context(
     }
     if (input.action === 'list') {
       const c = select(input.circle);
-      await sweepExpiredPendingFiles(q, s3, c.id);
+      if (!c.archived_at) await sweepExpiredPendingFiles(q, s3, c.id);
       const statuses = input.status === 'all' ? ['ready', 'pending'] : [input.status];
       const rows = await q<FileListRow>(
         `SELECT id AS file_id,filename,mime_type,size_bytes::int,status,uploaded_by,sha256,created_at,finalized_at
@@ -212,6 +217,7 @@ export async function context(
     );
     const { s3_key, id, ...info } = f;
     const c = select(f.circle_id, input.action !== 'get_download_url');
+    if (input.action !== 'get_download_url') await lockActiveCircle(q, c.id);
     if (input.action === 'delete') {
       const status = await s3.delete(s3_key);
       check(gone(status), 502, 'Storage delete failed (HTTP ' + status + ')');
@@ -315,8 +321,8 @@ export async function context(
           const src = accessible.get(row.source_circle_id);
           const tgt = accessible.get(row.target_circle_id);
           const canRevoke =
-            (!!src && src.role === 'owner' && visible(src, agent).permissions.write) ||
-            (!!tgt && tgt.role === 'owner' && visible(tgt, agent).permissions.write);
+            (!!src && src.role === 'owner' && agent!.scopes.includes('write')) ||
+            (!!tgt && tgt.role === 'owner' && agent!.scopes.includes('write'));
           return formatProjection(row, {
             perspectiveCircleId: perspective,
             canSeeSource: !!src,
@@ -355,8 +361,8 @@ export async function context(
     const src = accessible.get(proj.source_circle_id);
     const tgt = accessible.get(proj.target_circle_id);
     const canRevoke =
-      (!!src && src.role === 'owner' && visible(src, agent).permissions.write) ||
-      (!!tgt && tgt.role === 'owner' && visible(tgt, agent).permissions.write);
+      (!!src && src.role === 'owner' && agent!.scopes.includes('write')) ||
+      (!!tgt && tgt.role === 'owner' && agent!.scopes.includes('write'));
     check(canRevoke, 403, 'Owner write access to source or target circle required');
     const chosen = src ?? tgt!;
     usage.workspace_id = chosen.workspace_id;
@@ -408,9 +414,9 @@ export async function context(
       return changes(q, select(input.circle), input);
     },
     // Without a circle the default is a compact summary of every circle; naming one returns its full schema.
-    async discover(key?: string, detail: 'summary' | 'full' = key ? 'full' : 'summary') {
+    async discover(key?: string, detail: 'summary' | 'full' = key ? 'full' : 'summary', includeArchived = false) {
       const result = [];
-      for (const c of key ? [select(key)] : circles)
+      for (const c of key ? [select(key)] : circles.filter((c) => includeArchived || !c.archived_at))
       {
         const d = await describe(q, c, detail);
         result.push({
