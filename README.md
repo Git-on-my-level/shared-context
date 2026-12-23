@@ -26,6 +26,7 @@ psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/011_token_h
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/012_workspace_slugs_archive.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/013_session_epoch.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/014_proposals_trash.sql
+psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/015_mcp_events.sql
 ```
 
 Migration 003 is re-runnable. It adds `circles.allow_agent_ddl` (existing circles keep `true`), the `bootstrap_tokens` table and a radar index. Migration 004 is additive and re-runnable: it adds nullable `agent_tokens.workspace_id` for workspace-wide tokens. Migration 007 is additive and re-runnable: it numbers each circle's commits (`commits.seq`, the `head` used by `changes`, backfilled in commit order and assigned by a trigger for commits from an older Worker) and adds the `circle_webhooks` table. Apply it before deploying the Worker that uses it. Migration 011 is additive and re-runnable. It adds durable commit attribution by token ID and stores reusable pending rotation codes in the private bootstrap table. Migration 013 adds the session epoch used to revoke browser sessions on logout. Migration 014 adds circle proposals, schema revert metadata and 30-day trash. It also updates the read mirrors to hide trashed columns. Apply both before deploying the Worker.
@@ -44,6 +45,8 @@ GRANT CONNECT, CREATE ON DATABASE shared_context TO hub_runtime;
 ```
 
 Run the migration as `hub_runtime`. The fallback grants the shared executor access to exactly one base schema inside each write transaction and revokes it before commit. Reads use filtered views. Keep the executor free of other memberships and grants. The two membership options let the Worker manage objects created by the executor and switch into its role. See [Postgres role grants](https://www.postgresql.org/docs/18/sql-grant.html) and [Neon roles](https://neon.com/docs/manage/roles).
+
+Migration 015 creates the native MCP event subscription store (additive, re-runnable). Hosted callback delivery remains disabled until approved, verified egress is supplied; see [MCP Events compatibility](docs/mcp-events.md).
 
 ## Run the Worker
 

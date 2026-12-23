@@ -118,7 +118,7 @@ function viaToken(run: (hub: Hub, c: Ctx) => Promise<unknown>, { createPipe = fa
         principal = p;
         const hub = await context(db, p, c.var.s3, c.var.usage, c.req.header('x-agent-label'), {
           sessionSecret: c.env.SESSION_SECRET,
-          outbox,
+          outbox, eventDelivery: !!c.var.eventTransport,
         });
         return run(hub, c);
       });
@@ -511,7 +511,7 @@ export function api(app: Hono<Bindings>) {
       const { projection, commits } = await createProjection(db.query, source, target, p, input.view_name, input.select_sql,
         { description: input.description },
       );
-      await queueCommitWebhooks(db.query, outbox, commits);
+      await queueCommitWebhooks(db.query, outbox, commits, !!c.var.eventTransport);
       c.var.usage.commits = commits.length;
       return { projection };
     }, 201),
@@ -554,7 +554,7 @@ export function api(app: Hono<Bindings>) {
       c.var.usage.workspace_id = proj.source_workspace_id;
       c.var.usage.circle_id = proj.source_circle_id;
       const commits = await revokeProjection(db.query, proj, p);
-      await queueCommitWebhooks(db.query, outbox, commits);
+      await queueCommitWebhooks(db.query, outbox, commits, !!c.var.eventTransport);
       c.var.usage.commits = commits.length;
       return { ok: true };
     }),

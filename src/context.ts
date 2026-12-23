@@ -110,7 +110,7 @@ export async function listFiles(q: Store['query'], s3: Storage, c: Circle, input
 }
 
 // outbox collects committed changes; the caller delivers webhooks only after the transaction commits.
-export type HubOptions = { sessionSecret?: string; outbox?: CommitEvent[] };
+export type HubOptions = { sessionSecret?: string; outbox?: CommitEvent[]; eventDelivery?: boolean };
 export async function discoverCircles(
   q: Store['query'], circles: Circle[], agent: Principal['agent'], key?: string,
   detail: 'summary' | 'full' = key ? 'full' : 'summary', names?: string[], tablesOffset = 0,
@@ -193,7 +193,7 @@ export async function context(
   s3: Storage,
   usage: Activity,
   labelHeader?: string | null,
-  { sessionSecret = '', outbox = [] }: HubOptions = {},
+  { sessionSecret = '', outbox = [], eventDelivery = false }: HubOptions = {},
 ) {
   const q = db.query;
   const { agent } = p;
@@ -203,7 +203,7 @@ export async function context(
     if (done.commit_id === null) return done;
     await queueCommitWebhooks(q, outbox, [
       { circle_id: c.id, commit_id: done.commit_id, token_id: agent.id, user_id: p.user.id },
-    ]);
+    ], eventDelivery);
     usage.commits = 1;
     track(() => touchTables(usage, c.id, done.tables_touched, 'writes'));
     return done;
@@ -451,7 +451,7 @@ export async function context(
         description: input.description,
         attribution: agentLabel(input.agent_label ?? labelHeader),
       });
-      await queueCommitWebhooks(q, outbox, commits);
+      await queueCommitWebhooks(q, outbox, commits, eventDelivery);
       usage.commits = commits.length;
       return { projection, untrusted_content: true };
     }
@@ -479,7 +479,7 @@ export async function context(
     usage.workspace_id = chosen.workspace_id;
     usage.circle_id = chosen.id;
     const commits = await revokeProjection(q, proj, p, agentLabel(input.agent_label ?? labelHeader));
-    await queueCommitWebhooks(q, outbox, commits);
+    await queueCommitWebhooks(q, outbox, commits, eventDelivery);
     usage.commits = commits.length;
     return { ok: true, id: proj.id };
   }
