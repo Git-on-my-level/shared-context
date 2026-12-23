@@ -35,18 +35,15 @@ const callable = new Set(
 // Each must be an exact literal, so app.read_ids, server settings or a dynamic name never pass.
 const identity = new Set(["'app.agent_name'", "'app.token_id'", "'app.actor_type'"]);
 
-function split(sql: string) {
+function split(sql: string, indexed = false) {
   check(!sql.includes('\0'), 400, 'SQL cannot contain NUL bytes');
   const statements: string[][] = [];
   let words: string[] = [];
   for (let i = 0; i < sql.length;) {
     token.lastIndex = i;
     const value = token.exec(sql)?.[0];
-    check(
-      value && (!value.startsWith('/*') || !value.slice(2).includes('/*')),
-      400,
-      'Unsupported SQL syntax',
-    );
+    if (!value || (value.startsWith('/*') && value.slice(2).includes('/*')))
+      throw new Problem(400, 'Unsupported SQL syntax', indexed ? { statement: statements.length } : {});
     i = token.lastIndex;
     if (/^\s|^--|^\/\*/.test(value)) continue;
     if (value === ';') {
@@ -274,8 +271,15 @@ export function guardQuery(sql: string, aliases = new Map<string, string>()) {
   check(statements.length === 1, 400, 'Supply one SELECT');
   return guard(statements[0], true, aliases).sql;
 }
-export function guardCommit(sql: string) {
-  return split(sql).map((s) => guard(s, false, new Map()));
+export function guardCommit(sql: string, indexed = false) {
+  return split(sql, indexed).map((s, statement) => {
+    try {
+      return guard(s, false, new Map());
+    } catch (error) {
+      if (indexed && error instanceof Problem) error.details.statement = statement;
+      throw error;
+    }
+  });
 }
 export function hasSchemaStatements(sql: string) {
   try {

@@ -13,6 +13,7 @@ import {
   type history,
 } from './model.ts';
 import { guardCommit, guardQuery, hasSchemaStatements, readTables } from './sql-guard.ts';
+import { sqlError } from './sql-errors.ts';
 import type { z } from 'zod';
 
 const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"';
@@ -31,13 +32,16 @@ type Described = {
   columns: { comment?: string }[];
   columns_total?: number;
   comment: string | null;
+  projection_source_id: string | null;
 };
 // summary: table and view names, kinds and row counts only, small enough to list every circle on turn 1.
 // full: adds columns, view definitions and comments, plus the five latest commits.
-export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' = 'full', names?: string[], offset = 0) {
+export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' = 'full', names?: string[], offset = 0,
+  readable: ReadonlyMap<string, Circle> = new Map(),
+) {
   const catalog = await q<Described>(
     `SELECT t.relname AS name,CASE t.relkind WHEN 'v' THEN 'view' ELSE 'table' END AS kind,
-    coalesce(obj_description(t.oid,'pg_class'), CASE WHEN cp.id IS NOT NULL THEN 'Read-only cross-circle projection' END) AS comment,
+    obj_description(t.oid,'pg_class') AS comment, cp.source_circle_id AS projection_source_id,
     CASE WHEN t.relkind='v' AND t.relname<>'_commits' AND cp.id IS NULL THEN pg_get_viewdef(t.oid,true) END AS definition,
     greatest(0,t.reltuples,coalesce(max(s.n_live_tup),0))::bigint::float8 AS approx_rows,
     json_agg(json_strip_nulls(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),
@@ -106,7 +110,18 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
       if (typeof col.comment === 'string') col.comment = clipComment(col.comment);
   }
   const recent = await log(q, c, { action: 'log', limit: 5 });
-  return { tables, tables_total, freshnessTables, commits: recent.commits, ...(truncated || recent.truncated ? { truncated: true } : {}) };
+  return { tables: tables.map(({ projection_source_id, ...table }) => {
+    if (!projection_source_id) return table;
+    const source = readable.get(projection_source_id);
+    return {
+      ...table,
+      comment: table.comment ?? 'Read-only cross-circle projection',
+      projection: {
+        source_circle: source ? { id: source.id, slug: source.slug, name: source.name } : null,
+        description: table.comment,
+      },
+    };
+  }), tables_total, freshnessTables, commits: recent.commits, ...(truncated || recent.truncated ? { truncated: true } : {}) };
 }
 async function enter(q: Query, role: string, schema: string) {
   await q('SET LOCAL ROLE ' + quote(role));
@@ -185,17 +200,37 @@ function revertability<T extends { truncated: boolean }>(commit: T) {
 
 export async function log(q: Query, c: Circle, input: History, metadata: Record<string, unknown> = {}) {
   const blame = input.action === 'blame';
-  check(
-    !blame || (input.table && input.pk && Object.keys(input.pk).length),
-    400,
-    'Supply table and pk',
-  );
   check(input.token_id === undefined || uuid.safeParse(input.token_id).success, 400, 'Invalid token_id UUID');
   const params: unknown[] = [c.id, input.author ?? null, input.limit ?? (blame ? null : 30), input.agent ?? null, input.token_id ?? null];
-  if (blame) params.push(input.table, JSON.stringify(input.pk));
-  const commits = await q<Record<string, unknown> & { truncated: boolean }>(
-    `SELECT ${summary} FROM commits h WHERE circle_id=$1 AND ($2::text IS NULL OR author_email=$2 OR lower(author_agent_label)=lower($2))
-    AND ($4::text IS NULL OR author_agent_label=$4) AND ($5::uuid IS NULL OR author_token_id=$5)
+  if (blame) {
+    let pk = input.pk;
+    check(input.table && pk !== undefined, 400, 'Supply table and pk');
+    if (typeof pk !== 'object') {
+      const keys = await q<{ name: string }>(
+        `SELECT a.attname AS name FROM pg_constraint p
+         JOIN pg_class t ON t.oid=p.conrelid JOIN pg_namespace n ON n.oid=t.relnamespace
+         JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=ANY(p.conkey)
+         WHERE n.nspname=$1 AND t.relname=$2 AND p.contype='p'`,
+        [c.schema_name, input.table],
+      );
+      check(keys.length === 1, 400, 'Scalar pk requires a table with a single-column primary key. Supply pk as a record.');
+      pk = { [keys[0].name]: pk };
+    }
+    check(Object.keys(pk).length, 400, 'Supply table and pk');
+    params.push(input.table, JSON.stringify(pk));
+  }
+  // Match the stored label first. A token's literal label can itself end in parentheses.
+  const agentFilter = `AND (
+    $4::text IS NULL OR lower(author_agent_label)=lower($4) OR (
+      NOT EXISTS (SELECT 1 FROM agent_tokens t WHERE t.id=h.author_token_id AND lower(t.label)=lower(h.author_agent_label))
+      AND lower($4) IN (lower(regexp_replace(author_agent_label,' \\([^()]+\\)$','')),
+        lower(regexp_replace(author_agent_label,'^.* \\(([^()]+)\\)$','\\1')))
+    )
+  )`;
+  const commits = await q<Record<string, unknown> & { truncated: boolean; head: number | string }>(
+    `SELECT seq AS head,${summary} FROM commits h WHERE circle_id=$1 AND ($2::text IS NULL OR author_email=$2 OR lower(author_agent_label)=lower($2))
+    ${agentFilter}
+    AND ($5::uuid IS NULL OR author_token_id=$5)
     ${blame ? 'AND EXISTS (SELECT 1 FROM commit_changes d WHERE d.circle_id=$1 AND d.commit_id=h.id AND d.table_name=$6 AND d.pk=$7::jsonb)' : ''}
     ORDER BY created_at DESC LIMIT $3`,
     params,
@@ -205,21 +240,29 @@ export async function log(q: Query, c: Circle, input: History, metadata: Record<
   const rows = commits.map((commit) => {
     const message = typeof commit.message === 'string' ? clipText(commit.message, 2048) : commit.message;
     clipped ||= message !== commit.message;
-    return revertability({ ...commit, message });
+    return revertability({ ...commit, head: Number(commit.head), message });
   });
   if (rows.length && jsonBytes(rows[0]) > budget) {
     boundRow(rows[0], budget);
     clipped = true;
   }
   const { kept, truncated } = takeWithin(rows, budget);
-  return { commits: kept, ...(truncated || clipped ? { truncated: true } : {}) };
+  const labels = input.agent !== undefined && !commits.length
+    ? await q<{ label: string }>(
+        `SELECT author_agent_label AS label FROM commits WHERE circle_id=$1 AND author_agent_label IS NOT NULL
+         GROUP BY author_agent_label ORDER BY max(seq) DESC LIMIT 10`,
+        [c.id],
+      )
+    : undefined;
+  return { commits: kept, ...(labels ? { known_agent_labels: labels.map(({ label }) => label) } : {}),
+    ...(truncated || clipped ? { truncated: true } : {}) };
 }
 type DiffChange = { payload: Record<string, unknown> | null };
 
 export async function diff(q: Query, c: Circle, id: string, provenance: Record<string, unknown> = {}, byteBudget = RETURNING_BYTES) {
   const commit = found(
-    (await q<Record<string, unknown> & { truncated: boolean }>(
-      `SELECT ${summary.replace('tables_touched', boundedColumn('to_json(tables_touched)') + ' AS tables_touched')},
+    (await q<Record<string, unknown> & { truncated: boolean; head: number | string }>(
+      `SELECT seq AS head,${summary.replace('tables_touched', boundedColumn('to_json(tables_touched)') + ' AS tables_touched')},
         ${boundedColumn('to_json(sql_text)')} AS sql_text
        FROM commits WHERE circle_id=$1 AND id=$2`,
       [c.id, id],
@@ -236,7 +279,7 @@ export async function diff(q: Query, c: Circle, id: string, provenance: Record<s
        FROM (SELECT id,row_to_json(bounded_diff) AS payload FROM bounded_diff) p) b ORDER BY seq`,
     [c.id, id],
   );
-  const result = { ...provenance, commit: revertability(commit), changes: [] as Record<string, unknown>[],
+  const result = { ...provenance, commit: revertability({ ...commit, head: Number(commit.head) }), changes: [] as Record<string, unknown>[],
     truncated: commit.truncated || isMarker(commit.sql_text) || isMarker(commit.tables_touched) };
   let remaining = byteBudget - jsonBytes({ ...result, truncated: false });
   for (const { payload } of changes) {
@@ -280,15 +323,16 @@ type Statement = {
   ddl?: boolean;
   params?: unknown[];
   revertPk?: string;
+  index?: number;
 };
-function schemaLocked(sql: string) {
+function schemaLocked({ sql, index }: Statement) {
   return new Problem(
     403,
     'Schema changes are locked in this circle (allow_agent_ddl is off). Use the existing tables ' +
       'and views (run discover to see them) and row changes only. If a new table or column is truly ' +
       'needed, tell your human: this circle predates day-1 agent schema shaping and its owner can ' +
       'enable allow_agent_ddl through the API (PATCH /api/circles/:slug).',
-    { allow_agent_ddl: false, blocked_statement: sql.slice(0, 120) },
+    { allow_agent_ddl: false, blocked_statement: sql.slice(0, 120), ...(index === undefined ? {} : { statement: index }) },
   );
 }
 type Delta = {
@@ -502,13 +546,22 @@ async function gate(q: Query, c: Circle, p: Principal, expected?: ExpectedHead, 
       commits_since: Math.max(0, head - cursor),
     });
   }
-  if (p.agent && ddl && !state.allow_agent_ddl) throw schemaLocked(ddl.sql);
+  if (p.agent && ddl && !state.allow_agent_ddl) throw schemaLocked(ddl);
   return { ...state, head };
 }
 const gateSql = `SELECT c.head_commit_id,c.allow_agent_ddl,c.archived_at,coalesce(h.seq,0) AS head,
   (SELECT m.role FROM circle_members m JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=m.user_id
     WHERE m.circle_id=c.id AND m.user_id=$2) AS role
   FROM circles c LEFT JOIN commits h ON h.id=c.head_commit_id WHERE c.id=$1`;
+type PreviewStatement = { statement: number; row_count: number };
+type PreviewSchema = { statement: number; table: string };
+// Escape the transaction so the database rolls back even on successful validation.
+export class CommitPreview extends Error {
+  constructor(readonly result: {
+    dry_run: true; would_commit: true; head: number; statements: PreviewStatement[]; schema_changes: PreviewSchema[];
+  }) { super('Commit dry run completed'); }
+}
+
 // Concurrency: row changes from many agents run in parallel under Postgres row locks (claim with
 // UPDATE ... WHERE claimed_by IS NULL RETURNING *, or a FOR UPDATE SKIP LOCKED subquery). Only the
 // final head move takes the circle row lock, so the history stays one linear chain without
@@ -524,17 +577,37 @@ export async function write(
   attribution = '',
 ): Promise<Written | Skipped> {
   const expected = typeof input === 'string' ? undefined : input.expected_head;
+  const dryRun = typeof input !== 'string' && input.dry_run === true;
   const initial = await gate(q, c, p, expected);
   const revert = typeof input === 'string' ? await revertPlan(q, c, input, p, initial.role) : null;
   const { message, statements }: { message: string; statements: Statement[] } = typeof input === 'string'
     ? found(revert)
-    : { message: input.message, statements: guardCommit(input.sql) };
+    : { message: input.message, statements: guardCommit(input.sql, dryRun) };
   const ddl = statements.find((s) => s.ddl);
-  if (ddl || c.shared_executor) {
-    await lockSchema(q, c.id);
+  if (ddl && dryRun) ddl.index = statements.indexOf(ddl);
+  if (ddl || c.shared_executor || dryRun) {
+    // A preview on a dedicated executor shares this lock with other previews while excluding schema changes.
+    await lockSchema(q, c.id, dryRun && !ddl && !c.shared_executor);
     // Re-read after waiting so a commit or settings change that landed meanwhile is seen before DDL runs.
     const current = await gate(q, c, p, expected, ddl);
     if (revert) checkRevertAuthor(revert.author, p, current.role);
+  }
+  if (dryRun) {
+    // PostgreSQL does not roll back calls to nextval on existing sequences. An existing default
+    // can reach a sequence indirectly through a write or a foreign-key action in this circle.
+    const [sequenceDefault] = await q(
+      `SELECT 1 FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
+       JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
+       LEFT JOIN pg_attrdef d ON d.adrelid=t.oid AND d.adnum=a.attnum
+       WHERE n.nspname=$1 AND t.relkind='r' AND (a.attidentity<>'' OR EXISTS (
+         SELECT 1 FROM pg_depend dep JOIN pg_class s ON s.oid=dep.refobjid AND s.relkind='S'
+         WHERE dep.classid='pg_attrdef'::regclass AND dep.objid=d.oid AND dep.refclassid='pg_class'::regclass
+       )) LIMIT 1`, [c.schema_name],
+    );
+    if (sequenceDefault)
+      throw new Problem(400, 'Dry runs are unavailable with sequence-backed columns in this circle.', {
+        code: 'dry_run_sequence',
+      });
   }
   const mayBeNoOp = ddl && statements.every((s) => s.ddl) &&
     statements.some((s) => /^COMMENT\b|\bIF NOT EXISTS\b/i.test(s.sql));
@@ -560,32 +633,47 @@ export async function write(
   let rowsLeft = RETURNING_ROWS,
     bytesLeft = RETURNING_BYTES;
   const returning: Returned[] = [];
+  const preview: PreviewStatement[] = [];
   for (const [index, s] of statements.entries()) {
     if (!active) await enter(q, c.shared_executor ? shared : c.role_name, c.schema_name);
     active = true;
-    if (s.returning) {
-      // Share the remaining budget across statements, with one row guaranteed for each match.
-      const { rows, bytes, row_count, truncated } = await boundRows(q, s.sql, s.params, {
-        rows: rowsLeft,
-        bytes: bytesLeft,
-        returning: true,
-      });
-      rowsLeft = Math.max(0, rowsLeft - rows.length);
-      bytesLeft = Math.max(0, bytesLeft - bytes);
-      returning.push({ statement: index, rows, row_count, truncated });
-    } else {
-      const pk = s.revertPk;
-      const rows = await q(s.sql, s.params).catch((error) => {
-        if (pk !== undefined && error?.code === '23505') throw revertConflict(s.table, pk);
-        throw error;
-      });
-      if (pk !== undefined && rows.length !== 1) throw revertConflict(s.table, pk);
+    let count = 0;
+    try {
+      if (s.returning) {
+        // Share the remaining budget across statements, with one row guaranteed for each match.
+        const { rows, bytes, row_count, truncated } = await boundRows(q, s.sql, s.params, {
+          rows: rowsLeft,
+          bytes: bytesLeft,
+          returning: true,
+        });
+        rowsLeft = Math.max(0, rowsLeft - rows.length);
+        bytesLeft = Math.max(0, bytesLeft - bytes);
+        returning.push({ statement: index, rows, row_count, truncated });
+        count = row_count;
+      } else {
+        const pk = s.revertPk;
+        const rows = await q(s.sql, s.params, dryRun ? (n) => { count = n; } : undefined).catch((error) => {
+          if (pk !== undefined && error?.code === '23505') throw revertConflict(s.table, pk);
+          throw error;
+        });
+        if (pk !== undefined && rows.length !== 1) throw revertConflict(s.table, pk);
+      }
+      if (s.instrument) {
+        await leave(q);
+        active = false;
+        await q('SELECT public.sc_instrument($1)', [c.id]);
+      }
+    } catch (error) {
+      if (dryRun) {
+        if (error instanceof Problem) error.details.statement = index;
+        else {
+          const mapped = sqlError(error);
+          if (mapped) throw new Problem(mapped.status, mapped.error, { ...mapped, rolled_back: true, statement: index });
+        }
+      }
+      throw error;
     }
-    if (s.instrument) {
-      await leave(q);
-      active = false;
-      await q('SELECT public.sc_instrument($1)', [c.id]);
-    }
+    if (dryRun) preview.push({ statement: index, row_count: count });
   }
   if (active) await leave(q);
   if (c.shared_executor) await q(`REVOKE ALL ON SCHEMA ${schema} FROM ${shared}`);
@@ -593,17 +681,25 @@ export async function write(
   await q('SELECT id FROM circles WHERE id=$1 FOR NO KEY UPDATE', [c.id]);
   const { head, head_commit_id, role } = await gate(q, c, p, expected, ddl);
   if (revert) checkRevertAuthor(revert.author, p, role);
+  let skipped = false;
   if (!revert && (!ddl || schemaBefore !== null)) {
     const [{ row_changes_count }] = await q<{ row_changes_count: number }>(
       'SELECT row_changes_count FROM commits WHERE id=$1',
       [id],
     );
-    if (Number(row_changes_count) === 0 && (!ddl || schemaBefore === await schemaFingerprint(q, c.schema_name))) {
-      await q('DELETE FROM commits WHERE id=$1', [id]);
-      return { skipped: true, commit_id: null, head, head_commit_id, returning };
-    }
+    skipped = Number(row_changes_count) === 0 && (!ddl || schemaBefore === await schemaFingerprint(q, c.schema_name));
   }
-  const out = await advanceHead(q, c.id, id, head_commit_id);
+  if (skipped) await q('DELETE FROM commits WHERE id=$1', [id]);
+  const out = skipped ? null : await advanceHead(q, c.id, id, head_commit_id);
+  if (dryRun) {
+    // Surface deferred constraints just as COMMIT would, while the head and user rows are still locked.
+    await q('SET CONSTRAINTS ALL IMMEDIATE');
+    throw new CommitPreview({
+      dry_run: true, would_commit: true, head, statements: preview,
+      schema_changes: skipped ? [] : statements.flatMap((s, statement) => s.ddl ? [{ statement, table: s.table }] : []),
+    });
+  }
+  if (!out) return { skipped: true, commit_id: null, head, head_commit_id, returning };
   // returning is only present when a statement used RETURNING, so older callers see the same shape.
   if (returning.length) out.returning = returning;
   if (revert?.schema) {
@@ -695,6 +791,7 @@ function revertConflict(table: string, pk: string) {
   });
 }
 // Per-circle schema lock: transaction scoped, never visible to agent SQL (pg_ functions are blocked).
-export async function lockSchema(q: Query, circleId: string) {
-  await q("SELECT pg_advisory_xact_lock(hashtext('sc_schema:' || $1))", [circleId]);
+export async function lockSchema(q: Query, circleId: string, sharedLock = false) {
+  const lock = sharedLock ? 'pg_advisory_xact_lock_shared' : 'pg_advisory_xact_lock';
+  await q(`SELECT ${lock}(hashtext('sc_schema:' || $1))`, [circleId]);
 }

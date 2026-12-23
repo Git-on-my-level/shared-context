@@ -468,7 +468,7 @@ test('a head, membership or DDL setting change that lands mid-batch still wins a
   const circle = { id: crypto.randomUUID(), schema_name: 'c_000000000000', role_name: 'role_c_000000000000', shared_executor: false } as Circle;
   const principal = { user: { id: crypto.randomUUID(), email: 'a@example.test' }, agent: { label: 'bot' } } as unknown as Principal;
   const head = crypto.randomUUID();
-  async function run(tail: Record<string, unknown>, sql = "UPDATE tasks SET claimed_by='me' WHERE id=1 RETURNING id", expected_head?: number, auditCount = 1) {
+  async function run(tail: Record<string, unknown>, sql = "UPDATE tasks SET claimed_by='me' WHERE id=1 RETURNING id", expected_head?: number, auditCount = 1, dry_run = false) {
     const calls: string[] = [];
     const q = (async (s: string) => {
       calls.push(s);
@@ -482,7 +482,7 @@ test('a head, membership or DDL setting change that lands mid-batch still wins a
       if (s.startsWith('UPDATE commits')) return [{ commit_id: 'x' }];
       return [];
     }) as Query;
-    const outcome = await write(q, circle, principal, { circle: circle.id, message: 'm', sql, expected_head }).catch((e: Problem) => e);
+    const outcome = await write(q, circle, principal, { circle: circle.id, message: 'm', sql, expected_head, dry_run }).catch((e: Problem) => e);
     return { outcome, calls, moved: calls.some((s) => s.startsWith('UPDATE circles SET head_commit_id')) };
   }
   const ok = await run({});
@@ -496,6 +496,12 @@ test('a head, membership or DDL setting change that lands mid-batch still wins a
   assert.ok(moved.outcome instanceof Problem && moved.outcome.status === 409);
   assert.deepEqual(moved.outcome.details, { code: 'head_conflict', ...movedHead, expected_head: 1, commits_since: 1 });
   assert.ok(!moved.moved && !moved.calls.some((s) => s.startsWith('DELETE FROM commits')));
+  const preview = await run(movedHead, undefined, 1, 1, true);
+  assert.ok(preview.outcome instanceof Problem && preview.outcome.status === 409);
+  assert.deepEqual(preview.outcome.details, moved.outcome.details);
+  assert.ok(preview.calls.findIndex((s) => s.includes('FOR NO KEY UPDATE')) >
+    preview.calls.findIndex((s) => s.startsWith('WITH sc_returning')));
+  assert.equal(preview.moved, false);
   assert.ok((await run(movedHead)).moved, 'without expected_head a moved head is fine');
 
   const removed = await run({ role: 'reader' });

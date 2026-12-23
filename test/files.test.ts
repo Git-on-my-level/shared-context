@@ -170,7 +170,7 @@ test('files input schema is one flat object (no oneOf) and each action requires 
   for (const key of ['oneOf', 'anyOf', 'allOf', 'not', 'enum'])
     assert.equal(key in schema, false, 'top-level ' + key);
   assert.deepEqual(schema.properties.action.enum, ['request_upload', 'finalize_upload', 'get_download_url', 'list', 'delete']);
-  assert.deepEqual(Object.keys(schema.properties).sort(), ['action', 'agent_label', 'circle', 'expected_head', 'file_id', 'filename', 'limit', 'mime_type', 'offset', 'register', 'sha256', 'size_bytes', 'status']);
+  assert.deepEqual(Object.keys(schema.properties).sort(), ['action', 'agent_label', 'circle', 'expected_head', 'file_id', 'filename', 'limit', 'mime_type', 'offset', 'register', 'sha256', 'size_bytes', 'status', 'unregister']);
   assert.equal(schema.properties.offset.type, 'integer');
   assert.equal(schema.properties.offset.minimum, 0);
   assert.deepEqual(schema.required, ['action']);

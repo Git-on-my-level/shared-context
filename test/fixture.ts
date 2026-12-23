@@ -152,6 +152,7 @@ export function appFixture(db: Database) {
     method: string,
     params: unknown = {},
     id: number | string | undefined = 1,
+    headers?: Record<string, string>,
   ) {
     return request('/mcp', {
       method: 'POST',
@@ -159,13 +160,14 @@ export function appFixture(db: Database) {
         authorization: 'Bearer ' + token,
         'Content-Type': 'application/json',
         accept: 'application/json, text/event-stream',
+        ...headers,
       },
       body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
     });
   }
-  const call = async (token: string, name: string, args: unknown = {}, status = 200) => {
+  const call = async (token: string, name: string, args: unknown = {}, status = 200, headers?: Record<string, string>) => {
     const response = await json(
-      await rpc(token, 'tools/call', { name, arguments: args }),
+      await rpc(token, 'tools/call', { name, arguments: args }, 1, headers),
       status === 401 ? 401 : 200,
     );
     if (status === 401) return response;
@@ -182,8 +184,10 @@ export function appFixture(db: Database) {
   };
   return { request, login, api, rpc, call, db, objects, contents, mimes, deleted, deleteStatus, profile, env, deliveries, webhook };
 }
-export async function setup() {
-  const f = fixture();
+export function setup() {
+  return setupAgent(fixture());
+}
+export async function setupAgent<T extends ReturnType<typeof appFixture>>(f: T) {
   const cookie = await f.login();
   const a = f.api(cookie);
   const { circle } = await a('/circles', 'POST', { name: 'Family', slug: 'family', template: 'blank' }, 201);

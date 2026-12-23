@@ -140,17 +140,21 @@ export const commit = z.strictObject({
   sql,
   expected_head: expectedHead.optional(),
   agent_label: z.string().max(200).optional(),
+  dry_run: z.boolean().optional(),
 });
 export const history = z.strictObject({
   ...selector,
   action: z.enum(['log', 'diff', 'blame', 'revert']),
   commit_id: id.optional(),
   table: z.string().min(1).max(63).optional(),
-  pk: z.record(z.string(), z.unknown()).optional(),
+  pk: z.union([z.record(z.string(), z.unknown()), z.string(), z.number(), z.boolean()]).optional(),
   author: z.string().max(254).optional(),
   agent: z.string().optional(),
   token_id: z.string().describe('Author token UUID').optional(),
+  agent_label: z.string().max(200).optional(),
   limit: z.int().min(1).max(500).optional(),
+}).refine((v) => v.action === 'revert' || v.agent_label === undefined, {
+  path: ['agent_label'], message: 'agent_label is only used by revert',
 });
 // One flat object (no top-level oneOf) because strict function-calling bridges reject unions; each action's
 // required fields are enforced by the superRefine below.
@@ -158,7 +162,7 @@ const fileFields = {
   request_upload: ['filename', 'mime_type', 'size_bytes'],
   finalize_upload: ['file_id', 'sha256', 'register', 'expected_head', 'agent_label'],
   get_download_url: ['file_id'],
-  delete: ['file_id'],
+  delete: ['file_id', 'unregister'],
   list: ['status', 'limit', 'offset'],
 } as const;
 export const fileList = z.strictObject({
@@ -168,7 +172,7 @@ export const fileList = z.strictObject({
 });
 const required = new Set(['filename', 'mime_type', 'size_bytes', 'file_id']);
 const plain = (max: number) => z.string().transform((s) => cleanText(s, max)).pipe(z.string().min(1));
-// What finalize_upload writes into the circle's built-in files table. {} registers with the filename as title.
+// What finalize_upload writes into the circle's files table. {} registers with the filename as title.
 export const register = z.strictObject({
   title: plain(200).optional(),
   tags: z.array(plain(40)).max(20).optional(),
@@ -186,6 +190,7 @@ export const fileAction = z
     file_id: id.optional(),
     sha256: z.string().regex(/^[0-9a-fA-F]{64}$/, 'sha256 must be 64 hex characters').optional(),
     register: register.optional(),
+    unregister: z.boolean().optional(),
     expected_head: expectedHead.optional(),
     agent_label: z.string().max(200).optional(),
     status: fileList.shape.status.removeDefault().optional(),
@@ -208,27 +213,32 @@ export const fileAction = z
         ? { action: v.action, circle: v.circle, ...fileList.parse({ status: v.status, limit: v.limit, offset: v.offset }) }
         : v.action === 'finalize_upload'
           ? { action: v.action, circle: v.circle, file_id: v.file_id!, sha256: v.sha256?.toLowerCase(), register: v.register, expected_head: v.expected_head, agent_label: v.agent_label }
-          : { action: v.action, circle: v.circle, file_id: v.file_id! },
+          : v.action === 'delete'
+            ? { action: v.action, circle: v.circle, file_id: v.file_id!, unregister: v.unregister }
+            : { action: v.action, circle: v.circle, file_id: v.file_id! },
   );
 export type FileAction =
   | ({ action: 'request_upload'; circle?: string } & Upload)
-  | { action: 'get_download_url' | 'delete'; circle?: string; file_id: string }
+  | { action: 'get_download_url'; circle?: string; file_id: string }
+  | { action: 'delete'; circle?: string; file_id: string; unregister?: boolean }
   | { action: 'finalize_upload'; circle?: string; file_id: string; sha256?: string; register?: Register; expected_head?: ExpectedHead; agent_label?: string }
   | ({ action: 'list'; circle?: string } & z.output<typeof fileList>);
 export const viewName = z
   .string()
   .regex(/^[a-z][a-z0-9_]{0,62}$/, 'view_name must be lowercase letters, digits or underscores starting with a letter')
   .refine((v) => v !== '_commits', 'view_name cannot be _commits');
+const projectionDescription = z.string().trim().min(1).max(500).optional();
 export const projectionInput = z.strictObject({
   source_circle: circleKey,
   target_circle: circleKey,
   view_name: viewName,
   select_sql: z.string().trim().min(1).max(50_000),
+  description: projectionDescription,
 });
 const projectionFields = {
   list: ['circle', 'offset'],
-  create: ['source_circle', 'target_circle', 'view_name', 'select_sql'],
-  revoke: ['projection_id'],
+  create: ['source_circle', 'target_circle', 'view_name', 'select_sql', 'description', 'agent_label'],
+  revoke: ['projection_id', 'agent_label'],
 } as const;
 const projectionRequired = new Set(['source_circle', 'target_circle', 'view_name', 'select_sql', 'projection_id']);
 export const projectionAction = z
@@ -239,6 +249,8 @@ export const projectionAction = z
     target_circle: circleKey.optional(),
     view_name: viewName.optional(),
     select_sql: z.string().trim().min(1).max(50_000).optional(),
+    description: projectionDescription,
+    agent_label: z.string().max(200).optional(),
     projection_id: id.optional(),
     offset: z.int().min(0).optional(),
   })
@@ -255,13 +267,13 @@ export const projectionAction = z
     v.action === 'list'
       ? { action: 'list', circle: v.circle, offset: v.offset }
       : v.action === 'create'
-        ? { action: 'create', source_circle: v.source_circle!, target_circle: v.target_circle!, view_name: v.view_name!, select_sql: v.select_sql! }
-        : { action: 'revoke', projection_id: v.projection_id! },
+        ? { action: 'create', source_circle: v.source_circle!, target_circle: v.target_circle!, view_name: v.view_name!, select_sql: v.select_sql!, description: v.description, agent_label: v.agent_label }
+        : { action: 'revoke', projection_id: v.projection_id!, agent_label: v.agent_label },
   );
 export type ProjectionAction =
   | { action: 'list'; circle?: string; offset?: number }
-  | { action: 'create'; source_circle: string; target_circle: string; view_name: string; select_sql: string }
-  | { action: 'revoke'; projection_id: string };
+  | { action: 'create'; source_circle: string; target_circle: string; view_name: string; select_sql: string; description?: string; agent_label?: string }
+  | { action: 'revoke'; projection_id: string; agent_label?: string };
 // Pull feed of commits after a head (the circle's commit sequence number), oldest first.
 const tableName = z.string().trim().min(1).max(63);
 export const changesInput = z.strictObject({
@@ -393,7 +405,7 @@ export type FileRow = Upload & {
   uploaded_by: string;
   sha256: string | null;
 };
-export type Query = <T = Record<string, unknown>>(sql: string, params?: unknown[]) => Promise<T[]>;
+export type Query = <T = Record<string, unknown>>(sql: string, params?: unknown[], count?: (rowCount: number) => void) => Promise<T[]>;
 // Self-reported by an agent's machine and client. Display text only, never used for access.
 export type Seen = { host?: string; client?: string };
 export type Grant = Pick<Token, 'scopes' | 'allowed_circle_ids' | 'workspace_id'>;
