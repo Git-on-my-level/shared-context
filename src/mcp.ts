@@ -326,9 +326,8 @@ export function mcp(app: Hono<Bindings>) {
             if (!c.var.eventTransport) return failure(id,-32601,'Method not found');
             try{return reply(id,await unsubscribe(db,p,profile,params));}
             catch(error){if(error instanceof EventProtocolError)return failure(id,error.code,error.message);const e=eventRpcError(error);return failure(id,e.code,e.message);}
-          case 'initialize':
-            if (modern) return failure(id,-32601,'Method not found');
           case 'initialize': {
+            if (modern) return failure(id,-32601,'Method not found');
             const origin = originOf(c.env, c.req.url);
             return reply(id, {
               protocolVersion: versions.find((v) => v === params.protocolVersion) ?? versions[0],
