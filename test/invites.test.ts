@@ -99,7 +99,7 @@ test('email-bound preview is public, minimal and hash-only in storage and lists'
     await f.a(f.path, 'POST', input, 400);
 });
 
-test('invites expire in seven days by default and email or owner invites default to one use', async () => {
+test('invites expire in seven days by default and email, owner or workspace admin invites default to one use', async () => {
   const f = await invitations();
   const sevenDays = 7 * 86400000;
   const start = Date.now();
@@ -108,6 +108,10 @@ test('invites expire in seven days by default and email or owner invites default
     [{ email }, 1],
     [{ circle_role: 'owner', circle_ids: [f.circle.id] }, 1],
     [{ email, max_uses: 4 }, 4],
+    [{ workspace_role: 'owner' }, 1],
+    [{ workspace_role: 'admin' }, 1],
+    [{ workspace_role: 'owner', max_uses: 3 }, 3],
+    [{ workspace_role: 'admin', max_uses: null }, null],
   ] as const) {
     const { invite } = await f.create(input);
     assert.equal(invite.max_uses, maxUses);

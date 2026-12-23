@@ -461,13 +461,13 @@ export async function context(
       const done = await committed(c, written);
       return { ...provenance(c, actor), ...done };
     },
-    async history(input: z.infer<typeof history>) {
+    async history(input: z.infer<typeof history>, diffByteBudget?: number) {
       const c = select(input.circle, input.action === 'revert');
       if (input.action === 'log' || input.action === 'blame')
         return { ...provenance(c), commits: await log(q, c, input) };
       check(input.commit_id, 400, 'Supply commit_id');
       if (input.action === 'diff')
-        return { ...provenance(c), ...(await diff(q, c, input.commit_id)) };
+        return diff(q, c, input.commit_id, provenance(c), diffByteBudget);
       const written = await write(q, c, p, input.commit_id, agentLabel(labelHeader));
       const done = await committed(c, written);
       return { ...provenance(c, actor), ...done };

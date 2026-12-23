@@ -9,7 +9,7 @@ export interface StorageConfig {
   S3_SECRET_ACCESS_KEY: string;
 }
 export const upload = z.strictObject({
-  filename: z.string().trim().min(1).max(180),
+  filename: z.string().trim().min(1).max(180).refine((value) => !value.includes('\0'), 'Filename cannot contain NUL bytes'),
   mime_type: z
     .string()
     .regex(

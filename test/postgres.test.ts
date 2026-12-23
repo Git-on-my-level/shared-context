@@ -87,7 +87,7 @@ test('MCP discovery, handshake, query plan, statement boundaries and limits', as
   });
   assert.ok((await response.clone().arrayBuffer()).byteLength <= 32768);
   const oversized = (await json(response)).result.structuredContent;
-  assert.equal(oversized.truncated, false);
+  assert.equal(oversized.truncated, true);
   assert.deepEqual(oversized.rows, [{ x: { $truncated_bytes: 48002 } }]);
   await commit('CREATE TABLE contacts(id int primary key); INSERT INTO contacts VALUES (1)');
   const summary = (await run('discover')).circles[0];
@@ -222,8 +222,9 @@ test('bulk history retains 500 rows and counts the rest; queries truncate; incom
   const result = await run('query', { sql: 'SELECT * FROM t' });
   assert.equal(result.rows.length, 500);
   assert.ok(result.truncated);
-  const { changes } = await run('history', { action: 'diff', commit_id: batch.commit_id });
-  assert.equal(changes.length, 500);
+  const diff = await run('history', { action: 'diff', commit_id: batch.commit_id });
+  assert.equal(diff.truncated, true);
+  assert.ok(diff.changes.length > 0 && diff.changes.length < 500);
   await run('history', { action: 'revert', commit_id: batch.commit_id }, 409);
 });
 test('multi-circle joins require all memberships and token grants, writes stay single-circle', async () => {

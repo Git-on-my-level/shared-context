@@ -162,6 +162,9 @@ test('csv finalizes when the store adds charset, and a real mismatch returns a d
 test('files input schema is one flat object (no oneOf) and each action requires its own fields', async () => {
   const { rpc, token, run } = await setup();
   const tools = (await (await rpc(token.token, 'tools/list')).json()).result.tools;
+  const commit = tools.find((t: { name: string }) => t.name === 'commit');
+  assert.ok(commit.inputSchema.required.includes('message'));
+  assert.match(commit.inputSchema.properties.message.description, /Required commit message/);
   const schema = tools.find((t: { name: string }) => t.name === 'files').inputSchema;
   assert.equal(schema.type, 'object');
   for (const key of ['oneOf', 'anyOf', 'allOf', 'not', 'enum'])
@@ -232,6 +235,10 @@ test('upload boundaries, MIME policy and unsupported actions fail before signing
     const body = await response.json();
     assert.equal(body.error?.code, -32602, JSON.stringify(args));
   }
+  const nul = await rpc(token.token, 'tools/call', {
+    name: 'files', arguments: { action: 'request_upload', ...file, filename: 'bad\0.csv' },
+  });
+  assert.match((await nul.json()).error?.message, /Filename cannot contain NUL bytes/);
   const deleted = await rpc(token.token, 'tools/call', {
     name: 'files',
     arguments: { action: 'purge', file_id: crypto.randomUUID() },

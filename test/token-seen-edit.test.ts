@@ -120,6 +120,8 @@ test('PATCH /api/tokens/:id edits access in place without re-minting the secret'
 
   // Only the owner, as a human, on a live token.
   const bob = f.api(await f.login('bob@example.test'));
+  await bob(path, 'DELETE', undefined, 404);
+  await f.a('/tokens/' + crypto.randomUUID(), 'DELETE', undefined, 404);
   await bob(path, 'PATCH', { scopes: ['read', 'write'] }, 404);
   const asAgent = await f.request('/api/tokens/' + token.id, {
     method: 'PATCH',
@@ -128,6 +130,7 @@ test('PATCH /api/tokens/:id edits access in place without re-minting the secret'
   });
   assert.equal(asAgent.status, 401);
   await f.a(path, 'DELETE');
+  await f.a(path, 'DELETE', undefined, 404);
   await f.a(path, 'PATCH', { scopes: ['read', 'write'] }, 404);
 });
 
