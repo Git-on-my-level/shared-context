@@ -1,6 +1,6 @@
 import { test } from './runner.ts';
 import assert from 'node:assert/strict';
-import { setup, file } from './fixture.ts';
+import { setup, file, json } from './fixture.ts';
 import { sweepExpiredPendingFiles, PENDING_TTL_MS } from '../src/files.ts';
 
 // A starter circle has the built-in files table, so list can report registered true or false.
@@ -59,6 +59,54 @@ test('files list reports registered true/false, filters by status and limits', a
   for (const bad of [{ limit: 0 }, { limit: 201 }, { status: 'deleted' }, { file_id: crypto.randomUUID() }]) {
     const body = await (await t.rpc(t.rw.token, 'tools/call', { name: 'files', arguments: { circle: 'docs', action: 'list', ...bad } })).json();
     assert.equal(body.error?.code, -32602, JSON.stringify(bad));
+  }
+});
+
+test('REST and MCP page byte-bounded file lists past 200 matching uploads', async () => {
+  const t = await starter();
+  const insert = t.sql.prepare(`INSERT INTO files(id,circle_id,s3_key,filename,mime_type,size_bytes,status,uploaded_by,created_at)
+    VALUES(?,?,?,?,?,?,'pending',?,?)`);
+  const ids = Array.from({ length: 230 }, () => crypto.randomUUID()).sort();
+  const created = new Date().toISOString();
+  for (const id of ids)
+    insert.run(id, t.circle.id, 'test/' + id, '界'.repeat(150) + '.png', file.mime_type, file.size_bytes, 'agent:' + t.rw.id, created);
+  await t.upload('ready.png');
+
+  const path = '/circles/docs/files?status=pending&limit=200';
+  const bearerList = async (offset: number) => json(await t.request('/api' + path + '&offset=' + offset, {
+    headers: { Authorization: 'Bearer ' + t.ro.token },
+  }));
+  for (const fetchPage of [
+    (offset: number) => t.a(path + '&offset=' + offset),
+    (offset: number) => t.call(t.ro.token, 'files', { action: 'list', circle: 'docs', status: 'pending', limit: 200, offset }),
+  ]) {
+    const first = await fetchPage(0);
+    assert.ok(first.files.length > 0 && first.files.length < 200);
+    const seen: string[] = [];
+    for (let offset = 0; offset < ids.length;) {
+      const page = offset ? await fetchPage(offset) : first;
+      assert.equal(page.total, 230);
+      assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 32768);
+      assert.ok(page.files.length > 0);
+      seen.push(...page.files.map((row: { file_id: string }) => row.file_id));
+      offset += page.files.length;
+      assert.equal(page.truncated, offset < ids.length);
+    }
+    assert.deepEqual(seen, ids);
+    const pastCap = await fetchPage(200);
+    assert.deepEqual(pastCap.files.map((row: { file_id: string }) => row.file_id), ids.slice(200));
+    const empty = await fetchPage(250);
+    assert.deepEqual([empty.files, empty.total, empty.truncated], [[], 230, false]);
+  }
+  assert.equal((await bearerList(200)).total, 230);
+  for (const offset of [-1, 1.5]) {
+    const rest = await t.a(path + '&offset=' + offset, 'GET', undefined, 400);
+    assert.deepEqual(rest.fields, ['offset']);
+    const rpc = await json(await t.rpc(t.ro.token, 'tools/call', {
+      name: 'files', arguments: { action: 'list', circle: 'docs', offset },
+    }));
+    assert.equal(rpc.error.code, -32602);
+    assert.match(rpc.error.message, /offset/);
   }
 });
 

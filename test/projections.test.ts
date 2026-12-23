@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from './runner.ts';
 import { openPglite } from '../dev/pglite.ts';
 import { seed } from '../dev/seed.ts';
-import { appFixture, origin } from './fixture.ts';
+import { appFixture, json, origin } from './fixture.ts';
 import { guardCommit, guardQuery, hasSelectWildcard } from '../src/sql-guard.ts';
 import { validateProjectionSql } from '../src/projections.ts';
 
@@ -75,6 +75,64 @@ test('SQL guard distinguishes unsupported commands from column names', async () 
   assert.doesNotThrow(() => guardQuery(`SELECT "owner", "rule", "trigger", "enable", "disable",
     "rename", "attach", "detach", "partition", 'OWNER RULE TRIGGER ENABLE DISABLE RENAME ATTACH DETACH PARTITION'
     FROM campaigns`));
+});
+
+test('REST and MCP reject cross-workspace projections for an owner of both workspaces', async () => {
+  const dev = await projectionFixture();
+  try {
+    const owner = dev.api(await dev.login('owner@dev.local'));
+    const { circle: source } = await owner('/circles/family');
+    await owner('/workspaces', 'POST', { name: 'Second workspace', slug: 'second' }, 201);
+    const { circle: target } = await owner('/workspaces/second/circles', 'POST', { name: 'Family' }, 201);
+    const token = await owner('/tokens', 'POST', {
+      label: 'Both circles', scopes: ['read', 'write'], allowed_circle_ids: [source.id, target.id],
+    }, 201);
+    const input = { source_circle: source.id, target_circle: target.id, view_name: 'new_view', select_sql: 'SELECT 1 AS id' };
+    const before = (await dev.pg.query('SELECT id FROM circle_projections')).rows;
+    const rest = await owner('/projections', 'POST', input, 400);
+    const mcp = await dev.call(token.token, 'projections', { action: 'create', ...input }, 400);
+    assert.match(rest.error, /inside one workspace/i);
+    assert.equal(mcp.error, rest.error);
+    assert.deepEqual((await dev.pg.query('SELECT id FROM circle_projections')).rows, before);
+  } finally {
+    await dev.pg.close();
+  }
+});
+
+test('REST projection and circle query errors include the Postgres diagnostic and SQLSTATE', async () => {
+  const dev = await projectionFixture();
+  try {
+    const owner = dev.api(await dev.login('owner@dev.local'));
+    const { circle } = await owner('/circles/family');
+    const { token } = await owner('/tokens', 'POST', {
+      label: 'Queries', scopes: ['read', 'write'], allowed_circle_ids: [circle.id],
+    }, 201);
+    await dev.call(token, 'commit', { message: 'Create items', sql: 'CREATE TABLE items (id int PRIMARY KEY)' });
+    const input = { source_circle: 'family', target_circle: 'japan-trip', view_name: 'new_view' };
+    for (const [select_sql, sqlstate, message] of [
+      ['SELECT 1 FROM missing_table', '42P01', /relation "missing_table" does not exist/],
+      ['SELECT missing_column FROM items', '42703', /column "missing_column" does not exist/],
+    ] as const) {
+      const error = await owner('/projections', 'POST', { ...input, select_sql }, 400);
+      assert.equal(error.code, 'invalid_sql');
+      assert.equal(error.sqlstate, sqlstate);
+      assert.match(error.error, message);
+    }
+    const bearerQuery = async (sql: string, status: number) => json(await dev.request('/api/circles/family/query', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify({ sql }),
+    }), status);
+    for (const invalid of [
+      await owner('/circles/family/query', 'POST', { sql: 'SELECT missing_column FROM items' }, 400),
+      await bearerQuery('SELECT missing_column FROM items', 400),
+    ]) {
+      assert.equal(invalid.code, 'invalid_sql');
+      assert.equal(invalid.sqlstate, '42703');
+      assert.match(invalid.error, /column "missing_column" does not exist/);
+    }
+    assert.deepEqual((await bearerQuery('SELECT 1 AS id', 200)).rows, [{ id: 1 }]);
+  } finally {
+    await dev.pg.close();
+  }
 });
 
 test('cross-circle read-only projection: live updates, isolation, discover, multi-circle query, and revocation', async () => {

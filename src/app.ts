@@ -11,6 +11,7 @@ import { discovery } from './discovery.ts';
 import { containsNul, csp, isJsonContentType, nulInput } from './http.ts';
 import { Problem, check, validationIssues, type Database } from './model.ts';
 import { storage, type Storage } from './s3.ts';
+import { sqlError } from './sql-errors.ts';
 
 function staticAsset(served: Response, contentType: string, cache: string) {
   const response = new Response(served.body, served);
@@ -42,9 +43,10 @@ export function createApp(
     // The bootstrap exchange is called by curl and authenticated only by its scb_ code.
     const form = (path === '/oauth/authorize' || path === '/auth/logout' || path.startsWith('/api/')) &&
       path !== exchangePath;
-    // Agents may manage webhooks and read changes with a bearer token and no cookie (no ambient credential).
+    // Bearer-only requests to these agent routes carry no ambient credential.
     const token = /^Bearer sc_/i.test(c.req.header('authorization') ?? '') && !c.req.header('cookie') &&
-      (path === '/api/changes' || /^\/api\/circles\/[^/]+\/(webhooks|changes)(\/|$)/.test(path));
+      (path === '/api/changes' || /^\/api\/circles\/[^/]+\/query$/.test(path) ||
+        /^\/api\/circles\/[^/]+\/(webhooks|changes)(\/|$)/.test(path));
     if (path === '/mcp' || form)
       check(
         (!origin && (!form || c.req.method === 'GET' || token)) || origin === c.env.APP_ORIGIN,
@@ -80,14 +82,13 @@ export function createApp(
     }
   });
   app.onError((error, c) => {
+    const sql = sqlError(error);
     const status =
       error instanceof Problem
         ? error.status
         : error instanceof z.ZodError || error instanceof SyntaxError
           ? 400
-          : 'code' in error && error.code === '23505'
-            ? 409
-            : 500;
+          : sql?.status ?? 500;
     if (status === 401 && c.req.path === '/mcp')
       c.header(
         'WWW-Authenticate',
@@ -110,16 +111,21 @@ export function createApp(
       const issues = validationIssues(error);
       return c.json({ error: issues.map((i) => i.message).join('; '), fields: issues.map((i) => i.field) }, 400);
     }
+    if (sql) {
+      const { status, ...body } = sql;
+      // Only routes that execute caller-supplied SQL show Postgres' message; others keep constraint and function names private.
+      if (!/^\/api\/(projections|circles\/[^/]+\/query)(\/|$)/.test(c.req.path))
+        return c.json({ ...body, error: status === 409 ? 'Already exists' : 'Invalid request' }, status);
+      return c.json(body, status);
+    }
     return c.json(
       {
         error:
           error instanceof Problem
             ? error.message
-            : status === 409
-              ? 'Already exists'
-              : status === 400
-                ? 'Malformed JSON'
-                : 'Internal error',
+            : status === 400
+              ? 'Malformed JSON'
+              : 'Internal error',
         ...(error instanceof Problem && error.details.code ? { code: error.details.code } : {}),
       },
       status,

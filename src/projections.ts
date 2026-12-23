@@ -75,6 +75,7 @@ export async function createProjection(
   selectSql: string,
 ) {
   check(source.id !== target.id, 400, 'Source and target circles must be different');
+  check(source.workspace_id === target.workspace_id, 400, 'Projections stay inside one workspace');
   check(viewIdent.test(viewName) && viewName !== '_commits', 400, 'Invalid view_name');
   const guarded = validateProjectionSql(selectSql);
 

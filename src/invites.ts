@@ -50,10 +50,15 @@ export async function createInvite(db: Store, w: Workspace, user: User, input: I
   return { invite, url: origin + '/invite/' + raw };
 }
 
-export async function listInvites(db: Store, w: Workspace) {
+export async function listInvites(db: Store, w: Workspace, { limit, offset }: { limit: number; offset: number }) {
   const rows = await db.query<Invite>(
-    `SELECT ${fields} FROM invites WHERE workspace_id=$1 ORDER BY created_at DESC`, [w.id]);
-  return rows.map(i => ({ ...i, state: state(i) }));
+    `SELECT ${fields} FROM invites WHERE workspace_id=$1 ORDER BY created_at DESC,id LIMIT $2 OFFSET $3`,
+    [w.id, limit, offset],
+  );
+  const [{ total }] = await db.query<{ total: number }>(
+    'SELECT count(*)::int AS total FROM invites WHERE workspace_id=$1', [w.id],
+  );
+  return { invites: rows.map(i => ({ ...i, state: state(i) })), total };
 }
 
 async function lookup(db: Store, token: string, lock = false) {

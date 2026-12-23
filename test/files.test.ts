@@ -170,7 +170,9 @@ test('files input schema is one flat object (no oneOf) and each action requires 
   for (const key of ['oneOf', 'anyOf', 'allOf', 'not', 'enum'])
     assert.equal(key in schema, false, 'top-level ' + key);
   assert.deepEqual(schema.properties.action.enum, ['request_upload', 'finalize_upload', 'get_download_url', 'list', 'delete']);
-  assert.deepEqual(Object.keys(schema.properties).sort(), ['action', 'agent_label', 'circle', 'expected_head', 'file_id', 'filename', 'limit', 'mime_type', 'register', 'sha256', 'size_bytes', 'status']);
+  assert.deepEqual(Object.keys(schema.properties).sort(), ['action', 'agent_label', 'circle', 'expected_head', 'file_id', 'filename', 'limit', 'mime_type', 'offset', 'register', 'sha256', 'size_bytes', 'status']);
+  assert.equal(schema.properties.offset.type, 'integer');
+  assert.equal(schema.properties.offset.minimum, 0);
   assert.deepEqual(schema.required, ['action']);
   const description: string = tools.find((t: { name: string }) => t.name === 'files').description;
   assert.match(description, /forwarding the returned headers object verbatim/);
@@ -189,6 +191,7 @@ test('files input schema is one flat object (no oneOf) and each action requires 
   await bad({ action: 'finalize_upload', file_id: 'nope' });
   await bad({ action: 'delete' });
   await bad({ action: 'delete', file_id: crypto.randomUUID(), limit: 5 });
+  await bad({ action: 'delete', file_id: crypto.randomUUID(), offset: 0 });
   await bad({ action: 'list', file_id: crypto.randomUUID() });
   await bad({ action: 'request_upload', ...file, status: 'ready' });
   assert.equal((await run('files', { action: 'request_upload', ...file })).status, 'pending');

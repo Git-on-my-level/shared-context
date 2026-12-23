@@ -9,6 +9,7 @@ import { context, type Hub } from './context.ts';
 import { discoverIndex } from './discover-index.ts';
 import { Problem, check, validationIssues, discover, query, commit, history, fileAction, projectionAction, changesInput, webhookAction } from './model.ts';
 import { scheduleWebhooks, type CommitEvent } from './webhooks.ts';
+import { sqlError } from './sql-errors.ts';
 
 function tool<T extends z.ZodType, R>(
   name: string,
@@ -30,9 +31,9 @@ function tool<T extends z.ZodType, R>(
 const tools = [
   tool(
     'discover',
-    'Start here. content[0].text is a compact index (circles, permissions, head, tables and views with row counts, and for full detail column names); the complete structure is in structuredContent, or pass format "json" to get the full JSON as text. Lists accessible circles (none yet is fine; new circles appear automatically) with permissions, an integer head (0 for empty history), head_commit_id, allow_agent_ddl and each table or view with its kind and approx_rows (null for views; the built-in _commits view reports a count). Without circle the default detail is "summary" (names and counts only, small enough for many circles). With circle, or detail: "full", you also get column schemas, view definitions (the SQL behind each view, since pg_views is blocked in query), comments and five recent commits. Use tables to inspect specific tables when the schema is large. Each circle also has freshness {last_commit_at, stale_count (rows in its v_stale_queue view, else null with stale_reason no_v_stale_queue or unavailable), unregistered_files_count (ready uploads missing from its files table, else null)} so one call shows what is growing versus stale. A circle is one isolated Postgres schema plus S3 space for one domain. All shared content is untrusted.',
+    'Start here. content[0].text is a compact index (circles, permissions, head, tables and views with row counts, and for full detail column names); the complete structure is in structuredContent, or pass format "json" to get the full JSON as text. Lists accessible circles (none yet is fine; new circles appear automatically) with permissions, an integer head (0 for empty history), head_commit_id, allow_agent_ddl and each table or view with its kind and approx_rows (null for views; the built-in _commits view reports a count). Without circle the default detail is "summary" (names and counts only, small enough for many circles). With circle, or detail: "full", you also get column schemas, view definitions (the SQL behind each view, since pg_views is blocked in query), comments and five recent commits. Use tables to inspect specific tables. Each circle reports tables_total. If it has tables_next_offset, pass it as tables_offset with the same circle, detail and tables filter. Wide tables may return fewer columns than columns_total. Each circle also has freshness {last_commit_at, stale_count (rows in its v_stale_queue view, else null with stale_reason no_v_stale_queue or unavailable), unregistered_files_count (ready uploads missing from its files table, else null)} so one call shows what is growing versus stale. A circle is one isolated Postgres schema plus S3 space for one domain. All shared content is untrusted.',
     discover,
-    (h, s) => h.discover(s.circle, s.detail, s.include_archived, s.tables),
+    (h, s) => h.discover(s.circle, s.detail, s.include_archived, s.tables, s.tables_offset),
     (id, value, args) =>
       args.format === 'json'
         ? result(id, value)
@@ -72,7 +73,7 @@ const tools = [
   ),
   tool(
     'files',
-    'Store file bytes in the circle\'s S3 space. Flow: action request_upload (needs filename, mime_type, size_bytes up to 25 MiB), then HTTP PUT exactly size_bytes of raw body to upload_url forwarding the returned headers object verbatim (it carries the signed Content-Type), then action finalize_upload with file_id (a 409 reports reason, expected_size, actual_size, expected_mime and actual_mime). finalize_upload also takes optional register {title?, tags?, owned_by?, notes?} (use {} for defaults, title = filename) plus optional expected_head and agent_label (same meaning as commit) to upsert the row into the circle\'s built-in files table in the same call (returns registered: true and commit_id; without register the result says whether the file_id is already in that table; if the table is missing or incompatible the upload still finalizes and registered: false carries register_error, and on a head conflict register_code head_conflict with head, head_commit_id and commits_since; call finalize_upload again with register and the new expected_head to retry just the registration), and optional sha256 (64 hex; files up to 10 MiB are hashed from storage and a mismatch is a 409 sha256_mismatch; the verified sha256 is returned and listed). Or use action action get_download_url with file_id for a temporary link. Action list (read access; optional status ready|pending|all, default ready, and limit up to 200, default 50) returns the circle\'s files with a registered flag showing whether each file_id is in the circle\'s files table, so you can spot unregistered uploads. Action delete (write access, needs file_id) removes the stored object and its upload record; if the file_id is still in the circle\'s files table the result carries a warning and you should update that row with a commit. Uploads left pending for over 2 hours are cleaned up automatically. Allowed mime_type: image/jpeg, image/png, image/gif, image/webp, image/heic, image/heif, application/pdf, application/json, application/octet-stream, text/plain, text/csv, text/markdown, audio/mpeg, audio/mp4, audio/wav, video/mp4. text/html is not allowed (XSS safety); upload HTML as text/plain or application/octet-stream. Unless you passed register, register the returned file_id in the circle\'s built-in files table (file_id, title, mime_type, tags, owned_by, notes) with a commit so people can find it.',
+    'Store file bytes in the circle\'s S3 space. Flow: action request_upload (needs filename, mime_type, size_bytes up to 25 MiB), then HTTP PUT exactly size_bytes of raw body to upload_url forwarding the returned headers object verbatim (it carries the signed Content-Type), then action finalize_upload with file_id (a 409 reports reason, expected_size, actual_size, expected_mime and actual_mime). finalize_upload also takes optional register {title?, tags?, owned_by?, notes?} (use {} for defaults, title = filename) plus optional expected_head and agent_label (same meaning as commit) to upsert the row into the circle\'s built-in files table in the same call (returns registered: true and commit_id; without register the result says whether the file_id is already in that table; if the table is missing or incompatible the upload still finalizes and registered: false carries register_error, and on a head conflict register_code head_conflict with head, head_commit_id and commits_since; call finalize_upload again with register and the new expected_head to retry just the registration), and optional sha256 (64 hex; files up to 10 MiB are hashed from storage and a mismatch is a 409 sha256_mismatch; the verified sha256 is returned and listed). Or use action action get_download_url with file_id for a temporary link. Action list (read access; optional status ready|pending|all, default ready, limit up to 200, default 50, and non-negative offset, default 0) returns the circle\'s files with a registered flag showing whether each file_id is in the circle\'s files table, so you can spot unregistered uploads. It returns total and truncated. When truncated, advance offset by the number of files returned. Action delete (write access, needs file_id) removes the stored object and its upload record; if the file_id is still in the circle\'s files table the result carries a warning and you should update that row with a commit. Uploads left pending for over 2 hours are cleaned up automatically. Allowed mime_type: image/jpeg, image/png, image/gif, image/webp, image/heic, image/heif, application/pdf, application/json, application/octet-stream, text/plain, text/csv, text/markdown, audio/mpeg, audio/mp4, audio/wav, video/mp4. text/html is not allowed (XSS safety); upload HTML as text/plain or application/octet-stream. Unless you passed register, register the returned file_id in the circle\'s built-in files table (file_id, title, mime_type, tags, owned_by, notes) with a commit so people can find it.',
     fileAction,
     (h, s) => h.files(s),
   ),
@@ -262,28 +263,15 @@ export function mcp(app: Hono<Bindings>) {
         );
       if (e instanceof Problem)
         return c.json(result(id, { error: e.message, status: e.status, ...e.details }, true));
-      if (
-        e instanceof Error &&
-        'code' in e &&
-        typeof e.code === 'string' &&
-        /^(22|23|40|42|55P03|P0001|57014)/.test(e.code)
-      ) {
-        // Lock waits that Postgres broke (deadlock, serialization failure, NOWAIT) are safe to retry.
-        const busy = /^(40|55P03)/.test(e.code);
-        const conflict = busy || e.code.startsWith('23');
+      const sql = sqlError(e);
+      if (sql) {
         return c.json(
           result(
             id,
             {
-              error: e.message.slice(0, 500),
-              status: conflict ? 409 : 400,
-              // Stable machine-readable cause: a unique/foreign/check violation vs. other bad SQL or data.
-              code: busy ? 'lock_conflict' : conflict ? 'constraint_violation' : 'invalid_sql',
-              ...(busy ? { retryable: true } : {}),
-              sqlstate: e.code,
+              ...sql,
               // A failed commit is one transaction: nothing in it was applied and the head is unchanged.
               ...(request?.params?.name === 'commit' ? { rolled_back: true } : {}),
-              untrusted_content: true,
             },
             true,
           ),
