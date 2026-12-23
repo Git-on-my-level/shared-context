@@ -1,6 +1,6 @@
 import { check, Problem, type Circle, type Principal, type Query } from './model.ts';
-import { guardQuery } from './sql-guard.ts';
-import { lockSchema } from './engine.ts';
+import { guardQuery, hasSelectWildcard } from './sql-guard.ts';
+import { lockSchema, recordMetaCommit } from './engine.ts';
 
 const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"';
 const shared = 'shared_context_sql_exec';
@@ -18,6 +18,7 @@ export type ProjectionRow = {
 };
 
 export type ProjectionDetailRow = ProjectionRow & {
+  created_by_agent: string | null;
   source_slug: string;
   source_name: string;
   source_schema: string;
@@ -37,6 +38,33 @@ export function validateProjectionSql(sql: string) {
   return guarded;
 }
 
+async function lockProjectionCircles(q: Query, source: string, target: string) {
+  const ids = [source, target].sort();
+  for (const id of ids) await lockSchema(q, id);
+  // Prevent deletion while allowing ordinary writes to advance their heads during view DDL.
+  // FOR SHARE would conflict with a concurrent write's head move before we finish our DDL.
+  const rows = await q('SELECT id FROM circles WHERE id IN ($1,$2) ORDER BY id FOR KEY SHARE', ids);
+  check(rows.length === 2, 404, 'Circle not found');
+  return ids;
+}
+
+async function projectionCommits(
+  q: Query, p: Principal, ids: string[], view: string, source: string, target: string,
+  action: 'published' | 'revoked',
+) {
+  const commits = [];
+  for (const circle_id of ids) {
+    const { commit_id } = await recordMetaCommit(q, circle_id, p, {
+      message: `Projection "${view}" ${action} from ${source} into ${target}`,
+      tablesTouched: [view],
+      // The audit description is visible in both circles. Keep the source query in projection metadata.
+      sqlText: (action === 'published' ? 'CREATE VIEW ' : 'DROP VIEW ') + quote(view),
+    });
+    commits.push({ circle_id, commit_id, token_id: p.agent?.id ?? null, user_id: p.user.id });
+  }
+  return commits;
+}
+
 export async function createProjection(
   q: Query,
   source: Circle,
@@ -49,11 +77,7 @@ export async function createProjection(
   check(viewIdent.test(viewName) && viewName !== '_commits', 400, 'Invalid view_name');
   const guarded = validateProjectionSql(selectSql);
 
-  // Lock both circles in deterministic order to avoid deadlocks with concurrent DDL/membership ops.
-  const ordered = [source.id, target.id].sort();
-  // Also wait for in-flight schema commits in either circle, which rebuild the same read views.
-  for (const id of ordered) await lockSchema(q, id);
-  await q('SELECT id FROM circles WHERE id IN ($1,$2) ORDER BY id FOR SHARE', ordered);
+  const ordered = await lockProjectionCircles(q, source.id, target.id);
 
   const [lockedTarget] = await q<{ allow_agent_ddl: boolean }>(
     'SELECT allow_agent_ddl FROM circles WHERE id=$1',
@@ -114,24 +138,43 @@ export async function createProjection(
      RETURNING id,source_circle_id,target_circle_id,view_name,select_sql,created_by_email,created_by_token_id,created_at`,
     [source.id, target.id, viewName, guarded, p.user.email, p.agent?.id ?? null],
   );
+  const columns = await q<{ name: string; type: string }>(
+    `SELECT a.attname AS name, format_type(a.atttypid,a.atttypmod) AS type
+     FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
+     JOIN pg_namespace n ON n.oid=c.relnamespace
+     WHERE n.nspname=$1 AND c.relname=$2 AND a.attnum>0 AND NOT a.attisdropped
+     ORDER BY a.attnum`,
+    [target.schema_name, viewName],
+  );
+  const warnings = hasSelectWildcard(guarded)
+    ? ['Projection columns are frozen at creation time. New source columns will not appear in this view.']
+    : [];
+  const commits = await projectionCommits(q, p, ordered, viewName, source.slug, target.slug, 'published');
   return {
-    id: row.id,
-    view_name: row.view_name,
-    select_sql: row.select_sql,
-    source_circle: { id: source.id, slug: source.slug, name: source.name },
-    target_circle: { id: target.id, slug: target.slug, name: target.name },
-    created_by_email: row.created_by_email,
-    created_at: new Date(row.created_at).toISOString(),
+    commits,
+    projection: {
+      id: row.id,
+      view_name: row.view_name,
+      select_sql: row.select_sql,
+      source_circle: { id: source.id, slug: source.slug, name: source.name },
+      target_circle: { id: target.id, slug: target.slug, name: target.name },
+      created_by_email: row.created_by_email,
+      created_by_agent: p.agent?.label ?? null,
+      created_at: new Date(row.created_at).toISOString(),
+      columns,
+      warnings,
+    },
   };
 }
 
-export async function revokeProjection(
-  q: Query,
-  proj: { id: string; target_schema: string; view_name: string },
-) {
+export async function revokeProjection(q: Query, proj: ProjectionDetailRow, p: Principal) {
+  const ordered = await lockProjectionCircles(q, proj.source_circle_id, proj.target_circle_id);
+  const [existing] = await q('SELECT id FROM circle_projections WHERE id=$1', [proj.id]);
+  check(existing, 404, 'Projection not found');
   await q(`DROP VIEW IF EXISTS ${quote('r_' + proj.target_schema)}.${quote(proj.view_name)} CASCADE`);
   await q(`DROP VIEW IF EXISTS ${quote(proj.target_schema)}.${quote(proj.view_name)} CASCADE`);
   await q('DELETE FROM circle_projections WHERE id=$1', [proj.id]);
+  return projectionCommits(q, p, ordered, proj.view_name, proj.source_slug, proj.target_slug, 'revoked');
 }
 
 export function formatProjection(
@@ -161,6 +204,7 @@ export function formatProjection(
       : { id: null, slug: null, name: 'Another circle' },
     select_sql: opts.canReadSource ? row.select_sql : null,
     created_by_email: row.created_by_email,
+    created_by_agent: row.created_by_agent,
     created_at: new Date(row.created_at).toISOString(),
     can_revoke: opts.canRevoke,
   };

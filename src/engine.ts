@@ -9,7 +9,7 @@ import {
   type commit,
   type history,
 } from './model.ts';
-import { guardCommit, guardQuery } from './sql-guard.ts';
+import { guardCommit, guardQuery, readTables } from './sql-guard.ts';
 import type { z } from 'zod';
 
 const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"';
@@ -121,6 +121,7 @@ export async function read(
   if (multi)
     for (const c of selected) aliases.set(c.slug.replaceAll('-', '_'), quote('r_' + c.schema_name));
   const statement = guardQuery(sql, aliases);
+  if (multi) await checkAmbiguousTables(q, selected, statement);
   await q("SET LOCAL statement_timeout = '2000ms'");
   if (mirror)
     await q("SELECT set_config('app.read_ids',$1,true)", [selected.map((c) => c.id).join(',')]);
@@ -128,6 +129,28 @@ export async function read(
   await enter(q, mirror ? shared : first.role_name, (mirror ? 'r_' : '') + first.schema_name);
   const { rows, truncated } = await boundRows(q, statement, params);
   return { rows, truncated };
+}
+
+async function checkAmbiguousTables(q: Query, circles: Circle[], statement: string) {
+  const bySchema = new Map(circles.map((c) => ['r_' + c.schema_name, c.slug.replaceAll('-', '_')]));
+  if (bySchema.size < 2) return;
+  const tables = readTables(statement).filter((ref) => ref.qualifier === null).map((ref) => ref.table);
+  if (!tables.length) return;
+  const matches = await q<{ name: string; schemas: string[] }>(
+    `SELECT c.relname AS name,array_agg(n.nspname ORDER BY n.nspname) AS schemas
+     FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+     WHERE n.nspname=ANY($1::text[]) AND c.relname=ANY($2::text[]) AND c.relkind IN ('r','v')
+     GROUP BY c.relname HAVING count(*) > 1 ORDER BY c.relname`,
+    [[...bySchema.keys()], tables],
+  );
+  if (matches.length) {
+    const [{ name, schemas }] = matches;
+    const aliases = schemas.map((schema) => bySchema.get(schema)!).sort();
+    const table = name === name.toLowerCase() ? name : quote(name);
+    throw new Problem(400,
+      `Table "${name}" exists in circles ${aliases.join(' and ')}. Qualify it as ${aliases.map((alias) => alias + '.' + table).join(' or ')}.`,
+    );
+  }
 }
 
 type History = z.infer<typeof history>;
@@ -368,24 +391,13 @@ export async function write(
     const current = await gate(q, c, p, expected, ddl);
     if (revert) checkRevertAuthor(revert.author, p, current.role);
   }
-  const id = crypto.randomUUID();
-  // parent_commit_id and created_at are set when the head moves, so history order matches the chain.
-  await q(
-    `INSERT INTO commits(id,circle_id,parent_commit_id,author_user_id,author_email,author_agent_label,
-    message,sql_text,reverts_commit_id,tables_touched,created_at,seq)
-    VALUES($1,$2,NULL,$3,$4,$5,$6,$7,$8,$9,clock_timestamp(),nextval('public.sc_commit_seq_tmp'))`,
-    [
-      id,
-      c.id,
-      p.user.id,
-      p.user.email,
-      p.agent ? p.agent.label + (attribution ? ' (' + attribution + ')' : '') : null,
-      message,
-      typeof input === 'string' ? statements.map((s) => s.sql).join(';\n') : input.sql,
-      typeof input === 'string' ? input : null,
-      [...new Set(statements.map((s) => s.table))],
-    ],
-  );
+  const id = await insertCommit(q, c.id, p, {
+    message,
+    sqlText: typeof input === 'string' ? statements.map((s) => s.sql).join(';\n') : input.sql,
+    reverts: typeof input === 'string' ? input : null,
+    tablesTouched: [...new Set(statements.map((s) => s.table))],
+    attribution,
+  });
   await q(
     "SELECT set_config('app.circle_id',$1,true),set_config('app.commit_id',$2,true),set_config('app.commit_change_count','0',true)",
     [c.id, id],
@@ -443,6 +455,43 @@ export async function write(
       return { skipped: true, commit_id: null, head, head_commit_id, returning };
     }
   }
+  const out = await advanceHead(q, c.id, id, head_commit_id);
+  // returning is only present when a statement used RETURNING, so older callers see the same shape.
+  if (returning.length) out.returning = returning;
+  return out;
+}
+type CommitMetadata = {
+  message: string;
+  sqlText: string;
+  tablesTouched: string[];
+  reverts?: string | null;
+  attribution?: string;
+};
+
+async function insertCommit(q: Query, circleId: string, p: Principal, meta: CommitMetadata) {
+  const id = crypto.randomUUID();
+  // parent_commit_id and created_at are set when the head moves, so history order matches the chain.
+  await q(
+    `INSERT INTO commits(id,circle_id,parent_commit_id,author_user_id,author_email,author_agent_label,
+    message,sql_text,reverts_commit_id,tables_touched,created_at,seq)
+    VALUES($1,$2,NULL,$3,$4,$5,$6,$7,$8,$9,clock_timestamp(),nextval('public.sc_commit_seq_tmp'))`,
+    [
+      id,
+      circleId,
+      p.user.id,
+      p.user.email,
+      p.agent ? p.agent.label + (meta.attribution ? ' (' + meta.attribution + ')' : '') : null,
+      meta.message,
+      meta.sqlText,
+      meta.reverts ?? null,
+      meta.tablesTouched,
+    ],
+  );
+  return id;
+}
+
+// The caller holds FOR NO KEY UPDATE on the circle and has read its current head under that lock.
+async function advanceHead(q: Query, circleId: string, id: string, head_commit_id: string | null): Promise<Written> {
   const done = found(
     (
       await q<Omit<Written, 'head'> & { head: number | string }>(
@@ -450,16 +499,24 @@ export async function write(
           seq=(SELECT CASE WHEN coalesce(max(seq),0) > 0 THEN max(seq) + 1 ELSE 1 END FROM commits WHERE circle_id=$3)
         WHERE id=$1
         RETURNING id AS commit_id,parent_commit_id,seq AS head,tables_touched,row_changes_count,truncated,reverts_commit_id`,
-        [id, head_commit_id, c.id],
+        [id, head_commit_id, circleId],
       )
     )[0],
   );
-  await q('UPDATE circles SET head_commit_id=$1 WHERE id=$2', [id, c.id]);
-  // returning is only present when a statement used RETURNING, so older callers see the same shape.
-  const out = { ...done, head: Number(done.head) };
-  if (returning.length) out.returning = returning;
-  return out;
+  await q('UPDATE circles SET head_commit_id=$1 WHERE id=$2', [id, circleId]);
+  return { ...done, head: Number(done.head) };
 }
+
+// Call in circle ID order when recording an operation in multiple circles.
+export async function recordMetaCommit(q: Query, circleId: string, p: Principal, meta: CommitMetadata) {
+  await q('SELECT id FROM circles WHERE id=$1 FOR NO KEY UPDATE', [circleId]);
+  const { head_commit_id } = found((await q<{ head_commit_id: string | null }>(
+    'SELECT head_commit_id FROM circles WHERE id=$1', [circleId],
+  ))[0]);
+  const id = await insertCommit(q, circleId, p, meta);
+  return advanceHead(q, circleId, id, head_commit_id);
+}
+
 function revertConflict(table: string, pk: string) {
   return new Problem(409, 'Revert conflict: the row has changed', {
     code: 'revert_conflict',

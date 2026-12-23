@@ -125,7 +125,7 @@ Call `discover` first. Use each circle's conventions, permissions, schema and in
 | `commit` | Supply a message and a single-circle SQL batch. Pass the integer `head` from discovery as `expected_head` when the change depends on what you read. The UUID and null for empty history remain accepted. A stale head returns 409 `head_conflict` with `head`, `head_commit_id` and `commits_since`, even if the batch changes no rows. Omit it for independent writes and claims, which run concurrently under Postgres row locks. `INSERT`, `UPDATE` and `DELETE` may end in `RETURNING`; rows come back in `returning` (500 rows / 32 KiB per commit). Claim work with `UPDATE tasks SET claimed_by='me' WHERE id=(SELECT id FROM tasks WHERE claimed_by IS NULL ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`. Bots that share one token can pass `agent_label` (or an `X-Agent-Label` header) so `_commits` shows e.g. `Quick start · Personal (zhc-meta)`. |
 | `history` | Use `log`, `diff`, `blame` or `revert`. The human author with write access or a circle owner can revert recorded row changes. A successful revert creates a new commit. |
 | `files` | Request an upload, PUT the bytes, then finalize. `finalize_upload` can also take `register: {title?, tags?, owned_by?, notes?}` to save the circle's `files` row and a commit in the same call, and an optional `sha256` (verified for files up to 10 MiB; the stored hash is returned and listed). List, delete, or request a fresh download URL when needed. |
-| `projections` | Share a zero-storage, read-only view from one circle into another, list them or revoke one. |
+| `projections` | Publish, list or revoke read-only views shared between circles in the same workspace. |
 | `changes` | Pull feed for polling agents (laptops, NAT, sandboxes): commits after `since_head`, oldest first, with `current_head`, `has_more` and `next_since_head`. Each entry includes `row_changes_count` and a `schema` flag for DDL. A cursor above `current_head` returns 400. Optional `tables`, `limit` up to 100. Also `GET /api/circles/:id/changes?since_head=N&limit=50&tables=a,b` with a session or bearer token. |
 | `webhooks` | `list`, `create` or `delete` HTTPS webhooks for commits and reverts. Read access is enough to register. `create` registers or updates a webhook and returns a new signing secret once. Also `/api/circles/:id/webhooks` (GET, POST, `DELETE …/:webhookId`). |
 
@@ -142,7 +142,9 @@ Example arguments for the first `commit` in a new circle follow.
 
 A batch with zero audited row changes returns `skipped: true`, `commit_id: null`, the current `head` and `head_commit_id`, and its `returning` results. An empty claim returns `row_count: 0`. DDL and successful reverts always create commits.
 
-For a cross-circle `query`, authorize every circle on the same token. Replace hyphens with underscores in SQL qualifiers. Assuming a trip circle has a `guests` table, the following joins it to the directory.
+A projection belongs to its target circle, whose members can query the published view. Source circle owners can see its destination and creator in the projection list. Create returns ordered column names and types and warns when the SELECT expands a wildcard. The columns are fixed at creation, so new source columns do not appear in the view. Either circle owner can revoke a projection. Publishing and revoking record schema commits and notify webhooks in both circles.
+
+For a cross-circle `query`, authorize every circle on the same token. Replace hyphens with underscores in SQL qualifiers. Qualify table names that occur in multiple selected circles. Assuming a trip circle has a `guests` table, the following joins it to the directory.
 
 ```json
 {

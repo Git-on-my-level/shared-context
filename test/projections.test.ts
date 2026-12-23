@@ -1,70 +1,18 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from './runner.ts';
-import { startDevServer } from '../dev/server.ts';
+import { openPglite } from '../dev/pglite.ts';
+import { seed } from '../dev/seed.ts';
+import { appFixture, origin } from './fixture.ts';
+import { guardCommit, guardQuery, hasSelectWildcard } from '../src/sql-guard.ts';
 import { validateProjectionSql } from '../src/projections.ts';
 
-async function signIn(dev: Awaited<ReturnType<typeof startDevServer>>, email: string) {
-  const start = await fetch(dev.origin + '/auth/google', { redirect: 'manual' });
-  assert.equal(start.status, 302);
-  const picker = new URL(start.headers.get('location')!, dev.origin);
-  const login = start.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
-  const pick = new URL('/__dev/google/pick', dev.origin);
-  pick.searchParams.set('state', picker.searchParams.get('state')!);
-  pick.searchParams.set('email', email);
-  const code = await fetch(pick, { redirect: 'manual' });
-  const callback = await fetch(new URL(code.headers.get('location')!), {
-    redirect: 'manual',
-    headers: { cookie: login },
-  });
-  assert.equal(callback.status, 302);
-  const session = callback.headers.getSetCookie().find((c) => c.startsWith('__Host-sc='));
-  return { cookie: session!.split(';')[0] };
-}
-function client(dev: Awaited<ReturnType<typeof startDevServer>>, cookie: string) {
-  return async (path: string, method = 'GET', body?: unknown, status = 200) => {
-    const r = await fetch(dev.origin + '/api' + path, {
-      method,
-      headers: {
-        cookie,
-        origin: dev.origin,
-        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-    const text = await r.text();
-    assert.equal(r.status, status, method + ' ' + path + ': ' + text);
-    return JSON.parse(text);
-  };
-}
-
-function mcp(dev: Awaited<ReturnType<typeof startDevServer>>, token: string) {
-  let seq = 1;
-  async function rpc(method: string, params: Record<string, unknown> = {}) {
-    const r = await fetch(dev.origin + '/mcp', {
-      method: 'POST',
-      headers: {
-        authorization: 'Bearer ' + token,
-        'content-type': 'application/json',
-        'mcp-protocol-version': '2025-06-18',
-      },
-      body: JSON.stringify({ jsonrpc: '2.0', id: seq++, method, params }),
-    });
-    return { status: r.status, body: await r.json() };
-  }
-  async function call(name: string, args: Record<string, unknown>, expectErrorStatus?: number) {
-    const res = await rpc('tools/call', { name, arguments: args });
-    assert.equal(res.status, 200);
-    const structured = res.body.result?.structuredContent;
-    if (expectErrorStatus !== undefined) {
-      assert.equal(res.body.result.isError, true, JSON.stringify(res.body));
-      assert.equal(structured.status, expectErrorStatus, JSON.stringify(structured));
-      return structured;
-    }
-    assert.equal(res.body.result?.isError, false, JSON.stringify(res.body));
-    return structured;
-  }
-  return { rpc, call };
+async function projectionFixture() {
+  const { pg, database } = await openPglite();
+  await seed(database, origin);
+  const fixture = appFixture(database);
+  fixture.env.ALLOWED_EMAILS = 'owner@dev.local';
+  return { ...fixture, pg };
 }
 
 test('validateProjectionSql blocks cross-schema, public.*, catalog, DML, and $1 params', async () => {
@@ -91,10 +39,48 @@ test('validateProjectionSql blocks cross-schema, public.*, catalog, DML, and $1 
   }
 });
 
+test('wildcard detection distinguishes column expansion from expressions', async () => {
+  for (const sql of ['SELECT * FROM items', 'SELECT DISTINCT i.* FROM items i',
+    'SELECT id, /* expand */ i.* FROM items i', 'WITH c AS (SELECT * FROM items) SELECT id FROM c'])
+    assert.equal(hasSelectWildcard(sql), true, sql);
+  for (const sql of ["SELECT count(*) AS n, '*' AS star, a * b AS product FROM items",
+    'SELECT count(i.*) FROM items i', 'SELECT (a + b) * c FROM items'])
+    assert.equal(hasSelectWildcard(sql), false, sql);
+});
+
+test('SQL guard distinguishes unsupported commands from column names', async () => {
+  const commands = [
+    ['DROP TABLE "campaigns"', 'DROP TABLE'],
+    ['GRANT SELECT ON campaigns TO someone', 'GRANT'],
+    ['COPY campaigns TO STDOUT', 'COPY'],
+    ['CREATE RULE r AS ON UPDATE TO campaigns DO NOTHING', 'CREATE RULE'],
+    ['CREATE TRIGGER t BEFORE INSERT ON campaigns FOR EACH ROW EXECUTE FUNCTION f()', 'CREATE TRIGGER'],
+    ['CREATE TABLE campaigns (id int) PARTITION BY RANGE (id)', 'CREATE TABLE PARTITION BY'],
+    ['CREATE TABLE child PARTITION OF "campaigns" DEFAULT', 'CREATE TABLE PARTITION OF'],
+    ['ALTER SCHEMA "campaigns" OWNER TO somebody', 'ALTER SCHEMA'],
+    ['ALTER TABLE "campaigns" OWNER TO someone', 'ALTER TABLE OWNER TO'],
+    ['ALTER TABLE "campaigns" ENABLE ALWAYS TRIGGER "t"', 'ALTER TABLE ENABLE ALWAYS TRIGGER'],
+    ['ALTER TABLE "campaigns" DISABLE RULE "r"', 'ALTER TABLE DISABLE RULE'],
+    ['ALTER TABLE "campaigns" DISABLE TRIGGER "t"', 'ALTER TABLE DISABLE TRIGGER'],
+    ['ALTER TABLE "campaigns" ENABLE REPLICA RULE "r"', 'ALTER TABLE ENABLE REPLICA RULE'],
+    ['ALTER TABLE "campaigns" RENAME COLUMN "owner" TO other', 'ALTER TABLE RENAME'],
+    ['ALTER TABLE "campaigns" ATTACH PARTITION "child" DEFAULT', 'ALTER TABLE ATTACH PARTITION'],
+    ['ALTER TABLE "campaigns" DETACH PARTITION "child"', 'ALTER TABLE DETACH PARTITION'],
+    ['ALTER TABLE "campaigns" ADD COLUMN "rule" text, OWNER TO someone', 'ALTER TABLE OWNER TO'],
+  ];
+  for (const [sql, command] of commands)
+    assert.throws(() => guardCommit('  /* leading */ -- command\n' + sql.toLowerCase()),
+      new RegExp(command + ' is not supported'), sql);
+  assert.throws(() => guardQuery(' /* read */ CoPy campaigns TO STDOUT'), /COPY is not supported/);
+  assert.doesNotThrow(() => guardQuery(`SELECT "owner", "rule", "trigger", "enable", "disable",
+    "rename", "attach", "detach", "partition", 'OWNER RULE TRIGGER ENABLE DISABLE RENAME ATTACH DETACH PARTITION'
+    FROM campaigns`));
+});
+
 test('cross-circle read-only projection: live updates, isolation, discover, multi-circle query, and revocation', async () => {
-  const dev = await startDevServer({ port: 0, quiet: true });
+  const dev = await projectionFixture();
   try {
-    const owner = client(dev, (await signIn(dev, 'owner@dev.local')).cookie);
+    const owner = dev.api(await dev.login('owner@dev.local'));
     const { circles } = await owner('/me');
     const source = circles.find((c: { slug: string }) => c.slug === 'family');
     const target = circles.find((c: { slug: string }) => c.slug === 'japan-trip');
@@ -106,7 +92,7 @@ test('cross-circle read-only projection: live updates, isolation, discover, mult
     const ownerTok = await owner('/tokens', 'POST', {
       label: 'Owner agent', scopes: ['read', 'write'], allowed_circle_ids: [source.id, target.id, third.id],
     }, 201);
-    const ownerAgent = mcp(dev, ownerTok.token);
+    const ownerAgent = { call: dev.call.bind(null, ownerTok.token) };
 
     // Seed source circle with sensitive and public rows/columns
     await ownerAgent.call('commit', {
@@ -129,6 +115,13 @@ test('cross-circle read-only projection: live updates, isolation, discover, mult
             INSERT INTO tags VALUES (1, 'vip'), (3, 'core')`,
     });
 
+    for (const circle of ['family', 'japan-trip']) {
+      await ownerAgent.call('webhooks', {
+        action: 'create', circle, url: 'https://receiver.example.com/' + circle,
+        tables_filter: ['public_contacts'], ignore_self: false,
+      });
+    }
+
     // Create a read-only projection from family -> japan-trip (column subset + WHERE filter)
     const created = await ownerAgent.call('projections', {
       action: 'create',
@@ -140,6 +133,48 @@ test('cross-circle read-only projection: live updates, isolation, discover, mult
     assert.equal(created.projection.view_name, 'public_contacts');
     assert.equal(created.projection.source_circle.slug, 'family');
     assert.equal(created.projection.target_circle.slug, 'japan-trip');
+
+    assert.deepEqual(created.projection.columns, [
+      { name: 'id', type: 'integer' }, { name: 'name', type: 'text' },
+    ]);
+    assert.deepEqual(created.projection.warnings, []);
+    const sourceTok = await owner('/tokens', 'POST', {
+      label: 'Source-only', scopes: ['read', 'write'], allowed_circle_ids: [source.id],
+    }, 201);
+    const sourceAgent = { call: dev.call.bind(null, sourceTok.token) };
+    const [outgoing] = (await sourceAgent.call('projections', { action: 'list', circle: 'family' })).projections;
+    assert.equal(outgoing.target_circle.slug, 'japan-trip');
+    assert.equal(outgoing.target_circle.name, target.name);
+    assert.equal(outgoing.created_by_email, 'owner@dev.local');
+    assert.equal(outgoing.created_by_agent, 'Owner agent');
+
+    await owner('/circles/family/members/member%40dev.local', 'PATCH', { role: 'reader' });
+    const reader = dev.api(await dev.login('member@dev.local'));
+    const readerToken = await reader('/tokens', 'POST', {
+      label: 'Source reader', scopes: ['read'], allowed_circle_ids: [source.id],
+    }, 201);
+    for (const list of [
+      await reader('/circles/family/projections'),
+      await dev.call(readerToken.token, 'projections', { action: 'list', circle: 'family' }),
+    ]) {
+      const [projection] = list.projections;
+      assert.deepEqual(projection.target_circle, { id: null, slug: null, name: 'Another circle' });
+      assert.equal(projection.created_by_email, 'owner@dev.local');
+      assert.match(projection.select_sql, /FROM contacts/);
+      assert.equal(projection.can_revoke, false);
+    }
+
+    await owner('/circles/family/members/member%40dev.local', 'PATCH', { role: 'owner' });
+    const [restOutgoing] = (await reader('/circles/family/projections')).projections;
+    assert.deepEqual(restOutgoing.target_circle, { id: target.id, slug: target.slug, name: target.name });
+    assert.equal(restOutgoing.created_by_email, 'owner@dev.local');
+    assert.equal(restOutgoing.created_by_agent, 'Owner agent');
+
+    const skip = await ownerAgent.call('commit', {
+      circle: 'family', message: 'No matches', sql: 'UPDATE contacts SET name = name WHERE id = 0',
+    });
+    assert.equal(skip.skipped, true);
+    assert.equal(skip.head, 2);
 
     // Duplicate view name in target is rejected with 409
     await ownerAgent.call('projections', {
@@ -154,7 +189,7 @@ test('cross-circle read-only projection: live updates, isolation, discover, mult
     const targetTok = await owner('/tokens', 'POST', {
       label: 'Trip-only agent', scopes: ['read', 'write'], allowed_circle_ids: [target.id, third.id],
     }, 201);
-    const targetAgent = mcp(dev, targetTok.token);
+    const targetAgent = { call: dev.call.bind(null, targetTok.token) };
 
     // Target-only agent queries the projected view -> gets ONLY projected columns & filtered rows
     const q1 = await targetAgent.call('query', {
@@ -212,6 +247,22 @@ test('cross-circle read-only projection: live updates, isolation, discover, mult
       { id: 3, name: 'Linus', label: 'core' },
     ]);
 
+    const hint = await targetAgent.call('query', {
+      circles: ['japan-trip', 'notes'], sql: 'SELECT * FROM "japan-trip".public_contacts',
+    }, 400);
+    assert.match(hint.error, /write japan_trip\.public_contacts instead of "japan-trip"\.public_contacts/);
+    await ownerAgent.call('commit', {
+      circle: 'notes', message: 'Another files table', sql: 'CREATE TABLE public_contacts (id int PRIMARY KEY)',
+    });
+    const ambiguous = await targetAgent.call('query', {
+      circles: ['japan-trip', 'notes'], sql: 'SELECT * FROM public_contacts',
+    }, 400);
+    assert.match(ambiguous.error, /Table "public_contacts" exists in circles japan_trip and notes.*japan_trip\.public_contacts or notes\.public_contacts/);
+    assert.deepEqual((await targetAgent.call('query', {
+      circles: ['japan-trip', 'notes'],
+      sql: 'WITH public_contacts AS (SELECT 42 AS id) SELECT * FROM public_contacts',
+    })).rows, [{ id: 42 }]);
+
     // discover in target circle shows the view & columns, but hides definition (no source schema / WHERE leak!)
     const disc = await targetAgent.call('discover', { circle: 'japan-trip' });
     const viewInfo = disc.circles[0].tables.find((t: { name: string }) => t.name === 'public_contacts');
@@ -239,8 +290,26 @@ test('cross-circle read-only projection: live updates, isolation, discover, mult
       sql: 'CREATE VIEW names_only AS SELECT name FROM public_contacts',
     });
 
-    // Revoke from source side via REST API
-    await owner('/projections/' + created.projection.id, 'DELETE', undefined, 200);
+    // Revoke from source side with a token that cannot access the target.
+    await sourceAgent.call('projections', { action: 'revoke', projection_id: created.projection.id });
+    const sent = dev.deliveries.map((delivery) => JSON.parse(delivery.body));
+    for (const circle of ['family', 'japan-trip']) {
+      const feed = (await ownerAgent.call('changes', { circle })).commits;
+      const history = (await ownerAgent.call('history', { circle, action: 'log' })).commits;
+      assert.deepEqual(feed.map((c: { head: number }) => c.head), feed.map((_: unknown, i: number) => i + 1));
+      assert.deepEqual(history.map((c: { parent_commit_id: string | null }) => c.parent_commit_id),
+        [...history.slice(1).map((c: { id: string }) => c.id), null]);
+      const projected = feed.filter((c: { summary: string }) => c.summary.startsWith('Projection '));
+      assert.equal(projected.length, 2);
+      assert.match(projected[0].summary, /published from family into japan-trip/);
+      assert.match(projected[1].summary, /revoked from family into japan-trip/);
+      assert.deepEqual(projected.map((c: { schema: boolean; row_changes_count: number; tables_touched: string[] }) =>
+        [c.schema, c.row_changes_count, c.tables_touched]), [
+        [true, 0, ['public_contacts']], [true, 0, ['public_contacts']],
+      ]);
+      assert.deepEqual(sent.filter((d) => d.circle === circle).map((d) => d.commit_id),
+        projected.map((c: { commit_id: string }) => c.commit_id));
+    }
 
     // Further reads fail cleanly
     await targetAgent.call('query', {
@@ -250,27 +319,27 @@ test('cross-circle read-only projection: live updates, isolation, discover, mult
     assert.equal((await owner('/circles/family/projections')).projections.length, 0);
     assert.equal((await owner('/circles/japan-trip/projections')).projections.length, 0);
   } finally {
-    await dev.close();
+    await dev.pg.close();
   }
 });
 
 test('projection permissions: allow_agent_ddl, unauthorized users, revoke from target side, and circle deletion cleanup', async () => {
-  const dev = await startDevServer({ port: 0, quiet: true });
+  const dev = await projectionFixture();
   try {
-    const owner = client(dev, (await signIn(dev, 'owner@dev.local')).cookie);
+    const owner = dev.api(await dev.login('owner@dev.local'));
     const { circles } = await owner('/me');
     const source = circles.find((c: { slug: string }) => c.slug === 'family');
     const target = circles.find((c: { slug: string }) => c.slug === 'japan-trip');
 
     // Add a second human (bob) as reader on target only (not a member of source)
     await owner('/circles/japan-trip/members', 'POST', { email: 'bob@dev.local', role: 'reader' }, 201);
-    const bob = client(dev, (await signIn(dev, 'bob@dev.local')).cookie);
+    const bob = dev.api(await dev.login('bob@dev.local'));
 
     // Seed source table
     const ownerTok = await owner('/tokens', 'POST', {
       label: 'Owner agent', scopes: ['read', 'write'], allowed_circle_ids: [source.id, target.id],
     }, 201);
-    const ownerAgent = mcp(dev, ownerTok.token);
+    const ownerAgent = { call: dev.call.bind(null, ownerTok.token) };
     await ownerAgent.call('commit', {
       circle: 'family',
       expected_head: null,
@@ -288,13 +357,44 @@ test('projection permissions: allow_agent_ddl, unauthorized users, revoke from t
       select_sql: 'SELECT id, title FROM items',
     }, 403);
 
+    for (const circle of ['family', 'japan-trip']) {
+      await ownerAgent.call('webhooks', {
+        action: 'create', circle, url: 'https://receiver.example.com/' + circle,
+        tables_filter: ['shared_items'], ignore_self: false,
+      });
+    }
+
     // Human creates via REST API even while allow_agent_ddl is false
     const { projection: p1 } = await owner('/projections', 'POST', {
       source_circle: 'family',
       target_circle: 'japan-trip',
       view_name: 'shared_items',
-      select_sql: 'SELECT id, title FROM items',
+      select_sql: 'SELECT * FROM items',
     }, 201);
+
+    assert.match(p1.warnings[0], /frozen at creation time/);
+    assert.deepEqual(p1.columns, [{ name: 'id', type: 'integer' }, { name: 'title', type: 'text' }]);
+    await ownerAgent.call('commit', {
+      circle: 'family', message: 'Extend source',
+      sql: `CREATE TABLE campaigns (id serial PRIMARY KEY, owner text, trigger text, enable text,
+        disable text, rename text, attach text, detach text, partition text);
+        ALTER TABLE campaigns ADD COLUMN rule text;
+        INSERT INTO campaigns(owner, trigger, enable, disable, rename, attach, detach, partition, rule)
+        VALUES ('a','v','v','v','v','v','v','v','v');
+        UPDATE campaigns SET owner='b', rule='updated' WHERE id=1;
+        ALTER TABLE items ADD COLUMN extra text`,
+    });
+    const campaigns = await ownerAgent.call('query', {
+      circle: 'family', sql: 'SELECT owner, rule, trigger, enable, disable, rename, attach, detach, partition FROM campaigns WHERE owner=$1',
+      params: ['b'],
+    });
+    assert.deepEqual(campaigns.rows, [{
+      owner: 'b', rule: 'updated', trigger: 'v', enable: 'v', disable: 'v', rename: 'v',
+      attach: 'v', detach: 'v', partition: 'v',
+    }]);
+    assert.deepEqual((await ownerAgent.call('query', {
+      circle: 'japan-trip', sql: 'SELECT * FROM shared_items',
+    })).rows, [{ id: 1, title: 'Passport' }]);
 
     // Bob (reader on target only) sees incoming projection without source name or select_sql, and cannot revoke
     const bobList = await bob('/circles/japan-trip/projections');
@@ -316,26 +416,42 @@ test('projection permissions: allow_agent_ddl, unauthorized users, revoke from t
     await owner('/circles/japan-trip/members/bob%40dev.local', 'PATCH', { role: 'owner' });
     await bob('/projections/' + p1.id, 'DELETE', undefined, 200);
 
+    const sent = dev.deliveries.map((delivery) => JSON.parse(delivery.body));
+    for (const circle of ['family', 'japan-trip']) {
+      const delivered = sent.filter((d) => d.circle === circle);
+      assert.equal(delivered.length, 2);
+      assert.match(delivered[0].summary, /published/);
+      assert.match(delivered[1].summary, /revoked/);
+      const { commits } = await ownerAgent.call('history', { circle, action: 'log' });
+      assert.equal(commits[0].author_email, 'bob@dev.local');
+      const diff = await ownerAgent.call('history', { circle, action: 'diff', commit_id: commits[0].id });
+      assert.match(diff.commit.sql_text, /^DROP VIEW "shared_items"/);
+      assert.deepEqual(diff.changes, []);
+    }
+
     // Recreate projection and test deleting source circle cleans up views without Postgres dependency errors
     const { circle: tempSource } = await owner('/circles', 'POST', { name: 'Temp Source', slug: 'temp-src', template: 'blank' }, 201);
     const { circle: tempTarget } = await owner('/circles', 'POST', { name: 'Temp Target', slug: 'temp-tgt', template: 'blank' }, 201);
     const tempTok = await owner('/tokens', 'POST', {
       label: 'Temp agent', scopes: ['read', 'write'], allowed_circle_ids: [tempSource.id, tempTarget.id],
     }, 201);
-    const tempAgent = mcp(dev, tempTok.token);
+    const tempAgent = { call: dev.call.bind(null, tempTok.token) };
     await tempAgent.call('commit', {
       circle: 'temp-src',
       expected_head: null,
       message: 'Seed',
       sql: "CREATE TABLE docs (id int PRIMARY KEY, body text); INSERT INTO docs VALUES (1, 'hello')",
     });
-    await tempAgent.call('projections', {
+    const counted = await tempAgent.call('projections', {
       action: 'create',
       source_circle: 'temp-src',
       target_circle: 'temp-tgt',
       view_name: 'shared_docs',
-      select_sql: 'SELECT id, body FROM docs',
+      select_sql: 'SELECT count(*) AS total FROM docs',
     });
+
+    assert.deepEqual(counted.projection.warnings, []);
+    assert.deepEqual(counted.projection.columns, [{ name: 'total', type: 'bigint' }]);
 
     // Delete source circle directly in Postgres -> BEFORE DELETE trigger drops projection views cleanly!
     await dev.pg.query('DELETE FROM public.circles WHERE id = $1', [tempSource.id]);
@@ -344,7 +460,7 @@ test('projection permissions: allow_agent_ddl, unauthorized users, revoke from t
     // Target view is gone
     await tempAgent.call('query', { circle: 'temp-tgt', sql: 'SELECT * FROM shared_docs' }, 400);
   } finally {
-    await dev.close();
+    await dev.pg.close();
   }
 });
 
