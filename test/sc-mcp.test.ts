@@ -348,10 +348,8 @@ test('the quick-start prompt offers the sc-mcp stdio bridge next to direct HTTP'
   const promptStart = js.indexOf('function buildPrompt(');
   const buildPrompt = new Function(js.slice(start, js.indexOf('\n}\n', promptStart) + 2) + '\nreturn buildPrompt;')() as (o: Record<string, unknown>) => string;
   const scoped = buildPrompt({ origin: 'https://hub.test', workspaceName: 'Acme', workspaceSlug: 'acme', bootstrap: { code: 'scb_CODE' } });
-  assert.ok(scoped.includes('curl -fsSL https://hub.test/sc-mcp.mjs -o ~/.local/bin/sc-mcp && chmod +x ~/.local/bin/sc-mcp'));
-  assert.ok(scoped.includes('"command": "sc-mcp", "args": ["--url","https://hub.test/mcp","--workspace","acme"]'));
-  assert.ok(scoped.includes('claude mcp add --transport http shared-context-acme https://hub.test/mcp'));
-  assert.match(scoped, /reads SHARED_CONTEXT_TOKEN before the workspace token file/);
+  assert.match(scoped, /Connect to Shared Context for Acme at https:\/\/hub\.test\/mcp \(Streamable HTTP MCP\)/);
+  assert.match(scoped, /stdio-only client.*https:\/\/hub\.test\/sc-mcp\.mjs.*Node 18\+.*--url https:\/\/hub\.test\/mcp --workspace acme/);
 });
 
 test('a missing token says why: no file, an unused default token, an empty file', async () => {

@@ -1,5 +1,6 @@
 import type { Context, Hono } from 'hono';
 import type { Bindings } from './auth.ts';
+import { renderGuidance } from './guidance.ts';
 
 // Public discovery documents for agents. They hold no user data, no secrets and no per-request state
 // beyond the origin, so they are served without auth and are safe to cache and fetch cross-origin.
@@ -100,6 +101,8 @@ export function llmsTxt(origin: string) {
     '',
     'Humans organize people and permissions into workspaces and circles. Agents design and maintain the data: each circle is a Postgres schema plus an S3 file space, every write is an audited atomic commit, and nothing is hardcoded to one domain.',
     '',
+    ...renderGuidance(origin),
+    '',
     '## Connect',
     '',
     '- MCP endpoint (Streamable HTTP): ' + origin + '/mcp',
@@ -141,6 +144,8 @@ export function agentsMd(origin: string) {
     '',
     description,
     'Everything here is public; you still need a token from a person to read or write any data.',
+    '',
+    ...renderGuidance(origin),
     '',
     '## 1. Choose authentication',
     '',

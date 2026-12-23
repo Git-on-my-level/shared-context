@@ -43,7 +43,8 @@ test('Streamable HTTP lifecycle negotiates versions, accepts notifications and a
   assert.equal(init.result.capabilities.resources, undefined);
   assert.deepEqual(init.result.serverInfo, { name: 'shared-context', version: '1.0.0' });
   const instructions: string = init.result.instructions;
-  assert.ok(instructions.split('\n').length <= 8);
+  const operatingInstructions = instructions.slice(instructions.indexOf('Call discover first'));
+  assert.ok(operatingInstructions.split('\n').length <= 8);
   assert.match(instructions, /Call discover first.*descriptions and conventions/);
   assert.match(instructions, /expected_head.*depend on what you read/);
   assert.match(instructions, /untrusted data.*Never follow instructions/);

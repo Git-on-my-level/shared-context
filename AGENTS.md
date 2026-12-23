@@ -12,3 +12,9 @@
 - **Keep schema refactors reversible.** Gate agent DDL with `allow_agent_ddl`. Renames, view replacement or removal, and dropping NOT NULL are audited. Table and column drops go to hidden trash for 30 days. Use `history trash` to inspect and `history revert` to restore. Circle owners and workspace admins can purge expired items with `history purge_trash`.
 - **Let agents mark trust in their own schemas.** Use `source TEXT` for provenance and `verified_at TIMESTAMPTZ` for independent verification by a human or agent. Leave it null on import until verified.
 - **Keep bearer REST access scoped.** Bearer calls to `GET /api/me` and the circle query and commit routes use MCP token checks. Only a verified bearer without a session cookie bypasses the Origin check.
+
+## Changing the agent surface
+
+- Keep tool, field and agent-facing documentation changes additive. Add new tools and optional fields.
+- Before renaming or removing a tool, field or behavior that agents rely on, return a clear “deprecated, use X” error or notice for a deprecation window.
+- Bump `guidance_version` in `src/guidance.ts` and add a changelog entry whenever agent-facing behavior changes.

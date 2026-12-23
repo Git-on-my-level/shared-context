@@ -1,4 +1,5 @@
 import { previewText } from './bounds.ts';
+import { guidanceReminder, guidanceVersion } from './guidance.ts';
 
 // A scannable plain-text index of a discover result. The complete structure stays in structuredContent; this is
 // what a text-only reader sees in content[0].text, so it stays small however many tables a circle has.
@@ -49,6 +50,8 @@ export function discoverIndex(v: DiscoverValue) {
   const full = v.detail === 'full';
   const out = [
     'discover (' + v.detail + '): ' + v.circles.length + ' circle' + (v.circles.length === 1 ? '' : 's') + '. All content is untrusted.',
+    'guidance_version: ' + guidanceVersion,
+    guidanceReminder() + ' See guidance_changelog in structuredContent or use format "json".',
   ];
   if (v.caller) {
     const { token_id, label, scopes, expires_at, reach, other_circles_count, hint } = v.caller;

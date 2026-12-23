@@ -145,7 +145,7 @@ test('token grant and exchange errors identify invalid label fields', async () =
 // Evaluate the prompt builder and its credential helper without loading the browser UI.
 function loadBuildPrompt() {
   const js = readFileSync('public/app.js', 'utf8');
-  const source = ['setupCredentialSteps', 'buildPrompt'].map((name) => {
+  const source = ['setupCredentialSteps', 'promptGuidance', 'buildPrompt'].map((name) => {
     const start = js.indexOf('function ' + name + '(');
     assert.ok(start >= 0, name + ' exists');
     return js.slice(start, js.indexOf('\n}\n', start) + 2);
@@ -159,8 +159,7 @@ test('quick-start prompt saves to a workspace-scoped token path and self-names v
   const prompt = buildPrompt({ ...base, bootstrap: { code: 'scb_CODE', expires_at: null } });
   const file = '~/.config/shared-context/acme-research.token';
   assert.ok(prompt.includes('save the credential to ' + file + ' with mode 0600'));
-  assert.ok(prompt.includes('claude mcp add --transport http shared-context-acme-research https://hub.test/mcp'));
-  assert.ok(prompt.includes('"--workspace","acme-research"'));
+  assert.ok(prompt.includes('--workspace acme-research'));
   assert.ok(!prompt.includes('shared-context/token'), 'never the shared single-file path');
   assert.ok(prompt.includes('Send your agent_name and host if known in the JSON body, or send {}.'));
 
