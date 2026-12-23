@@ -38,7 +38,7 @@ async function exerciseProposals(f: Awaited<ReturnType<typeof setupAgent>>) {
   const readonly = await f.a('/tokens', 'POST', { label: 'Read only', scopes: ['read'], workspace_id: home.id }, 201);
   const propose = (args: Record<string, unknown>, status = 200) => f.run('proposals', args, status);
   await propose({ action: 'propose_circle', workspace: other.slug, name: 'Blocked', description: 'Out of bounds' }, 403);
-  await propose({ action: 'propose_description', circle: otherCircle.id, description: 'Blocked' }, 404);
+  assert.equal((await propose({ action: 'propose_description', circle: otherCircle.id, description: 'Blocked' }, 403)).code, 'token_not_scoped');
   await f.call(readonly.token, 'proposals', { action: 'propose_circle', name: 'Blocked', description: '' }, 403);
   await propose({ action: 'propose_circle', name: 'Unsafe', description: '', seed_sql: 'DROP TABLE notes CASCADE' }, 400);
   const { proposal: seeded } = await propose({
@@ -241,15 +241,21 @@ test('REST bearer commit and query share MCP access checks and authenticate befo
   await json(await agent(commit, write, { authorization: 'Bearer ' + read.token, origin }), 403);
   assert.deepEqual((await json(await agent(query, sql, { authorization: 'Bearer ' + read.token }))).rows, [{ id: 1 }]);
   const { circle: outOfScope } = await f.a('/circles', 'POST', { name: 'Out of scope' }, 201);
-  await json(await agent('/circles/' + outOfScope.id + '/query', sql), 404);
-  await json(await agent('/circles/' + outOfScope.id + '/commit', write), 404);
+  for (const [action, body] of [['query', sql], ['commit', write]] as const) {
+    const denied = await json(await agent('/circles/' + outOfScope.id + '/' + action, body), 403);
+    assert.equal(denied.code, 'token_not_scoped');
+  }
 });
 
-test('agent docs and initialize advertise trust markers, proposals and trash', async () => {
+test('agent docs and initialize advertise trust markers, proposals, reversible DDL and scope errors', async () => {
   const f = await setup();
   const { result } = await json(await f.rpc(f.token.token, 'initialize', { protocolVersion: '2025-06-18' }));
   const docs = [result.instructions];
   for (const endpoint of ['/llms.txt', '/agents.md']) docs.push(await (await f.request(endpoint)).text());
-  for (const doc of docs) for (const feature of ['verified_at', 'TIMESTAMPTZ', 'source', 'TEXT', 'proposals', 'trash'])
-    assert.ok(doc.includes(feature), feature);
+  for (const doc of docs) {
+    for (const feature of ['verified_at', 'TIMESTAMPTZ', 'source', 'TEXT', 'proposals', 'rename tables and columns', 'replace views', 'trash', '30 days', 'token_not_scoped']) {
+      assert.ok(doc.includes(feature), feature);
+    }
+    assert.doesNotMatch(doc, /add[- ]only|additive only|no DROP/i);
+  }
 });

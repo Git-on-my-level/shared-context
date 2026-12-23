@@ -76,7 +76,7 @@ test('multi-circle changes pages independently and uses the supplied identifiers
     circle: 'family', circle_id: f.circle.id, current_head: 2, since_head: 1,
     has_more: false, next_since_head: 2, commits: family.changes, head: 2, changes: family.changes, untrusted_content: true,
   });
-  await f.run('changes', { circles: ['family', 'work'] }, 404);
+  assert.equal((await f.run('changes', { circles: ['family', 'work'] }, 403)).code, 'token_not_scoped');
   await run('changes', { circles: ['family', 'missing'] }, 404);
   await f.a('/circles/family/members', 'POST', { email: 'guest@example.test', role: 'reader' }, 201);
   const guest = f.api(await f.login('guest@example.test'));

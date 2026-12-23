@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { LIST_BYTES, takeWithin } from './bounds.ts';
 import { provisionCircle } from './circles.ts';
-import { check, circleInput, circleKey, found, lockActiveCircle, reaches, resolveCircle, slug, type Principal, type Store } from './model.ts';
+import { check, circleInput, circleKey, found, lockActiveCircle, reaches, resolveCircle, slug, type Circle, type Principal, type Store } from './model.ts';
 import { guardCommit } from './sql-guard.ts';
 import { seedSql, templates } from './templates.ts';
 import { makeSlug, workspace, workspaces } from './workspaces.ts';
@@ -53,21 +53,21 @@ export async function listProposals(db: Store, workspaceIds: string[], filter: z
   };
 }
 
-export async function propose(db: Store, p: Principal, input: z.output<typeof proposalInput>) {
+export async function propose(db: Store, p: Principal, input: z.output<typeof proposalInput>, memberships?: Circle[]) {
   const { agent } = p;
-  if (input.action !== 'list' && agent) check(agent.scopes.includes('write'), 403, 'Write scope required');
-  const memberships = await workspaces(db, p.user);
-  const circles = agent || input.action === 'propose_description'
-    ? (await db.memberships(p, true)).filter(c => !agent || reaches(agent, c))
-    : [];
-  const reachable = memberships.filter(w => !agent || (agent.workspace_id
+  if (input.action === 'propose_circle' && agent) check(agent.scopes.includes('write'), 403, 'Write scope required');
+  const humanCircles = memberships ?? (agent || input.action === 'propose_description' ? await db.memberships(p, true) : []);
+  const circles = agent ? humanCircles.filter(c => reaches(agent, c)) : humanCircles;
+  const circle = input.circle === undefined ? null : resolveCircle(circles, input.circle,
+    agent ? { agent, memberships: humanCircles } : undefined);
+  if (circle && agent) check(agent.scopes.includes('write'), 403, 'Write scope required');
+  const reachable = (await workspaces(db, p.user)).filter(w => !agent || (agent.workspace_id
     ? w.id === agent.workspace_id : circles.some(c => c.workspace_id === w.id)));
   const chosen = input.workspace === undefined ? reachable : reachable.filter(w => w.slug === input.workspace);
   check(input.workspace === undefined || chosen.length, 403, 'Workspace access required');
   if (input.action === 'list')
     return listProposals(db, chosen.map(w => w.id), input.status, input.limit, input.offset);
 
-  const circle = input.circle === undefined ? null : resolveCircle(circles, input.circle);
   if (circle) await lockActiveCircle(db.query, circle.id);
   const target = circle ? reachable.find(w => w.id === circle.workspace_id) : chosen[0];
   check(circle || chosen.length <= 1, 400, 'Choose a workspace for the proposal');

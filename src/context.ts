@@ -213,6 +213,7 @@ export async function context(
   const circles = memberships.filter(
     (c) => agent.scopes.includes('read') && reaches(agent, c),
   );
+  const circleScope = { agent, memberships };
   // Radar telemetry must never fail the call it describes.
   function track(fn: () => void) {
     try {
@@ -224,7 +225,7 @@ export async function context(
   function select(key?: string, edit = false) {
     const active = key ? circles : circles.filter((c) => !c.archived_at);
     check(key || active.length === 1, 400, 'Select a circle by slug, workspace/slug, or id from discover');
-    const c = key ? resolveCircle(active, key) : foundCircle(active[0]);
+    const c = key ? resolveCircle(active, key, circleScope) : foundCircle(active[0]);
     if (edit) requireActiveCircle(c.archived_at);
     check(!edit || visible(c, agent).permissions.write, 403, 'Write access required');
     usage.workspace_id ??= c.workspace_id;
@@ -521,7 +522,7 @@ export async function context(
       return { user, token: { id, label, scopes, workspace_id, expires_at, allowed_circle_ids: agent.allowed_circle_ids } };
     },
     proposals(input: z.output<typeof proposalInput>) {
-      return propose(db, p, input);
+      return propose(db, p, input, memberships);
     },
     files,
     projections,

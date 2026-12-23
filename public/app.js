@@ -2459,6 +2459,9 @@ function grantFields(preset) {
   const ws = state.ws;
   const circles = state.circles.filter((c) => c.workspace_slug === ws.slug && c.role).sort((a, b) => a.name.localeCompare(b.name));
   const kind = choiceField('Access to', 'kind', { workspace: 'Entire workspace', circles: 'Specific circles' }, preset && !preset.workspace_id ? 'circles' : 'workspace');
+  const hint = h('small', { class: 'hint', id: 'token-workspace-scope-hint' }, 'Entire workspace covers every circle you can access here, including circles created later.');
+  kind.querySelector('input[value="workspace"]').setAttribute('aria-describedby', hint.id);
+  kind.append(hint);
   const list = h('div', { class: 'check-list' });
   for (const c of circles) {
     const id = 'tc-' + c.id;

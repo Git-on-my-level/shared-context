@@ -42,7 +42,7 @@ test('bootstrap codes are short-lived, hash-only and exchange once for a scoped 
   const discovered = await f.call(out.token, 'discover');
   assert.deepEqual(discovered.circles.map((circle: { id: string }) => circle.id), [f.circle.id]);
   await f.call(out.token, 'discover', { circle: f.circle.id });
-  await f.call(out.token, 'discover', { circle: sibling.id }, 404);
+  assert.equal((await f.call(out.token, 'discover', { circle: sibling.id }, 403)).code, 'token_not_scoped');
   const listed = (await f.a('/tokens')).tokens.find((t: { id: string }) => t.id === out.token_id);
   assert.equal(listed.label, 'Laptop agent');
   const { token: edited } = await f.a('/tokens/' + out.token_id, 'PATCH', { scopes: ['read'] });
@@ -50,7 +50,7 @@ test('bootstrap codes are short-lived, hash-only and exchange once for a scoped 
   assert.deepEqual(edited.allowed_circle_ids, [f.circle.id]);
   assert.equal(edited.workspace_id, null);
   await f.call(out.token, 'commit', { circle: f.circle.id, message: 'x', sql: 'CREATE TABLE t (id int PRIMARY KEY)' }, 403);
-  await f.call(out.token, 'discover', { circle: sibling.slug }, 404);
+  assert.equal((await f.call(out.token, 'discover', { circle: sibling.slug }, 403)).code, 'token_not_scoped');
   assert.equal(f.sql.prepare('SELECT agent_token_id FROM bootstrap_tokens').get()?.agent_token_id, out.token_id);
   assert.ok(f.sql.prepare('SELECT used_at FROM bootstrap_tokens').get()?.used_at);
 
@@ -73,7 +73,7 @@ test('legacy dual-scope bootstrap codes and tokens keep their circle boundary', 
   assert.equal(f.sql.prepare('SELECT workspace_id FROM agent_tokens WHERE id=?').get(exchanged.token_id)?.workspace_id, null);
   f.sql.prepare('UPDATE agent_tokens SET workspace_id=? WHERE id=?').run(workspaceId, exchanged.token_id);
   await f.call(exchanged.token, 'discover', { circle: f.circle.id });
-  await f.call(exchanged.token, 'discover', { circle: sibling.id }, 404);
+  assert.equal((await f.call(exchanged.token, 'discover', { circle: sibling.id }, 403)).code, 'token_not_scoped');
   const { token } = await f.a('/tokens/' + exchanged.token_id, 'PATCH', { scopes: ['read'] });
   assert.equal(token.workspace_id, null);
   assert.deepEqual(token.allowed_circle_ids, [f.circle.id]);
