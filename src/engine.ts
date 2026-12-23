@@ -11,7 +11,7 @@ import {
   type commit,
   type history,
 } from './model.ts';
-import { guardCommit, guardQuery, readTables } from './sql-guard.ts';
+import { guardCommit, guardQuery, hasSchemaStatements, readTables } from './sql-guard.ts';
 import type { z } from 'zod';
 
 const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"';
@@ -160,7 +160,13 @@ async function checkAmbiguousTables(q: Query, circles: Circle[], statement: stri
 }
 
 type History = z.infer<typeof history>;
-export function log(q: Query, c: Circle, input: History) {
+function revertability<T extends { truncated: boolean }>(commit: T) {
+  return commit.truncated
+    ? { ...commit, revertable: false as const, warning: 'Row changes exceeded the 500-row capture limit. This commit cannot be reverted.' }
+    : commit;
+}
+
+export async function log(q: Query, c: Circle, input: History) {
   const blame = input.action === 'blame';
   check(
     !blame || (input.table && input.pk && Object.keys(input.pk).length),
@@ -170,25 +176,72 @@ export function log(q: Query, c: Circle, input: History) {
   check(input.token_id === undefined || uuid.safeParse(input.token_id).success, 400, 'Invalid token_id UUID');
   const params: unknown[] = [c.id, input.author ?? null, input.limit ?? (blame ? null : 30), input.agent ?? null, input.token_id ?? null];
   if (blame) params.push(input.table, JSON.stringify(input.pk));
-  return q(
+  const commits = await q<Record<string, unknown> & { truncated: boolean }>(
     `SELECT ${summary} FROM commits h WHERE circle_id=$1 AND ($2::text IS NULL OR author_email=$2 OR lower(author_agent_label)=lower($2))
     AND ($4::text IS NULL OR author_agent_label=$4) AND ($5::uuid IS NULL OR author_token_id=$5)
     ${blame ? 'AND EXISTS (SELECT 1 FROM commit_changes d WHERE d.circle_id=$1 AND d.commit_id=h.id AND d.table_name=$6 AND d.pk=$7::jsonb)' : ''}
     ORDER BY created_at DESC LIMIT $3`,
     params,
   );
+  return commits.map(revertability);
 }
-export async function diff(q: Query, c: Circle, id: string) {
+type DiffChange = { payload: Record<string, unknown> | null };
+
+export async function diff(q: Query, c: Circle, id: string, provenance: Record<string, unknown> = {}, byteBudget = RETURNING_BYTES) {
   const commit = found(
-    (
-      await q(`SELECT ${summary},sql_text FROM commits WHERE circle_id=$1 AND id=$2`, [c.id, id])
-    )[0],
+    (await q<Record<string, unknown> & { truncated: boolean }>(
+      `SELECT ${summary.replace('tables_touched', boundedColumn('to_json(tables_touched)') + ' AS tables_touched')},
+        ${boundedColumn('to_json(sql_text)')} AS sql_text
+       FROM commits WHERE circle_id=$1 AND id=$2`,
+      [c.id, id],
+    ))[0],
   );
-  const changes = await q(
-    'SELECT table_name,op,pk,before_diff,after_diff FROM commit_changes WHERE circle_id=$1 AND commit_id=$2 ORDER BY id',
+  const images = ['pk', 'before_diff', 'after_diff'] as const;
+  const changes = await q<DiffChange>(
+    `WITH bounded_diff AS (SELECT id,table_name,op,${images.map((key) =>
+      `CASE WHEN ${key} IS NOT NULL THEN ${boundedObject(key + '::json')} END AS ${key}`).join(',')}
+     FROM commit_changes WHERE circle_id=$1 AND commit_id=$2 ORDER BY id LIMIT ${RETURNING_ROWS})
+     SELECT CASE WHEN seq=1 OR used <= ${RETURNING_BYTES} THEN payload END AS payload
+     FROM (SELECT row_number() OVER (ORDER BY id) AS seq,
+       sum(octet_length(payload::text)) OVER (ORDER BY id) AS used, payload
+       FROM (SELECT id,row_to_json(bounded_diff) AS payload FROM bounded_diff) p) b ORDER BY seq`,
     [c.id, id],
   );
-  return { commit, changes };
+  const result = { ...provenance, commit: revertability(commit), changes: [] as Record<string, unknown>[],
+    truncated: commit.truncated || isMarker(commit.sql_text) || isMarker(commit.tables_touched) };
+  let remaining = byteBudget - jsonBytes({ ...result, truncated: false });
+  for (const { payload } of changes) {
+    if (!payload) {
+      result.truncated = true;
+      break;
+    }
+    const { id: _id, ...change } = payload;
+    const keys = images.filter((key) => change[key] != null);
+    const overhead = jsonBytes({ ...change, ...Object.fromEntries(keys.map((key) => [key, null])) })
+      - keys.length * 4 + Number(result.changes.length > 0);
+    // Keep both row images available when the first change alone exceeds the response budget.
+    const ceiling = Math.floor((remaining - overhead) / Math.max(1, keys.length));
+    if (ceiling < 2) {
+      result.truncated = true;
+      break;
+    }
+    let clipped = false;
+    for (const key of keys) {
+      const row = change[key] as Record<string, unknown>;
+      const bounded = boundRow(row, result.changes.length ? RETURNING_BYTES : ceiling);
+      change[key] = bounded.row;
+      clipped ||= bounded.truncated;
+    }
+    const cost = jsonBytes(change) + Number(result.changes.length > 0);
+    if (cost > remaining) {
+      result.truncated = true;
+      break;
+    }
+    result.changes.push(change);
+    remaining -= cost;
+    result.truncated ||= clipped;
+  }
+  return result;
 }
 type Statement = {
   sql: string;
@@ -255,18 +308,18 @@ async function revertPlan(q: Query, c: Circle, target: string, p: Principal, rol
   // foreign key checks by other commits. Read for a later revert after any lock wait.
   const meta = found(
     (
-      await q<{ message: string; truncated: boolean; author_user_id: string | null; seq: number | string }>(
-        'SELECT message,truncated,author_user_id,seq FROM commits WHERE circle_id=$1 AND id=$2 FOR NO KEY UPDATE',
+      await q<{ message: string; truncated: boolean; author_user_id: string | null; sql_text: string; seq: number | string }>(
+        'SELECT message,truncated,author_user_id,sql_text,seq FROM commits WHERE circle_id=$1 AND id=$2 FOR NO KEY UPDATE',
         [c.id, target],
       )
     )[0],
   );
   checkRevertAuthor(meta.author_user_id, p, role);
-  const [later] = await q(
-    'SELECT 1 FROM commits WHERE circle_id=$1 AND reverts_commit_id=$2 AND seq>$3 LIMIT 1',
+  const [later] = await q<{ id: string }>(
+    'SELECT id FROM commits WHERE circle_id=$1 AND reverts_commit_id=$2 AND seq>$3 ORDER BY seq LIMIT 1',
     [c.id, target, meta.seq],
   );
-  if (later) throw new Problem(409, 'This commit has already been reverted', { code: 'already_reverted' });
+  if (later) throw new Problem(409, 'This commit has already been reverted', { code: 'already_reverted', reverted_by: later.id });
   check(!meta.truncated, 409, 'Cannot revert a truncated commit');
   const changes = await q<Delta>(
     `SELECT table_name,op,pk::text,before_diff::text,after_diff::text
@@ -276,6 +329,7 @@ async function revertPlan(q: Query, c: Circle, target: string, p: Principal, rol
   check(changes.length, 409, 'Cannot revert a DDL-only commit or one with no row changes');
   return {
     author: meta.author_user_id,
+    schema: hasSchemaStatements(meta.sql_text),
     message: `Revert ${target.slice(0, 8)}: ${meta.message}`,
     statements: changes.map(inverse),
   };
@@ -284,6 +338,53 @@ export const RETURNING_ROWS = 500;
 export const RETURNING_BYTES = 32768;
 const COLUMN_BYTES = 8192;
 const utf8 = new TextEncoder();
+
+const jsonBytes = (value: unknown) => utf8.encode(JSON.stringify(value)).length;
+const marker = (bytes: number) => ({ $truncated_bytes: bytes });
+const isMarker = (value: unknown) =>
+  typeof value === 'object' && value !== null && '$truncated_bytes' in value;
+
+function boundedColumn(value: string) {
+  const size = `octet_length(${value}::text)`;
+  return `CASE WHEN ${size} > ${COLUMN_BYTES}
+    THEN json_build_object('$truncated_bytes', ${size}) ELSE ${value} END`;
+}
+
+function boundedObject(source: string) {
+  return `coalesce((SELECT json_object_agg(key, ${boundedColumn('value')} ORDER BY position)
+    FROM json_each(${source}) WITH ORDINALITY AS col(key, value, position)), '{}'::json)`;
+}
+
+export function boundRow(row: Record<string, unknown>, ceiling: number) {
+  let bytes = jsonBytes(row);
+  const truncated = Object.values(row).some(isMarker);
+  if (bytes <= ceiling) return { row, bytes, truncated };
+
+  const keys = Object.keys(row);
+  const identifying = new Set([keys[0], 'id', 'key', 'slug', 'name']);
+  const columns = keys.map((key) => ({ key, size: jsonBytes(row[key]) }))
+    .sort((a, b) => b.size - a.size);
+  let count = keys.length;
+  for (const preserve of [false, true]) {
+    const candidates = columns.filter(({ key }) => identifying.has(key) === preserve);
+    for (const { key, size } of candidates) {
+      if (bytes <= ceiling) break;
+      const replacement = marker(size);
+      const savings = size - jsonBytes(replacement);
+      if (savings <= 0 || isMarker(row[key])) continue;
+      row[key] = replacement;
+      bytes -= savings;
+    }
+    // Column names and markers can themselves exceed the ceiling.
+    for (const { key } of candidates) {
+      if (bytes <= ceiling) break;
+      bytes -= jsonBytes(key) + 1 + jsonBytes(row[key]) + Number(count > 1);
+      count--;
+      delete row[key];
+    }
+  }
+  return { row, bytes, truncated: true };
+}
 
 async function boundRows(
   q: Query,
@@ -300,25 +401,28 @@ async function boundRows(
       sum(octet_length(payload)) OVER (ORDER BY seq ROWS UNBOUNDED PRECEDING) <= ${byteBudget})
       THEN payload END AS payload${total}
     FROM (
-      SELECT row_number() OVER () AS seq, coalesce((
-        SELECT json_object_agg(key, CASE WHEN octet_length(value::text) > ${COLUMN_BYTES}
-          THEN json_build_object('$truncated_bytes', octet_length(value::text))
-          ELSE value END ORDER BY position)
-        FROM json_each(row_to_json(r.*)) WITH ORDINALITY AS col(key, value, position)
-      ), '{}'::json)::text AS payload
+      SELECT row_number() OVER () AS seq, ${boundedObject('row_to_json(r.*)')}::text AS payload
       FROM (SELECT * FROM ${source} AS sampled LIMIT ${Math.max(1, rowBudget) + 1}) AS r
     ) AS bounded ORDER BY seq`,
     params,
   );
   const rows: unknown[] = [];
   let bytes = 0;
+  let clipped = false;
   for (const { payload } of out) {
     if (payload === null) break;
-    if (returning) bytes += utf8.encode(payload).length;
-    rows.push(JSON.parse(payload));
+    // Preserve the existing first-match behavior for RETURNING even after an earlier statement
+    // spends the shared budget, while keeping each individual row bounded.
+    const ceiling = Math.min(RETURNING_BYTES, rows.length === 0 && byteBudget < 4
+      ? RETURNING_BYTES - 2 : byteBudget - bytes - (rows.length ? 1 : 2));
+    if (ceiling < 2) break;
+    const bounded = boundRow(JSON.parse(payload), ceiling);
+    bytes += bounded.bytes + (rows.length ? 1 : 2);
+    rows.push(bounded.row);
+    clipped ||= bounded.truncated;
   }
   const row_count = returning ? Number(out[0]?.total ?? 0) : out.length;
-  return { rows, bytes, row_count, truncated: rows.length < row_count };
+  return { rows, bytes, row_count, truncated: clipped || rows.length < row_count };
 }
 export type Returned = { statement: number; rows: unknown[]; row_count: number; truncated: boolean };
 type Gate = {
@@ -337,6 +441,10 @@ type Written = {
   truncated: boolean;
   reverts_commit_id: string | null;
   returning?: Returned[];
+  schema_not_reverted?: true;
+  note?: string;
+  revertable?: false;
+  warning?: string;
 };
 type Skipped = {
   skipped: true;
@@ -401,6 +509,9 @@ export async function write(
     const current = await gate(q, c, p, expected, ddl);
     if (revert) checkRevertAuthor(revert.author, p, current.role);
   }
+  const mayBeNoOp = ddl && statements.every((s) => s.ddl) &&
+    statements.some((s) => /^COMMENT\b|\bIF NOT EXISTS\b/i.test(s.sql));
+  const schemaBefore = mayBeNoOp ? await schemaFingerprint(q, c.schema_name) : null;
   const id = await insertCommit(q, c.id, p, {
     message,
     sqlText: typeof input === 'string' ? statements.map((s) => s.sql).join(';\n') : input.sql,
@@ -455,12 +566,12 @@ export async function write(
   await q('SELECT id FROM circles WHERE id=$1 FOR NO KEY UPDATE', [c.id]);
   const { head, head_commit_id, role } = await gate(q, c, p, expected, ddl);
   if (revert) checkRevertAuthor(revert.author, p, role);
-  if (!ddl && !revert) {
+  if (!revert && (!ddl || schemaBefore !== null)) {
     const [{ row_changes_count }] = await q<{ row_changes_count: number }>(
       'SELECT row_changes_count FROM commits WHERE id=$1',
       [id],
     );
-    if (row_changes_count === 0) {
+    if (Number(row_changes_count) === 0 && (!ddl || schemaBefore === await schemaFingerprint(q, c.schema_name))) {
       await q('DELETE FROM commits WHERE id=$1', [id]);
       return { skipped: true, commit_id: null, head, head_commit_id, returning };
     }
@@ -468,8 +579,29 @@ export async function write(
   const out = await advanceHead(q, c.id, id, head_commit_id);
   // returning is only present when a statement used RETURNING, so older callers see the same shape.
   if (returning.length) out.returning = returning;
+  if (revert?.schema) {
+    out.schema_not_reverted = true;
+    out.note = 'Row changes were reverted. DDL and schema changes remain in place.';
+  }
   return out;
 }
+
+async function schemaFingerprint(q: Query, schema: string) {
+  const [state] = await q<{ fingerprint: string }>(
+    `SELECT coalesce(jsonb_agg(jsonb_build_array(c.oid,c.relname,c.relkind,
+      obj_description(c.oid,'pg_class'),
+      CASE WHEN c.relkind='v' THEN pg_get_viewdef(c.oid) END,
+      (SELECT jsonb_agg(jsonb_build_array(a.attname,a.atttypid,a.atttypmod,a.attnotnull,
+        col_description(c.oid,a.attnum),pg_get_expr(d.adbin,d.adrelid)) ORDER BY a.attnum)
+       FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+       WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped)
+    ) ORDER BY c.oid)::text,'[]') AS fingerprint
+    FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1`,
+    [schema],
+  );
+  return state.fingerprint;
+}
+
 type CommitMetadata = {
   message: string;
   sqlText: string;
@@ -515,7 +647,7 @@ async function advanceHead(q: Query, circleId: string, id: string, head_commit_i
     )[0],
   );
   await q('UPDATE circles SET head_commit_id=$1 WHERE id=$2', [id, circleId]);
-  return { ...done, head: Number(done.head) };
+  return revertability({ ...done, head: Number(done.head) });
 }
 
 // Call in circle ID order when recording an operation in multiple circles.

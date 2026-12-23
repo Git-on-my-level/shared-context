@@ -197,7 +197,7 @@ export function local(legacy = false) {
         .run(revision, cid, name, op, pk, before, after);
     return null;
   });
-  function execute(statement: string, params: unknown[]) {
+  function execute(statement: string, params: unknown[]): Record<string, unknown>[] {
     calls.push(statement);
     let s = statement;
     if (s.startsWith('BEGIN')) {
@@ -208,6 +208,17 @@ export function local(legacy = false) {
     if (s.startsWith('SET LOCAL search_path = "')) schema = s.split('"')[1].replace(/^r_/, '');
     if (/^(SET LOCAL|RESET ROLE|GRANT |REVOKE |SELECT pg_advisory|EXPLAIN |SELECT public\.sc_read_view|DROP VIEW IF EXISTS)/.test(s)) return [];
     if (/^CREATE VIEW "c_/.test(s) && s.includes('security_barrier')) return [];
+    if (s.startsWith('SELECT coalesce(jsonb_agg(jsonb_build_array(c.oid')) {
+      const rows = sql.prepare('SELECT type,name,sql FROM "' + params[0] + '".sqlite_schema ORDER BY name').all();
+      return [{ fingerprint: JSON.stringify(rows) }];
+    }
+    if (s.startsWith('WITH bounded_diff AS')) {
+      const rows = execute('SELECT id,table_name,op,pk,before_diff,after_diff FROM commit_changes WHERE circle_id=$1 AND commit_id=$2 ORDER BY id LIMIT 500', params);
+      return rows.map((payload) => ({ payload }));
+    }
+    if (s.includes('to_json(sql_text)')) {
+      s = s.replace(/CASE WHEN octet_length\(to_json\((sql_text|tables_touched)\)[\s\S]*?END AS \1/g, '$1');
+    }
     if (s.startsWith('SELECT 1 FROM pg_class c JOIN pg_namespace')) {
       const targetSchema = String(params[0]);
       const relName = String(params[1]);

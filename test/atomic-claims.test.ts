@@ -128,7 +128,11 @@ async function hub() {
     await Promise.allSettled(pending);
     await pg.close();
   }
-  return { raw, call, commit, query, close, deliveries, flush: () => Promise.all(pending), pg };
+  const httpDiff = (commitId: string) => app.fetch(new Request(
+    origin + '/api/circles/family/history/' + commitId,
+    { headers: { authorization: 'Bearer ' + token } },
+  ), env, ctx as never);
+  return { raw, call, commit, query, httpDiff, close, deliveries, flush: () => Promise.all(pending), pg };
 }
 
 test('commit returns RETURNING rows per statement on real Postgres and keeps the audit trail', async () => {
@@ -194,7 +198,8 @@ test('commit returns RETURNING rows per statement on real Postgres and keeps the
     const undone = await h.call('history', revert);
     assert.equal(undone.reverts_commit_id, removed.commit_id);
     assert.equal(undone.row_changes_count, 2);
-    assert.equal((await h.call('history', revert, 409)).code, 'already_reverted');
+    const repeat = await h.call('history', revert, 409);
+    assert.deepEqual([repeat.code, repeat.reverted_by], ['already_reverted', undone.commit_id]);
   } finally {
     await h.close();
   }
@@ -227,7 +232,8 @@ test('RETURNING output is capped by rows and bytes while the row change still ru
     const [a, b] = wide.value.returning;
     assert.deepEqual([a.statement, a.row_count, a.truncated, b.statement, b.row_count, b.truncated], [0, 20, true, 1, 20, true]);
     assert.ok(wide.size <= 32 * 1024, 'MCP envelope stays within 32 KiB: ' + wide.size);
-    assert.equal(a.rows.length, 2, 'the envelope fits two rows in addition to the later first match');
+    assert.ok(a.rows.length >= 2);
+    assert.equal(b.rows[0].id, 21);
     assert.equal(b.rows.length, 1, 'the first row survives the remaining shared byte budget');
     assert.equal((await h.query("SELECT count(*)::int AS n FROM tasks WHERE claimed_by IS NOT NULL"))[0].n, 40);
   } finally {
@@ -245,25 +251,33 @@ test('query and RETURNING cap a 60 KiB column and preserve the first row', async
     const { value: result } = await raw('query', { circle: 'family', sql: 'SELECT * FROM tasks WHERE id=1' });
     assert.deepEqual(result.rows, [{ id: 1, payload, status: 'open' }]);
     assert.deepEqual(Object.keys(result.rows[0]), ['id', 'payload', 'status']);
-    assert.equal(result.truncated, false);
+    assert.equal(result.truncated, true);
 
     const claimed = await commit("UPDATE tasks SET status='claimed' WHERE id=1 RETURNING *");
     assert.deepEqual(claimed.returning, [{
       statement: 0,
       rows: [{ id: 1, payload, status: 'claimed' }],
       row_count: 1,
-      truncated: false,
+      truncated: true,
     }]);
-    const { isError, value: wide } = await raw('query', {
+    const { isError, size, value: wide } = await raw('query', {
       circle: 'family',
-      sql: `SELECT id, repeat('x', 8190) AS a, repeat('x', 8190) AS b,
-        repeat('x', 8190) AS c, repeat('x', 8190) AS d FROM tasks`,
+      sql: `SELECT repeat('f', 2100) AS first_field, id, 'valid' AS slug, 'key' AS key, 'name' AS name,
+        ${Array.from({ length: 294 }, (_, i) => `repeat('x', 2000) AS field_${i}`).join(',')},
+        repeat('z', 4000) AS biggest FROM tasks`,
     });
     assert.equal(isError, false);
-    assert.equal(wide.rows.length, 1, 'the first row survives even when it exceeds the byte budget');
+    assert.equal(wide.rows.length, 1, 'the first row survives compaction');
     assert.equal(wide.rows[0].id, 1);
-    assert.equal(wide.rows[0].a.length, 8190, 'an 8192-byte JSON value stays intact');
-    assert.equal(wide.truncated, false);
+    assert.equal(wide.rows[0].slug, 'valid');
+    assert.equal(wide.rows[0].key, 'key');
+    assert.equal(wide.rows[0].name, 'name');
+    assert.equal(wide.rows[0].first_field.length, 2100);
+    assert.deepEqual(wide.rows[0].biggest, { $truncated_bytes: 4002 });
+    assert.equal(Object.keys(wide.rows[0]).length, 300);
+    assert.ok(Object.values(wide.rows[0]).some((value) => JSON.stringify(value) === '{"$truncated_bytes":2002}'));
+    assert.ok(size <= 32768);
+    assert.equal(wide.truncated, true);
 
   } finally {
     await close();
@@ -463,6 +477,7 @@ test('a head, membership or DDL setting change that lands mid-batch still wins a
         return [{ head: 1, head_commit_id: head, allow_agent_ddl: true, role: 'editor', ...(locked ? tail : {}) }];
       }
       if (s.startsWith('WITH sc_returning')) return [{ payload: '{"id":1}', total: 1 }];
+      if (s.includes('AS fingerprint')) return [{ fingerprint: 'same' }];
       if (s.startsWith('SELECT row_changes_count')) return [{ row_changes_count: auditCount }];
       if (s.startsWith('UPDATE commits')) return [{ commit_id: 'x' }];
       return [];
@@ -489,4 +504,85 @@ test('a head, membership or DDL setting change that lands mid-batch still wins a
   const locked = await run({ allow_agent_ddl: false }, 'CREATE TABLE notes (id int PRIMARY KEY)');
   assert.ok(locked.outcome instanceof Problem && locked.outcome.status === 403 && !locked.moved);
   assert.ok(locked.calls.some((s) => s.includes('pg_advisory_xact_lock')), 'schema changes are serialized per circle');
+
+  const noOpDdl = 'CREATE TABLE IF NOT EXISTS notes (id int PRIMARY KEY)';
+  const noOp = await run({}, noOpDdl, 1, 0);
+  assert.ok('skipped' in noOp.outcome && noOp.outcome.skipped);
+  const staleDdl = await run(movedHead, noOpDdl, 1, 0);
+  assert.ok(staleDdl.outcome instanceof Problem && staleDdl.outcome.status === 409);
+  assert.ok(!staleDdl.moved && !staleDdl.calls.some((s) => s.startsWith('DELETE FROM commits')));
+});
+
+test('history diff bounds both images and the combined MCP and HTTP responses', async () => {
+  const h = await hub();
+  try {
+    await h.commit(`CREATE TABLE notes (id int PRIMARY KEY, body text, excerpt text);
+      INSERT INTO notes SELECT n, repeat('a', 100000), repeat('x', 4000) FROM generate_series(1, 20) AS n`);
+    const edit = await h.commit("UPDATE notes SET body=repeat('b', 130000), excerpt=repeat('y', 4000)");
+    const response = await h.httpDiff(edit.commit_id);
+    assert.equal(response.status, 200);
+    const text = await response.text();
+    const rpc = await h.raw('history', { circle: 'family', action: 'diff', commit_id: edit.commit_id });
+    assert.equal(rpc.isError, false);
+    assert.ok(rpc.size <= 32768);
+    assert.ok(Buffer.byteLength(text) <= 32768);
+    for (const value of [JSON.parse(text), rpc.value]) {
+      assert.equal(value.truncated, true);
+      assert.ok(value.changes.length > 0 && value.changes.length < 20);
+      const [first] = value.changes;
+      assert.deepEqual(first.pk, { id: 1 });
+      assert.deepEqual(first.before_diff.body, { $truncated_bytes: 100002 });
+      assert.deepEqual(first.after_diff.body, { $truncated_bytes: 130002 });
+      assert.equal(first.after_diff.excerpt, 'y'.repeat(4000));
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('DDL no-ops preserve the locked head and mixed reverts leave schema in place', async () => {
+  const h = await hub();
+  try {
+    const ddl = 'CREATE TABLE IF NOT EXISTS notes (id int PRIMARY KEY, body text)';
+    const first = await h.commit(ddl);
+    const skip = await h.commit(ddl, { expected_head: String(first.head) });
+    assert.deepEqual([skip.skipped, skip.commit_id, skip.head], [true, null, first.head]);
+    const index = 'CREATE INDEX IF NOT EXISTS notes_body_idx ON notes (body)';
+    const indexed = await h.commit(index);
+    assert.ok(indexed.commit_id);
+    assert.equal((await h.commit(index)).head, indexed.head);
+    const mixed = await h.commit("ALTER TABLE notes ADD COLUMN tag text; INSERT INTO notes VALUES (1,'body','tag')");
+    const stale = await h.commit(ddl, { expected_head: String(first.head) }, 409);
+    assert.equal(stale.code, 'head_conflict');
+    const undone = await h.call('history', { action: 'revert', circle: 'family', commit_id: mixed.commit_id });
+    assert.equal(undone.schema_not_reverted, true);
+    assert.match(undone.note, /Row changes were reverted.*schema changes remain/);
+    assert.deepEqual(await h.query('SELECT tag FROM notes'), []);
+    const log = await h.call('history', { action: 'log', circle: 'family' });
+    assert.deepEqual(log.commits.slice(0, 4).map((row: { id: string }) => row.id),
+      [undone.commit_id, mixed.commit_id, indexed.commit_id, first.commit_id]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('capture truncation disables revert and NUL SQL fails cleanly through query and commit', async () => {
+  const h = await hub();
+  try {
+    await h.commit('CREATE TABLE notes (id int PRIMARY KEY)');
+    const bulk = await h.commit('INSERT INTO notes SELECT n FROM generate_series(1, 501) AS n');
+    const log = await h.call('history', { action: 'log', circle: 'family' });
+    assert.equal(log.commits[0].id, bulk.commit_id);
+    for (const row of [bulk, log.commits[0]]) {
+      assert.equal(row.row_changes_count, 501);
+      assert.equal(row.revertable, false);
+      assert.match(row.warning, /500-row capture limit/);
+    }
+    await h.call('history', { action: 'revert', circle: 'family', commit_id: bulk.commit_id }, 409);
+    const invalidQuery = await h.call('query', { circle: 'family', sql: "SELECT 'a\0b'" }, 400);
+    const invalidCommit = await h.commit("INSERT INTO notes VALUES ('a\0b')", {}, 400);
+    for (const error of [invalidQuery, invalidCommit]) assert.equal(error.error, 'SQL cannot contain NUL bytes');
+  } finally {
+    await h.close();
+  }
 });

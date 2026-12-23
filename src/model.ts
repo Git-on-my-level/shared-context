@@ -120,11 +120,15 @@ export const query = z.strictObject({
   sql,
   params: z.array(z.unknown()).max(100).optional(),
 });
-const expectedHead = z.union([z.int().min(0), id]).nullable();
+const expectedHead = z.union([
+  z.int().min(0),
+  z.string().regex(/^\d+$/).transform(Number).pipe(z.int().min(0)),
+  z.uuid({ error: 'Must be an integer (head) or commit UUID' }),
+], { error: 'Must be an integer (head) or commit UUID' }).nullable();
 export type ExpectedHead = z.infer<typeof expectedHead>;
 export const commit = z.strictObject({
   ...selector,
-  message: z.string().trim().min(1).max(500),
+  message: z.string().trim().min(1).max(500).describe('Required commit message'),
   sql,
   expected_head: expectedHead.optional(),
   agent_label: z.string().max(200).optional(),

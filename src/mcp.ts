@@ -1,3 +1,4 @@
+import { boundRow, RETURNING_BYTES } from './engine.ts';
 import { scheduleUsage } from './usage.ts';
 import type { Hono } from 'hono';
 import { z } from 'zod';
@@ -13,7 +14,7 @@ function tool<T extends z.ZodType, R>(
   name: string,
   description: string,
   schema: T,
-  run: (h: Hub, args: z.output<T>) => Promise<R>,
+  run: (h: Hub, args: z.output<T>, id: RpcId) => Promise<R>,
   render: (id: RpcId, value: R, args: z.output<T>) => ReturnType<typeof result> = (id, value) =>
     result(id, value),
 ) {
@@ -22,7 +23,7 @@ function tool<T extends z.ZodType, R>(
     definition: { name, description, inputSchema: { ...inputSchema, type: 'object' } },
     async call(id: RpcId, hub: Hub, input: unknown) {
       const args = schema.parse(input);
-      return render(id, await run(hub, args), args);
+      return render(id, await run(hub, args, id), args);
     },
   };
 }
@@ -50,16 +51,24 @@ const tools = [
   ),
   tool(
     'commit',
-    'Apply one atomic SQL batch in a circle. Pass the integer head from discover as expected_head when your change depends on what you last read. A commit UUID or null for empty history also works. A stale head returns 409 head_conflict with head, head_commit_id and commits_since, even when the batch changes no rows. Omit expected_head for independent writes and claims, which run concurrently under Postgres row locks. INSERT, UPDATE and DELETE may end in RETURNING; the rows come back in returning [{statement, rows, row_count, truncated}] (shared 500-row / 32 KiB budget after replacing values over 8 KiB with a $truncated_bytes marker, with the first match always returned per statement). Claim work atomically with UPDATE t SET claimed_by=current_setting(\'app.token_id\', true) WHERE id=(SELECT id FROM t WHERE claimed_by IS NULL ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING * (row_count: 0 means no row was available to claim). A batch with no audited row changes and no DDL returns skipped: true, commit_id: null, the current head and head_commit_id, and returning. DDL always creates a commit. Retry a 409 lock_conflict when retryable is true. Guardrails: every table needs a PRIMARY KEY; additive DDL and row changes only (no DROP or TRUNCATE); no REFERENCES (foreign keys); DDL only where discover shows allow_agent_ddl: true. Shaping a new circle that only has the built-in files table: design 3-5 clean typed tables (not one blob table, not 15 micro-tables) with freshness columns (updated_at, verified_at, review_by) and optionally a v_stale_queue view, because the human radar tracks what is growing versus stale. Optional agent_label (or X-Agent-Label header) names the bot on a shared token in _commits. For bulk loads use multi-row INSERT ... VALUES (...), (...), ... ON CONFLICT (pk) DO UPDATE rather than one statement per row (sql up to 250,000 characters).',
+    'Apply one atomic SQL batch in a circle. The message field is required. Pass the integer head from discover as expected_head when your change depends on what you last read. A commit UUID or null for empty history also works. A stale head returns 409 head_conflict with head, head_commit_id and commits_since, even when the batch changes no rows. Omit expected_head for independent writes and claims, which run concurrently under Postgres row locks. INSERT, UPDATE and DELETE may end in RETURNING; the rows come back in returning [{statement, rows, row_count, truncated}] (shared 500-row / 32 KiB budget after replacing values over 8 KiB with a $truncated_bytes marker, with the first match always returned per statement). Claim work atomically with UPDATE t SET claimed_by=current_setting(\'app.token_id\', true) WHERE id=(SELECT id FROM t WHERE claimed_by IS NULL ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING * (row_count: 0 means no row was available to claim). A row-write batch with no audited row changes, or a DDL-only batch that leaves the schema unchanged, returns skipped: true, commit_id: null, the current head and head_commit_id, and returning. Retry a 409 lock_conflict when retryable is true. Guardrails: every table needs a PRIMARY KEY; additive DDL and row changes only (no DROP or TRUNCATE); no REFERENCES (foreign keys); DDL only where discover shows allow_agent_ddl: true. Shaping a new circle that only has the built-in files table: design 3-5 clean typed tables (not one blob table, not 15 micro-tables) with freshness columns (updated_at, verified_at, review_by) and optionally a v_stale_queue view, because the human radar tracks what is growing versus stale. Optional agent_label (or X-Agent-Label header) names the bot on a shared token in _commits. For bulk loads use multi-row INSERT ... VALUES (...), (...), ... ON CONFLICT (pk) DO UPDATE rather than one statement per row (sql up to 250,000 characters).',
     commit,
     (h, s) => h.commit(s),
     fitCommit,
   ),
   tool(
     'history',
-    'Filter log by author (email or case-insensitive label), agent (exact label), or token_id (UUID). Entries include author_token_id. Use log, diff by commit_id, blame by table and pk, or revert by commit_id. The original human author with write access or a circle owner can revert recorded row changes. A successful revert creates a new commit. A repeat returns 409 already_reverted. If an affected row has changed, 409 revert_conflict identifies its table and pk.',
+    'Filter log by author (email or case-insensitive label), agent (exact label), or token_id (UUID). Entries include author_token_id. Use log, diff by commit_id, blame by table and pk, or revert by commit_id. The original human author with write access or a circle owner can revert recorded row changes. A successful revert creates a new commit. Diff output is bounded to 32 KiB. A repeat returns 409 already_reverted with reverted_by. If an affected row has changed, 409 revert_conflict identifies its table and pk.',
     history,
-    (h, s) => h.history(s),
+    (h, s, id) => h.history(s, RETURNING_BYTES - bytes(JSON.stringify(diffReply(id, null))).length + 4),
+    (id, value, args) => {
+      const full = result(id, value);
+      if (args.action !== 'diff' || !('changes' in value) || !Array.isArray(value.changes) || fits(full)) return full;
+      const changes = value.changes;
+      const prefix = (count: number) => result(id, { ...value, changes: changes.slice(0, count), truncated: true });
+      const count = largest(changes.length, prefix);
+      return count > 0 ? prefix(count) : diffReply(id, value);
+    },
   ),
   tool(
     'files',
@@ -117,6 +126,13 @@ function result(id: RpcId, value: unknown, isError = false) {
     isError,
   });
 }
+function diffReply(id: RpcId, value: unknown) {
+  return reply(id, {
+    content: [{ type: 'text', text: 'See structuredContent for the commit diff.' }],
+    structuredContent: value,
+    isError: false,
+  });
+}
 // Count the entire serialized UTF-8 envelope, including escaped text.
 const fits = (response: unknown) => bytes(JSON.stringify(response)).length <= 32 * 1024;
 // Largest n in [0, max] whose response fits, assuming 0 always does.
@@ -154,7 +170,16 @@ function page(id: RpcId, value: Awaited<ReturnType<Hub['query']>>) {
   check(value.rows.length, 400, 'Query metadata exceeds 32 KiB');
   const prefix = (extra: number) =>
     result(id, { ...value, rows: value.rows.slice(0, extra + 1), truncated: true });
-  return value.rows.length === 1 ? full : prefix(largest(value.rows.length - 1, prefix));
+  if (fits(prefix(0))) return prefix(largest(value.rows.length - 1, prefix));
+  // Keep the first row even when duplicating it in the text and structured result fills the envelope.
+  const first = value.rows[0] as Record<string, unknown>;
+  const compact = (ceiling: number) => result(id, {
+    ...value,
+    rows: [boundRow({ ...first }, Math.max(2, ceiling)).row],
+    truncated: true,
+  });
+  check(fits(compact(0)), 400, 'Query metadata exceeds 32 KiB');
+  return compact(largest(RETURNING_BYTES, compact));
 }
 
 export function mcp(app: Hono<Bindings>) {

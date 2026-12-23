@@ -144,7 +144,7 @@ test('pending email invitations link on first login, live membership and token c
   await a(path + '/' + email, 'DELETE');
   await call(write.token, 'query', { circle: 'family', sql: 'SELECT * FROM t' }, 401);
   await b('/tokens', 'DELETE', undefined, 404);
-  await b('/tokens/' + write.id, 'DELETE');
+  await b('/tokens/' + write.id, 'DELETE', undefined, 404);
   await call(write.token, 'discover', {}, 401);
   sql.prepare("UPDATE agent_tokens SET expires_at='2000-01-01' WHERE id=?").run(read.id);
   await call(read.token, 'discover', {}, 401);

@@ -36,6 +36,7 @@ const callable = new Set(
 const identity = new Set(["'app.agent_name'", "'app.token_id'", "'app.actor_type'"]);
 
 function split(sql: string) {
+  check(!sql.includes('\0'), 400, 'SQL cannot contain NUL bytes');
   const statements: string[][] = [];
   let words: string[] = [];
   for (let i = 0; i < sql.length;) {

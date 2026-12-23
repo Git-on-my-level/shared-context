@@ -178,6 +178,14 @@ function changesArgs(c: Ctx) {
 function circleWebhookRoutes(app: Hono<Bindings>) {
   const hooks = '/api/circles/:id/webhooks';
   const key = (c: Ctx) => c.req.param('id') ?? '';
+  app.get('/api/circles/:id/history/:commitId', either(
+    viaToken((hub, c) => hub.history({ circle: key(c), action: 'diff', commit_id: id.parse(c.req.param('commitId')) }), true),
+    route(async (c, db, p) => {
+      const row = reader(await circleAccess(c, db, p));
+      const hub = await context(db, p, c.var.s3, c.var.usage);
+      return hub.history({ circle: row.id, action: 'diff', commit_id: id.parse(c.req.param('commitId')) });
+    }),
+  ));
   app.get('/api/circles/:id/changes', either(
     viaToken((hub, c) => hub.changes({ circle: key(c), ...changesArgs(c) }), true),
     route(async (c, db, p) => {
@@ -601,7 +609,7 @@ export function api(app: Hono<Bindings>) {
     '/api/tokens/:id',
     route(async (c, db, p) => {
       const tokenId = id.parse(c.req.param('id'));
-      c.var.usage.tokenCircles = await db.revoke(p.user.id, tokenId);
+      c.var.usage.tokenCircles = found(await db.revoke(p.user.id, tokenId));
       await db.query(
         'DELETE FROM circle_webhooks WHERE created_by_token_id=$1 AND created_by_user_id=$2',
         [tokenId, p.user.id],

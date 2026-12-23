@@ -38,9 +38,9 @@ export async function createInvite(db: Store, w: Workspace, user: User, input: I
   for (const id of [...input.circle_ids].sort()) await lockActiveCircle(db.query, id);
   const raw = random();
   const expires = input.expires_in_days ? new Date(Date.now() + input.expires_in_days * 86400000) : null;
-  const maxUses = input.max_uses === undefined
-    ? (input.email || input.circle_role === 'owner' ? 1 : null)
-    : input.max_uses;
+  const singleUse = input.email || input.circle_role === 'owner' ||
+    input.workspace_role === 'owner' || input.workspace_role === 'admin';
+  const maxUses = input.max_uses === undefined ? (singleUse ? 1 : null) : input.max_uses;
   const [invite] = await db.query<Invite>(
     `INSERT INTO invites(token_hash,workspace_id,email,workspace_role,circle_ids,circle_role,
       max_uses,expires_at,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING ${fields}`,
