@@ -13,7 +13,7 @@ import { scheduleWebhooks, type CommitEvent } from './webhooks.ts';
 import { sqlError } from './sql-errors.ts';
 import { proposalInput } from './proposals.ts';
 import { eventCatalog, eventCapabilities, eventRpcError, pollEvents, EVENT_EXTENSION, type EventProfile } from './mcp-event-core.ts';
-import { subscribe, unsubscribe, dispatchEvents, CallbackError } from './mcp-event-webhook.ts';
+import { subscribe, unsubscribe, dispatchEvents, CallbackError, EventProtocolError } from './mcp-event-webhook.ts';
 import { initializeGuidance, originOf, tokenScopeGuidance } from './discovery.ts';
 
 const readOnly = { readOnlyHint: true, idempotentHint: true, openWorldHint: false };
@@ -261,6 +261,10 @@ export function mcp(app: Hono<Bindings>) {
         typeof args === 'object' && args !== null && 'action' in args && args.action === 'create';
       const outbox: CommitEvent[] = [];
       const refreshCircles: string[]=[];
+      // The draft and final webhook profiles have different delivery IDs and error codes.
+      // For native callbacks, an explicit final extension capability selects final. A modern
+      // client without that capability falls back to the documented Dot draft profile.
+      // Poll itself is final and remains available without an optional client flag.
       const caps=typeof meta==='object'&&meta!==null&&'io.modelcontextprotocol/clientCapabilities' in meta ? meta['io.modelcontextprotocol/clientCapabilities'] : undefined;
       const ext=typeof caps==='object'&&caps!==null&&'extensions' in caps ? caps.extensions : undefined;
       const profile:EventProfile=!modern|| (!!c.var.eventTransport && !(typeof ext==='object'&&ext!==null&&EVENT_EXTENSION in ext)) ? 'dot-draft':'sep-3415';
@@ -301,7 +305,7 @@ export function mcp(app: Hono<Bindings>) {
                 ? eventCatalog(profile,!!c.var.eventTransport) : [],
             });
           case 'events/poll':
-            if (!modern || profile !== 'sep-3415') return failure(id, -32601, 'Method not found');
+            if (!modern) return failure(id, -32601, 'Method not found');
             if (typeof params.name === 'string' && !['circle.commit','circle.revert'].includes(params.name)) return failure(id,-32023,'Event not found');
             try { return reply(id, await pollEvents(db, p, params)); }
             catch (error) { const e = eventRpcError(error); return failure(id,e.code,e.message); }
@@ -314,12 +318,13 @@ export function mcp(app: Hono<Bindings>) {
               return reply(id,result);
             } catch(error) {
               if(error instanceof CallbackError)return {jsonrpc:'2.0',id,error:{code:error.code,message:'Callback verification failed',data:{reason:'challenge_failed'}}};
+              if(error instanceof EventProtocolError)return failure(id,error.code,error.message);
               const e=eventRpcError(error);return failure(id,e.code,e.message);
             }
           case 'events/unsubscribe':
             if (!c.var.eventTransport) return failure(id,-32601,'Method not found');
             try{return reply(id,await unsubscribe(db,p,profile,params));}
-            catch(error){const e=eventRpcError(error);return failure(id,e.code,e.message);}
+            catch(error){if(error instanceof EventProtocolError)return failure(id,error.code,error.message);const e=eventRpcError(error);return failure(id,e.code,e.message);}
           case 'initialize':
             if (modern) return failure(id,-32601,'Method not found');
             return reply(id, {
