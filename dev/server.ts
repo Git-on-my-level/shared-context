@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { createApp } from '../src/app.ts';
 import type { Env } from '../src/auth.ts';
 import { openPglite } from './pglite.ts';
-import { nodeWebhookDeliver } from './webhooks.ts';
+import { nodeWebhookDeliver, nodeEventWebhookDeliver } from './webhooks.ts';
 import { devStorage } from './storage.ts';
 import { fakeGoogleFetch, handleGoogle, rewriteGoogleRedirect } from './google.ts';
 import { accounts, bootstrapEmails, seed } from './seed.ts';
@@ -39,6 +39,8 @@ export type DevOptions = {
   quiet?: boolean;
   /** Outbound webhook fetch; defaults to the real network so you can test your own receiver. */
   deliver?: (url: string, init: RequestInit) => Promise<Response>;
+  /** Explicit opt-in; defaults off. Native callbacks use the pinned HTTPS Node adapter. */
+  mcpEvents?: boolean;
 };
 
 async function assets(request: Request) {
@@ -104,7 +106,7 @@ export async function startDevServer(options: DevOptions = {}) {
     S3_SECRET_ACCESS_KEY: '',
     ASSETS: { fetch: assets },
   };
-  const app = createApp(() => database, () => objects.storage, fakeGoogleFetch(), options.deliver ?? nodeWebhookDeliver());
+  const app = createApp(() => database, () => objects.storage, fakeGoogleFetch(), options.deliver ?? nodeWebhookDeliver(), options.mcpEvents ? nodeEventWebhookDeliver() : undefined);
   const ctx = {
     waitUntil(task: Promise<unknown>) {
       const tracked = task.catch(() => {}).finally(() => pending.delete(tracked));
