@@ -112,6 +112,6 @@ export const callbackErrorCode = (profile: EventProfile) => profile === 'dot-dra
 export function eventRpcError(e: unknown) {
   if (e instanceof z.ZodError) return { code: -32602, message: 'Invalid event arguments' };
   if (e instanceof Problem) return { code: e.status === 403 || e.status === 404 ? -32024 : e.status === 400 ? -32602 : -32603,
-    message: e.status === 403 || e.status === 404 ? 'Event not accessible' : e.status === 400 ? 'Invalid event arguments or cursor' : 'Event history unavailable' };
+    message: e.status === 403 || e.status === 404 ? 'Event not accessible' : e.status === 400 && e.message.startsWith('Live secret rotation') ? e.message : e.status === 400 ? 'Invalid event arguments or cursor' : 'Event history unavailable' };
   return { code: -32603, message: 'Event history unavailable' };
 }
