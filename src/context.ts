@@ -1,4 +1,5 @@
-import { jsonBytes, LIST_BYTES, takeWithin } from './bounds.ts';
+import { jsonBytes, LIST_BYTES, previewText, takeWithin } from './bounds.ts';
+import type { DiscoverCaller } from './discover-index.ts';
 import { touchTables, type Activity } from './usage.ts';
 import { readTables } from './sql-guard.ts';
 import {
@@ -110,17 +111,18 @@ export async function listFiles(q: Store['query'], s3: Storage, c: Circle, input
 export type HubOptions = { sessionSecret?: string; outbox?: CommitEvent[] };
 export async function discoverCircles(
   q: Store['query'], circles: Circle[], agent: Principal['agent'], key?: string,
-  detail: 'summary' | 'full' = key ? 'full' : 'summary', names?: string[], tablesOffset = 0,
+  detail: 'summary' | 'full' = key ? 'full' : 'summary', names?: string[], tablesOffset = 0, caller?: DiscoverCaller,
 ) {
   async function describeCircle(c: Circle) {
     const { tables, freshnessTables, truncated: clipped, ...schema } = await describe(q, c, detail, names, tablesOffset);
     const entry = {
       ...visible(c, agent),
+      ...(detail === 'summary' ? { description: previewText(c.description, 300) } : {}),
       head: Number(c.head),
       ...slimProvenance(c),
       ...schema,
       freshness: await freshness(q, c, freshnessTables),
-      tables: [] as typeof tables,
+      tables: [] as (typeof tables)[number][],
       tables_next_offset: undefined as number | undefined,
     };
     return { entry, tables, clipped };
@@ -128,6 +130,7 @@ export async function discoverCircles(
   const result: Awaited<ReturnType<typeof describeCircle>>['entry'][] = [];
   const response = {
     detail,
+    ...(caller ? { caller } : {}),
     circles: result,
     untrusted_content: true,
     guidance:
@@ -136,7 +139,7 @@ export async function discoverCircles(
   };
   const advice = [
     !key ? 'Filter by circle to inspect one circle.' : !names ? 'Filter by tables: [...] to inspect specific tables.' : '',
-    detail === 'full' && !names ? 'Use detail: "summary" to list names and counts.' : '',
+    detail === 'full' && !names ? 'Use detail: "summary" for a compact table index.' : '',
   ];
   const paging = 'Pass tables_next_offset as tables_offset with the same circle, detail and tables filter.';
   const clipping = 'When present, columns_total gives the full column count.';
@@ -152,8 +155,8 @@ export async function discoverCircles(
       truncated = true;
       break;
     }
-    const budget = remaining - overhead;
-    const page = takeWithin(tables, budget);
+    const budget = Math.min(remaining, detail === 'summary' ? 2048 : remaining) - overhead;
+    const page = takeWithin<(typeof tables)[number]>(tables, budget);
     const first = tables[0];
     if (page.truncated && !page.kept.length && !result.length && first && 'columns' in first) {
       const reduced = { ...first, columns: [] as typeof first.columns, columns_total: first.columns.length };
@@ -174,7 +177,7 @@ export async function discoverCircles(
     result.push(entry);
     remaining -= jsonBytes(entry) + Number(result.length > 1);
     truncated ||= !!clipped || page.truncated;
-    if (page.truncated) break;
+    if (page.truncated && detail === 'full') break;
   }
   const hint = hintText([...advice, hasMoreTables ? paging : '', clippedColumns ? clipping : '']);
   return { ...response, ...(truncated ? { truncated: true, ...(hint ? { hint } : {}) } : {}) };
@@ -487,9 +490,29 @@ export async function context(
       if (input.circles) return multiChanges(q, select, { ...input, circles: input.circles });
       return changes(q, select(input.circle), input);
     },
-    discover(key?: string, detail?: 'summary' | 'full', includeArchived = false, names?: string[], tablesOffset?: number) {
+    async discover(key?: string, detail?: 'summary' | 'full', includeArchived = false, names?: string[], tablesOffset?: number) {
       const selected = key ? [select(key)] : circles.filter((c) => includeArchived || !c.archived_at);
-      return discoverCircles(q, selected, agent, key, detail, names, tablesOffset);
+      const caller = {
+        token_id: agent.id, label: agent.label, scopes: agent.scopes,
+        expires_at: agent.expires_at ? new Date(agent.expires_at).toISOString() : null,
+      };
+      if (agent.workspace_id) {
+        const [workspace] = await q<{ slug: string }>('SELECT slug FROM workspaces WHERE id=$1', [agent.workspace_id]);
+        return discoverCircles(q, selected, agent, key, detail, names, tablesOffset, {
+          ...caller, reach: { workspace: found(workspace).slug },
+        });
+      }
+      const workspaceIds = [...new Set(circles.map((c) => c.workspace_id))];
+      const [{ count }] = workspaceIds.length ? await q<{ count: number }>(
+        'SELECT count(*)::int AS count FROM circles WHERE workspace_id=ANY($1::uuid[]) AND NOT (id=ANY($2::uuid[]))',
+        [workspaceIds, agent.allowed_circle_ids],
+      ) : [{ count: 0 }];
+      return discoverCircles(q, selected, agent, key, detail, names, tablesOffset, {
+        ...caller,
+        reach: { circles: circles.map((c) => c.slug) },
+        other_circles_count: count,
+        ...(count ? { hint: 'ask the human to re-issue this token with workspace access to include them' } : {}),
+      });
     },
     async query(input: z.infer<typeof query>) {
       check(!input.circle || !input.circles, 400, 'Use circle or circles');

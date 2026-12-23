@@ -86,7 +86,7 @@ test('bootstrap exchange rejects expired, unknown and malformed codes and suppor
   f.sql.exec(`UPDATE bootstrap_tokens SET expires_at='${new Date(Date.now() - 1000).toISOString()}'`);
   assert.match((await json(await exchange(f, expired.bootstrap_token), 410)).error, /expired/);
   await json(await exchange(f, 'scb_' + 'x'.repeat(43)), 401);
-  await json(await exchange(f, 'sc_' + 'x'.repeat(43)), 401);
+  assert.equal((await json(await exchange(f, 'sc_' + 'x'.repeat(43)), 403)).code, 'use_mcp_or_token_route');
   const missing = await json(await f.request('/api/tokens/exchange', { method: 'POST' }), 401);
   assert.match(missing.error, /Send the scb_ code as Authorization: Bearer <code>/);
   await json(await f.request('/api/tokens/exchange', {
@@ -135,7 +135,7 @@ test('bootstrap minting needs a signed-in member and exchange revalidates member
     method: 'POST', headers: { authorization: 'Bearer ' + f.token.token, origin: 'https://hub.test', 'Content-Type': 'application/json' },
     body: JSON.stringify(grant),
   });
-  assert.equal(agent.status, 401);
+  assert.equal((await json(agent, 403)).code, 'use_mcp_or_token_route');
 
   // Membership removed between mint and exchange: no token is minted.
   await f.a('/circles/family/members', 'POST', { email: 'bob@example.test', role: 'editor' }, 201);

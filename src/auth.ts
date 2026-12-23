@@ -47,6 +47,7 @@ const options = { secure: true, httpOnly: true, sameSite: 'Lax' as const, path: 
 const future = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString();
 // Presence only: picks the landing page or the app shell. human() is what verifies a session.
 export const hasSessionCookie = (c: Ctx) => !!getCookie(c, cookie);
+export const agentBearer = (c: Ctx) => c.req.header('authorization')?.match(/^Bearer (sc_[\w-]{43})$/i)?.[1];
 function secret(env: Env) {
   if (!env.SESSION_SECRET || env.SESSION_SECRET.length < 32)
     throw Error('Invalid session configuration');
@@ -98,8 +99,9 @@ export function seenBy(c: Ctx, clientInfo?: unknown): Seen {
   return { host: host || undefined, client: name ? (version ? name + ' ' + version : name) : undefined };
 }
 export async function bearer(c: Ctx, db: Store, clientInfo?: unknown, lockCreator = false): Promise<Principal> {
-  const value = c.req.header('authorization')?.match(/^Bearer (sc_[\w-]{43})$/i)?.[1];
-  check(value, 401, 'Invalid or expired bearer token');
+  const value = agentBearer(c);
+  const invalid = 'Invalid or expired bearer token';
+  check(value, 401, invalid);
   const digest = await hash(value);
   // Webhook creation must take the membership lock before authenticate updates the token row.
   if (lockCreator) {
@@ -110,11 +112,16 @@ export async function bearer(c: Ctx, db: Store, clientInfo?: unknown, lockCreato
     if (creator) await lockMembership(db, creator.email);
   }
   const agent = await db.authenticate(digest, seenBy(c, clientInfo));
-  check(
-    agent && !agent.revoked_at && (!agent.expires_at || Date.parse(agent.expires_at) > Date.now()),
-    401,
-    'Invalid or expired bearer token',
-  );
+  if (!agent || agent.revoked_at || (agent.expires_at && !(Date.parse(agent.expires_at) > Date.now()))) {
+    const [dead] = agent ? [{ code: agent.revoked_at ? 'token_revoked' : 'token_expired' }] : await db.query<{ code: string | null }>(
+      `SELECT CASE WHEN revoked_at IS NOT NULL THEN 'token_revoked'
+        WHEN expires_at <= now() THEN 'token_expired' END AS code FROM agent_tokens WHERE token_hash=$1`,
+      [digest],
+    );
+    const code = dead?.code;
+    throw code ? new Problem(401, invalid + '. Ask your human to rotate or reconnect this token.', { code })
+      : new Problem(401, invalid);
+  }
   const user = await db.user(agent.user_id);
   check(user, 401, 'User unavailable');
   return { user, agent };

@@ -77,19 +77,22 @@ function normalizeUrl(input) {
 
 /** Where the token comes from: a file (re-readable) or a fixed value. Never reads the network. */
 function resolveToken(args, env, home = homedir()) {
-  const file = (p) => ({ file: p.startsWith('~/') ? join(home, p.slice(2)) : p });
+  const file = (p, source) => ({ file: p.startsWith('~/') ? join(home, p.slice(2)) : p, source });
   const handle = args.workspace || env.SHARED_CONTEXT_WORKSPACE;
-  if (args.tokenFile) return file(args.tokenFile);
-  if (env.SHARED_CONTEXT_TOKEN_FILE) return file(env.SHARED_CONTEXT_TOKEN_FILE);
+  if (args.tokenFile) return file(args.tokenFile, '--token-file');
+  if (env.SHARED_CONTEXT_TOKEN_FILE) return file(env.SHARED_CONTEXT_TOKEN_FILE, 'SHARED_CONTEXT_TOKEN_FILE');
   const envToken = env.SHARED_CONTEXT_TOKEN?.trim();
-  if (envToken) return { value: envToken };
-  if (env.SHARED_CONTEXT_TOKEN !== undefined && !handle) return { value: '' };
+  if (envToken || (env.SHARED_CONTEXT_TOKEN !== undefined && !handle))
+    return { value: envToken, source: 'SHARED_CONTEXT_TOKEN' };
   if (handle) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(handle) || handle.includes('..'))
       throw new Error('Invalid workspace handle: ' + handle);
-    return { ...file(join(home, '.config', 'shared-context', handle + '.token')), handle, home };
+    return {
+      ...file(join(home, '.config', 'shared-context', handle + '.token'), args.workspace ? '--workspace' : 'SHARED_CONTEXT_WORKSPACE'),
+      handle, home,
+    };
   }
-  return { ...file(join(home, '.config', 'shared-context', 'token')) };
+  return file(join(home, '.config', 'shared-context', 'token'), 'default home token file');
 }
 
 /** Why a token file gave no token, so a missing file, an empty file and a --workspace/default mix-up read differently. */
@@ -239,7 +242,8 @@ function createBridge({ url, source, write, log, fetchImpl = fetch }) {
       const rpc = (m) => m && typeof m === 'object' && m.jsonrpc === '2.0' && (m.error || m.result !== undefined);
       if (payload && (Array.isArray(payload) ? payload.every(rpc) : rpc(payload))) return emit(payload, new Set());
       const hint = response.status === 401 ? ' (token rejected; ask your human for a fresh setup prompt)' : '';
-      const detail = payload && typeof payload.error === 'string' ? ': ' + payload.error : '';
+      const code = typeof payload?.code === 'string' ? ' [' + payload.code + ']' : '';
+      const detail = payload && typeof payload.error === 'string' ? ': ' + payload.error + code : '';
       log('HTTP ' + response.status + ' from ' + url + detail);
       return fail(ids, -32000, 'Hub returned HTTP ' + response.status + detail + hint);
     }
@@ -311,6 +315,7 @@ async function main() {
     process.exitCode = 2;
     return;
   }
+  log('Token source: ' + source.source);
   const bridge = createBridge({ url, source, log, write: (m) => process.stdout.write(JSON.stringify(m) + '\n') });
   for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) void bridge.handle(line);
   await bridge.idle();

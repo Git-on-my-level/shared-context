@@ -27,7 +27,12 @@ test('a workspace-wide setup code works with zero circles and sees circles creat
   assert.deepEqual(stored.allowed_circle_ids, []);
 
   // Zero circles: discover is an empty list, not an error, and the other workspace stays invisible.
-  assert.deepEqual((await f.call(out.token, 'discover')).circles, []);
+  const empty = await f.call(out.token, 'discover');
+  assert.deepEqual(empty.circles, []);
+  assert.deepEqual(empty.caller, {
+    token_id: out.token_id, label: grant.label, scopes: grant.scopes, expires_at: null,
+    reach: { workspace: workspace.slug },
+  });
   await f.call(out.token, 'query', { sql: 'SELECT 1' }, 400);
 
   // A human creates a circle with only a name and a purpose; the same token sees it at once.
@@ -84,6 +89,33 @@ test('a read-only workspace token reads but cannot write, and grants are validat
   const legacy = await f.a('/tokens', 'POST', { label: 'One', scopes: ['read'], allowed_circle_ids: [f.circle.id] }, 201);
   assert.equal(legacy.workspace_id, null);
   assert.deepEqual((await f.call(legacy.token, 'discover')).circles.map((c: { slug: string }) => c.slug), ['family']);
+});
+
+test('discover identifies a circle-scoped caller and counts other circles without naming them', async () => {
+  const f = await setup();
+  const expires_at = new Date(Date.now() + 3600_000).toISOString();
+  const grant = { label: 'Limited reader', scopes: ['read'], allowed_circle_ids: [f.circle.id], expires_at };
+  const token = await f.a('/tokens', 'POST', grant, 201);
+  assert.equal((await f.call(token.token, 'discover')).caller.other_circles_count, 0);
+  await f.a('/circles', 'POST', { name: 'Hidden topic' }, 201);
+  const { workspace } = await f.a('/workspaces', 'POST', { name: 'Separate workspace' }, 201);
+  await f.a('/workspaces/' + workspace.slug + '/circles', 'POST', { name: 'Unrelated' }, 201);
+
+  const { result } = await json(await f.rpc(token.token, 'tools/call', {
+    name: 'discover', arguments: { circle: f.circle.id },
+  }));
+  const hint = 'ask the human to re-issue this token with workspace access to include them';
+  assert.deepEqual(result.structuredContent.caller, {
+    token_id: token.id, label: grant.label, scopes: grant.scopes, expires_at,
+    reach: { circles: [f.circle.slug] }, other_circles_count: 1, hint,
+  });
+  assert.deepEqual(result.structuredContent.circles.map((circle: { slug: string }) => circle.slug), ['family']);
+  assert.doesNotMatch(JSON.stringify(result), /hidden.topic|unrelated/i);
+  const line = result.content[0].text.split('\n').find((s: string) => s.startsWith('caller:'));
+  for (const part of [token.id, grant.label, expires_at, '"circles":["family"]', 'outside reach=1', hint])
+    assert.ok(line.includes(part), part);
+  const rest = await json(await f.request('/api/discover', { headers: { authorization: 'Bearer ' + token.token } }));
+  assert.deepEqual(rest.caller, result.structuredContent.caller);
 });
 
 test('new circles start with agent DDL on and the files table; circles set to false stay locked', async () => {

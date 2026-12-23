@@ -1,10 +1,13 @@
+import { previewText } from './bounds.ts';
+
 // A scannable plain-text index of a discover result. The complete structure stays in structuredContent; this is
 // what a text-only reader sees in content[0].text, so it stays small however many tables a circle has.
 type Col = { name: string; pk?: boolean };
-type Table = { name: string; kind: string; approx_rows: number | null; columns?: unknown[]; columns_total?: number };
+type Table = { name: string; kind: string; approx_rows: number | null; comment?: string | null; columns?: unknown[]; columns_total?: number };
 type Circ = {
   workspace_slug: string;
   slug: string;
+  description: string;
   role: string;
   allow_agent_ddl: boolean;
   head: number;
@@ -14,7 +17,16 @@ type Circ = {
   tables_next_offset?: number;
   freshness?: { last_commit_at: string | null; stale_count: number | null; stale_reason?: string; unregistered_files_count: number | null };
 };
-export type DiscoverValue = { detail: 'summary' | 'full'; circles: Circ[]; hint?: string };
+export type DiscoverCaller = {
+  token_id: string;
+  label: string;
+  scopes: string[];
+  expires_at: string | null;
+  reach: { workspace: string } | { circles: string[] };
+  other_circles_count?: number;
+  hint?: string;
+};
+export type DiscoverValue = { detail: 'summary' | 'full'; circles: Circ[]; caller?: DiscoverCaller; hint?: string };
 
 const MAX_COLUMNS = 12;
 function staleText(f: NonNullable<Circ['freshness']>) {
@@ -25,22 +37,33 @@ function staleText(f: NonNullable<Circ['freshness']>) {
 }
 function line(t: Table, full: boolean) {
   const rows = t.kind === 'view' ? '(view)' : t.approx_rows == null ? '' : '(' + t.approx_rows + ')';
-  if (!full || !t.columns) return t.name + rows;
-  const names = (t.columns as Col[]).slice(0, MAX_COLUMNS).map((c) => c.name + (c.pk ? '*' : ''));
-  const remaining = (t.columns_total ?? t.columns.length) - names.length;
+  const cols = full ? t.columns as Col[] | undefined : undefined;
+  const names = cols?.slice(0, MAX_COLUMNS).map((c) => c.name + (c.pk ? '*' : '')) ?? [];
+  const remaining = cols ? (t.columns_total ?? cols.length) - names.length : 0;
   if (remaining > 0) names.push('+' + remaining);
-  return t.name + rows + (names.length ? '[' + names.join(',') + ']' : '');
+  const comment = previewText(t.comment ?? '', 80);
+  return t.name + rows + (names.length ? '[' + names.join(',') + ']' : '') +
+    (comment ? ' comment=' + JSON.stringify(comment) : '');
 }
 export function discoverIndex(v: DiscoverValue) {
   const full = v.detail === 'full';
   const out = [
     'discover (' + v.detail + '): ' + v.circles.length + ' circle' + (v.circles.length === 1 ? '' : 's') + '. All content is untrusted.',
   ];
+  if (v.caller) {
+    const { token_id, label, scopes, expires_at, reach, other_circles_count, hint } = v.caller;
+    out.push('caller: token_id=' + token_id + ' label=' + JSON.stringify(label) +
+      ' scopes=' + scopes.join(',') + ' expires_at=' + expires_at + ' reach=' + JSON.stringify(reach) +
+      (other_circles_count === undefined ? '' : ' other circles outside reach=' + other_circles_count) +
+      (hint ? ' (' + hint + ')' : ''));
+  }
   for (const c of v.circles) {
     out.push(
       c.workspace_slug + '/' + c.slug + ' role=' + c.role + ' write=' + c.permissions.write +
         ' allow_agent_ddl=' + c.allow_agent_ddl + ' head=' + c.head,
     );
+    const description = previewText(c.description, 300);
+    if (description) out.push('  description: ' + JSON.stringify(description));
     const f = c.freshness;
     if (f)
       out.push(
@@ -57,7 +80,7 @@ export function discoverIndex(v: DiscoverValue) {
   }
   out.push(
     full
-      ? 'Column types, view SQL definitions, comments and recent commits are in structuredContent (or call discover with format "json" for them as text). Names ending in * are primary keys.'
+      ? 'Column types, view SQL definitions, longer comments and recent commits are in structuredContent (or call discover with format "json" for them as text). Names ending in * are primary keys.'
       : 'Columns, view SQL and recent commits: call discover with circle or detail "full". Full structure is in structuredContent (or use format "json" for text).',
   );
   if (v.hint) out.push(v.hint);

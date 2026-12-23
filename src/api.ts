@@ -1,5 +1,5 @@
 import type { Hono } from 'hono';
-import { authorizeGrant, bearer, human, issue, type Bindings, type Ctx } from './auth.ts';
+import { agentBearer, authorizeGrant, bearer, hasSessionCookie, human, issue, type Bindings, type Ctx } from './auth.ts';
 import { context, discoverCircles, historyDiff, listFiles, visible, type Hub } from './context.ts';
 import {
   changes, multiChanges, createWebhook, deleteWebhook, formatWebhook, getWebhook, listWebhooks, queueCommitWebhooks,
@@ -16,7 +16,7 @@ import { seedSql, templateList, templateName, templates } from './templates.ts';
 import { z } from 'zod';
 import {
   discover, changesInput, validChangesSelection, circleInput, circleKey, resolveCircle, lockActiveCircle, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
-  fileList, query, scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
+  fileList, Problem, query, scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
 type Operation = (c: Ctx, db: Store, p: Principal, outbox: CommitEvent[]) => Promise<unknown>;
@@ -410,7 +410,12 @@ export function api(app: Hono<Bindings>) {
     return discoverCircles(db.query, selected, undefined, circle, detail, tables, tables_offset);
   })));
 
-  app.get('/api/me', route(async (c, db, p) => ({ user: p.user, circles: await listCircles(db, p, undefined, c.req.query('include_archived') === 'true') })));
+  const me = route(async (c, db, p) => ({ user: p.user, circles: await listCircles(db, p, undefined, c.req.query('include_archived') === 'true') }));
+  app.get('/api/me', (c) => {
+    if (!hasSessionCookie(c) && agentBearer(c))
+      throw new Problem(403, 'This route needs a signed-in person; agents use the MCP discover tool', { code: 'human_session_required' });
+    return me(c);
+  });
   app.get('/api/circles', route(async (c, db, p) => ({ circles: await listCircles(db, p, undefined, c.req.query('include_archived') === 'true') })));
   app.get('/api/circles/:slug', route(async (c, db, p) => {
     const { id } = await circle(c, db, p, false);

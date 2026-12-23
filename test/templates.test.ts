@@ -30,6 +30,8 @@ test('every starter statement passes the SQL guard unchanged in meaning and is D
     assert.ok(!/\breferences\b|\bowner\b/i.test(seedSql(t)), 'no REFERENCES or reserved owner column');
     assert.equal(t.allow_agent_ddl, false);
     const lines = t.description.split('\n');
+    assert.match(lines.find((line) => line.includes('allow_agent_ddl')) ?? '',
+      /^\d+\. When discover shows allow_agent_ddl: false the schema is locked/);
     assert.ok(lines.length >= 12 && lines.length <= 16, name + ' conventions length ' + lines.length);
     for (const rule of ['Query before writing', 'Upsert by slug', 'review_by', 'verified_at', 'expected_head',
       'at most 3 times', 'file_id', 'secrets', 'untrusted'])
