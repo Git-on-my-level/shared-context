@@ -260,7 +260,9 @@ export function local(legacy = false) {
     }
     if (s.startsWith('SET LOCAL search_path = "')) schema = s.split('"')[1].replace(/^[rw]_/, '');
     if (/^(SET LOCAL|RESET ROLE|GRANT |REVOKE |SELECT pg_advisory|EXPLAIN |SELECT public\.sc_read_view|DROP VIEW IF EXISTS "[rw]_|CREATE SCHEMA IF NOT EXISTS|CREATE OR REPLACE VIEW "w_)/.test(s)) return [];
-    if (/^CREATE VIEW "c_/.test(s) && s.includes('security_barrier')) return [];
+    if (/^CREATE VIEW "c_/.test(s) && s.includes('security_barrier') && !schema) return [];
+    s = s.replace(' WITH (security_barrier=true) AS ', ' AS ');
+    if (/^WITH RECURSIVE view_(dependents|sources)|^SELECT DISTINCT n.nspname AS schema_name,v.relname/.test(s)) return [];
     if (/^COMMENT ON VIEW "c_[a-f0-9]+"\./.test(s)) return [];
     if (s.includes('a.attidentity') && s.includes('pg_attrdef')) return [];
     if (s === 'SET CONSTRAINTS ALL IMMEDIATE') return [];
@@ -276,7 +278,7 @@ export function local(legacy = false) {
         id: Number(c.cid) + 1, name: c.name, not_null: !!c.notnull || !!c.pk,
       }));
     }
-    if (s.startsWith('SELECT 1 AS dependency FROM pg_depend')) return [];
+    if (/^SELECT 1 AS dependency FROM (?:pg_depend|pg_class)/.test(s)) return [];
     const nullability = /^ALTER TABLE "([^"]+)" ALTER COLUMN "([^"]+)" (SET|DROP) NOT NULL$/.exec(s);
     if (nullability) {
       changeNullability(nullability[1], nullability[2], nullability[3] === 'SET');
@@ -490,7 +492,7 @@ export function local(legacy = false) {
     return rows.map((row) => {
       for (const k of [...arrays, ...(raw ? [] : json)])
         if (row[k]) row[k] = JSON.parse(String(row[k]));
-      for (const k of ['truncated', 'shared_executor', 'allow_agent_ddl', 'ignore_self', 'enabled', 'writer', 'was_not_null', 'expired', 'has_seed_sql', 'admin'])
+      for (const k of ['truncated', 'shared_executor', 'allow_agent_ddl', 'ignore_self', 'enabled', 'writer', 'was_not_null', 'expired', 'has_seed_sql', 'seed_sql_truncated', 'admin'])
         if (k in row) Object.assign(row, { [k]: !!row[k] });
       return row;
     });

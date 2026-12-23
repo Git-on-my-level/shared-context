@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { openPglite } from '../dev/pglite.ts';
 import { guardCommit, guardQuery } from '../src/sql-guard.ts';
 import { appFixture, json, origin, setup, setupAgent } from './fixture.ts';
@@ -18,6 +20,9 @@ test('the guard accepts supported refactors and protects trash and system relati
     'DROP TABLE notes, other', 'DROP TABLE notes CASCADE', 'DROP VIEW live CASCADE',
     'DROP VIEW "_commits"', 'DROP TABLE _commits', 'ALTER TABLE _files RENAME TO files_old',
     'ALTER TABLE files RENAME TO files_old', 'ALTER TABLE notes RENAME TO _commits',
+    'ALTER TABLE files DROP COLUMN id', 'ALTER TABLE files RENAME COLUMN id TO file_id',
+    'ALTER TABLE files ALTER COLUMN id DROP NOT NULL', 'DROP VIEW files',
+    'CREATE OR REPLACE VIEW files AS SELECT 1 AS id', 'ALTER TABLE notes RENAME TO files',
     'ALTER TABLE notes DROP COLUMN "__sc_trash_hidden"', 'DROP TABLE "__SC_TRASH_hidden"',
     'CREATE TABLE "__sc_trash_new" (id integer PRIMARY KEY)',
     'ALTER TABLE notes DROP COLUMN body, ADD COLUMN reflected text',
@@ -46,11 +51,44 @@ async function exerciseProposals(f: Awaited<ReturnType<typeof setupAgent>>) {
     seed_sql: "CREATE TABLE notes (id int PRIMARY KEY, title text); INSERT INTO notes VALUES (1, 'Seeded')",
   });
   assert.equal(seeded.slug, 'cafe-notes');
+  const { circle: hiddenCircle } = await f.a('/workspaces/' + home.slug + '/circles', 'POST', { name: 'Hidden notes' }, 201);
+  const { proposal: hiddenEdit } = await f.a('/proposals', 'POST', {
+    action: 'propose_description', circle: hiddenCircle.id, description: 'Private description',
+  });
+  const bobToken = await bob('/tokens', 'POST', { label: 'Bob', scopes: ['read', 'write'], allowed_circle_ids: [f.circle.id] }, 201);
+  const { proposal: own } = await f.call(bobToken.token, 'proposals', {
+    action: 'propose_circle', name: 'Bob proposal', description: '',
+  });
   const { proposal: plain } = await propose({ action: 'propose_circle', name: 'Plain', description: '' });
   const { proposal: edit } = await propose({ action: 'propose_description', circle: f.circle.id, description: 'New purpose' });
   const { proposal: declined } = await propose({ action: 'propose_circle', name: 'Decline me', description: 'No' });
-  assert.equal((await propose({ action: 'list' })).proposals.length, 4);
+  const tokenList = await propose({ action: 'list' });
+  assert.deepEqual(new Set(tokenList.proposals.map((p: { id: string }) => p.id)), new Set([seeded.id, plain.id, edit.id, declined.id]));
+  assert.equal(tokenList.proposals.find((p: { id: string }) => p.id === seeded.id).seed_sql, null);
+  for (const list of [
+    await f.call(bobToken.token, 'proposals', { action: 'list' }),
+    await bob('/proposals', 'POST', { action: 'list' }),
+  ]) assert.deepEqual(new Set(list.proposals.map((p: { id: string }) => p.id)), new Set([own.id, edit.id]));
+  assert.deepEqual((await f.call(readonly.token, 'proposals', { action: 'list' })).proposals
+    .filter((p: { id: string }) => p.id === hiddenEdit.id).map((p: { id: string }) => p.id), [hiddenEdit.id]);
   await propose({ action: 'list', workspace: other.slug }, 403);
+  const longSeed = "CREATE TABLE preview (id int PRIMARY KEY, note text DEFAULT '" + 'x'.repeat(5000) + "')";
+  const { proposal: preview } = await f.a('/proposals', 'POST', {
+    action: 'propose_circle', workspace: other.slug, name: 'Long seed', description: '', seed_sql: longSeed,
+  });
+  const adminPreview = (await f.a('/workspaces/' + other.slug + '/proposals')).proposals[0];
+  assert.equal(adminPreview.id, preview.id);
+  assert.equal(adminPreview.seed_sql_truncated, true);
+  assert.ok(adminPreview.seed_sql.length < longSeed.length && longSeed.startsWith(adminPreview.seed_sql));
+  const { proposal: otherEdit } = await f.a('/proposals', 'POST', {
+    action: 'propose_description', circle: otherCircle.id, description: 'Updated purpose',
+  });
+  await f.a('/proposals/' + otherEdit.id + '/approve', 'POST', {});
+  const usage = await f.db.transaction(db => db.query<{ api_calls: string | number }>(
+    'SELECT api_calls FROM usage_daily WHERE workspace_id=$1 AND circle_id=$2 AND user_id=$3',
+    [other.id, otherCircle.id, f.user.id],
+  ));
+  assert.equal(Number(usage[0]?.api_calls), 3, 'circle creation, description proposal and decision are attributed to the circle');
   const list = '/workspaces/' + home.slug + '/proposals';
   const decision = (id: string, action: string) => '/proposals/' + id + '/' + action;
   await bob(list, 'GET', undefined, 403);
@@ -58,7 +96,17 @@ async function exerciseProposals(f: Awaited<ReturnType<typeof setupAgent>>) {
   await bob(decision(declined.id, 'decline'), 'POST', {}, 403);
   const { proposals } = await f.a(list);
   assert.equal(proposals.find((p: { id: string }) => p.id === seeded.id).proposed_by_label, 'Agent');
-  assert.equal(proposals.find((p: { id: string }) => p.id === seeded.id).has_seed_sql, true);
+  const seededReview = proposals.find((p: { id: string }) => p.id === seeded.id);
+  assert.equal(seededReview.has_seed_sql, true);
+  assert.match(seededReview.seed_sql, /INSERT INTO notes/);
+  assert.equal(seededReview.seed_sql_truncated, false);
+  const firstPage = await f.a(list + '?limit=1');
+  const secondPage = await f.a(list + '?limit=1&offset=' + firstPage.next_offset);
+  assert.equal(firstPage.next_offset, 1);
+  assert.notEqual(firstPage.proposals[0].id, secondPage.proposals[0].id);
+  assert.ok(proposals.some((p: { id: string }) => p.id === hiddenEdit.id));
+  await f.a(decision(hiddenEdit.id, 'decline'), 'POST', {});
+  await f.a(decision(own.id, 'decline'), 'POST', {});
   assert.equal(proposals.find((p: { id: string }) => p.id === seeded.id).description, '<b>Research</b>');
   const bearer = { authorization: 'Bearer ' + f.token.token, 'content-type': 'application/json' };
   for (const action of ['approve', 'decline'])
@@ -82,7 +130,7 @@ async function exerciseProposals(f: Awaited<ReturnType<typeof setupAgent>>) {
   assert.equal((await f.a('/circles/family')).circle.description, 'New purpose');
   assert.equal((await bob(decision(declined.id, 'decline'), 'POST', {})).proposal.status, 'declined');
   assert.deepEqual((await f.a(list)).proposals, []);
-  assert.equal((await propose({ action: 'list', status: 'declined' })).proposals[0].id, declined.id);
+  assert.deepEqual((await propose({ action: 'list', status: 'declined' })).proposals.map((p: { id: string }) => p.id), [declined.id]);
 }
 
 async function exerciseRefactors(f: Awaited<ReturnType<typeof setupAgent>>, postgres: boolean) {
@@ -129,6 +177,7 @@ async function exerciseRefactors(f: Awaited<ReturnType<typeof setupAgent>>, post
   assert.deepEqual(await rows('SELECT * FROM notes'), [{ id: 1, title: 'Original' }]);
   if (postgres) {
     assert.deepEqual(await rows('SELECT to_jsonb(n) AS row FROM notes AS n'), [{ row: { id: 1, title: 'Original' } }]);
+    await f.commit('CREATE VIEW visible_note_ids AS SELECT id FROM notes');
     const mirrored = await f.run('query', { circles: ['family'], sql: 'SELECT n.* FROM family.notes n' });
     assert.deepEqual(mirrored.rows, [{ id: 1, title: 'Original' }]);
   }
@@ -144,6 +193,7 @@ async function exerciseRefactors(f: Awaited<ReturnType<typeof setupAgent>>, post
   await undo(dropColumn);
   assert.deepEqual(await rows('SELECT * FROM notes'), [{ id: 1, hidden: 'Keep me', title: 'Original' }]);
   await f.commit("INSERT INTO notes (id,title) VALUES (2,'Missing hidden')", 'Restored NOT NULL', 409);
+  if (postgres) assert.deepEqual(await rows('SELECT id FROM visible_note_ids'), [{ id: 1 }]);
 
   const mixed = await f.commit("UPDATE notes SET title='Before rename'; ALTER TABLE notes RENAME COLUMN title TO heading; ALTER TABLE notes RENAME TO entries; UPDATE entries SET heading='After rename'");
   assert.deepEqual(await rows('SELECT heading FROM entries'), [{ heading: 'After rename' }]);
@@ -220,9 +270,17 @@ test('REST bearer commit and query share MCP access checks and authenticate befo
   const sql = { sql: 'SELECT 1 AS id' };
   f.calls.length = 0;
   assert.deepEqual((await json(await agent(query, sql, { origin: 'https://different.test' }))).rows, [{ id: 1 }]);
-  assert.equal(f.calls.filter(s => s.includes('WHERE token_hash=$1')).length, 1);
+  assert.equal(f.calls.filter(s => s.includes('WHERE token_hash=$1')).length, 2);
   const write = { sql: 'CREATE TABLE notes (id int PRIMARY KEY); INSERT INTO notes VALUES (1)', message: 'Write over REST' };
-  assert.equal((await json(await agent(commit, write))).row_changes_count, 1);
+  assert.equal((await json(await agent(commit, write, { 'X-Agent-Host': 'REST host' }))).row_changes_count, 1);
+  const seen = (await f.a('/tokens')).tokens.find((t: { id: string }) => t.id === f.token.id);
+  assert.equal(seen.last_host, 'REST host');
+  assert.ok(seen.last_used_at);
+  f.calls.length = 0;
+  await json(await agent('/circles/family/webhooks', { url: 'https://hooks.example.com/rest' }), 201);
+  const creatorLock = f.calls.findIndex(s => s === 'SELECT pg_advisory_xact_lock(hashtext($1))');
+  const tokenUpdate = f.calls.findIndex(s => s.startsWith('UPDATE agent_tokens SET last_used_at'));
+  assert.ok(creatorLock >= 0 && tokenUpdate > creatorLock);
   assert.equal((await json(await agent(commit, { sql: 'INSERT INTO notes VALUES (2)', message: 'Preview', dry_run: true },
     { origin: 'https://different.test' }))).would_commit, true);
   assert.deepEqual((await json(await agent(query, { sql: 'SELECT * FROM notes' }))).rows, [{ id: 1 }]);
@@ -240,6 +298,14 @@ test('REST bearer commit and query share MCP access checks and authenticate befo
   const read = await f.a('/tokens', 'POST', { label: 'Read-only', scopes: ['read'], allowed_circle_ids: [f.circle.id] }, 201);
   await json(await agent(commit, write, { authorization: 'Bearer ' + read.token, origin }), 403);
   assert.deepEqual((await json(await agent(query, sql, { authorization: 'Bearer ' + read.token }))).rows, [{ id: 1 }]);
+  await f.a('/tokens/' + read.id, 'DELETE');
+  const revoked = await json(await agent(query, sql, { authorization: 'Bearer ' + read.token }), 401);
+  assert.equal(revoked.code, 'token_revoked');
+  const expiring = await f.a('/tokens', 'POST', { label: 'Expiring', scopes: ['read'], allowed_circle_ids: [f.circle.id] }, 201);
+  await f.db.transaction(db => db.query('UPDATE agent_tokens SET expires_at=$1 WHERE id=$2', ['2000-01-01T00:00:00Z', expiring.id]));
+  const expired = await json(await agent(query, sql, { authorization: 'Bearer ' + expiring.token }), 401);
+  assert.equal(expired.code, 'token_expired');
+  await json(await agent(query, sql, { authorization: 'Bearer invalid' }), 401);
   const { circle: outOfScope } = await f.a('/circles', 'POST', { name: 'Out of scope' }, 201);
   for (const [action, body] of [['query', sql], ['commit', write]] as const) {
     const denied = await json(await agent('/circles/' + outOfScope.id + '/' + action, body), 403);
@@ -258,4 +324,141 @@ test('agent docs and initialize advertise trust markers, proposals, reversible D
     }
     assert.doesNotMatch(doc, /add[- ]only|additive only|no DROP/i);
   }
+});
+
+test('PostgreSQL schema undo rejects replacement columns and tables, and archive blocks purge', { timeout: 60_000 }, async () => {
+  const { database, pg } = await openPglite();
+  try {
+    const f = await setupAgent(appFixture(database));
+    const undo = (commit: { commit_id: string }, status = 200) =>
+      f.run('history', { circle: f.circle.id, action: 'revert', commit_id: commit.commit_id }, status);
+    await f.commit('CREATE TABLE notes (id int PRIMARY KEY, title text, detail text); INSERT INTO notes VALUES (1,\'Title\',\'Detail\')');
+    const renamed = await f.commit('ALTER TABLE notes RENAME COLUMN title TO heading');
+    await f.commit("ALTER TABLE notes DROP COLUMN heading; ALTER TABLE notes ADD COLUMN heading text; UPDATE notes SET heading='Replacement'");
+    assert.match((await undo(renamed, 409)).error, /column has changed/);
+
+    const columnDrop = await f.commit('ALTER TABLE notes DROP COLUMN detail');
+    const columnRestore = await undo(columnDrop);
+    await f.commit("ALTER TABLE notes DROP COLUMN detail; ALTER TABLE notes ADD COLUMN detail text; UPDATE notes SET detail='New detail'");
+    assert.match((await undo(columnRestore, 409)).error, /column has changed/);
+    assert.deepEqual((await f.run('query', { sql: 'SELECT heading,detail FROM notes' })).rows,
+      [{ heading: 'Replacement', detail: 'New detail' }]);
+
+    const tableDrop = await f.commit('DROP TABLE notes');
+    const tableRestore = await undo(tableDrop);
+    await f.commit('DROP TABLE notes; CREATE TABLE notes (id int PRIMARY KEY); INSERT INTO notes VALUES (42)');
+    assert.match((await undo(tableRestore, 409)).error, /table has changed/);
+    assert.deepEqual((await f.run('query', { sql: 'SELECT id FROM notes' })).rows, [{ id: 42 }]);
+
+    await pg.query("UPDATE circle_trash SET expires_at='2000-01-01' WHERE commit_id<>$1", [tableDrop.commit_id]);
+    await f.a('/circles/family/archive', 'POST');
+    const purge = (status = 200) => f.run('history', { circle: f.circle.id, action: 'purge_trash' }, status);
+    assert.equal((await purge(409)).code, 'circle_archived');
+    const trash = (await f.run('history', { circle: f.circle.id, action: 'trash' })).trash;
+    assert.ok(trash.length > 0);
+    await f.a('/circles/family/unarchive', 'POST');
+    assert.equal((await purge()).purged.length, trash.length);
+  } finally {
+    await pg.close();
+  }
+});
+
+test('PostgreSQL views survive trash refactors, and older mirror dependencies are repaired', { timeout: 60_000 }, async () => {
+  const { database, pg } = await openPglite();
+  try {
+    const f = await setupAgent(appFixture(database));
+    const { circle: target } = await f.a('/circles', 'POST', { name: 'Target', template: 'blank' }, 201);
+    const { token } = await f.a('/tokens', 'POST', {
+      label: 'Publisher', scopes: ['read', 'write'], allowed_circle_ids: [f.circle.id, target.id],
+    }, 201);
+    const [{ schema_name: sourceSchema }] = (await pg.query<{ schema_name: string }>(
+      'UPDATE circles SET shared_executor=true WHERE id=$1 RETURNING schema_name', [f.circle.id],
+    )).rows;
+    const [{ schema_name: targetSchema }] = (await pg.query<{ schema_name: string }>(
+      'SELECT schema_name FROM circles WHERE id=$1', [target.id],
+    )).rows;
+    const query = async (circle: string, sql: string) => (await f.call(token, 'query', { circle, sql })).rows;
+    const project = (view_name: string, select_sql: string, status = 200) => f.call(token, 'projections', {
+      action: 'create', source_circle: f.circle.id, target_circle: target.id, view_name, select_sql,
+    }, status);
+    const commit = (sql: string, status = 200) => f.commit(sql, 'Refactor source', status);
+
+    await commit("CREATE TABLE ledger (id int PRIMARY KEY, detail text, memo text); INSERT INTO ledger VALUES (1,'retained','keep')");
+    const drop = await commit('ALTER TABLE ledger DROP COLUMN detail');
+    assert.match((await commit('CREATE VIEW too_wide AS SELECT * FROM ledger', 400)).error, /in trash/);
+    assert.match((await project('too_wide', 'SELECT * FROM ledger', 400)).error, /in trash/);
+    assert.match((await commit('CREATE OR REPLACE VIEW too_wide AS SELECT * FROM ledger', 400)).error, /in trash/);
+    assert.match((await commit('CREATE VIEW ledger_rows AS SELECT to_jsonb(l) AS data FROM ledger l', 400)).error, /in trash/);
+    await commit('CREATE VIEW IF NOT EXISTS ledger_ids AS SELECT id FROM ledger');
+    assert.equal((await commit('CREATE VIEW IF NOT EXISTS ledger_ids AS SELECT id FROM ledger')).skipped, true);
+    await commit('CREATE VIEW downstream AS SELECT id FROM ledger_ids');
+    const dependencyError = await commit('DROP VIEW ledger_ids', 409);
+    assert.equal(dependencyError.code, 'dependent_objects');
+
+    await project('ledger_public', 'SELECT id FROM downstream');
+    assert.deepEqual(await query(target.id, 'SELECT * FROM ledger_public'), [{ id: 1 }]);
+    assert.match((await commit('CREATE OR REPLACE VIEW ledger_ids AS SELECT id FROM ledger WHERE id=0', 409)).error, /dependent projections/);
+    assert.match((await commit('DROP VIEW ledger_ids', 409)).error, /dependent projections/);
+
+    await project('legacy_projection', 'SELECT id FROM ledger');
+    await pg.exec(`
+      CREATE OR REPLACE VIEW "${targetSchema}".legacy_projection WITH (security_barrier=true) AS
+        SELECT id FROM "w_${sourceSchema}".ledger;
+      CREATE VIEW "${sourceSchema}".older_ids AS SELECT id, 'w_${sourceSchema}.ledger' AS label FROM "w_${sourceSchema}".ledger;
+      SELECT sc_read_view('${sourceSchema}','older_ids','${f.circle.id}');
+    `);
+    // A catalog-level read reproduces the PR #47 zero-row behavior before lazy repair.
+    assert.deepEqual((await pg.query(`SELECT * FROM "${targetSchema}".legacy_projection`)).rows, []);
+    assert.deepEqual(await query(target.id, 'SELECT * FROM legacy_projection'), [{ id: 1 }]);
+    assert.deepEqual(await query(f.circle.id, 'SELECT * FROM older_ids'),
+      [{ id: 1, label: 'w_' + sourceSchema + '.ledger' }]);
+    // Reintroduce the old dependency to exercise repair from detach independently of query.
+    await pg.exec(`CREATE OR REPLACE VIEW "${targetSchema}".legacy_projection WITH (security_barrier=true) AS
+        SELECT id FROM "w_${sourceSchema}".ledger`);
+    const before = await pg.query<{ oid: string }>('SELECT $1::regclass::oid::text AS oid', [targetSchema + '.legacy_projection']);
+    await commit('ALTER TABLE ledger RENAME TO entries');
+    const after = await pg.query<{ oid: string }>('SELECT $1::regclass::oid::text AS oid', [targetSchema + '.legacy_projection']);
+    assert.deepEqual(after.rows, before.rows);
+    assert.deepEqual(await query(target.id, 'SELECT * FROM legacy_projection'), [{ id: 1 }]);
+    await f.run('history', { action: 'revert', commit_id: drop.commit_id });
+    assert.deepEqual(await query(f.circle.id, 'SELECT detail FROM entries'), [{ detail: 'retained' }]);
+
+    const expired = await commit('ALTER TABLE entries DROP COLUMN memo');
+    await pg.query("UPDATE circle_trash SET expires_at='2000-01-01' WHERE commit_id=$1", [expired.commit_id]);
+    assert.equal((await f.run('history', { action: 'purge_trash' })).purged.length, 1);
+    const [mirror] = (await pg.query<{ mirror: string | null }>('SELECT to_regclass($1) AS mirror', ['w_' + sourceSchema + '.entries'])).rows;
+    assert.equal(mirror.mirror, null);
+    await commit("ALTER TABLE entries ADD COLUMN extra text; UPDATE entries SET extra='new'");
+    assert.deepEqual(await query(f.circle.id, 'SELECT extra FROM entries'), [{ extra: 'new' }]);
+
+    const retire = await commit('ALTER TABLE entries DROP COLUMN extra');
+    await pg.exec(`CREATE OR REPLACE VIEW "${targetSchema}".legacy_projection WITH (security_barrier=true) AS
+        SELECT id FROM "w_${sourceSchema}".entries`);
+    await pg.query("UPDATE circle_trash SET expires_at='2000-01-01' WHERE commit_id=$1", [retire.commit_id]);
+    assert.equal((await f.run('history', { action: 'purge_trash' })).purged.length, 1);
+    // The legacy view retains the mirror. ADD COLUMN must refresh that mirror even without trash.
+    const changed = await commit("ALTER TABLE entries ADD COLUMN latest text; UPDATE entries SET latest='visible' RETURNING latest");
+    assert.deepEqual(changed.returning[0].rows, [{ latest: 'visible' }]);
+    assert.deepEqual(await query(target.id, 'SELECT * FROM legacy_projection'), [{ id: 1 }]);
+  } finally {
+    await pg.close();
+  }
+});
+
+test('Overview loads successive proposal pages and renders seed SQL as text', async () => {
+  const js = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  const helper = js.slice(js.indexOf('async function loadProposals'), js.indexOf('async function viewOverview'));
+  const paths: string[] = [];
+  const api = async (path: string) => {
+    paths.push(path);
+    const offset = Number(path.split('=').at(-1));
+    const count = Math.min(50, 105 - offset);
+    return { proposals: Array.from({ length: count }, (_, index) => offset + index),
+      next_offset: offset + count < 105 ? offset + count : undefined };
+  };
+  const result = await runInNewContext(helper + "\nloadProposals('workspaces/family', 1);", { api, current: () => true });
+  assert.deepEqual(paths, [0, 50, 100].map(offset => 'workspaces/family/proposals?offset=' + offset));
+  assert.equal(result.proposals.length, 105);
+  assert.equal(result.proposals[104], 104);
+  assert.match(js, /h\('pre', \{ class: 'proposal-seed', text: proposal.seed_sql \}\)/);
 });

@@ -100,11 +100,11 @@ export function resolveCircle<T extends Pick<Circle, 'id' | 'slug' | 'workspace_
     const humanMatches = memberships.filter((c) => matchesCircle(c, key));
     const circle = humanMatches.find((c) => c.id === key) ?? (humanMatches.length === 1 ? humanMatches[0] : undefined);
     if (circle && !reaches(agent, circle)) {
-      const sameWorkspace = memberships.some((c) => c.workspace_id === circle.workspace_id && reaches(agent, c));
+      const sameWorkspace = memberships.some(c => c.workspace_id === circle.workspace_id && reaches(agent, c));
       const guidance = sameWorkspace
-        ? 'Ask the token owner to add the circle or select Entire workspace under Agents → Edit access in the web app.'
-        : 'Ask the token owner to create a token for that circle or its entire workspace under Agents in the web app.';
-      throw new Problem(403, 'This token is not scoped to that circle. ' + guidance, { code: 'token_not_scoped' });
+        ? 'The token owner can add it or choose Entire workspace under Agents in the web UI.'
+        : 'The token owner can connect a token for this circle or choose Entire workspace under Agents in the web UI.';
+      throw new Problem(403, 'This token is not scoped to this circle. ' + guidance, { code: 'token_not_scoped' });
     }
   }
   return foundCircle(matches[0]);

@@ -53,17 +53,19 @@ export function createApp(
       path !== exchangePath;
     const db = connect(c.env);
     c.set('db', db);
-    const token = path.startsWith('/api/') && path !== exchangePath && !hasSessionCookie(c) && agentBearer(c);
+    const agentRequest = path.startsWith('/api/') && path !== exchangePath && !hasSessionCookie(c);
+    const token = agentRequest && agentBearer(c);
     const method = c.req.method;
     const originAllowed = origin === c.env.APP_ORIGIN || (!origin && (!form || method === 'GET'));
     if ((path === '/mcp' || form) && !originAllowed) {
       // A token-shaped string alone never exempts a request from the browser origin check.
-      const principal = token ? await db.transaction((store) => bearer(c, store), true).catch((error) => {
-        if (error instanceof Problem && error.status === 401) return undefined;
+      const attemptBearer = token || (agentRequest && !origin &&
+        /^Bearer(?:\s|$)/i.test(c.req.header('authorization') ?? ''));
+      const principal = attemptBearer ? await db.transaction((store) => bearer(c, store), true).catch((error) => {
+        if (origin && error instanceof Problem && error.status === 401) return undefined;
         throw error;
       }) : undefined;
       check(principal, 403, 'Invalid origin');
-      c.set('verifiedBearer', principal);
     }
     if (token && !tokenRoutes.some((route) => route.method === method && route.path.test(path)))
       throw new Problem(403, tokenRouteMessage, { code: 'use_mcp_or_token_route' });
@@ -128,7 +130,7 @@ export function createApp(
     if (sql) {
       const { status, ...body } = sql;
       // Only routes that execute caller-supplied SQL show Postgres' message; others keep constraint and function names private.
-      if (!callerSql)
+      if (!callerSql && sql.code !== 'dependent_objects')
         return c.json({ ...body, error: status === 409 ? 'Already exists' : 'Invalid request' }, status);
       return c.json(body, status);
     }

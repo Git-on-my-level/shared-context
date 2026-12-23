@@ -1962,7 +1962,7 @@ function pulseList(pulse, showCircle = true) {
 function pulseCard(pulse) {
   return h('section', { class: 'card flush' }, cardHead('Recent commits', { pad: true }), pulseList(pulse));
 }
-function proposalCard(proposals, seq) {
+function proposalCard({ proposals, next_offset }, seq) {
   const card = $('#circle-proposals').content.firstElementChild.cloneNode(true);
   const list = card.querySelector('ul');
   for (const proposal of proposals) {
@@ -1986,10 +1986,27 @@ function proposalCard(proposals, seq) {
       h('div', { class: 'proposal-copy' },
         h('h3', null, proposal.kind === 'create_circle' ? 'Create ' + proposal.name : 'Edit description for ' + proposal.circle_name),
         h('p', { class: 'proposal-description' }, proposal.description || 'Empty description'),
-        h('small', null, proposal.proposed_by_label || 'Workspace member', proposal.has_seed_sql ? ' · Includes seed SQL' : '')),
+        h('small', null, proposal.proposed_by_label || 'Workspace member'),
+        proposal.seed_sql && h('details', null,
+          h('summary', null, proposal.seed_sql_truncated ? 'Seed SQL (preview truncated)' : 'Seed SQL'),
+          h('pre', { class: 'proposal-seed', text: proposal.seed_sql }))),
       h('div', { class: 'proposal-actions' }, approve, decline)));
   }
+  if (next_offset !== undefined) card.append(h('p', null, 'More proposals are pending. Review these to see the next set.'));
   return card;
+}
+async function loadProposals(base, seq) {
+  const proposals = [];
+  let next_offset = 0;
+  // Keep the Overview responsive even with a large backlog or large SQL previews.
+  for (let page = 0; page < 20 && current(seq); page++) {
+    const result = await api(base + '/proposals?offset=' + next_offset);
+    proposals.push(...result.proposals);
+    if (result.next_offset === undefined || result.next_offset <= next_offset)
+      return { proposals };
+    next_offset = result.next_offset;
+  }
+  return { proposals, next_offset };
 }
 async function viewOverview(seq) {
   const head = page('Overview', { subtitle: 'What is growing and what is going stale in ' + state.ws.name });
@@ -1997,10 +2014,10 @@ async function viewOverview(seq) {
   const base = 'workspaces/' + enc(state.ws.slug);
   const [r, review] = await Promise.all([
     api(base + '/radar'),
-    isAdmin() ? api(base + '/proposals') : null,
+    isAdmin() ? loadProposals(base, seq) : null,
   ]);
   if (!current(seq)) return;
-  const pending = review?.proposals.length ? [proposalCard(review.proposals, seq)] : [];
+  const pending = review?.proposals.length ? [proposalCard(review, seq)] : [];
   if (!r.circles.length) {
     return mount(
       seq,

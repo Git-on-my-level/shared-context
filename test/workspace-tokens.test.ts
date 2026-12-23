@@ -114,7 +114,7 @@ test('discover identifies a circle-scoped caller and counts other circles withou
   const { result } = await json(await f.rpc(token.token, 'tools/call', {
     name: 'discover', arguments: { circle: f.circle.id },
   }));
-  const hint = 'ask the human to re-issue this token with access to the circles you need';
+  const hint = 'ask the token owner to edit its circle access under Agents in the web UI';
   assert.deepEqual(result.structuredContent.caller, {
     token_id: token.id, label: grant.label, scopes: grant.scopes, expires_at,
     reach: { circles: [f.circle.slug] }, other_circles_count: 1, hint,

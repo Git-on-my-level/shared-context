@@ -10,6 +10,7 @@ import { createInvite, listInvites, preview, redeem } from './invites.ts';
 import { lockMembership, offboard, offboardCircle, revokePendingInvites } from './offboard.ts';
 import { createWorkspace, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
 import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
+import { withViewRepair } from './schema-refactor.ts';
 import { CommitPreview, read } from './engine.ts';
 import { provisionCircle } from './circles.ts';
 import { decideProposal, listProposals, proposalInput, propose } from './proposals.ts';
@@ -25,7 +26,7 @@ type Operation = (c: Ctx, db: Store, p: Principal, outbox: CommitEvent[]) => Pro
 function route(fn: Operation, status: 200 | 201 = 200, readOnly = false) {
   return async (c: Ctx) => {
     const outbox: CommitEvent[] = [];
-    const { result, p } = await c.var.db.transaction(async (db) => {
+    const { result, p } = await withViewRepair(c.var.db, async (db) => {
       const p = await human(c, db);
       return { result: await fn(c, db, p, outbox), p };
     }, readOnly);
@@ -107,20 +108,20 @@ async function createCircle(c: Ctx, db: Store, p: Principal) {
 
 // Circle routes that agents may also call with their bearer token (curl pollers, webhook setup).
 // Token requests run through the same hub, and therefore the same checks, as the MCP tools.
-function viaToken(run: (hub: Hub, c: Ctx) => Promise<unknown>, readOnly = false, createPipe = false) {
+function viaToken(run: (hub: Hub, c: Ctx) => Promise<unknown>, { createPipe = false } = {}) {
   return async (c: Ctx) => {
     const outbox: CommitEvent[] = [];
     let principal: Principal | undefined;
     try {
-      const result = await c.var.db.transaction(async (db) => {
-        const p = c.var.verifiedBearer ?? await bearer(c, db, undefined, createPipe);
+      const result = await withViewRepair(c.var.db, async (db) => {
+        const p = await bearer(c, db, undefined, createPipe);
         principal = p;
         const hub = await context(db, p, c.var.s3, c.var.usage, c.req.header('x-agent-label'), {
           sessionSecret: c.env.SESSION_SECRET,
           outbox,
         });
         return run(hub, c);
-      }, readOnly);
+      });
       scheduleUsage(c, principal);
       scheduleWebhooks(c, outbox);
       return c.json(result, createPipe ? 201 : 200);
@@ -170,7 +171,7 @@ function circleWebhookRoutes(app: Hono<Bindings>) {
   const hooks = '/api/circles/:id/webhooks';
   const key = (c: Ctx) => c.req.param('id') ?? '';
   app.get('/api/circles/:id/history/:commitId', either(
-    viaToken((hub, c) => hub.history({ circle: key(c), action: 'diff', commit_id: id.parse(c.req.param('commitId')) }), true),
+    viaToken((hub, c) => hub.history({ circle: key(c), action: 'diff', commit_id: id.parse(c.req.param('commitId')) })),
     route(async (c, db, p) => {
       const row = reader(await circleAccess(c, db, p));
       const member = found((await db.memberships(p, true)).find((c) => c.id === row.id));
@@ -178,7 +179,7 @@ function circleWebhookRoutes(app: Hono<Bindings>) {
     }),
   ));
   app.get('/api/circles/:id/changes', either(
-    viaToken((hub, c) => hub.changes({ circle: key(c), ...changesArgs(c) }), true),
+    viaToken((hub, c) => hub.changes({ circle: key(c), ...changesArgs(c) })),
     route(async (c, db, p) => {
       const row = reader(await circleAccess(c, db, p));
       return changes(db.query, row, changesArgs(c));
@@ -190,7 +191,7 @@ function circleWebhookRoutes(app: Hono<Bindings>) {
       const input = changesInput.parse(await c.req.json());
       check(input.circles, 400, 'Supply circles');
       return hub.changes(input);
-    }, true),
+    }),
     route(async (c, db, p) => {
       const input = changesInput.parse(await c.req.json());
       check(input.circles && validChangesSelection(input), 400, 'Use circles and since_heads');
@@ -215,7 +216,7 @@ function circleWebhookRoutes(app: Hono<Bindings>) {
     }),
   ));
   app.post(hooks, either(
-    viaToken(async (hub, c) => hub.webhooks({ action: 'create', circle: key(c), ...webhookInput.parse(await c.req.json()) }), false, true),
+    viaToken(async (hub, c) => hub.webhooks({ action: 'create', circle: key(c), ...webhookInput.parse(await c.req.json()) }), { createPipe: true }),
     route(async (c, db, p) => {
       await lockMembership(db, p.user.email);
       const row = reader(await circleAccess(c, db, p));
@@ -274,7 +275,7 @@ export function api(app: Hono<Bindings>) {
   app.post('/api/circles/:slug/query', either(
     viaToken(async (hub, c) => hub.query({
       ...circleQuery.parse(await c.req.json()), circle: circleKey.parse(c.req.param('slug')),
-    }), true),
+    })),
     route(async (c, db, p) => {
       const { sql, params } = circleQuery.parse(await c.req.json());
       return { ...await read(db.query, p, [await readableCircle(c, db, p)], false, sql, params), untrusted_content: true };
@@ -283,15 +284,15 @@ export function api(app: Hono<Bindings>) {
   app.post('/api/circles/:slug/commit', viaToken(async (hub, c) => hub.commit({
     ...circleCommit.parse(await c.req.json()), circle: circleKey.parse(c.req.param('slug')),
   })));
-  app.post('/api/proposals', route(async (c, db, p) => propose(db, p, proposalInput.parse(await c.req.json()))));
-  app.get(scope + '/proposals', scoped(async (c, db, _, w) => {
+  app.post('/api/proposals', route(async (c, db, p) => propose(db, p, proposalInput.parse(await c.req.json()), c.var.usage)));
+  app.get(scope + '/proposals', scoped(async (c, db, p, w) => {
     const { limit, offset } = adminPage.parse({ limit: c.req.query('limit') ?? 50, offset: c.req.query('offset') });
-    return listProposals(db, [w.id], 'pending', Math.min(limit, 100), offset);
+    return listProposals(db, p.user.id, [w.id], [w.id], [], 'pending', Math.min(limit, 100), offset);
   }));
   for (const action of ['approve', 'decline'] as const) {
     app.post('/api/proposals/:id/' + action, route(async (c, db, p) => {
       check(!agentBearer(c), 403, 'Workspace owner or admin session required');
-      return decideProposal(db, p, id.parse(c.req.param('id')), action);
+      return decideProposal(db, p, id.parse(c.req.param('id')), action, c.var.usage);
     }));
   }
   app.get(base, route(async (_, db, p) => ({ workspaces: await workspaces(db, p.user) })));
@@ -409,7 +410,7 @@ export function api(app: Hono<Bindings>) {
   app.get('/api/discover', either(viaToken((hub, c) => {
     const { circle, detail, include_archived, tables, tables_offset } = discoverRequest(c);
     return hub.discover(circle, detail, include_archived, tables, tables_offset);
-  }, true), route(async (c, db, p) => {
+  }), route(async (c, db, p) => {
     const { circle, detail, include_archived, tables, tables_offset } = discoverRequest(c);
     const accessible = await db.memberships(p, !!circle || include_archived);
     const selected = circle ? [resolveCircle(accessible, circle)] : accessible;
@@ -419,7 +420,7 @@ export function api(app: Hono<Bindings>) {
   const me = route(async (c, db, p) => ({ user: p.user, circles: await listCircles(db, p, undefined, c.req.query('include_archived') === 'true') }));
   app.get('/api/me', (c) => {
     if (hasSessionCookie(c) || !agentBearer(c)) return me(c);
-    return viaToken((hub) => hub.me(), true)(c);
+    return viaToken((hub) => hub.me())(c);
   });
   app.get('/api/circles', route(async (c, db, p) => ({ circles: await listCircles(db, p, undefined, c.req.query('include_archived') === 'true') })));
   app.get('/api/circles/:slug', route(async (c, db, p) => {

@@ -1,3 +1,4 @@
+import { withViewRepair } from './schema-refactor.ts';
 import { boundRow, CommitPreview, RETURNING_BYTES } from './engine.ts';
 import { scheduleUsage } from './usage.ts';
 import type { Hono } from 'hono';
@@ -247,7 +248,7 @@ export function mcp(app: Hono<Bindings>) {
       const makeWebhook = request?.method === 'tools/call' && request.params?.name === 'webhooks' &&
         typeof args === 'object' && args !== null && 'action' in args && args.action === 'create';
       const outbox: CommitEvent[] = [];
-      const response = await c.var.db.transaction(async (db) => {
+      const response = await withViewRepair(c.var.db, async (db) => {
         const p = await bearer(c, db, request?.method === 'initialize' ? request.params?.clientInfo : undefined, makeWebhook);
         principal = p;
         if (body === undefined) return failure(null, -32700, 'Parse error');
@@ -325,7 +326,7 @@ export function mcp(app: Hono<Bindings>) {
             id,
             {
               ...sql,
-              ...(!callerSql ? { error: sql.status === 409 ? 'Already exists' : 'Invalid request' } : {}),
+              ...(!callerSql && sql.code !== 'dependent_objects' ? { error: sql.status === 409 ? 'Already exists' : 'Invalid request' } : {}),
               // A failed commit is one transaction: nothing in it was applied and the head is unchanged.
               ...(request?.params?.name === 'commit' ? { rolled_back: true } : {}),
             },

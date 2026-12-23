@@ -35,7 +35,7 @@ const description =
 const circleManagement =
   'Use proposals to suggest circles or description edits. Workspace owners or admins approve or decline in the web app. Approved circles start with allow_agent_ddl off, including after optional guarded SQL seeding.';
 export const tokenScopeGuidance =
-  'An unambiguous circle lookup returns 403 token_not_scoped when the token owner has circle access and the token grant excludes it. Ask the token owner to update access in the web app or use a token for the circle’s workspace.';
+  'An unambiguous circle lookup returns 403 token_not_scoped when the token owner has circle access and the token grant excludes it. The token owner can add the circle or choose Entire workspace under Agents in the web UI.';
 export const trustMarkers =
   'In your own tables, use source (TEXT) to record provenance and verified_at (TIMESTAMPTZ) to record when a human or agent independently checked a row. Leave verified_at NULL on import until verification.';
 export const refactoring =

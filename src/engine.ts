@@ -13,7 +13,7 @@ import {
   type history,
 } from './model.ts';
 import { guardCommit, guardQuery, hasSchemaStatements, readTables } from './sql-guard.ts';
-import { applyRefactor, purgeExpiredTrash, syncAddedColumns, type SchemaChange } from './schema-refactor.ts';
+import { applyRefactor, checkLegacyViews, lockSchema, purgeExpiredTrash, relation, syncAddedColumns, validateViewDependencies, type SchemaChange } from './schema-refactor.ts';
 import { sqlError } from './sql-errors.ts';
 import type { z } from 'zod';
 
@@ -173,6 +173,7 @@ export async function read(
   const statement = guardQuery(sql, aliases);
   if (multi) await checkAmbiguousTables(q, selected, statement);
   await q(readTimeout);
+  await checkLegacyViews(q, selected.map(c => c.schema_name), readTables(sql).map(ref => ref.table));
   if (mirror)
     await q("SELECT set_config('app.read_ids',$1,true)", [selected.map((c) => c.id).join(',')]);
   await identify(q, p);
@@ -337,7 +338,7 @@ type Statement = {
   params?: unknown[];
   revertPk?: string;
   refactor?: SchemaChange['undo'];
-  createView?: string;
+  createView?: { select: string; ifNotExists: boolean };
   index?: number;
 };
 function schemaLocked({ sql, index }: Statement) {
@@ -702,8 +703,8 @@ export async function write(
     try {
       if (s.refactor) {
         await executeAs(undefined);
-        const change = await applyRefactor(q, c, async (sql, visibleColumns) => {
-          await executeAs(visibleColumns ? 'visible' : 'raw');
+        const change = await applyRefactor(q, c, async (sql) => {
+          await executeAs('raw');
           await q(sql, s.params);
           await executeAs(undefined);
         }, id, s.table, s.refactor, reverting);
@@ -715,6 +716,15 @@ export async function write(
           'SELECT row_changes_count FROM commits WHERE id=$1', [id],
         );
         schemaChanges.operations.push({ ...change, at: Number(row_changes_count) });
+      } else if (s.createView) {
+        await executeAs(undefined);
+        // PostgreSQL has no CREATE VIEW IF NOT EXISTS. The circle's schema lock serializes this check.
+        if (!s.createView.ifNotExists || !await relation(q, c.schema_name, s.table)) {
+          await executeAs('raw');
+          await q(`CREATE VIEW ${schema}.${quote(s.table)} WITH (security_barrier=true) AS ${s.createView.select}`, s.params);
+          await executeAs(undefined);
+          await validateViewDependencies(q, c.schema_name, s.table);
+        }
       } else if (s.returning) {
         await executeAs('visible');
         // Share the remaining budget across statements, with one row guaranteed for each match.
@@ -729,9 +739,8 @@ export async function write(
         count = sample.row_count;
       } else {
         const pk = s.revertPk;
-        await executeAs(s.createView || (!s.ddl && pk === undefined) ? 'visible' : 'raw');
-        const sql = s.createView ? `CREATE VIEW ${schema}.${quote(s.table)} AS ${s.createView}` : s.sql;
-        const rows = await q(sql, s.params, dryRun ? (n) => { count = n; } : undefined).catch((error) => {
+        await executeAs(!s.ddl && pk === undefined ? 'visible' : 'raw');
+        const rows = await q(s.sql, s.params, dryRun ? (n) => { count = n; } : undefined).catch((error) => {
           if (pk !== undefined && error?.code === '23505') throw revertConflict(s.table, pk);
           throw error;
         });
@@ -878,8 +887,4 @@ function revertConflict(table: string, pk: string) {
     pk: JSON.parse(pk),
   });
 }
-// Per-circle schema lock: transaction scoped, never visible to agent SQL (pg_ functions are blocked).
-export async function lockSchema(q: Query, circleId: string, sharedLock = false) {
-  const lock = sharedLock ? 'pg_advisory_xact_lock_shared' : 'pg_advisory_xact_lock';
-  await q(`SELECT ${lock}(hashtext('sc_schema:' || $1))`, [circleId]);
-}
+export { lockSchema } from './schema-refactor.ts';

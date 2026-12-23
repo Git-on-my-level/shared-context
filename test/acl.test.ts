@@ -37,7 +37,11 @@ test('token circle allowlist is enforced even when the same user belongs to both
     file_id: upload.file_id,
   });
 
+  const { workspaces: [home] } = await f.a('/workspaces');
+  const read = await f.a('/tokens', 'POST', { label: 'Read family', scopes: ['read'], allowed_circle_ids: [f.circle.id] }, 201);
   const unscoped = [
+    ['changes', 'changes', { circle: 'work', since_head: 0 }],
+    ['create webhook', 'webhooks', { circle: 'work', action: 'create', url: 'https://hooks.example.test/' }],
     ['discover by slug', 'discover', { circle: 'work' }],
     ['discover by id', 'discover', { circle: work.id }],
     ['query rows', 'query', { circle: 'work', sql: 'SELECT * FROM entries' }],
@@ -79,10 +83,13 @@ test('token circle allowlist is enforced even when the same user belongs to both
     ['propose description', 'proposals', { circle: 'work', action: 'propose_description', description: 'Change it' }],
   ] as const;
   for (const [label, tool, args] of unscoped) {
-    const failure = await f.run(tool, args, 403);
-    assert.equal(failure.code, 'token_not_scoped', label);
-    assert.match(failure.error, /This token is not scoped to that circle\..*add the circle or select Entire workspace.*Edit access.*web app/, label);
-    assert.equal(JSON.stringify(failure).includes('work-secret'), false, label);
+    for (const key of ['work', work.id, home.slug + '/work']) {
+      const input = JSON.parse(JSON.stringify(args, (_, value) => value === 'work' ? key : value));
+      const failure = await f.call(read.token, tool, input, 403);
+      assert.equal(failure.code, 'token_not_scoped', label);
+      assert.match(failure.error, /not scoped to this circle.*Entire workspace under Agents in the web UI/, label);
+      assert.equal(JSON.stringify(failure).includes('work-secret'), false, label);
+    }
   }
   const blob = await f.run('files', { action: 'get_download_url', file_id: upload.file_id }, 404);
   assert.equal(blob.error, 'Not found or inaccessible');
@@ -188,9 +195,19 @@ test('REST bearer circle routes distinguish an unscoped circle from an invisible
   const { token } = await bob('/tokens', 'POST', {
     label: 'Limited', allowed_circle_ids: [f.circle.id], scopes: ['read', 'write'],
   }, 201);
+  for (const path of ['/api/projections', '/api/proposals']) {
+    const denied = await json(await f.request(path, {
+      method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: '{}',
+    }), 403);
+    assert.equal(denied.code, 'use_mcp_or_token_route');
+  }
   const resource = crypto.randomUUID();
-  for (const [circle, status] of [[visible.id, 403], [invisible.id, 404], [crypto.randomUUID(), 404]] as const) {
-    const path = '/api/circles/' + circle;
+  const { workspaces: [home] } = await f.a('/workspaces');
+  for (const [circle, status] of [
+    [visible.slug, 403], [visible.id, 403], [home.slug + '/' + visible.slug, 403],
+    [invisible.id, 404], [crypto.randomUUID(), 404],
+  ] as const) {
+    const path = '/api/circles/' + encodeURIComponent(circle);
     const calls = [
       ['GET', '/api/discover?circle=' + circle],
       ['POST', path + '/query', { sql: 'SELECT 1 AS id' }],
@@ -211,7 +228,7 @@ test('REST bearer circle routes distinguish an unscoped circle from an invisible
       }), status);
       if (status === 403) {
         assert.equal(result.code, 'token_not_scoped', url);
-        assert.match(result.error, /This token is not scoped to that circle\..*Edit access.*web app/, url);
+        assert.match(result.error, /not scoped to this circle.*Entire workspace under Agents in the web UI/, url);
       } else {
         assert.deepEqual(result, { error: circleNotFound }, url);
       }
