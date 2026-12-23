@@ -216,3 +216,19 @@ test('preview and accept identify the workspace by slug even when names collide'
   const bob = f.api(await f.login('bob@example.test'));
   assert.equal((await bob('/invites/' + token + '/accept', 'POST', {})).workspace_slug, 'personal-two');
 });
+
+test('redeeming an invite skips archived grants and applies the workspace and active circle grants', async () => {
+  const f = await invitations();
+  const { circle: active } = await f.a('/circles', 'POST', { name: 'Active', template: 'blank' }, 201);
+  const i = await f.create({ circle_ids: [f.circle.id, active.id], max_uses: 1 });
+  await f.a('/circles/' + f.circle.id + '/archive', 'POST');
+  const join = f.api(await f.login('bob@example.test'));
+  assert.deepEqual(await join(i.api + '/accept', 'POST'), {
+    ok: true,
+    workspace_slug: f.circle.workspace_slug,
+    skipped_archived_circles: [{ circle_id: f.circle.id, slug: f.circle.slug }],
+  });
+  assert.deepEqual((await join('/workspaces/' + f.circle.workspace_slug + '/circles?include_archived=true')).circles
+    .map((c: { id: string }) => c.id), [active.id]);
+  await join(i.api + '/accept', 'POST', undefined, 410);
+});

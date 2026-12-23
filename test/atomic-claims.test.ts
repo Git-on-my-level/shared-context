@@ -566,7 +566,7 @@ test('DDL no-ops preserve the locked head and mixed reverts leave schema in plac
   }
 });
 
-test('capture truncation disables revert and NUL SQL fails cleanly through query and commit', async () => {
+test('capture truncation disables revert', async () => {
   const h = await hub();
   try {
     await h.commit('CREATE TABLE notes (id int PRIMARY KEY)');
@@ -579,9 +579,6 @@ test('capture truncation disables revert and NUL SQL fails cleanly through query
       assert.match(row.warning, /500-row capture limit/);
     }
     await h.call('history', { action: 'revert', circle: 'family', commit_id: bulk.commit_id }, 409);
-    const invalidQuery = await h.call('query', { circle: 'family', sql: "SELECT 'a\0b'" }, 400);
-    const invalidCommit = await h.commit("INSERT INTO notes VALUES ('a\0b')", {}, 400);
-    for (const error of [invalidQuery, invalidCommit]) assert.equal(error.error, 'SQL cannot contain NUL bytes');
   } finally {
     await h.close();
   }

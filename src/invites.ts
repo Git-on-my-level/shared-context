@@ -1,5 +1,5 @@
 import { hash, random } from './crypto.ts';
-import { lockActiveCircle, check, found, inviteInput, type Store, type User, type Workspace } from './model.ts';
+import { lockActiveCircle, lockCircleArchive, check, found, inviteInput, type Store, type User, type Workspace } from './model.ts';
 import type { z } from 'zod';
 import { lockMembership } from './offboard.ts';
 
@@ -104,23 +104,31 @@ export async function redeem(db: Store, token: string, user: User) {
       THEN workspace_members.role ELSE excluded.role END`,
     [i.workspace_id, user.email, user.id, i.workspace_role, i.created_by],
   );
+  let skipped_archived_circles: { circle_id: string; slug: string }[] = [];
   if (i.circle_ids.length) {
-    for (const id of [...i.circle_ids].sort()) await lockActiveCircle(db.query, id);
+    for (const id of [...i.circle_ids].sort()) await lockCircleArchive(db.query, id);
+    skipped_archived_circles = await db.query<{ circle_id: string; slug: string }>(
+      'SELECT id AS circle_id,slug FROM circles WHERE workspace_id=$1 AND id=ANY($2::uuid[]) AND archived_at IS NOT NULL ORDER BY id',
+      [i.workspace_id, i.circle_ids],
+    );
     const granted = await db.query(
       `INSERT INTO circle_members(circle_id,email,user_id,role,invited_by)
-        SELECT id,$3,$4,$5,$6 FROM circles WHERE workspace_id=$1 AND id=ANY($2::uuid[])
+        SELECT id,$3,$4,$5,$6 FROM circles WHERE workspace_id=$1 AND id=ANY($2::uuid[]) AND archived_at IS NULL
         ORDER BY id
         ON CONFLICT(circle_id,email) DO UPDATE SET
         user_id=excluded.user_id,role=CASE WHEN circle_members.role='owner' OR excluded.role='reader'
         THEN circle_members.role ELSE excluded.role END RETURNING circle_id`,
       [i.workspace_id, i.circle_ids, user.email, user.id, i.circle_role, i.created_by],
     );
-    check(granted.length === i.circle_ids.length, 410, 'Invited circle unavailable');
+    check(granted.length + skipped_archived_circles.length === i.circle_ids.length, 410, 'Invited circle unavailable');
   }
   const used = await db.query(
     `UPDATE invites SET uses_count=uses_count+1 WHERE id=$1 AND revoked_at IS NULL
       AND (max_uses IS NULL OR uses_count<max_uses)
       AND (expires_at IS NULL OR expires_at>clock_timestamp()) RETURNING id`, [i.id]);
   check(used.length, 410, 'Invite is no longer active');
-  return i.workspace_id;
+  return {
+    workspace_id: i.workspace_id,
+    ...(skipped_archived_circles.length ? { skipped_archived_circles } : {}),
+  };
 }

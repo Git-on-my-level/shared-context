@@ -4,7 +4,7 @@ import type { Hono } from 'hono';
 import { z } from 'zod';
 import { bearer, type Bindings } from './auth.ts';
 import { bytes } from './crypto.ts';
-import { isJsonContentType } from './http.ts';
+import { containsNul, nulInput, isJsonContentType } from './http.ts';
 import { context, type Hub } from './context.ts';
 import { discoverIndex } from './discover-index.ts';
 import { Problem, check, validationIssues, discover, query, commit, history, fileAction, projectionAction, changesInput, webhookAction } from './model.ts';
@@ -84,7 +84,7 @@ const tools = [
   ),
   tool(
     'changes',
-    'Pull feed of what changed in a circle since you last looked (works behind NAT, on laptops and in ephemeral sandboxes). Pass since_head (default 0) and get commits with head > since_head, oldest first: {head, commit_id, event (circle.commit or circle.revert), agent, summary, tables_touched, row_changes_count, schema, at}, plus current_head, has_more and next_since_head (store it and pass it back next time; limit default 50, max 100). Optional tables keeps only commits touching any of those tables. The schema flag marks commits containing DDL. A since_head beyond current_head returns 400. Each commit result also returns its integer head. For multiple circles pass circles (up to 20) and since_heads keyed by the input identifiers (missing keys start at 0). Each result in circles has head, next_since_head and changes. Pass next_since_heads back as since_heads. All requested circles require read access. Entries include author_token_id. Use history diff or query for the actual rows.',
+    'Pull feed of what changed in a circle since you last looked (works behind NAT, on laptops and in ephemeral sandboxes). Pass since_head (default 0) and get commits with head > since_head, oldest first: {head, commit_id, event (circle.commit or circle.revert), agent, summary, tables_touched, row_changes_count, schema, at}, plus current_head, has_more and next_since_head (store it and pass it back next time; limit default 50, max 100). Optional tables keeps only commits touching any of those tables. The schema flag marks commits containing DDL. A since_head beyond current_head returns 400. Each commit result also returns its integer head. For multiple circles pass circles (up to 20) and since_heads keyed by any readable alias of a requested circle (missing keys start at 0). Duplicate circle aliases produce one page. Each result in circles has head, next_since_head and changes. Pass next_since_heads back as since_heads. All requested circles require read access. Entries include author_token_id. Use history diff or query for the actual rows.',
     changesInput,
     (h, s) => h.changes(s),
   ),
@@ -227,6 +227,7 @@ export function mcp(app: Hono<Bindings>) {
           case 'tools/list':
             return reply(id, { tools: tools.map((t) => t.definition) });
           case 'tools/call': {
+            if (containsNul(params.arguments)) return failure(id, -32602, nulInput);
             const t = tools.find((t) => t.definition.name === params.name);
             if (!t) return failure(id, -32602, 'Unknown tool');
             const hub = await context(db, p, c.var.s3, c.var.usage, c.req.header('x-agent-label'), {

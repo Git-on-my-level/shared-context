@@ -83,3 +83,36 @@ test('multi-circle changes pages independently and uses the supplied identifiers
   await run('changes', { circles: ['family'], since_head: 0 }, 400);
   await run('changes', { circle: 'family', since_heads: {} }, 400);
 });
+
+test('multi-circle changes canonicalizes aliases and rejects invalid or conflicting cursor keys', async () => {
+  const f = await setup();
+  await f.commit('CREATE TABLE items(id int PRIMARY KEY)');
+  await f.commit('INSERT INTO items VALUES (1)');
+  const handle = f.circle.workspace_slug + '/family';
+  for (const call of [
+    (input: object, status = 200) => f.run('changes', input, status),
+    (input: object, status = 200) => f.a('/changes', 'POST', input, status),
+  ]) {
+    for (const alias of ['family', f.circle.id]) {
+      const page = await call({ circles: [handle, 'family', f.circle.id], since_heads: { [alias]: 1 } });
+      assert.equal(page.circles.length, 1);
+      assert.equal(page.circles[0].changes[0].head, 2);
+      assert.deepEqual(page.next_since_heads, { [handle]: 2 });
+    }
+    assert.match((await call({ circles: [handle], since_heads: { missing: 1 } }, 400)).error, /does not resolve/);
+    assert.match((await call({ circles: [handle], since_heads: { family: 1, [f.circle.id]: 2 } }, 400)).error, /Conflicting/);
+  }
+  await f.a('/workspaces', 'POST', { name: 'Other', slug: 'other' }, 201);
+  const { circle } = await f.a('/circles', 'POST', { name: 'Family', slug: 'family', workspace_slug: 'other' }, 201);
+  const token = await f.a('/tokens', 'POST', {
+    label: 'Mixed', scopes: ['read'], allowed_circle_ids: [f.circle.id, circle.id],
+  }, 201);
+  for (const call of [
+    (input: object) => f.call(token.token, 'changes', input, 400),
+    (input: object) => f.a('/changes', 'POST', input, 400),
+  ]) {
+    assert.match((await call({ circles: [handle], since_heads: { [circle.id]: 1 } })).error, /does not match/);
+    assert.match((await call({ circles: [handle, 'family'] })).error, /Ambiguous circle/);
+    assert.match((await call({ circles: [handle], since_heads: { family: 1 } })).error, /Ambiguous circle/);
+  }
+});

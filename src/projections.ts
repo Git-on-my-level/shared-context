@@ -1,3 +1,4 @@
+import { clipText, jsonBytes, LIST_BYTES, takeWithin } from './bounds.ts';
 import { lockActiveCircle, check, Problem, type Circle, type Principal, type Query } from './model.ts';
 import { guardQuery, hasSelectWildcard } from './sql-guard.ts';
 import { lockSchema, recordMetaCommit } from './engine.ts';
@@ -99,6 +100,12 @@ export async function createProjection(
     [target.id, viewName],
   );
   check(!dupProj.length, 409, `A projection named "${viewName}" already exists in ${target.slug}`);
+
+  const [{ count }] = await q<{ count: number }>(
+    'SELECT count(*)::int AS count FROM circle_projections WHERE target_circle_id=$1',
+    [target.id],
+  );
+  check(count < 50, 400, 'Target circle already has the maximum of 50 active projections');
 
   const dupRel = await q(
     `SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -211,4 +218,23 @@ export function formatProjection(
     created_at: new Date(row.created_at).toISOString(),
     can_revoke: opts.canRevoke,
   };
+}
+
+
+export function boundProjections<T extends ReturnType<typeof formatProjection>>(
+  rows: T[], metadata: Record<string, unknown> = {},
+) {
+  let clipped = false;
+  const budget = LIST_BYTES - jsonBytes({ ...metadata, projections: [], truncated: true });
+  const { kept, truncated } = takeWithin(rows.map((row) => {
+    const sql = row.select_sql === null ? null : clipText(row.select_sql, 4096);
+    clipped ||= sql !== row.select_sql;
+    return { ...row, select_sql: sql };
+  }), budget);
+  if (rows.length && !kept.length) {
+    // Historical metadata can contain large names. Preserve the projection identity.
+    const { id, view_name } = rows[0];
+    return { ...metadata, projections: [{ id, view_name }], truncated: true };
+  }
+  return { ...metadata, projections: kept, ...(truncated || clipped ? { truncated: true } : {}) };
 }

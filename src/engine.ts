@@ -1,3 +1,4 @@
+import { clipText, jsonBytes, LIST_BYTES, takeWithin } from './bounds.ts';
 import {
   check,
   found,
@@ -27,7 +28,7 @@ type Described = {
   kind: string;
   approx_rows: number | null;
   definition?: string | null;
-  columns: unknown[];
+  columns: { comment?: string }[];
   comment: string | null;
 };
 // summary: table and view names, kinds and row counts only, small enough to list every circle on turn 1.
@@ -84,12 +85,23 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
       t.comment = commitsComment;
     }
   if (detail === 'summary')
-    return { tables: tables.map(({ name, kind, approx_rows }) => ({ name, kind, approx_rows })) };
+    return { tables: tables.map(({ name, kind, approx_rows }) => ({ name, kind, approx_rows })), truncated: undefined };
   // pg_get_viewdef qualifies names with the internal schema; agents query with search_path set to it.
-  for (const t of tables)
+  let truncated = false;
+  function clipComment(comment: string) {
+    const clipped = clipText(comment, 512);
+    truncated ||= clipped !== comment;
+    return clipped;
+  }
+  for (const t of tables) {
     if (t.definition == null) delete t.definition;
     else t.definition = t.definition.replaceAll(quote(c.schema_name) + '.', '').replaceAll(c.schema_name + '.', '').trim();
-  return { tables, commits: await log(q, c, { action: 'log', limit: 5 }) };
+    if (typeof t.comment === 'string') t.comment = clipComment(t.comment);
+    for (const col of t.columns)
+      if (typeof col.comment === 'string') col.comment = clipComment(col.comment);
+  }
+  const recent = await log(q, c, { action: 'log', limit: 5 });
+  return { tables, commits: recent.commits, ...(truncated || recent.truncated ? { truncated: true } : {}) };
 }
 async function enter(q: Query, role: string, schema: string) {
   await q('SET LOCAL ROLE ' + quote(role));
@@ -166,7 +178,7 @@ function revertability<T extends { truncated: boolean }>(commit: T) {
     : commit;
 }
 
-export async function log(q: Query, c: Circle, input: History) {
+export async function log(q: Query, c: Circle, input: History, metadata: Record<string, unknown> = {}) {
   const blame = input.action === 'blame';
   check(
     !blame || (input.table && input.pk && Object.keys(input.pk).length),
@@ -183,7 +195,19 @@ export async function log(q: Query, c: Circle, input: History) {
     ORDER BY created_at DESC LIMIT $3`,
     params,
   );
-  return commits.map(revertability);
+  let clipped = false;
+  const budget = LIST_BYTES - jsonBytes({ ...metadata, commits: [], truncated: true });
+  const rows = commits.map((commit) => {
+    const message = typeof commit.message === 'string' ? clipText(commit.message, 2048) : commit.message;
+    clipped ||= message !== commit.message;
+    return revertability({ ...commit, message });
+  });
+  if (rows.length && jsonBytes(rows[0]) > budget) {
+    boundRow(rows[0], budget);
+    clipped = true;
+  }
+  const { kept, truncated } = takeWithin(rows, budget);
+  return { commits: kept, ...(truncated || clipped ? { truncated: true } : {}) };
 }
 type DiffChange = { payload: Record<string, unknown> | null };
 
@@ -337,9 +361,7 @@ async function revertPlan(q: Query, c: Circle, target: string, p: Principal, rol
 export const RETURNING_ROWS = 500;
 export const RETURNING_BYTES = 32768;
 const COLUMN_BYTES = 8192;
-const utf8 = new TextEncoder();
 
-const jsonBytes = (value: unknown) => utf8.encode(JSON.stringify(value)).length;
 const marker = (bytes: number) => ({ $truncated_bytes: bytes });
 const isMarker = (value: unknown) =>
   typeof value === 'object' && value !== null && '$truncated_bytes' in value;

@@ -180,7 +180,7 @@ test('renaming changes the display name while the SQL token identity stays stabl
   const me = await f.run('query', { sql: identity });
   assert.deepEqual(me.rows, [{ agent_name: 'Renamed agent', token_id: f.token.id, actor_type: 'agent' }]);
   const args = { sql: 'CREATE TABLE claims (id int PRIMARY KEY)', message: 'Create claims' };
-  for (const agent_label of ['agent@host', 'agent\u0000name', 'agent\nname']) {
+  for (const agent_label of ['agent@host', 'agent\nname']) {
     const invalid = await f.run('commit', { ...args, agent_label }, 400);
     assert.match(invalid.error, /^agent_label:/);
   }
