@@ -155,3 +155,77 @@ test('projection list and discover enforce byte budgets and the incoming project
     await pg.close();
   }
 });
+
+test('discover pages large table lists and retains a wide table with clipped columns', { timeout: 30_000 }, async () => {
+  const { pg, database } = await openPglite();
+  try {
+    await seed(database, origin);
+    const f = appFixture(database);
+    f.env.ALLOWED_EMAILS = 'owner@dev.local';
+    const a = f.api(await f.login('owner@dev.local'));
+    const [{ id: circle, schema_name }] = (await pg.query<{ id: string; schema_name: string }>(
+      "SELECT id,schema_name FROM circles WHERE slug='family'",
+    )).rows;
+    const token = await a('/tokens', 'POST', { label: 'Discover pages', scopes: ['read'], allowed_circle_ids: [circle] }, 201);
+    const names = Array.from({ length: 900 }, (_, i) => 'table_' + String(i).padStart(4, '0') + '_' + 't'.repeat(47));
+    const columns = Array.from({ length: 900 }, (_, i) => 'column_' + String(i).padStart(4, '0') + '_' + 'c'.repeat(47));
+    await pg.exec(names.map(name => `CREATE TABLE "${schema_name}".${name}(id int PRIMARY KEY);`).join('\n') +
+      `\nCREATE TABLE "${schema_name}".wide(id int PRIMARY KEY, ${columns.map(col => col + ' text').join(',')});`);
+
+    const expected = (await pg.query<{ name: string }>(
+      `SELECT relname AS name FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
+       WHERE n.nspname=$1 AND t.relkind IN ('r','v') ORDER BY relname`, [schema_name],
+    )).rows.map(row => row.name);
+    const discover = (args: object) => f.call(token.token, 'discover', args);
+    const summary = await discover({ detail: 'summary' });
+    assert.equal(summary.truncated, true);
+    assert.match(summary.hint, /Filter by circle/);
+    assert.doesNotMatch(summary.hint, /use detail.*summary/i);
+    const seen: string[] = [];
+    let offset = 0;
+    do {
+      const mcp = await discover({ circle, detail: 'summary', tables_offset: offset });
+      const rest = await a('/discover?circle=' + circle + '&detail=summary&tables_offset=' + offset);
+      const [page] = mcp.circles;
+      assert.deepEqual(rest.circles[0].tables, page.tables);
+      assert.equal(rest.circles[0].tables_next_offset, page.tables_next_offset);
+      assert.equal(page.tables_total, expected.length);
+      assert.ok(bytes(mcp) <= 65536 && bytes(rest) <= 65536);
+      seen.push(...page.tables.map((t: { name: string }) => t.name));
+      if (page.tables_next_offset === undefined) break;
+      assert.ok(page.tables_next_offset > offset);
+      assert.equal(mcp.truncated, true);
+      assert.match(mcp.hint, /tables_offset/);
+      offset = page.tables_next_offset;
+    } while (offset < expected.length);
+    assert.deepEqual(seen, expected);
+
+    const empty = await discover({ circle, detail: 'summary', tables_offset: expected.length + 1 });
+    assert.deepEqual(empty.circles[0].tables, []);
+    assert.equal(empty.circles[0].tables_total, expected.length);
+    const indexed = await json(await f.rpc(token.token, 'tools/call', {
+      name: 'discover', arguments: { circle, tables: ['wide'] },
+    }));
+    for (const result of [indexed.result.structuredContent, await a('/discover?circle=' + circle + '&tables=wide')]) {
+      const [page] = result.circles;
+      assert.equal(page.tables_total, 1);
+      assert.equal(page.tables_next_offset, undefined);
+      assert.equal(result.truncated, true);
+      assert.ok(bytes(result) <= 65536);
+      const [wide] = page.tables;
+      assert.equal(wide.name, 'wide');
+      assert.equal(wide.columns_total, columns.length + 1);
+      assert.ok(wide.columns.length > 0 && wide.columns.length < wide.columns_total);
+      assert.deepEqual(wide.columns.map((col: { name: string }) => col.name), ['id', ...columns].slice(0, wide.columns.length));
+      assert.match(result.hint, /columns_total/);
+    }
+    assert.match(indexed.result.content[0].text, /wide\(0\)\[id\*/);
+    const filtered = await discover({ circle, tables: ['wide', names[0]], tables_offset: 1 });
+    assert.equal(filtered.circles[0].tables_total, 2);
+    assert.deepEqual(filtered.circles[0].tables.map((table: { name: string }) => table.name), ['wide']);
+    for (const query of ['tables_offset=1', 'circle=' + circle + '&tables_offset=-1', 'circle=' + circle + '&tables_offset=1.5'])
+      assert.deepEqual((await a('/discover?' + query, 'GET', undefined, 400)).fields, ['tables_offset']);
+  } finally {
+    await pg.close();
+  }
+});

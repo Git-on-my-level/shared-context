@@ -1176,10 +1176,17 @@ async function viewMembers(seq, r) {
   const panel = h('div', { class: 'tab-panel' }, skeleton(6));
   mount(seq, head, tabs, panel);
   const base = 'workspaces/' + enc(state.ws.slug);
-  const [membersRes, invitesRes, circles] = await Promise.all([api(base + '/members'), api(base + '/invites'), fetchWsCircles()]);
+  async function loadPages(key) {
+    const rows = [];
+    while (current(seq)) {
+      const page = await api(base + '/' + key + '?limit=500&offset=' + rows.length);
+      rows.push(...page[key]);
+      if (!page[key].length || rows.length >= page.total) break;
+    }
+    return rows;
+  }
+  const [members, invites, circles] = await Promise.all([loadPages('members'), loadPages('invites'), fetchWsCircles()]);
   if (!current(seq)) return;
-  const members = membersRes.members;
-  const invites = invitesRes.invites;
   const activeInvites = invites.filter((i) => i.state === 'active');
   const pendingMembers = members.filter((m) => !m.user_id).length;
   head.querySelector('h1').after(h('p', { class: 'page-sub' }, plural(members.length, 'person', 'people') + ' in ' + state.ws.name + (pendingMembers ? ' · ' + pendingMembers + ' not signed in yet' : '')));

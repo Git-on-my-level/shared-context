@@ -5,11 +5,11 @@ import type { Bindings } from './auth.ts';
 // beyond the origin, so they are served without auth and are safe to cache and fetch cross-origin.
 // Keep publicTools in step with the tools in mcp.ts (a test checks it).
 export const publicTools = [
-  { name: 'discover', summary: 'Start here: list accessible circles, permissions, integer head and tables or views, or inspect one circle. Use tables to narrow the schema detail.' },
+  { name: 'discover', summary: 'Start here: list accessible circles, permissions, integer head and tables or views, or inspect one circle. Use tables to narrow schema detail or tables_offset to continue a circle’s table list.' },
   { name: 'query', summary: 'Run one read-only SELECT with $1 parameters, optionally across circles.' },
   { name: 'commit', summary: 'Apply an atomic SQL batch in a circle with a required message. Empty claims return the current head. Pass the integer head as expected_head for writes that depend on what you read.' },
   { name: 'history', summary: 'Filter the commit log by author (email or case-insensitive label), agent (exact label), or token_id (UUID). Entries include author_token_id. Read bounded diff or blame. Authors with write access and circle owners can revert recorded row changes.' },
-  { name: 'files', summary: 'Upload, list, download and delete S3-backed files for a circle (request_upload, PUT, finalize_upload).' },
+  { name: 'files', summary: 'Upload, list, download and delete S3-backed files for a circle. Page the file list with offset.' },
   { name: 'projections', summary: 'List, create or revoke published, read-only cross-circle views with schema commits in both circles.' },
   { name: 'changes', summary: 'Pull commits oldest first with circle and since_head or up to 20 circles and since_heads. Reuse next_since_head or next_since_heads for the next poll.' },
   { name: 'webhooks', summary: 'List, register or delete signed HTTPS webhooks for circle commits and reverts. Register the same URL again to update the webhook.' },
@@ -132,7 +132,7 @@ export function agentsMd(origin: string) {
     '',
     ...publicTools.map((t) => '- `' + t.name + '`: ' + t.summary),
     '',
-    'Always start with `discover`. It returns circles, your permissions, each circle\'s integer `head` and `head_commit_id`, `allow_agent_ddl` and its tables and views. Pass `circle` and `tables` for specific table columns. REST accepts repeated or comma-separated `tables` on `GET /api/discover`. A new circle may have nothing but the built-in `files` table; design a few clean typed tables from the circle\'s purpose.',
+    'Always start with `discover`. It returns circles, your permissions, each circle\'s integer `head` and `head_commit_id`, `allow_agent_ddl` and its tables and views. Pass `circle` and `tables` for specific table columns. REST accepts repeated or comma-separated `tables` on `GET /api/discover`. Each circle reports `tables_total`. To continue a table list, pass its `tables_next_offset` as `tables_offset` with the same `circle`, `detail` and `tables` filter. A wide table may return a prefix of its columns with `columns_total`. A new circle may have nothing but the built-in `files` table; design a few clean typed tables from the circle\'s purpose.',
     '',
     '### Query',
     '',
@@ -168,7 +168,7 @@ export function agentsMd(origin: string) {
     '2. HTTP PUT exactly `size_bytes` raw bytes to `upload_url`, forwarding the returned `headers` verbatim.',
     '3. `files` with `action: "finalize_upload"` and the `file_id`. Add `register: {title?, tags?, owned_by?, notes?}` (use `{}` for defaults) to save the circle\'s `files` row and a commit in the same call, and `sha256` (64 hex) to have files up to 10 MiB verified against storage. A mismatch is a 409.',
     '',
-    'Other actions: `list` (shows which uploads are not yet registered), `get_download_url` and `delete`.',
+    '`list` shows registration status and accepts `status` (ready, pending or all), `limit` (default 50, max 200) and `offset` (default 0). It returns `total` and `truncated`. Advance `offset` by the number of returned files when truncated. The same parameters work on `GET /api/circles/<circle>/files`. Other actions are `get_download_url` and `delete`.',
     '',
     '### Cross-circle projections',
     '',

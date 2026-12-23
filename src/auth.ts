@@ -359,16 +359,24 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
     const grantScopes = scopes.parse(req.scope.split(' '));
     const resource = c.env.APP_ORIGIN + '/mcp';
     check(!req.resource || req.resource === resource, 400, 'Invalid resource');
-    if (c.req.method === 'GET' && !(await open(c.env, cookie, getCookie(c, cookie)))) {
+    const get = c.req.method === 'GET';
+    const signed = get ? getCookie(c, cookie) : undefined;
+    const signIn = () => {
+      if (signed !== undefined) deleteCookie(c, cookie, options);
       const u = new URL(c.req.url);
       return c.redirect('/auth/google?next=' + encodeURIComponent(u.pathname + u.search));
-    }
+    };
+    if (get && !signed) return signIn();
     return c.var.db.transaction(async (db) => {
-      const p = await human(c, db);
+      const p = await human(c, db).catch((error: unknown) => {
+        if (get && error instanceof Problem && (error.status === 401 || error.status === 403)) return;
+        throw error;
+      });
+      if (!p) return signIn();
       const client = await db.client(req.client_id);
       check(client && client.redirect_uris.includes(req.redirect_uri), 400, 'Unregistered redirect');
       const circles = await db.memberships(p);
-      if (c.req.method === 'GET') {
+      if (get) {
         // Preserve Origin on the same-site consent POST and allow only the
         // registered destination for the resulting cross-origin redirect.
         c.header('Referrer-Policy', 'same-origin');

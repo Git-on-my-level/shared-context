@@ -64,6 +64,8 @@ Use `POST /api/workspaces/:slug/circles` to create a circle in a specific worksp
 
 Add a pending member by email or create an email-bound or shareable link with `POST /api/workspaces/:slug/invites`. Copy the returned `url` immediately and send it yourself. The Worker stores a hash and sends no email. Invites expire in seven days by default. Email-bound invites, circle owner invites, and workspace owner or admin invites default to one use. Other invites default to unlimited uses. Explicit `expires_in_days` and `max_uses` override those defaults, and null removes the corresponding limit.
 
+`GET /api/workspaces/:slug/invites` and `GET /api/workspaces/:slug/members` each return `total` and accept `limit` (default 200, max 500) and `offset` (default 0).
+
 Opening the link loads the invite landing page without signing in or using the invite. The page can preview the invite through `GET /api/invites/:token`. Following `/invite/:token/join` redirects to the invite page. Sign in with Google if needed, then select **Accept invite** to send `POST /api/invites/:token/accept`. If selected circles were archived after the invite was created, redemption skips them and the accept API reports their IDs and slugs in `skipped_archived_circles`.
 
 `GET /api/workspaces/:slug/usage` reports storage, 30-day activity and monthly operations. The free plan defaults to 512 MiB and 100,000 operations each month. Both limits are informational while accounting is best effort. The per-file 25 MiB cap still applies.
@@ -135,6 +137,12 @@ Call `discover` first. Use each circle's conventions, permissions, schema and in
 | `projections` | Publish, list or revoke read-only views shared between circles in the same workspace. |
 | `changes` | Pull feed for polling agents (laptops, NAT, sandboxes): commits after `since_head`, oldest first, with `current_head`, `has_more` and `next_since_head`. Each entry includes `row_changes_count` and a `schema` flag for DDL. A cursor above `current_head` returns 400. Optional `tables`, `limit` up to 100. Also `GET /api/circles/:id/changes?since_head=N&limit=50&tables=a,b` with a session or bearer token. |
 | `webhooks` | `list`, `create` or `delete` HTTPS webhooks for commits and reverts. Read access is enough to register. `create` registers or updates a webhook and returns a new signing secret once. Also `/api/circles/:id/webhooks` (GET, POST, `DELETE …/:webhookId`). |
+
+For MCP `discover` and `GET /api/discover`, each circle reports `tables_total`. Continue a table list by passing `tables_next_offset` as `tables_offset` with the same `circle`, `detail` and `tables` filter. Wide tables may return a prefix of their columns with `columns_total`.
+
+MCP `files` with `action: "list"` and `GET /api/circles/:slug/files` accept `status` (ready, pending or all), `limit` (default 50, max 200) and `offset` (default 0). Each returns `total` and `truncated`. Advance `offset` by the number of files returned when truncated.
+
+`POST /api/circles/:slug/query` accepts `sql` and optional `params` for a read-only query. SQL errors surface as 400 or 409 with a `sqlstate` and a diagnostic message.
 
 For multi-circle polling, send `{"circles":["family","work"],"since_heads":{"family":12}}` to MCP `changes` or `POST /api/changes`. Circle aliases resolve to the same circle and duplicate selections produce one page. Cursor keys must resolve to a requested circle. Missing cursors start at 0. Reuse the returned `next_since_heads` as `since_heads`. The request supports up to 20 circles and requires read access to each one. Byte-bounded changes pages report `truncated: true` and advance only through the last returned commit when more matching commits remain. Signed-in circle readers can fetch commit diffs at `GET /api/circles/:id/history/:commitId`.
 

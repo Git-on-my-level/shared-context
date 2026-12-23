@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from './runner.ts';
-import { setup } from './fixture.ts';
+import { appFixture, json, setup } from './fixture.ts';
 
 test('failed commits carry a stable code: head_conflict vs constraint_violation, and report the rollback', async () => {
   const f = await setup();
@@ -29,4 +29,22 @@ test('failed commits carry a stable code: head_conflict vs constraint_violation,
   assert.equal(rows.rows[0].n, 1);
   const after = (await f.call(t.token, 'discover', { circle })).circles[0];
   assert.equal(after.head_commit_id, first.commit_id);
+});
+
+test('REST returns SQLSTATE for a constraint violation and masks internal database errors', async () => {
+  const f = await setup();
+  const path = '/workspaces/' + f.circle.workspace_slug + '/members';
+  const input = { email: 'someone@example.test' };
+  await f.a(path, 'POST', input, 201);
+  const conflict = await f.a(path, 'POST', input, 409);
+  assert.equal(conflict.code, 'constraint_violation');
+  assert.equal(conflict.sqlstate, '23505');
+  assert.equal(conflict.error, 'Already exists');
+
+  const broken = appFixture({
+    async transaction() {
+      throw Object.assign(new Error('Internal database diagnostic'), { code: 'XX000' });
+    },
+  });
+  assert.deepEqual(await json(await broken.request('/api/me'), 500), { error: 'Internal error' });
 });

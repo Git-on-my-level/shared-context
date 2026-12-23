@@ -29,11 +29,12 @@ type Described = {
   approx_rows: number | null;
   definition?: string | null;
   columns: { comment?: string }[];
+  columns_total?: number;
   comment: string | null;
 };
 // summary: table and view names, kinds and row counts only, small enough to list every circle on turn 1.
 // full: adds columns, view definitions and comments, plus the five latest commits.
-export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' = 'full', names?: string[]) {
+export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' = 'full', names?: string[], offset = 0) {
   const catalog = await q<Described>(
     `SELECT t.relname AS name,CASE t.relkind WHEN 'v' THEN 'view' ELSE 'table' END AS kind,
     coalesce(obj_description(t.oid,'pg_class'), CASE WHEN cp.id IS NOT NULL THEN 'Read-only cross-circle projection' END) AS comment,
@@ -52,7 +53,9 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
     [c.schema_name, c.id, names ? [...names, 'files', 'v_stale_queue'] : null],
   );
   const freshnessTables = catalog.filter(t => t.name === 'files' || t.name === 'v_stale_queue');
-  const tables = names ? catalog.filter(t => names.includes(t.name)) : catalog;
+  const matches = names ? catalog.filter(t => names.includes(t.name)) : catalog;
+  const tables_total = matches.length;
+  const tables = matches.slice(offset);
   // reltuples stays 0/-1 until ANALYZE and n_live_tup can lag, so count small tables exactly.
   // _commits is a view over the circle's own history, so it is counted too. Other views have no cheap
   // row estimate (reltuples is always 0 for them), so they report null rather than a misleading 0.
@@ -87,7 +90,7 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
       t.comment = commitsComment;
     }
   if (detail === 'summary')
-    return { tables: tables.map(({ name, kind, approx_rows }) => ({ name, kind, approx_rows })), freshnessTables, truncated: undefined };
+    return { tables: tables.map(({ name, kind, approx_rows }) => ({ name, kind, approx_rows })), tables_total, freshnessTables, truncated: undefined };
   // pg_get_viewdef qualifies names with the internal schema; agents query with search_path set to it.
   let truncated = false;
   function clipComment(comment: string) {
@@ -103,7 +106,7 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
       if (typeof col.comment === 'string') col.comment = clipComment(col.comment);
   }
   const recent = await log(q, c, { action: 'log', limit: 5 });
-  return { tables, freshnessTables, commits: recent.commits, ...(truncated || recent.truncated ? { truncated: true } : {}) };
+  return { tables, tables_total, freshnessTables, commits: recent.commits, ...(truncated || recent.truncated ? { truncated: true } : {}) };
 }
 async function enter(q: Query, role: string, schema: string) {
   await q('SET LOCAL ROLE ' + quote(role));

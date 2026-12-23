@@ -212,3 +212,32 @@ test('logout increments the session epoch and revokes copied and legacy cookies'
   assert.equal(f.sql.prepare('SELECT session_epoch FROM users WHERE id=?').get(f.user.id)?.session_epoch, 2);
   await f.api(await f.login())('/me');
 });
+
+test('OAuth authorize sends stale sessions back to Google and clears the cookie', async () => {
+  const f = await setup();
+  const redirect_uri = 'https://client.test/back';
+  const { client_id } = await json(await f.request('/oauth/register', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ client_name: 'Client', redirect_uris: [redirect_uri] }),
+  }), 201);
+  const path = '/oauth/authorize?' + new URLSearchParams({
+    client_id, redirect_uri, response_type: 'code', scope: 'read', code_challenge_method: 'S256',
+    code_challenge: createHash('sha256').update('x'.repeat(64)).digest('base64url'),
+  });
+  assert.equal((await f.request(path, { headers: { cookie: f.cookie } })).status, 200);
+  const second = await f.login();
+  await json(await f.request('/auth/logout', { method: 'POST', headers: { origin, cookie: second } }));
+  const signedOut = await f.request(path, { headers: { cookie: f.cookie } });
+  const missing = await f.request(path);
+  assert.equal(missing.status, 302);
+  assert.equal(signedOut.status, 302);
+  assert.equal(signedOut.headers.get('location'), missing.headers.get('location'));
+  assert.equal(new URL(signedOut.headers.get('location')!, origin).searchParams.get('next'), path);
+  assert.match(signedOut.headers.get('set-cookie')!, /^__Host-sc=;.*Max-Age=0.*Path=\/.*Secure/i);
+  const fresh = await f.login();
+  f.env.ALLOWED_EMAILS = '';
+  const disallowed = await f.request(path, { headers: { cookie: fresh } });
+  assert.equal(disallowed.status, 302);
+  assert.equal(disallowed.headers.get('location'), missing.headers.get('location'));
+  assert.match(disallowed.headers.get('set-cookie')!, /Max-Age=0/);
+});
