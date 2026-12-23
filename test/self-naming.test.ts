@@ -100,7 +100,7 @@ test('PATCH /api/tokens/:id renames a live token for its owner only', async () =
     headers: { authorization: 'Bearer ' + out.token, origin: 'https://hub.test', 'Content-Type': 'application/json' },
     body: JSON.stringify({ label: 'Hijacked' }),
   });
-  assert.equal(asAgent.status, 401);
+  assert.equal((await json(asAgent, 403)).code, 'use_mcp_or_token_route');
   const anonymous = await f.request('/api/tokens/' + out.token_id, {
     method: 'PATCH',
     headers: { origin: 'https://hub.test', 'Content-Type': 'application/json' },

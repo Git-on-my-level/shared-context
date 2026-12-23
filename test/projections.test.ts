@@ -587,3 +587,44 @@ test('REST and MCP report caller SQL errors and late projection cardinality fail
     await dev.pg.close();
   }
 });
+
+test('projection create and revoke credit the agent and discovery shows the view comment', async () => {
+  const dev = await projectionFixture();
+  try {
+    const owner = dev.api(await dev.login('owner@dev.local'));
+    const { circle: source } = await owner('/circles/family');
+    const { circle: target } = await owner('/circles/japan-trip');
+    const token = await owner('/tokens', 'POST', {
+      label: 'Publisher', scopes: ['read', 'write'], allowed_circle_ids: [source.id, target.id],
+    }, 201);
+    const create = {
+      action: 'create', source_circle: source.id, target_circle: target.id, view_name: 'public_notes',
+      select_sql: 'SELECT 1 AS id', description: "The team's \\ shared notes", agent_label: 'Publish bot',
+    };
+    const { projection } = await dev.call(token.token, 'projections', create, 200, { 'X-Agent-Label': 'ignored' });
+    const discover = async (secret: string) => {
+      const result = await dev.call(secret, 'discover', { circle: target.id });
+      return result.circles[0].tables.find((table: { name: string }) => table.name === 'public_notes');
+    };
+    const view = await discover(token.token);
+    assert.equal(view.comment, create.description);
+    assert.deepEqual(view.projection, {
+      source_circle: { id: source.id, slug: source.slug, name: source.name }, description: create.description,
+    });
+    const reader = await owner('/tokens', 'POST', {
+      label: 'Target reader', scopes: ['read'], allowed_circle_ids: [target.id],
+    }, 201);
+    assert.deepEqual((await discover(reader.token)).projection, { source_circle: null, description: create.description });
+
+    const revoke = { action: 'revoke', projection_id: projection.id };
+    await dev.call(token.token, 'projections', revoke, 400, { 'X-Agent-Label': 'invalid@label' });
+    await dev.call(token.token, 'projections', revoke, 200, { 'X-Agent-Label': 'Revoke bot' });
+    for (const circle of [source.id, target.id]) {
+      const log = await dev.call(token.token, 'history', { circle, action: 'log', limit: 2 });
+      assert.deepEqual(log.commits.map((row: { author_agent_label: string }) => row.author_agent_label),
+        ['Publisher (Revoke bot)', 'Publisher (Publish bot)']);
+    }
+  } finally {
+    await dev.pg.close();
+  }
+});

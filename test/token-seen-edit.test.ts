@@ -128,7 +128,7 @@ test('PATCH /api/tokens/:id edits access in place without re-minting the secret'
     headers: { authorization: 'Bearer ' + token.token, origin: 'https://hub.test', 'Content-Type': 'application/json' },
     body: JSON.stringify({ scopes: ['read', 'write'] }),
   });
-  assert.equal(asAgent.status, 401);
+  assert.equal((await json(asAgent, 403)).code, 'use_mcp_or_token_route');
   await f.a(path, 'DELETE');
   await f.a(path, 'DELETE', undefined, 404);
   await f.a(path, 'PATCH', { scopes: ['read', 'write'] }, 404);

@@ -13,6 +13,10 @@ export function clipText(value: string, limit: number) {
   return decoder.decode(bytes.subarray(0, end));
 }
 
+export function previewText(value: string, limit: number) {
+  return clipText(value.replace(/\s+/g, ' ').trim(), limit);
+}
+
 export function takeWithin<T>(items: Iterable<T>, budget: number) {
   const kept: T[] = [];
   for (const item of items) {

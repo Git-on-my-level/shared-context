@@ -102,24 +102,27 @@ test('token precedence: explicit token files, host env token, workspace files, d
   const envFile = tokenFile('env-file-token');
   const server = await mock((_s, res) => res.writeHead(200, { 'content-type': 'application/json' }).end(ok(1)));
   try {
-    const call = async (args: string[], env: Record<string, string>) => {
+    const call = async (args: string[], env: Record<string, string>, source: string) => {
       server.seen.length = 0;
       const result = await run(['--url', server.url, ...args], [rpc(1, 'ping')], { HOME_OVERRIDE: home, ...env });
       assert.equal(result.out.length, 1, result.stderr);
-      return server.seen[0]?.auth;
+      const auth = server.seen[0]?.auth;
+      assert.ok(result.stderr.trimEnd().endsWith('Token source: ' + source), result.stderr);
+      assert.ok(auth && !result.stderr.includes(auth.slice('Bearer '.length)));
+      return auth;
     };
     const all = { SHARED_CONTEXT_TOKEN_FILE: envFile, SHARED_CONTEXT_WORKSPACE: 'envws', SHARED_CONTEXT_TOKEN: 'env-token' };
-    assert.equal(await call(['--token-file', flagFile, '--workspace', 'team'], all), 'Bearer flag-file-token');
-    assert.equal(await call(['--workspace', 'team'], all), 'Bearer env-file-token');
+    assert.equal(await call(['--token-file', flagFile, '--workspace', 'team'], all, '--token-file'), 'Bearer flag-file-token');
+    assert.equal(await call(['--workspace', 'team'], all, 'SHARED_CONTEXT_TOKEN_FILE'), 'Bearer env-file-token');
     const { SHARED_CONTEXT_TOKEN_FILE: _f, ...noFile } = all;
-    assert.equal(await call(['--workspace', 'team'], noFile), 'Bearer env-token');
-    assert.equal(await call(['--workspace', 'missing'], noFile), 'Bearer env-token');
-    assert.equal(await call(['--workspace', 'team'], { ...noFile, SHARED_CONTEXT_TOKEN: ' ' }), 'Bearer team-token');
-    assert.equal(await call([], noFile), 'Bearer env-token');
-    assert.equal(await call([], { SHARED_CONTEXT_WORKSPACE: 'envws' }), 'Bearer env-workspace-token');
-    assert.equal(await call([], { SHARED_CONTEXT_TOKEN: ' env-token \n' }), 'Bearer env-token');
-    assert.equal(await call([], {}), 'Bearer default-token');
-    const tilde = await call(['--token-file', '~/.config/shared-context/team.token'], {});
+    assert.equal(await call(['--workspace', 'team'], noFile, 'SHARED_CONTEXT_TOKEN'), 'Bearer env-token');
+    assert.equal(await call(['--workspace', 'missing'], noFile, 'SHARED_CONTEXT_TOKEN'), 'Bearer env-token');
+    assert.equal(await call(['--workspace', 'team'], { ...noFile, SHARED_CONTEXT_TOKEN: ' ' }, '--workspace'), 'Bearer team-token');
+    assert.equal(await call([], noFile, 'SHARED_CONTEXT_TOKEN'), 'Bearer env-token');
+    assert.equal(await call([], { SHARED_CONTEXT_WORKSPACE: 'envws' }, 'SHARED_CONTEXT_WORKSPACE'), 'Bearer env-workspace-token');
+    assert.equal(await call([], { SHARED_CONTEXT_TOKEN: ' env-token \n' }, 'SHARED_CONTEXT_TOKEN'), 'Bearer env-token');
+    assert.equal(await call([], {}, 'default home token file'), 'Bearer default-token');
+    const tilde = await call(['--token-file', '~/.config/shared-context/team.token'], {}, '--token-file');
     assert.equal(tilde, 'Bearer team-token');
   } finally {
     await server.close();
@@ -195,7 +198,7 @@ test('stdio round trip: JSON, SSE, 202 notifications, batches, blank lines and s
       ],
     );
     assert.equal(result.code, 0, result.stderr);
-    assert.equal(result.stderr, '');
+    assert.equal(result.stderr, 'sc-mcp: Token source: --token-file\n');
     // One compact JSON object per line, nothing else on stdout.
     for (const line of result.stdout.split('\n').filter(Boolean)) assert.ok(!line.includes('\n') && line.startsWith('{'));
     const byId = (id: unknown) => result.out.find((m) => m.id === id && !m.method);
@@ -251,13 +254,15 @@ test('a rotated token file is picked up mid-session on a 401, then reused withou
 });
 
 test('a 401 with an unchanged token file does not loop and returns a clear error', async () => {
-  const server = await mock((_s, res) => res.writeHead(401, { 'content-type': 'application/json' }).end('{"error":"Unauthorized"}'));
+  const server = await mock((_s, res) => res.writeHead(401, { 'content-type': 'application/json' })
+    .end('{"error":"Invalid or expired bearer token","code":"token_revoked"}'));
   try {
     const stuck = await run(['--url', server.url, '--token-file', tokenFile('stale-token')], [rpc(5, 'ping')]);
     assert.equal(server.seen.length, 1);
     assert.equal(stuck.out[0].id, 5);
     assert.equal(stuck.out[0].error.code, -32000);
-    assert.match(stuck.out[0].error.message, /HTTP 401/);
+    assert.match(stuck.out[0].error.message, /HTTP 401.*\[token_revoked\]/);
+    assert.match(stuck.stderr, /HTTP 401.*\[token_revoked\]/);
     assert.ok(!stuck.stdout.includes('stale-token') && !stuck.stderr.includes('stale-token'));
   } finally {
     await server.close();
@@ -398,6 +403,43 @@ test('the bridge explains empty environment tokens and rejects non-HTTP URLs dur
     assert.equal(invalid.status, 2);
     assert.match(invalid.stderr, /file:\/\/\/tmp\/hub.*https:\/\/hub\.example\/mcp/);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the bridge reports its token source and hub error code with a mocked fetch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sc-mcp-auth-'));
+  const preload = join(dir, 'fetch.mjs');
+  const input = join(dir, 'stdin');
+  const output = join(dir, 'stdout');
+  const diagnostics = join(dir, 'stderr');
+  writeFileSync(preload, `
+    globalThis.fetch = async (_, request) => {
+      if (request.headers.Authorization !== 'Bearer pretend-host-secret') throw Error('Unexpected token source');
+      return Response.json({ error: 'Invalid or expired bearer token', code: 'token_expired' }, { status: 401 });
+    };
+  `);
+  writeFileSync(input, rpc(1, 'initialize') + '\n');
+  const stdin = openSync(input, 'r');
+  const stdout = openSync(output, 'w');
+  const stderr = openSync(diagnostics, 'w');
+  try {
+    const child = spawnSync(process.execPath, ['--import', preload, script, '--workspace', 'team'], {
+      env: { SHARED_CONTEXT_TOKEN: 'pretend-host-secret' },
+      stdio: [stdin, stdout, stderr],
+    });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0);
+    const log = readFileSync(diagnostics, 'utf8');
+    const reply = readFileSync(output, 'utf8');
+    assert.match(log, /Token source: SHARED_CONTEXT_TOKEN/);
+    assert.match(log, /\[token_expired\]/);
+    assert.match(JSON.parse(reply).error.message, /\[token_expired\]/);
+    assert.doesNotMatch(log + reply, /pretend-host-secret/);
+  } finally {
+    closeSync(stdin);
+    closeSync(stdout);
+    closeSync(stderr);
     rmSync(dir, { recursive: true, force: true });
   }
 });

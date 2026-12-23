@@ -46,7 +46,7 @@ export async function openPglite(dir?: string) {
       },
       async query(sql, params) {
         const result = await pg.query<Record<string, unknown>>(sql, params);
-        return { rows: result.rows };
+        return { rows: result.rows, rowCount: result.affectedRows };
       },
       async end() {
         release?.();

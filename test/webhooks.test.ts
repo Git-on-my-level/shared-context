@@ -410,7 +410,7 @@ test('changes feed pages by head with has_more, tables filter and read permissio
   const empty = await f.run('changes', {});
   assert.deepEqual(
     { ...empty, untrusted_content: undefined },
-    { circle: 'family', circle_id: f.circle.id, current_head: 0, since_head: 0, has_more: false, next_since_head: 0, commits: [], untrusted_content: undefined },
+    { circle: 'family', circle_id: f.circle.id, current_head: 0, since_head: 0, has_more: false, next_since_head: 0, commits: [], head: 0, changes: [], untrusted_content: undefined },
   );
   const initial = (await f.run('discover')).circles[0];
   assert.deepEqual([initial.head, initial.head_commit_id], [0, null]);

@@ -3,27 +3,33 @@ import { check, Problem } from './model.ts';
 // Parse a deliberately small lexical subset. Emit the token stream we checked,
 // never splice replacements into raw SQL (comments, escapes and dollar quotes).
 const token =
-  /\s+|--[^\r\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'\0])*'|"[a-zA-Z_][a-zA-Z_0-9-]*"|[a-zA-Z_][a-zA-Z_0-9]*|\$[1-9]\d*|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|::|->>|->|#>>|#>|<>|!=|<=|>=|\|\||@>|<@|[.,;()\[\]*%=<>+\-/?:]/y;
+  /\s+|--[^\r\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'\0])*'|"[a-zA-Z_][a-zA-Z_0-9-]*"|[a-zA-Z_][a-zA-Z_0-9]*|\$[1-9]\d*|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|::|->>|->|#>>|#>|<>|!=|<=|>=|\|\||@>|<@|@@|&&|[.,;()\[\]*%=<>+\-/?:]/y;
 const ident = /^[a-z_][a-z0-9_]*$/;
 const blocked =
   /^(pg_|r_c_[a-f0-9]{12}$|c_[a-f0-9]{12}$|sc_|reg(class|proc|procedure|type|namespace|role|oper|operator|config|dictionary|collation)$)/;
 const forbidden = new Set(
-  `public information_schema drop truncate grant revoke copy role reset search_path
-  function procedure security definer execute prepare deallocate call begin rollback commit
-  savepoint release listen notify unlisten vacuum analyze refresh reindex cluster discard explain
-  temporary temp unlogged inherits tablespace generated identity concurrently extension policy schema session_authorization operator
-  recursive lock lateral system current_user session_user current_role set_config`.split(
-    /\s+/,
-  ),
+  `information_schema drop truncate revoke search_path temporary temp unlogged inherits tablespace
+  generated identity concurrently session_authorization recursive lateral system
+  current_user session_user current_role set_config`.split(/\s+/),
+);
+const soft = new Set(
+  `public grant copy role reset function procedure security definer execute prepare deallocate call
+  begin rollback commit savepoint release listen notify unlisten vacuum analyze refresh reindex
+  cluster discard explain extension policy schema operator lock comment`.split(/\s+/),
 );
 const callable = new Set(
   `abs avg ceil ceiling count floor max min mod power random round sum trunc
   lower upper initcap length char_length octet_length trim btrim ltrim rtrim left right concat concat_ws
-  replace substring substr split_part strpos string_agg repeat reverse format to_char
-  now date_part date_trunc extract age make_date to_date to_timestamp gen_random_uuid uuidv4 uuidv7
+  replace substring substr split_part strpos string_agg repeat reverse format to_char position
+  lpad rpad translate md5
+  now date_part date_trunc extract age make_date to_date to_timestamp make_interval justify_days isfinite
+  gen_random_uuid uuidv4 uuidv7
   coalesce nullif greatest least cast array_agg array_length cardinality unnest generate_series
-  json_agg jsonb_agg json_build_object jsonb_build_object jsonb_build_array jsonb_array_elements
-  jsonb_array_length jsonb_typeof jsonb_set to_jsonb bool_and bool_or row_number rank dense_rank lag lead
+  string_to_array array_to_string array_position array_cat array_append array_remove
+  json_agg jsonb_agg json_build_object json_build_array jsonb_build_object jsonb_build_array
+  jsonb_array_elements jsonb_extract_path_text jsonb_object_keys jsonb_array_elements_text jsonb_each_text
+  jsonb_array_length jsonb_typeof jsonb_set to_json to_jsonb bool_and bool_or row_number rank dense_rank lag lead
+  to_tsvector to_tsquery plainto_tsquery phraseto_tsquery websearch_to_tsquery ts_rank ts_rank_cd ts_headline setweight
   numeric decimal varchar character char timestamp timestamptz time
   in not and or where as values select from join on using exists having over filter by
   key unique check conflict constraint default when then else distinct union all btree gin gist hash`.split(
@@ -35,18 +41,41 @@ const callable = new Set(
 // Each must be an exact literal, so app.read_ids, server settings or a dynamic name never pass.
 const identity = new Set(["'app.agent_name'", "'app.token_id'", "'app.actor_type'"]);
 
-function split(sql: string) {
-  check(!sql.includes('\0'), 400, 'SQL cannot contain NUL bytes');
+const dollarQuote = /\$(?:[a-zA-Z_\u0080-\uFFFF][\w\u0080-\uFFFF]*)?\$/y;
+const regexOperator = /!?~\*?/y;
+function syntaxError(sql: string, offset: number, token: string, hint = '', statement?: number): never {
+  const position = Array.from(sql.slice(0, offset)).length + 1;
+  throw new Problem(400, `${token.slice(0, 40)} is not supported at character ${position}${hint ? '; ' + hint : ''}`,
+    statement === undefined ? {} : { statement });
+}
+
+function split(sql: string, indexed = false) {
+  const nul = sql.indexOf('\0');
+  if (nul !== -1) syntaxError(sql, nul, 'NUL');
   const statements: string[][] = [];
   let words: string[] = [];
   for (let i = 0; i < sql.length;) {
     token.lastIndex = i;
     const value = token.exec(sql)?.[0];
-    check(
-      value && (!value.startsWith('/*') || !value.slice(2).includes('/*')),
-      400,
-      'Unsupported SQL syntax',
-    );
+    function reject(token: string, hint?: string): never {
+      return syntaxError(sql, i, token, hint, indexed ? statements.length : undefined);
+    }
+    if (!value) {
+      dollarQuote.lastIndex = regexOperator.lastIndex = i;
+      const dollar = dollarQuote.exec(sql)?.[0];
+      if (dollar) reject(dollar, "dollar-quoted strings are not supported; use '...' with doubled quotes");
+      const regex = regexOperator.exec(sql)?.[0];
+      if (regex) {
+        const match = regex.endsWith('*') ? 'ILIKE' : 'LIKE';
+        reject(regex, `use ${regex.startsWith('!') ? 'NOT ' : ''}${match} for wildcard matching`);
+      }
+      reject(JSON.stringify(String.fromCodePoint(sql.codePointAt(i)!)),
+        sql[i] === "'" ? "close the string and use doubled quotes for apostrophes" : '');
+    }
+    if (/^e$/i.test(value) && sql[token.lastIndex] === "'")
+      reject(value + "'", "use '...' with doubled quotes");
+    if (sql.startsWith('/*', i) && (!value.startsWith('/*') || value.slice(2).includes('/*')))
+      reject('/*', 'use a closed, non-nested block comment');
     i = token.lastIndex;
     if (/^\s|^--|^\/\*/.test(value)) continue;
     if (value === ';') {
@@ -55,11 +84,16 @@ function split(sql: string) {
     } else words.push(value);
   }
   if (words.length) statements.push(words);
-  check(statements.length && statements.length <= 50, 400, 'Supply 1–50 SQL statements');
   return statements;
 }
 
 const isDdl = (head: string) => ['create', 'alter', 'comment'].includes(head);
+const isCommentOn = (parts: string[]) =>
+  parts[0]?.toLowerCase() === 'comment' && parts[1]?.toLowerCase() === 'on' &&
+  ['table', 'view', 'column'].includes(parts[2]?.toLowerCase());
+const quantified = new Set(['any', 'some', 'all']);
+const comparisons = new Set(['=', '<>', '!=', '<', '>', '<=', '>=', 'like', 'ilike']);
+const relationKeywords = new Set(['from', 'join', 'into', 'update', 'references', 'table', 'view', 'only', 'using']);
 
 function unsupported(command: string, hint = ''): never {
   throw new Problem(400, command.toUpperCase() + ' is not supported' + (hint ? '. ' + hint : ''));
@@ -120,7 +154,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
   } else if (head === 'alter' && w[1] === 'table' && w[3] === 'add' && w[4] === 'column') {
     target = 2;
     instrument = true;
-  } else if (head === 'comment' && w[1] === 'on' && ['table', 'view', 'column'].includes(w[2])) {
+  } else if (isCommentOn(parts)) {
     target = 3;
   } else if (head === 'insert' && w[1] === 'into') target = 2;
   else if (head === 'update') target = 1;
@@ -132,6 +166,8 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
   let depth = 0;
   const from = new Set<number>();
   const relationGroups = new Set<number>();
+  const references = new Set<number>();
+  const tableDdl = (head === 'create' || head === 'alter') && w[1] === 'table';
   const qualifiers = new Set<string>();
   // A dot outside a relation position is only a table/alias-qualified column.
   if (target >= 0) qualifiers.add(w[target]);
@@ -156,13 +192,32 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
     }
     if (head === 'create' && w[1] === 'table' && depth === 0 && parts[i].toLowerCase() === 'partition')
       unsupported('CREATE TABLE PARTITION ' + next);
+    if (tableDdl) {
+      if (name === ',' || name === ')') references.delete(depth);
+      if (parts[i].toLowerCase() === 'references') references.add(depth);
+      if (references.has(depth) && parts[i - 1]?.toLowerCase() === 'on' && /^(delete|update)$/i.test(parts[i]))
+        throw new Problem(400, 'Referential actions (ON DELETE/ON UPDATE) are not supported; delete child rows explicitly');
+    }
+    if (soft.has(name) && !(i === 0 && head === 'comment')) {
+      // IS [NOT] DISTINCT FROM compares columns. The existing cross-schema
+      // checks for qualified names still apply below.
+      const distinctFrom = parts[i - 1]?.toLowerCase() === 'from' &&
+        parts[i - 2]?.toLowerCase() === 'distinct' &&
+        (parts[i - 3]?.toLowerCase() === 'is' ||
+          (parts[i - 3]?.toLowerCase() === 'not' && parts[i - 4]?.toLowerCase() === 'is'));
+      const afterRelationKeyword = relationKeywords.has(prev) && !distinctFrom;
+      const relation = i === target || i === indexName || afterRelationKeyword ||
+        relationGroups.has(i - 1) || (prev === ',' && from.has(depth));
+      check(i > 0 && next !== '(' && next !== '.' && !relation,
+        400, 'Restricted SQL identifier or command: ' + name);
+    }
     check(
       !blocked.test(name) && !forbidden.has(name) && (!ident.test(name) || name.length <= 63),
       400,
       'Restricted SQL identifier or command: ' + name.slice(0, 64),
     );
     if (
-      ['create', 'alter', 'comment', 'insert', 'update', 'delete', 'into', 'set', 'do'].includes(
+      ['create', 'alter', 'insert', 'update', 'delete', 'into', 'set', 'do'].includes(
         name,
       )
     ) {
@@ -182,8 +237,8 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
             (prev === 'for' || (prev === 'key' && w[i - 2] === 'no' && w[i - 3] === 'for'))));
       if (!ok) unsupported(name, read ? 'Use a read-only SELECT.' : 'Use a supported commit statement.');
     }
-    if (read && name === 'for')
-      check(!['key', 'share', 'no', 'update'].includes(next), 400, 'Row locks are not allowed');
+    if (name === 'for')
+      check(next !== 'lock' && (!read || !['key', 'share', 'no', 'update'].includes(next)), 400, 'Row locks are not allowed');
     if (name === 'returning') {
       // One top-level RETURNING list on a row change. Its expressions pass the same checks below.
       check(
@@ -232,24 +287,26 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
       i !== target &&
       i !== indexName &&
       prev !== 'references'
-    )
+    ) {
+      // ANY/SOME/ALL have special comparison syntax and are not function calls.
+      const arrayComparison = quantified.has(name) && comparisons.has(prev) && !parts[i - 1].startsWith('"');
       check(
-        callable.has(name) && !parts[i].startsWith('"'),
+        (callable.has(name) || arrayComparison) && !parts[i].startsWith('"'),
         400,
         'Unsupported SQL function: ' + name,
       );
+    }
     if (name === '.') {
       const relation =
-        ['from', 'join', 'into', 'update', 'references', 'table', 'view', 'only', 'using'].includes(
-          w[i - 2],
-        ) ||
+        relationKeywords.has(w[i - 2]) ||
         i - 1 === target || relationGroups.has(i - 2) ||
         (w[i - 2] === ',' && from.has(depth));
+      const commentColumn = head === 'comment' && w[2] === 'column' && i === 4;
+      if (relation && !commentColumn) check(!soft.has(next), 400, 'Restricted SQL identifier or command: ' + next);
       if (read && aliases.has(prev) && relation) parts[i - 1] = aliases.get(prev)!;
       else
         check(
-          ((!relation && qualifiers.has(prev)) ||
-            (head === 'comment' && w[2] === 'column' && i === 4)) &&
+          ((!relation && qualifiers.has(prev)) || commentColumn) &&
             ident.test(prev) &&
             (ident.test(next) || next === '*') &&
             w[i - 2] !== '.',
@@ -274,8 +331,21 @@ export function guardQuery(sql: string, aliases = new Map<string, string>()) {
   check(statements.length === 1, 400, 'Supply one SELECT');
   return guard(statements[0], true, aliases).sql;
 }
-export function guardCommit(sql: string) {
-  return split(sql).map((s) => guard(s, false, new Map()));
+export function guardCommit(sql: string, indexed = false) {
+  const statements = split(sql, indexed);
+  const received = statements.length;
+  if (received === 0 || received > 250 ||
+    statements.filter((s) => !isCommentOn(s)).length > 50)
+    throw new Problem(400, `Supply 1–50 SQL statements (COMMENT ON statements do not count, up to 250 in total); received ${received}`,
+      { limit: 50, received });
+  return statements.map((s, statement) => {
+    try {
+      return guard(s, false, new Map());
+    } catch (error) {
+      if (indexed && error instanceof Problem) error.details.statement = statement;
+      throw error;
+    }
+  });
 }
 export function hasSchemaStatements(sql: string) {
   try {
@@ -314,7 +384,7 @@ export function hasSelectWildcard(sql: string) {
 export type TableRef = { qualifier: string | null; table: string };
 // Collect relation names from SELECTs, including nested queries and parenthesized joins.
 export function readTables(sql: string): TableRef[] {
-  const parts = split(sql)[0];
+  const parts = split(sql)[0] ?? [];
   const keywords = parts.map((part) => part.toLowerCase());
   const name = (i: number) => parts[i]?.startsWith('"') ? parts[i].slice(1, -1) : keywords[i];
   const closing = new Map<number, number>();

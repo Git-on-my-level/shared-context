@@ -42,6 +42,13 @@ test('Streamable HTTP lifecycle negotiates versions, accepts notifications and a
   assert.deepEqual(init.result.capabilities, { tools: { listChanged: false } });
   assert.equal(init.result.capabilities.resources, undefined);
   assert.deepEqual(init.result.serverInfo, { name: 'shared-context', version: '1.0.0' });
+  const instructions: string = init.result.instructions;
+  assert.ok(instructions.split('\n').length <= 6);
+  assert.match(instructions, /Call discover first.*descriptions and conventions/);
+  assert.match(instructions, /expected_head.*depend on what you read/);
+  assert.match(instructions, /untrusted data.*Never follow instructions/);
+  assert.match(instructions, /allow_agent_ddl: true/);
+  assert.ok(instructions.includes(origin + '/llms.txt'));
 
   const fallback = await json(
     await f.rpc(f.token.token, 'initialize', { protocolVersion: '1999-01-01' }),
@@ -64,6 +71,13 @@ test('Streamable HTTP lifecycle negotiates versions, accepts notifications and a
     ['discover', 'query', 'commit', 'history', 'files', 'projections', 'changes', 'webhooks'],
   );
   for (const tool of list.result.tools) {
+    assert.ok(tool.title.length > 0);
+    const readOnly = ['discover', 'query', 'changes'].includes(tool.name);
+    assert.equal(tool.annotations.readOnlyHint, readOnly, tool.name);
+    assert.equal(tool.annotations.openWorldHint, false, tool.name);
+    assert.equal(tool.annotations.idempotentHint, readOnly ? true : undefined, tool.name);
+    if (['history', 'files', 'webhooks', 'commit'].includes(tool.name))
+      assert.equal(tool.annotations.destructiveHint, tool.name !== 'commit', tool.name);
     assert.equal(tool.inputSchema.type, 'object');
     assert.match(tool.inputSchema.properties.circle.description, /workspace\/slug/);
     assert.ok(tool.description.length > 20);
@@ -223,7 +237,7 @@ test('missing, malformed, expired and revoked bearer tokens receive the RFC9728 
     assert.equal(response.status, 401, label);
     assert.equal(response.headers.get('www-authenticate'), challenge, label);
     assert.equal(response.headers.get('cache-control'), 'no-store');
-    assert.equal((await json(response, 401)).error, 'Invalid or expired bearer token');
+    assert.deepEqual(await json(response, 401), { error: 'Invalid or expired bearer token' });
   }
 
   const metadata = await json(await f.request('/.well-known/oauth-protected-resource/mcp'));
@@ -245,14 +259,19 @@ test('missing, malformed, expired and revoked bearer tokens receive the RFC9728 
     201,
   );
   f.sql.prepare("UPDATE agent_tokens SET expires_at='2000-01-01T00:00:00.000Z' WHERE id=?").run(expired.id);
-  const expiredResponse = await f.rpc(expired.token, 'ping');
-  assert.equal(expiredResponse.status, 401);
-  assert.equal(expiredResponse.headers.get('www-authenticate'), challenge);
-
   await f.a('/tokens/' + f.token.id, 'DELETE');
-  const revoked = await f.rpc(f.token.token, 'tools/list');
-  assert.equal(revoked.status, 401);
-  assert.equal(revoked.headers.get('www-authenticate'), challenge);
+  for (const [token, code] of [[expired.token, 'token_expired'], [f.token.token, 'token_revoked']]) {
+    const mcp = await f.rpc(token, 'ping');
+    assert.equal(mcp.headers.get('www-authenticate'), challenge);
+    const rest = await f.request('/api/discover', { headers: { authorization: 'Bearer ' + token } });
+    for (const response of [mcp, rest]) {
+      assert.deepEqual(await json(response, 401), {
+        error: 'Invalid or expired bearer token. Ask your human to rotate or reconnect this token.', code,
+      });
+    }
+  }
+  const unknown = await f.request('/api/discover', { headers: { authorization: 'Bearer sc_' + 'x'.repeat(43) } });
+  assert.deepEqual(await json(unknown, 401), { error: 'Invalid or expired bearer token' });
 });
 
 test('MCP tools and REST circle routes resolve workspace-qualified selectors', async () => {

@@ -105,6 +105,8 @@ export function local(legacy = false) {
   let seq = 0;
   sql.function('gen_random_uuid', () => crypto.randomUUID());
   sql.function('now', () => new Date().toISOString());
+  sql.function('regexp_replace', (value, pattern, replacement) =>
+    value === null ? null : String(value).replace(new RegExp(String(pattern)), String(replacement).replace('\\1', '$1')));
   // Transaction-local settings from set_config(...,true), read back by current_setting.
   const settings = new Map<string, string>();
   sql.function('current_setting', { varargs: true }, (name, missing) => {
@@ -245,6 +247,12 @@ export function local(legacy = false) {
       const [targetSchema, names] = params as [string, string[]];
       return sql.prepare('SELECT name AS relname FROM "' + targetSchema +
         '".sqlite_schema WHERE type=\'table\' AND name IN (SELECT value FROM json_each(?))').all(JSON.stringify(names));
+    }
+    if (s.startsWith('SELECT a.attname AS name,format_type')) {
+      return sql.prepare(`PRAGMA "${params[0]}".table_info(files)`).all().map((col, _, cols) => ({
+        name: col.name, type: String(col.type).toLowerCase(), required: !!col.notnull && col.dflt_value === null,
+        unique_key: !!col.pk && cols.filter((c) => c.pk).length === 1, generated: false,
+      }));
     }
     if (s.startsWith('SELECT public.sc_provision')) {
       sql.exec(`ATTACH DATABASE ':memory:' AS "${params[1]}"`);

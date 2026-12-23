@@ -2,7 +2,7 @@ import { check } from './model.ts';
 import type { Database, Store, Query, User, Token, Circle, Code, ClientInfo } from './model.ts';
 export interface SqlConnection {
   connect(): Promise<unknown>;
-  query(sql: string, params?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
+  query(sql: string, params?: unknown[]): Promise<{ rows: Record<string, unknown>[]; rowCount?: number | null }>;
   end(): Promise<unknown>;
 }
 
@@ -17,8 +17,11 @@ export function postgres(open: () => SqlConnection): Database {
         await client.query(readOnly ? 'BEGIN TRANSACTION READ ONLY' : 'BEGIN');
         await client.query('SET LOCAL search_path = public');
         await client.query('SET LOCAL standard_conforming_strings = on');
-        const query: Query = async <T>(sql: string, params?: unknown[]) =>
-          (await client.query(sql, params)).rows as T[];
+        const query: Query = async <T>(sql: string, params?: unknown[], count?: (rowCount: number) => void) => {
+          const result = await client.query(sql, params);
+          count?.(result.rowCount ?? 0);
+          return result.rows as T[];
+        };
         const result = await fn(store(query, readOnly));
         await client.query('COMMIT');
         return result;

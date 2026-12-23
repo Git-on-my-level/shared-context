@@ -3,15 +3,23 @@ import { getMimeType } from 'hono/utils/mime';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import { api } from './api.ts';
-import { auth, hasSessionCookie, type Bindings, type Env } from './auth.ts';
+import { agentBearer, auth, hasSessionCookie, type Bindings, type Env } from './auth.ts';
 import { mcp } from './mcp.ts';
 import { bootstrap, exchangePath } from './bootstrap.ts';
 import { radarRoutes } from './radar.ts';
-import { discovery } from './discovery.ts';
+import { agentRestRoutes, discovery } from './discovery.ts';
 import { containsNul, csp, isJsonContentType, nulInput } from './http.ts';
 import { Problem, check, validationIssues, type Database } from './model.ts';
 import { storage, type Storage } from './s3.ts';
 import { sqlError } from './sql-errors.ts';
+
+const tokenRoutes = agentRestRoutes.map(([method, path]) => ({
+  method,
+  path: new RegExp('^' + path.replace(/:\w+/g, '[^/]+') + '$'),
+}));
+const tokenRouteMessage = 'Agent tokens can use MCP and these REST routes: ' +
+  agentRestRoutes.map(([method, path]) => method + ' ' + path).join(', ') +
+  '. Data writes go through the MCP commit tool.';
 
 function staticAsset(served: Response, contentType: string, cache: string) {
   const response = new Response(served.body, served);
@@ -44,12 +52,14 @@ export function createApp(
     const form = (path === '/oauth/authorize' || path === '/auth/logout' || path.startsWith('/api/')) &&
       path !== exchangePath;
     // Bearer-only requests to these agent routes carry no ambient credential.
-    const token = /^Bearer sc_/i.test(c.req.header('authorization') ?? '') && !c.req.header('cookie') &&
-      (path === '/api/changes' || /^\/api\/circles\/[^/]+\/query$/.test(path) ||
-        /^\/api\/circles\/[^/]+\/(webhooks|changes)(\/|$)/.test(path));
+    const token = path.startsWith('/api/') && !c.req.header('cookie') && agentBearer(c);
+    const method = c.req.method;
+    if (token && !(method === 'GET' && path === '/api/me') &&
+        !tokenRoutes.some((route) => route.method === method && route.path.test(path)))
+      throw new Problem(403, tokenRouteMessage, { code: 'use_mcp_or_token_route' });
     if (path === '/mcp' || form)
       check(
-        (!origin && (!form || c.req.method === 'GET' || token)) || origin === c.env.APP_ORIGIN,
+        (!origin && (!form || method === 'GET' || token)) || origin === c.env.APP_ORIGIN,
         403,
         'Invalid origin',
       );

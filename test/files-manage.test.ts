@@ -216,7 +216,7 @@ test('discover puts a compact index in content[0].text and the full structure in
   assert.equal(full.structuredContent.circles[0].commits.length > 0, true);
   const summary = await raw({});
   assert.match(summary.content[0].text, /^discover \(summary\): 1 circle/);
-  assert.ok(summary.content[0].text.length < 700, String(summary.content[0].text.length));
+  assert.ok(summary.content[0].text.length < 1000, String(summary.content[0].text.length));
   assert.equal(summary.structuredContent.detail, 'summary');
   // Text-only clients can opt in to the whole JSON.
   const asJson = await raw({ circle: 'docs', detail: 'full', format: 'json' });

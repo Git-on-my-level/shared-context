@@ -57,6 +57,21 @@ test('REST returns SQLSTATE for a constraint violation and masks internal databa
   }
 });
 
+test('a future numeric head returns head_ahead with the current head and commit ID', async () => {
+  const { run, commit } = await setup();
+  const first = await commit('CREATE TABLE probe(id int PRIMARY KEY)');
+  for (const expected_head of [9999, '9999']) {
+    const result = await run('commit', {
+      expected_head, message: 'Future head', sql: 'INSERT INTO probe VALUES (1)',
+    }, 409);
+    assert.deepEqual(result, {
+      error: `expected_head 9999 is ahead of the circle's current head ${first.head}; did an earlier commit fail?`,
+      status: 409, code: 'head_ahead', head: first.head, head_commit_id: first.commit_id, expected_head: 9999,
+    });
+  }
+  assert.deepEqual((await run('query', { sql: 'SELECT id FROM probe' })).rows, []);
+});
+
 test('sqlError recognizes resource limits and narrowly matches uncoded SQL driver errors', async () => {
   for (const code of ['53200', '54001']) {
     const result = sqlError(Object.assign(new Error('Resource limit reached'), { code }));

@@ -172,7 +172,13 @@ export function formatCommit(r: CommitRow) {
   };
 }
 export type ChangesInput = { since_head?: number; limit: number; tables?: string[] };
-export async function changes(q: Query, c: Pick<Circle, 'id' | 'slug'> & Partial<Pick<Circle, 'workspace_slug'>>, input: ChangesInput, byteBudget = LIST_BYTES) {
+type ChangesCircle = Pick<Circle, 'id' | 'slug'> & Partial<Pick<Circle, 'workspace_slug'>>;
+export async function changes(q: Query, c: ChangesCircle, input: ChangesInput) {
+  const page = await changePage(q, c, input, LIST_BYTES, true);
+  return { ...page, head: page.current_head, changes: page.commits };
+}
+
+async function changePage(q: Query, c: ChangesCircle, input: ChangesInput, byteBudget: number, single = false) {
   const sinceHead = input.since_head ?? 0;
   // Pin the page to the head read first, so a commit landing mid-request is never skipped.
   const [state] = await q<{ head: number | string }>(
@@ -210,8 +216,11 @@ export async function changes(q: Query, c: Pick<Circle, 'id' | 'slug'> & Partial
       schema: !row.reverts_commit_id && hasSchemaStatements(row.sql_text),
     };
   });
-  const overhead = jsonBytes({ ...base, has_more: false, next_since_head: current, commits: [], truncated: true });
-  const budget = byteBudget - overhead;
+  const overhead = jsonBytes({ ...base, has_more: false, next_since_head: current, commits: [], truncated: true,
+    ...(single ? { head: current, changes: [] } : {}),
+  });
+  // A single-circle page serializes the same entries under both the legacy and multi-circle keys.
+  const budget = Math.floor((byteBudget - overhead) / (single ? 2 : 1));
   if (candidates.length && jsonBytes(candidates[0]) > budget) {
     const first = candidates[0];
     first.tables_touched = [];
@@ -263,7 +272,7 @@ export async function multiChanges(
   for (const { key, circle } of requested.values()) {
     const since_head = cursors.get(circle.id) ?? 0;
     const pageBudget = budget - 64 - 2 * jsonBytes(key);
-    const { commits, ...page } = await changes(q, circle, { ...input, since_head }, pageBudget);
+    const { commits, ...page } = await changePage(q, circle, { ...input, since_head }, pageBudget);
     circles.push({ ...page, circle: key, head: page.current_head, changes: commits });
   }
   return {
