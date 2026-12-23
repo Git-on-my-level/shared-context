@@ -836,15 +836,22 @@ async function fetchWsCircles(force = false) {
 }
 
 /* Circles home */
+let showArchivedCircles = false;
 async function viewCircles(seq) {
   const actions = isAdmin() ? [h('button', { type: 'button', onclick: () => editCircle() }, icon('plus'), 'New circle')] : [];
+  actions.push(h('label', { class: 'meta-line' },
+    h('input', { type: 'checkbox', checked: showArchivedCircles, onchange: (e) => {
+      showArchivedCircles = e.currentTarget.checked;
+      route();
+    } }), 'Archived'));
   const head = page('Circles', { actions });
   if (!view.querySelector('.circle-grid') || !state.wsCirclesFor) mount(seq, head, skeleton(3, 'cards'));
-  const circles = await fetchWsCircles(true);
+  const circles = showArchivedCircles
+    ? (await api('workspaces/' + enc(state.ws.slug) + '/circles?include_archived=true')).circles
+    : await fetchWsCircles(true);
   renderSideCircles();
   head.querySelector('h1').after(h('p', { class: 'page-sub' }, circles.length ? plural(circles.length, 'circle') + ' in ' + state.ws.name : 'Shared spaces for a family, team or project'));
   if (!circles.length) {
-    head.querySelector('.page-actions')?.remove(); // the empty state carries the one call to action
     return mount(
       seq,
       head,
@@ -857,6 +864,7 @@ async function viewCircles(seq) {
   for (const c of circles) {
     const meta = h('div', { class: 'card-meta' });
     meta.append(c.role ? pill(CIRCLE_ROLES[c.role], c.role === 'owner' ? 'accent' : '') : pill('Admin access', 'outline'));
+    if (c.archived_at) meta.append(pill('Archived', 'outline'));
     if (c.members_count != null) meta.append(h('span', null, plural(c.members_count, 'member')));
     grid.append(
       h(
@@ -896,7 +904,7 @@ async function editCircle(circle) {
     onSubmit: async (data) => {
       const payload = { name: data.get('name').trim(), description: data.get('description') };
       if (circle) {
-        await api('circles/' + enc(circle.slug), 'PATCH', payload);
+        await api('circles/' + enc(circle.id), 'PATCH', payload);
       } else {
         if (data.get('slug')) payload.slug = data.get('slug');
         const res = await api('workspaces/' + enc(state.ws.slug) + '/circles', 'POST', payload);
@@ -923,20 +931,36 @@ async function viewCircle(seq, r) {
   const back = h('a', { href: href('circles'), class: 'back' }, icon('arrow'), 'Circles');
   if (!view.querySelector('.circle-detail')) mount(seq, back, skeleton(4));
   const circles = await fetchWsCircles();
-  const c = circles.find((x) => x.slug === r.sub);
+  const c = circles.find((x) => x.slug === r.sub)
+    ?? (await api('workspaces/' + enc(state.ws.slug) + '/circles?include_archived=true')).circles.find((x) => x.slug === r.sub);
   if (!c) return mount(seq, back, emptyState('circles', 'Circle not found', 'It may have moved or you no longer have access.', h('a', { class: 'button secondary', href: href('circles') }, 'All circles')));
   const manage = c.role === 'owner' || isAdmin();
-  const actions = manage ? [h('button', { type: 'button', class: 'secondary', onclick: () => editCircle(c) }, icon('edit'), 'Settings')] : [];
+  const actions = manage && !c.archived_at ? [h('button', { type: 'button', class: 'secondary', onclick: () => editCircle(c) }, icon('edit'), 'Settings')] : [];
+  if (manage) {
+    const label = c.archived_at ? 'Unarchive circle' : 'Archive circle';
+    actions.push(btn(label, () => openModal({
+      title: label,
+      body: [h('p', null, c.archived_at ? 'Restore writes and show this circle in default listings.' : 'Keep this circle readable and pause writes.')],
+      footer: footer('Cancel', label),
+      onSubmit: async () => {
+        await api('circles/' + enc(c.id) + (c.archived_at ? '/unarchive' : '/archive'), 'POST');
+        await refreshMe();
+        modalBusy = false;
+        closeModal();
+        route();
+      },
+    }), 'secondary'));
+  }
   const head = page(c.name, {
     eyebrow: back,
-    subtitle: h('span', { class: 'meta-line' }, h('span', { class: 'mono' }, c.slug), c.role ? pill(CIRCLE_ROLES[c.role], c.role === 'owner' ? 'accent' : '') : pill('Workspace admin', 'outline')),
+    subtitle: h('span', { class: 'meta-line' }, h('span', { class: 'mono' }, c.slug), c.archived_at ? pill('Archived', 'outline') : null, c.role ? pill(CIRCLE_ROLES[c.role], c.role === 'owner' ? 'accent' : '') : pill('Workspace admin', 'outline')),
     actions,
   });
   // The purpose is one or two sentences, so it reads as the page's lede rather than a card.
   head.querySelector('.page-titles').append(
     c.description
       ? h('p', { class: 'page-desc' }, c.description)
-      : manage
+      : manage && !c.archived_at
         ? h('p', { class: 'page-desc muted' }, 'No purpose yet. ', btn('Add one', () => editCircle(c), 'link'), ' so agents know what belongs here.')
         : h('p', { class: 'page-desc muted' }, 'No purpose yet.'),
   );
@@ -948,10 +972,10 @@ async function viewCircle(seq, r) {
         { class: 'banner' },
         icon('lock'),
         h('div', null, h('strong', null, 'You manage this circle as a workspace admin.'), h('span', null, ' Join it to see its data and connect agents.')),
-        btn('Join circle', async (e) => {
+        c.archived_at ? null : btn('Join circle', async (e) => {
           e.currentTarget.disabled = true;
           try {
-            await api('circles/' + enc(c.slug) + '/members', 'POST', { email: state.user.email, role: 'owner' });
+            await api('circles/' + enc(c.id) + '/members', 'POST', { email: state.user.email, role: 'owner' });
             await refreshMe();
             toast('You joined ' + c.name);
             route();
@@ -970,7 +994,7 @@ async function viewCircle(seq, r) {
   const webhooksSlot = h('div', { class: 'webhooks-slot' });
   body.append(webhooksSlot);
   loadCircleWebhooks(c, webhooksSlot, seq);
-  const add = manage ? [h('button', { type: 'button', class: 'secondary sm', onclick: () => addCircleMember(c) }, icon('plus'), 'Add member')] : [];
+  const add = manage && !c.archived_at ? [h('button', { type: 'button', class: 'secondary sm', onclick: () => addCircleMember(c) }, icon('plus'), 'Add member')] : [];
   const membersCard = h('section', { class: 'card flush' }, cardHead('Members', { pad: true, count: c.members_count, actions: c.role ? add : [] }), skeleton(2, 'flat'));
   body.append(membersCard);
   mount(seq, head, body);
@@ -978,24 +1002,25 @@ async function viewCircle(seq, r) {
     membersCard.querySelector('.skeleton').replaceWith(h('p', { class: 'muted pad-block' }, 'Join the circle to see its members.'));
     return;
   }
-  const path = 'circles/' + enc(c.slug) + '/members';
+  const path = 'circles/' + enc(c.id) + '/members';
   const { members } = await api(path);
   if (!current(seq)) return;
   const list = h('ul', { class: 'rows' });
-  for (const m of members) list.append(circleMemberRow(m, path, manage, c));
+  for (const m of members) list.append(circleMemberRow(m, path, manage && !c.archived_at, c));
   membersCard.querySelector('.skeleton').replaceWith(list);
 }
 
 function loadCircleProjections(circle, slot, seq) {
-  api('circles/' + enc(circle.slug) + '/projections')
+  api('circles/' + enc(circle.id) + '/projections')
     .then(({ projections }) => {
       if (!current(seq) || !slot.isConnected || !projections.length) return;
       const list = h('ul', { class: 'rows' });
       for (const proj of projections) {
         const outgoing = proj.direction === 'outgoing';
         const peer = outgoing ? proj.target_circle : proj.source_circle;
-        const peerEl = peer?.slug
-          ? h('a', { href: href('circle', peer.slug) }, peer.name)
+        const knownPeer = [...state.wsCircles, ...state.circles].find((c) => c.id === peer?.id);
+        const peerEl = knownPeer
+          ? h('a', { href: '#/' + enc(knownPeer.workspace_slug) + '/circle/' + enc(knownPeer.slug) }, peer.name)
           : h('span', null, peer?.name || 'Another circle');
         const info = h(
           'div',
@@ -1009,7 +1034,7 @@ function loadCircleProjections(circle, slot, seq) {
           h('small', null, outgoing ? 'To ' : 'From ', peerEl, ' · Shared ', date(proj.created_at)),
         );
         const row = h('li', { class: 'row' }, info);
-        if (proj.can_revoke) {
+        if (proj.can_revoke && !circle.archived_at) {
           row.append(
             btn(
               'Revoke',
@@ -1038,7 +1063,7 @@ function loadCircleProjections(circle, slot, seq) {
 
 // Agents create webhooks; people only see them and can revoke one. Shown only when the circle has any.
 function loadCircleWebhooks(circle, slot, seq) {
-  api('circles/' + enc(circle.slug) + '/webhooks')
+  api('circles/' + enc(circle.id) + '/webhooks')
     .then(({ webhooks }) => {
       if (!current(seq) || !slot.isConnected || !webhooks.length) return;
       const list = h('ul', { class: 'rows' });
@@ -1054,7 +1079,7 @@ function loadCircleWebhooks(circle, slot, seq) {
           h('small', null, scope + ' · By ' + (w.created_by_email || 'unknown') + last),
         );
         const row = h('li', { class: 'row' }, info);
-        if (w.can_delete)
+        if (w.can_delete && !circle.archived_at)
           row.append(
             btn(
               'Revoke',
@@ -1065,7 +1090,7 @@ function loadCircleWebhooks(circle, slot, seq) {
                   action: 'Revoke webhook',
                   danger: true,
                   work: async () => {
-                    await api('circles/' + enc(circle.slug) + '/webhooks/' + enc(w.id), 'DELETE');
+                    await api('circles/' + enc(circle.id) + '/webhooks/' + enc(w.id), 'DELETE');
                     toast('Webhook revoked');
                     route();
                   },
@@ -1131,7 +1156,7 @@ function addCircleMember(circle) {
     body: [field('Google account email', email, 'They get access the next time they sign in.'), field('Role', role, hint)],
     footer: footer('Cancel', 'Add member'),
     onSubmit: async (data) => {
-      await api('circles/' + enc(circle.slug) + '/members', 'POST', Object.fromEntries(data));
+      await api('circles/' + enc(circle.id) + '/members', 'POST', Object.fromEntries(data));
       modalBusy = false;
       closeModal();
       toast(data.get('email') + ' added');
@@ -1314,7 +1339,7 @@ function inviteRow(i, names) {
 async function viewMembersReadOnly(seq, head) {
   mount(seq, head, skeleton(5));
   const mine = state.circles.filter((c) => c.role && c.workspace_slug === state.ws.slug).slice(0, 20);
-  const results = await Promise.all(mine.map((c) => api('circles/' + enc(c.slug) + '/members').then((r) => [c, r.members]).catch(() => [c, []])));
+  const results = await Promise.all(mine.map((c) => api('circles/' + enc(c.id) + '/members').then((r) => [c, r.members]).catch(() => [c, []])));
   const people = new Map();
   for (const [c, members] of results)
     for (const m of members) {
@@ -1698,11 +1723,11 @@ const LEAN = {
   idle: 'No agent reads or writes',
 };
 function rwText(a) {
-  return plural(a.reads_7d, 'read') + ' · ' + plural(a.writes_7d, 'write') + ' this week';
+  return plural(a.reads_7d, 'read') + ' · ' + plural(a.table_writes_7d, 'write') + ' this week';
 }
 function rwMeter(a, subject) {
   if (!a || a.lean === 'idle') return null;
-  const total = a.reads_7d + a.writes_7d;
+  const total = a.reads_7d + a.table_writes_7d;
   const r = (a.reads_7d / total) * 100;
   const label = subject + ' · ' + LEAN[a.lean] + ' · ' + rwText(a);
   const bar = svg('svg', { class: 'rw-bar', viewBox: '0 0 100 6', preserveAspectRatio: 'none', 'aria-hidden': 'true' });
@@ -1721,7 +1746,7 @@ function rwLegend(a) {
     'ul',
     { class: 'legend rw-legend', 'aria-label': 'Agent reads vs. writes, last 7 days' },
     h('li', null, h('span', { class: 'key rw-key-reads', 'aria-hidden': 'true' }), 'Reads ', h('strong', null, num(a.reads_7d))),
-    h('li', null, h('span', { class: 'key rw-key-writes', 'aria-hidden': 'true' }), 'Writes ', h('strong', null, num(a.writes_7d))),
+    h('li', null, h('span', { class: 'key rw-key-writes', 'aria-hidden': 'true' }), 'Writes ', h('strong', null, num(a.table_writes_7d))),
     h('li', null, LEAN[a.lean] + ' this week'),
   );
 }
@@ -1964,7 +1989,7 @@ function stat(label, value, tone = '') {
 function circleShapeCard(c) {
   const status = h('span', { class: 'card-status' });
   const card = h('section', { class: 'card flush shape-card' }, cardHead('Tables & files', { pad: true, actions: [status] }), skeleton(3, 'flat'));
-  api('circles/' + enc(c.slug) + '/summary')
+  api('circles/' + enc(c.id) + '/summary')
     .then(({ circle: s, pulse }) => {
       if (!card.isConnected) return;
       append(status, [freshDot(s.freshness), h('span', null, FRESH[s.freshness].label), trendTag(s.trend)]);
@@ -2076,7 +2101,7 @@ function buildPrompt({ origin, workspaceName, workspaceSlug = '', circle = null,
     '- DDL works where discover shows allow_agent_ddl: true (the default for new circles). If a statement is rejected, read the error and adjust; nothing was written.',
     '',
     '## First run',
-    '1. Call discover' + (circle ? ' ' + JSON.stringify({ circle: circle.slug }) : '') + '.',
+    '1. Call discover' + (circle ? ' ' + JSON.stringify({ circle: circle.id }) : '') + '.',
     '2. Read the conventions, your permissions, the schemas and head_commit_id.',
     '3. List existing tables and files before proposing anything new. If discover shows no circles yet, tell your human; circles they create in this workspace show up on your next discover with the same token.',
     '',

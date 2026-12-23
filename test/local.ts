@@ -113,7 +113,7 @@ export function local(legacy = false) {
     return value ?? null;
   });
   sql.function('clock_timestamp', () => new Date(Date.now() + ++seq).toISOString());
-  const ddl = readFileSync('migrations/001_init.sql', 'utf8');
+  const ddl = readFileSync('migrations/001_init.sql', 'utf8').replace('slug text UNIQUE NOT NULL', 'slug text NOT NULL');
   for (const [create] of ddl.matchAll(/CREATE TABLE [^;]+;/g)) {
     sql.exec(
       create
@@ -129,6 +129,7 @@ export function local(legacy = false) {
   }
   if (!legacy) {
     migrateWorkspaces(sql);
+  sql.exec('ALTER TABLE circles ADD COLUMN archived_at text; CREATE UNIQUE INDEX circles_workspace_id_slug_key ON circles(workspace_id,slug);');
     migrateTemplates(sql);
     migrateWorkspaceTokens(sql);
     migrateTokenSeen(sql);

@@ -94,8 +94,8 @@ test('radar reports footprint, row counts, staleness, momentum and pulse per cir
   // Momentum: the seed commit plus two agent commits; four inserts and one update.
   assert.equal(n.commits_total, 3);
   assert.equal(n.commits_7d, 3);
-  assert.equal(n.writes_7d, 5);
-  assert.equal(tables.items.writes_7d, 4);
+  assert.equal(n.rows_written_7d, 5);
+  assert.equal(tables.items.table_writes_7d, 4);
   assert.equal(old.commits_7d, 0);
   assert.equal(old.commits_30d, 0);
   assert.equal(old.commits_total, 1);

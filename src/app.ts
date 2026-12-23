@@ -107,6 +107,7 @@ export function createApp(
               : status === 400
                 ? 'Malformed JSON'
                 : 'Internal error',
+        ...(error instanceof Problem && error.details.code ? { code: error.details.code } : {}),
       },
       status,
     );

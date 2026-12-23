@@ -15,7 +15,7 @@ import { createProjection, formatProjection, revokeProjection, type ProjectionDe
 import { seedSql, templateList, templateName, templates } from './templates.ts';
 import { z } from 'zod';
 import {
-  changesInput, validChangesSelection, circleInput, circleKey, foundCircle, matchesCircle, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
+  changesInput, validChangesSelection, circleInput, circleKey, resolveCircle, lockActiveCircle, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
   scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
@@ -42,40 +42,29 @@ function scoped(fn: WorkspaceOperation, manage = true, status: 200 | 201 = 200) 
   }, status);
 }
 
-async function circle(c: Ctx, db: Store, p: Principal, manage = true) {
-  const key = circleKey.parse(c.req.param('slug'));
-  // Roster changes can prune tokens while agent commits hold a token row and advance the circle head.
-  if (manage) await db.query(
-    `SELECT pg_advisory_xact_lock(hashtext('circle_roster:' || c.id::text))
-     FROM circles c JOIN workspaces ws ON ws.id=c.workspace_id
-     WHERE c.slug=$1 OR c.id::text=$1 OR ws.slug || '/' || c.slug=$1`,
-    [key],
-  );
-  const row = foundCircle((await db.query<{id: string; workspace_id: string; role: string | null; admin: string | null}>(
-    `SELECT c.id,c.workspace_id,m.role,CASE WHEN w.role IN ('owner','admin') THEN w.role END AS admin
-      FROM circles c JOIN workspaces ws ON ws.id=c.workspace_id
-      JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
-      LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$2
-      WHERE (c.slug=$1 OR c.id::text=$1 OR ws.slug || '/' || c.slug=$1)
-        AND (m.user_id IS NOT NULL OR w.role IN ('owner','admin'))`,
-    [key, p.user.id],
-  ))[0]);
-  check(!manage || row.role === 'owner' || row.admin, 403, 'Circle owner or workspace admin required');
-  c.var.usage.workspace_id = row.workspace_id;
-  c.var.usage.circle_id = row.id;
+async function circle(c: Ctx, db: Store, p: Principal, manage = true, lifecycle = false) {
+  let row = await circleAccess(c, db, p);
+  if (manage) {
+    check(row.role === 'owner' || row.admin, 403, 'Circle owner or workspace admin required');
+    // Roster changes can prune tokens while agent commits advance the circle head.
+    await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['circle_roster:' + row.id]);
+    row = await circleAccess(c, db, p, row.id);
+    check(row.role === 'owner' || row.admin, 403, 'Circle owner or workspace admin required');
+    if (!lifecycle) await lockActiveCircle(db.query, row.id);
+  }
   return row;
 }
 
 // Administrative visibility is deliberately separate from token and data authorization.
-async function listCircles(db: Store, p: Principal, workspaceId?: string) {
-  const direct = (await db.memberships(p)).filter(c => !workspaceId || c.workspace_id === workspaceId);
-  const managed = await db.query<{id: string; slug: string; workspace_slug: string; name: string; allow_agent_ddl: boolean}>(
-    `SELECT c.id,c.slug,c.name,c.allow_agent_ddl,w.slug AS workspace_slug FROM circles c
+async function listCircles(db: Store, p: Principal, workspaceId?: string, includeArchived = false) {
+  const direct = (await db.memberships(p, includeArchived)).filter(c => !workspaceId || c.workspace_id === workspaceId);
+  const managed = await db.query<{id: string; slug: string; workspace_slug: string; name: string; archived_at: Date | null; allow_agent_ddl: boolean}>(
+    `SELECT c.id,c.slug,c.name,c.allow_agent_ddl,c.archived_at,w.slug AS workspace_slug FROM circles c
       JOIN workspaces w ON w.id=c.workspace_id
       JOIN workspace_members m ON m.workspace_id=w.id AND m.user_id=$1 AND m.role IN ('owner','admin')
-      WHERE ($2::uuid IS NULL OR w.id=$2)
+      WHERE ($2::uuid IS NULL OR w.id=$2) AND ($3 OR c.archived_at IS NULL)
       AND NOT EXISTS (SELECT 1 FROM circle_members WHERE circle_id=c.id AND user_id=$1)`,
-    [p.user.id, workspaceId ?? null],
+    [p.user.id, workspaceId ?? null, includeArchived],
   );
   return [
     ...direct.map(c => visible(c)),
@@ -102,7 +91,7 @@ async function createCircle(c: Ctx, db: Store, p: Principal) {
   }
   const w = await workspace(db, p.user, slug.parse(target));
   const cid = crypto.randomUUID();
-  const handle = await freeSlug(db, 'circles', input.slug ?? makeSlug(input.name, 'circle-' + cid.slice(0, 8)), !!input.slug);
+  const handle = await freeSlug(db, 'circles', input.slug ?? makeSlug(input.name, 'circle-' + cid.slice(0, 8)), !!input.slug, w.id);
   const schema = 'c_' + cid.replaceAll('-', '').slice(0, 12);
   const role = 'role_' + schema;
   await db.query(
@@ -153,19 +142,17 @@ function viaToken(run: (hub: Hub, c: Ctx) => Promise<unknown>, readOnly = false,
 const either = (token: ReturnType<typeof viaToken>, session: ReturnType<typeof route>) => (c: Ctx) =>
   /^Bearer /i.test(c.req.header('authorization') ?? '') ? token(c) : session(c);
 
-type CircleAccess = { id: string; slug: string; workspace_id: string; schema_name: string; role: string | null; admin: string | null };
-// Circle by slug, workspace/slug or ID for a signed-in human: a member (data access) or a workspace admin (oversight only).
-async function circleAccess(c: Ctx, db: Store, p: Principal, key = c.req.param('id') ?? '') {
-  circleKey.parse(key);
-  const row = found((await db.query<CircleAccess>(
-    `SELECT c.id,c.slug,c.workspace_id,c.schema_name,m.role,CASE WHEN w.role IN ('owner','admin') THEN w.role END AS admin
+type CircleAccess = { id: string; slug: string; workspace_slug: string; workspace_id: string; schema_name: string; role: string | null; admin: string | null };
+// Circle by slug or ID for a signed-in human: a member (data access) or a workspace admin (oversight only).
+async function circleAccess(c: Ctx, db: Store, p: Principal, key = circleKey.parse(c.req.param('id') ?? c.req.param('slug'))) {
+  const row = resolveCircle(await db.query<CircleAccess>(
+    `SELECT c.id,c.slug,ws.slug AS workspace_slug,c.workspace_id,c.schema_name,m.role,CASE WHEN w.role IN ('owner','admin') THEN w.role END AS admin
       FROM circles c JOIN workspaces ws ON ws.id=c.workspace_id
       JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
       LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$2
-      WHERE (c.slug=$1 OR c.id::text=$1 OR ws.slug || '/' || c.slug=$1)
-        AND (m.user_id IS NOT NULL OR w.role IN ('owner','admin'))`,
+      WHERE (c.slug=$1 OR c.id::text=$1 OR ws.slug || '/' || c.slug=$1) AND (m.user_id IS NOT NULL OR w.role IN ('owner','admin'))`,
     [key, p.user.id],
-  ))[0]);
+  ), key);
   c.var.usage.workspace_id = row.workspace_id;
   c.var.usage.circle_id = row.id;
   return row;
@@ -350,13 +337,24 @@ export function api(app: Hono<Bindings>) {
       t.allowed_circle_ids.length ? t.allowed_circle_ids.some(id => ids.has(id)) : t.workspace_id === w.id);
     return { tokens };
   }, false));
-  app.get(scope + '/circles', scoped(async (_, db, p, w) =>
-    ({ circles: await listCircles(db, p, w.id) }), false));
+  app.get(scope + '/circles', scoped(async (c, db, p, w) =>
+    ({ circles: await listCircles(db, p, w.id, c.req.query('include_archived') === 'true') }), false));
   app.post(scope + '/circles', route(createCircle, 201));
-  app.get('/api/me', route(async (_, db, p) => ({ user: p.user, circles: await listCircles(db, p) })));
-  app.get('/api/circles', route(async (_, db, p) => ({ circles: await listCircles(db, p) })));
+  app.get('/api/me', route(async (c, db, p) => ({ user: p.user, circles: await listCircles(db, p, undefined, c.req.query('include_archived') === 'true') })));
+  app.get('/api/circles', route(async (c, db, p) => ({ circles: await listCircles(db, p, undefined, c.req.query('include_archived') === 'true') })));
   app.post('/api/circles', route(createCircle, 201));
   app.get('/api/circle-templates', route(async () => ({ templates: templateList() })));
+  for (const action of ['archive', 'unarchive']) {
+    app.post('/api/circles/:slug/' + action, route(async (c, db, p) => {
+      const { id } = await circle(c, db, p, true, true);
+      await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['circle_archive:' + id]);
+      await db.query(
+        'UPDATE circles SET archived_at=CASE WHEN $2 THEN coalesce(archived_at,now()) ELSE NULL END WHERE id=$1',
+        [id, action === 'archive'],
+      );
+      return { circle: found((await listCircles(db, p, undefined, true)).find((entry) => entry.id === id)) };
+    }));
+  }
   const patch = circleInput.omit({ slug: true }).partial().extend({ allow_agent_ddl: z.boolean().optional() });
   app.patch(
     '/api/circles/:slug',
@@ -390,7 +388,7 @@ export function api(app: Hono<Bindings>) {
          ORDER BY p.created_at DESC`,
         [target.id],
       );
-      const mine = new Map((await db.memberships(p)).map((m) => [m.id, m]));
+      const mine = new Map((await db.memberships(p, true)).map((m) => [m.id, m]));
       const adminWs = new Set(
         (
           await db.query<{ workspace_id: string }>(
@@ -420,9 +418,9 @@ export function api(app: Hono<Bindings>) {
     '/api/projections',
     route(async (c, db, p, outbox) => {
       const input = projectionInput.parse(await c.req.json());
-      const mine = await db.memberships(p);
-      const source = foundCircle(mine.find((x) => matchesCircle(x, input.source_circle)));
-      const target = foundCircle(mine.find((x) => matchesCircle(x, input.target_circle)));
+      const mine = await db.memberships(p, true);
+      const source = resolveCircle(mine, input.source_circle);
+      const target = resolveCircle(mine, input.target_circle);
       check(target.role === 'owner' || target.role === 'editor', 403, 'Write access to target circle required');
       c.var.usage.workspace_id = target.workspace_id;
       c.var.usage.circle_id = target.id;
@@ -452,7 +450,7 @@ export function api(app: Hono<Bindings>) {
           )
         )[0],
       );
-      const mine = new Map((await db.memberships(p)).map((m) => [m.id, m]));
+      const mine = new Map((await db.memberships(p, true)).map((m) => [m.id, m]));
       const adminWs = new Set(
         (
           await db.query<{ workspace_id: string }>(

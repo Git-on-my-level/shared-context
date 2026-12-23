@@ -2,6 +2,7 @@ import {
   check,
   found,
   id as uuid,
+  requireActiveCircle,
   Problem,
   type Circle,
   type ExpectedHead,
@@ -120,7 +121,11 @@ export async function read(
   const mirror = multi || first.shared_executor;
   const aliases = new Map<string, string>();
   if (multi)
-    for (const c of selected) aliases.set(c.slug.replaceAll('-', '_'), quote('r_' + c.schema_name));
+    for (const c of selected) {
+      const alias = c.slug.replaceAll('-', '_');
+      check(!aliases.has(alias), 400, 'Duplicate SQL circle alias "' + alias + '". Query these circles separately.');
+      aliases.set(alias, quote('r_' + c.schema_name));
+    }
   const statement = guardQuery(sql, aliases);
   if (multi) await checkAmbiguousTables(q, selected, statement);
   await q("SET LOCAL statement_timeout = '2000ms'");
@@ -317,6 +322,7 @@ async function boundRows(
 }
 export type Returned = { statement: number; rows: unknown[]; row_count: number; truncated: boolean };
 type Gate = {
+  archived_at: Circle['archived_at'];
   head: number | string;
   head_commit_id: string | null;
   allow_agent_ddl: boolean;
@@ -344,6 +350,7 @@ type Skipped = {
 async function gate(q: Query, c: Circle, p: Principal, expected?: ExpectedHead, ddl?: Statement) {
   const state = found((await q<Gate>(gateSql, [c.id, p.user.id]))[0]);
   check(state.role === 'owner' || state.role === 'editor', 403, 'Write access required');
+  requireActiveCircle(state.archived_at);
   const head = Number(state.head);
   const current = typeof expected === 'number' ? head : state.head_commit_id;
   const expectedValue = typeof expected === 'string' ? expected.toLowerCase() : expected;
@@ -363,7 +370,7 @@ async function gate(q: Query, c: Circle, p: Principal, expected?: ExpectedHead, 
   if (p.agent && ddl && !state.allow_agent_ddl) throw schemaLocked(ddl.sql);
   return { ...state, head };
 }
-const gateSql = `SELECT c.head_commit_id,c.allow_agent_ddl,coalesce(h.seq,0) AS head,
+const gateSql = `SELECT c.head_commit_id,c.allow_agent_ddl,c.archived_at,coalesce(h.seq,0) AS head,
   (SELECT m.role FROM circle_members m JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=m.user_id
     WHERE m.circle_id=c.id AND m.user_id=$2) AS role
   FROM circles c LEFT JOIN commits h ON h.id=c.head_commit_id WHERE c.id=$1`;

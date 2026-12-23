@@ -59,6 +59,10 @@ The MCP endpoint requires a bearer token on each request. Both manual tokens and
 
 Protected resource metadata lives at `/.well-known/oauth-protected-resource/mcp` and its root alias. Authorization server metadata lives at `/.well-known/oauth-authorization-server`. Public clients use `/oauth/register`, `/oauth/authorize` and `/oauth/token`. The five-minute single-use code binds client, registered redirect, resource, selected circle, scopes, user and S256 challenge. Consent issues a one-hour access token.
 
+Circle slugs are unique within a workspace. Use `workspace/slug` or the circle ID when a bare slug matches multiple accessible circles. Circle owners and workspace admins can archive or unarchive through `POST /api/circles/:slug/archive` and `POST /api/circles/:slug/unarchive` with a human session. Archived circles remain readable by explicit reference and return `409 circle_archived` for writes. Pass `include_archived=true` to circle listings or `include_archived: true` to MCP `discover` to see them alongside active circles.
+
+Radar reports `commits_7d` for commits, `rows_written_7d` for audited row changes, and `table_writes_7d` for table write activity alongside `reads_7d`.
+
 ## Usage
 
 After an API or MCP transaction commits, a separate best-effort Worker task increments `usage_daily` by UTC day, workspace, circle, user and token. One call counts as one monthly operation. Cross-circle queries use the first selected circle. Unscoped browser calls use the primary workspace. Token-wide calls use the first authorized circle by slug to identify the workspace. Commits include reverts and bytes count only successful finalizations.

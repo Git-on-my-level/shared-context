@@ -116,7 +116,7 @@ test('radar counts a DDL-only commit as activity even though it changes no rows'
   const [c] = (await f.a('/workspaces/' + ws.slug + '/radar')).circles;
   // writes_* are row changes by design; commits_* and freshness carry schema-only activity.
   assert.equal(c.commits_7d, 1);
-  assert.equal(c.writes_7d, 0);
+  assert.equal(c.rows_written_7d, 0);
   assert.equal(c.freshness, 'active');
   assert.equal(c.trend, 'new');
 });

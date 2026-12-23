@@ -7,11 +7,11 @@ import { lean } from '../src/radar.ts';
 import { openPglite } from '../dev/pglite.ts';
 import { startDevServer } from '../dev/server.ts';
 
-type Activity = { reads_7d: number; writes_7d: number; reads_30d: number; writes_30d: number; lean: string };
+type Activity = { reads_7d: number; table_writes_7d: number; reads_30d: number; table_writes_30d: number; lean: string };
 type Table = { name: string; activity: Activity };
 type Circle = { slug: string; access: string; activity: Activity; tables: Table[] | null };
 const byName = (tables: Table[]) => Object.fromEntries(tables.map((t) => [t.name, t.activity]));
-const counts = (a: Activity) => [a.reads_7d, a.writes_7d];
+const counts = (a: Activity) => [a.reads_7d, a.table_writes_7d];
 
 test('readTables finds FROM/JOIN relations and qualifiers, skipping CTEs, subqueries and functions', async () => {
   const refs = (sql: string) => readTables(sql).map((r) => (r.qualifier ? r.qualifier + '.' : '') + r.table).sort();
@@ -63,7 +63,7 @@ test('read queries count reads and commits count writes per circle and table', a
   assert.deepEqual(counts(fam.notes), [3, 2], 'notes: 3 reads, 2 writing commits');
   assert.deepEqual(counts(fam.tags), [1, 1]);
   assert.equal(fam.notes.reads_30d, 3);
-  assert.equal(fam.notes.writes_30d, 2);
+  assert.equal(fam.notes.table_writes_30d, 2);
   assert.equal(fam.notes.lean, 'mixed', '3:2 is under the two-thirds bar');
   assert.deepEqual(counts(family.activity), [4, 3]);
   assert.equal(family.activity.lean, 'mixed');
@@ -78,7 +78,7 @@ test('read queries count reads and commits count writes per circle and table', a
   await f.run('history', { action: 'revert', commit_id: second.id });
   const s = await f.a('/circles/family/summary');
   assert.deepEqual(counts(byName(s.circle.tables).notes), [3, 3]);
-  assert.equal(s.circle.activity.writes_7d, 4);
+  assert.equal(s.circle.activity.table_writes_7d, 4);
 
   // Old buckets roll out of the 7-day window, then out of the 30-day window.
   const day = (back: number) => new Date(Date.now() - back * 86400000).toISOString().slice(0, 10);
@@ -87,7 +87,7 @@ test('read queries count reads and commits count writes per circle and table', a
   f.sql.prepare('INSERT INTO table_activity_daily(day,circle_id,table_name,reads,writes) VALUES(?,?,?,?,?)')
     .run(day(40), f.circle.id, 'notes', 900, 900);
   const later = byName((await f.a('/circles/family/summary')).circle.tables).notes;
-  assert.deepEqual([later.reads_7d, later.writes_7d, later.reads_30d, later.writes_30d], [3, 3, 53, 3]);
+  assert.deepEqual([later.reads_7d, later.table_writes_7d, later.reads_30d, later.table_writes_30d], [3, 3, 53, 3]);
 });
 
 test('table activity failures never affect query or commit results, usage, or the radar', async () => {
@@ -272,7 +272,7 @@ test('reads vs. writes end to end over real HTTP and real Postgres', async () =>
     const r = await api('/workspaces/dev/radar');
     const c = r.circles.find((x: Circle) => x.slug === 'family') as Circle;
     const people = byName(c.tables!).people;
-    assert.deepEqual([people.reads_7d, people.writes_7d, people.reads_30d, people.writes_30d, people.lean], [4, 1, 4, 1, 'read']);
+    assert.deepEqual([people.reads_7d, people.table_writes_7d, people.reads_30d, people.table_writes_30d, people.lean], [4, 1, 4, 1, 'read']);
     assert.deepEqual(counts(c.activity), [4, 1]);
     assert.deepEqual(counts(r.totals.activity), [4, 1]);
     const stored = await dev.pg.query<{ table_name: string }>('SELECT DISTINCT table_name FROM table_activity_daily ORDER BY 1');

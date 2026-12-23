@@ -1,5 +1,5 @@
 import { hash, random } from './crypto.ts';
-import { check, found, inviteInput, type Store, type User, type Workspace } from './model.ts';
+import { lockActiveCircle, check, found, inviteInput, type Store, type User, type Workspace } from './model.ts';
 import type { z } from 'zod';
 import { lockMembership } from './offboard.ts';
 
@@ -35,6 +35,7 @@ export async function createInvite(db: Store, w: Workspace, user: User, input: I
   check(w.role === 'owner' || input.workspace_role !== 'owner', 403, 'Only owners can grant ownership');
   check((await circles(db, w.id, input.circle_ids)).length === input.circle_ids.length,
     400, 'Select circles in this workspace');
+  for (const id of [...input.circle_ids].sort()) await lockActiveCircle(db.query, id);
   const raw = random();
   const expires = input.expires_in_days ? new Date(Date.now() + input.expires_in_days * 86400000) : null;
   const maxUses = input.max_uses === undefined
@@ -104,6 +105,7 @@ export async function redeem(db: Store, token: string, user: User) {
     [i.workspace_id, user.email, user.id, i.workspace_role, i.created_by],
   );
   if (i.circle_ids.length) {
+    for (const id of [...i.circle_ids].sort()) await lockActiveCircle(db.query, id);
     const granted = await db.query(
       `INSERT INTO circle_members(circle_id,email,user_id,role,invited_by)
         SELECT id,$3,$4,$5,$6 FROM circles WHERE workspace_id=$1 AND id=ANY($2::uuid[])

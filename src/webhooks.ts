@@ -4,7 +4,7 @@
 // source of truth, so a receiver that misses a delivery catches up from its last head.
 import type { Ctx } from './auth.ts';
 import { base64, bytes, hex, hmac, random, unbase64 } from './crypto.ts';
-import { check, found, Problem, reaches, isWebhookTable, type Circle, type Database, type Query, type Token } from './model.ts';
+import { lockActiveCircle, check, found, Problem, reaches, isWebhookTable, type Circle, type Database, type Query, type Token } from './model.ts';
 import { hasSchemaStatements } from './sql-guard.ts';
 
 export const WEBHOOK_CAP = 20;
@@ -303,6 +303,7 @@ export async function getWebhook(q: Query, circleId: string, webhookId: string) 
   );
 }
 export async function deleteWebhook(q: Query, circleId: string, webhookId: string) {
+  await lockActiveCircle(q, circleId);
   await q('DELETE FROM circle_webhooks WHERE circle_id=$1 AND id=$2', [circleId, webhookId]);
   return { ok: true, deleted: true, id: webhookId };
 }
@@ -314,6 +315,7 @@ export async function createWebhook(
   by: Creator,
   input: WebhookInput,
 ) {
+  await lockActiveCircle(q, c.id);
   const url = webhookUrl(input.url);
   const filter = input.tables_filter ?? [];
   for (const [index, name] of filter.entries())
@@ -430,7 +432,7 @@ export async function deliverWebhooks(db: Database, sessionSecret: string, send:
        JOIN circle_members m ON m.circle_id=w.circle_id AND m.user_id=w.created_by_user_id
        JOIN workspace_members wm ON wm.workspace_id=c.workspace_id AND wm.user_id=m.user_id
        LEFT JOIN users u ON u.id=w.created_by_user_id
-       WHERE w.circle_id=ANY($1::uuid[]) AND w.enabled ORDER BY w.created_at,w.id`,
+       WHERE w.circle_id=ANY($1::uuid[]) AND w.enabled AND c.archived_at IS NULL ORDER BY w.created_at,w.id`,
       [circleIds],
     );
     if (!hooks.length) return null;

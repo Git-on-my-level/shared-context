@@ -84,11 +84,34 @@ export function foundCircle<T>(value: T | undefined): T {
 export function matchesCircle(c: Pick<Circle, 'id' | 'slug' | 'workspace_slug'>, key: string) {
   return c.id === key || c.slug === key || c.workspace_slug + '/' + c.slug === key;
 }
+export function resolveCircle<T extends Pick<Circle, 'id' | 'slug' | 'workspace_slug'>>(circles: T[], key: string): T {
+  const byId = circles.find((c) => c.id === key);
+  if (byId) return byId;
+  const matches = circles.filter((c) => matchesCircle(c, key));
+  if (matches.length > 1) {
+    const handles = matches.map((c) => c.workspace_slug + '/' + c.slug).sort();
+    throw new Problem(400, 'Ambiguous circle "' + key + '". Disambiguate with workspace/slug: ' + handles.join(', '));
+  }
+  return foundCircle(matches[0]);
+}
+
+export function requireActiveCircle(archivedAt: Date | string | null) {
+  if (archivedAt) throw new Problem(409, 'Circle is archived', { code: 'circle_archived' });
+}
+
+// Serialize non-commit writes against archive without taking the commit head lock.
+export async function lockActiveCircle(q: Query, id: string) {
+  await q('SELECT pg_advisory_xact_lock_shared(hashtext($1))', ['circle_archive:' + id]);
+  const [row] = await q<Pick<Circle, 'archived_at'>>('SELECT archived_at FROM circles WHERE id=$1', [id]);
+  if (row) requireActiveCircle(row.archived_at);
+}
+
 const sql = z.string().trim().min(1).max(250_000);
 // format "json" also puts the full JSON in content[0].text, for clients that show only text and ignore structuredContent.
 export const discover = z.strictObject({
   ...selector,
   detail: z.enum(['summary', 'full']).optional(),
+  include_archived: z.boolean().optional(),
   format: z.enum(['index', 'json']).optional(),
 });
 export const query = z.strictObject({
@@ -311,6 +334,7 @@ export type Circle = {
   members_count: number;
   schema_name: string;
   role_name: string;
+  archived_at: Date | string | null;
   shared_executor: boolean;
   allow_agent_ddl: boolean;
 };
@@ -369,7 +393,7 @@ export interface Store {
   regrant(user: string, id: string, grant: Grant): Promise<Token | undefined>;
   // Swap a live token's secret in place (new hash, optional new prefix). The old secret stops working at once.
   rekey(user: string, id: string, hash: string, prefix?: string): Promise<Token | undefined>;
-  memberships(p: Principal): Promise<Circle[]>;
+  memberships(p: Principal, includeArchived?: boolean): Promise<Circle[]>;
 }
 export interface Database {
   transaction<T>(fn: (db: Store) => Promise<T>, readOnly?: boolean): Promise<T>;

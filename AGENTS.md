@@ -7,3 +7,4 @@
 - **Follow the Bitter Lesson.** Give agents clean Postgres schemas, atomic audited commits, and S3 files. Let agents design the data instead of prescribing memory taxonomies.
 - **Preserve browser safeguards.** Keep strict CSP in `public/` with no inline scripts, styles, or handlers. Use modal forms, at least 16px inputs on touch, and avoid `.select()` on touch where the callout can cover controls.
 - **Preserve operational safeguards.** Never add `.github/workflows`. Create a Neon backup branch before any production migration. Keep all 12 Cloudflare Worker bindings and observability on deploy. Keep `publicTools` in `src/discovery.ts` aligned with `src/mcp.ts`.
+- **Apply migration 012 after 010.** After creating the Neon backup branch, apply `migrations/012_workspace_slugs_archive.sql` in one transaction. Circle handles are workspace-scoped and archived circles remain readable by explicit reference.
