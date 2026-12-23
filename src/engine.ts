@@ -487,6 +487,13 @@ async function gate(q: Query, c: Circle, p: Principal, expected?: ExpectedHead, 
   check(state.role === 'owner' || state.role === 'editor', 403, 'Write access required');
   requireActiveCircle(state.archived_at);
   const head = Number(state.head);
+  if (typeof expected === 'number' && expected > head)
+    throw new Problem(409, `expected_head ${expected} is ahead of the circle's current head ${head}; did an earlier commit fail?`, {
+      code: 'head_ahead',
+      head,
+      head_commit_id: state.head_commit_id,
+      expected_head: expected,
+    });
   const current = typeof expected === 'number' ? head : state.head_commit_id;
   const expectedValue = typeof expected === 'string' ? expected.toLowerCase() : expected;
   if (expectedValue !== undefined && expectedValue !== current) {
@@ -529,6 +536,10 @@ export async function write(
   const { message, statements }: { message: string; statements: Statement[] } = typeof input === 'string'
     ? found(revert)
     : { message: input.message, statements: guardCommit(input.sql) };
+  if (typeof input !== 'string' && input.params?.length) {
+    check(statements.length === 1, 400, 'Commit params require a single SQL statement');
+    statements[0].params = input.params;
+  }
   const ddl = statements.find((s) => s.ddl);
   if (ddl || c.shared_executor) {
     await lockSchema(q, c.id);
@@ -541,7 +552,7 @@ export async function write(
   const schemaBefore = mayBeNoOp ? await schemaFingerprint(q, c.schema_name) : null;
   const id = await insertCommit(q, c.id, p, {
     message,
-    sqlText: typeof input === 'string' ? statements.map((s) => s.sql).join(';\n') : input.sql,
+    sqlText: typeof input === 'string' ? statements.map((s) => s.sql).join(';\n') : input.sql.trim(),
     reverts: typeof input === 'string' ? input : null,
     tablesTouched: [...new Set(statements.map((s) => s.table))],
     attribution,
