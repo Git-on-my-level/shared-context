@@ -6,7 +6,7 @@ const token =
   /\s+|--[^\r\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'\0])*'|"[a-zA-Z_][a-zA-Z_0-9-]*"|[a-zA-Z_][a-zA-Z_0-9]*|\$[1-9]\d*|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|::|->>|->|#>>|#>|<>|!=|<=|>=|\|\||@>|<@|@@|&&|[.,;()\[\]*%=<>+\-/?:]/y;
 const ident = /^[a-z_][a-z0-9_]*$/;
 const blocked =
-  /^(pg_|r_c_[a-f0-9]{12}$|c_[a-f0-9]{12}$|sc_|reg(class|proc|procedure|type|namespace|role|oper|operator|config|dictionary|collation)$)/;
+  /^(__sc_trash_|pg_|[rw]_c_[a-f0-9]{12}$|c_[a-f0-9]{12}$|sc_|reg(class|proc|procedure|type|namespace|role|oper|operator|config|dictionary|collation)$)/;
 const forbidden = new Set(
   `information_schema drop truncate revoke search_path temporary temp unlogged inherits tablespace
   generated identity concurrently session_authorization recursive lateral system
@@ -87,7 +87,7 @@ function split(sql: string, indexed = false) {
   return statements;
 }
 
-const isDdl = (head: string) => ['create', 'alter', 'comment'].includes(head);
+const isDdl = (head: string) => ['create', 'alter', 'comment', 'drop'].includes(head);
 const isCommentOn = (parts: string[]) =>
   parts[0]?.toLowerCase() === 'comment' && parts[1]?.toLowerCase() === 'on' &&
   ['table', 'view', 'column'].includes(parts[2]?.toLowerCase());
@@ -129,15 +129,63 @@ function statementName(w: string[]) {
   return head;
 }
 
+export const trashPrefix = '__sc_trash_';
+export const isTrashName = (name: string) => name.toLowerCase().startsWith(trashPrefix);
+export type Refactor =
+  | { kind: 'drop_table'; ifExists: boolean }
+  | { kind: 'drop_view'; ifExists: boolean }
+  | { kind: 'rename_table'; to: string }
+  | { kind: 'rename_column'; column: string; to: string }
+  | { kind: 'drop_column'; column: string; ifExists: boolean }
+  | { kind: 'drop_not_null'; column: string }
+  | { kind: 'replace_view'; select: string };
+
+function refactorCommand(parts: string[], w: string[]): { target: number; refactor: Refactor; drops?: number[] } | undefined {
+  const tokens = parts.map(x => x.toLowerCase());
+  const name = (i: number) => parts[i]?.startsWith('"') ? parts[i].slice(1, -1) : w[i];
+  const named = (i: number) => ident.test(w[i] ?? '');
+  const begins = (phrase: string, offset = 0) => tokens.slice(offset, offset + phrase.split(' ').length).join(' ') === phrase;
+  if (begins('create or replace view') && named(4) && begins('as select', 5))
+    return { target: 4, refactor: { kind: 'replace_view', select: parts.slice(6).join(' ') } };
+  if (begins('drop table') || begins('drop view')) {
+    const ifExists = begins('if exists', 2);
+    const target = ifExists ? 4 : 2;
+    if (named(target) && w.length === target + 1)
+      return { target, refactor: { kind: w[1] === 'view' ? 'drop_view' : 'drop_table', ifExists }, drops: [0] };
+  }
+  if (!begins('alter table') || !named(2)) return;
+  const target = 2;
+  if (begins('rename to', 3) && w.length === 6 && named(5))
+    return { target, refactor: { kind: 'rename_table', to: name(5) } };
+  if (begins('rename column', 3) && w.length === 8 && named(5) && begins('to', 6) && named(7))
+    return { target, refactor: { kind: 'rename_column', column: name(5), to: name(7) } };
+  if (begins('drop column', 3)) {
+    const ifExists = begins('if exists', 5);
+    const column = ifExists ? 7 : 5;
+    if (named(column) && w.length === column + 1)
+      return { target, refactor: { kind: 'drop_column', column: name(column), ifExists }, drops: [3] };
+  }
+  if (begins('alter column', 3) && named(5) && begins('drop not null', 6) && w.length === 9)
+    return { target, refactor: { kind: 'drop_not_null', column: name(5) }, drops: [6] };
+}
+
 function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
   const w = parts.map((x) => x.replaceAll('"', '').toLowerCase());
   const head = w[0];
+  const command = read ? undefined : refactorCommand(parts, w);
   let target = -1,
     indexName = -1;
   let instrument = false,
     returning = false;
   if (read) {
     if (!['select', 'with'].includes(head)) unsupported(statementName(w), 'Use a read-only SELECT.');
+  } else if (command) {
+    target = command.target;
+    instrument = true;
+    check(!w[target].startsWith('_') && !(w[target] === 'files' &&
+      ['drop_table', 'rename_table'].includes(command.refactor.kind)) &&
+      !(command.refactor.kind === 'rename_table' && command.refactor.to.startsWith('_')),
+    400, 'System relations are protected from schema refactoring');
   } else if (head === 'create') {
     const k = w[1] === 'unique' ? 2 : 1;
     const pos = k + 1 + (w.slice(k + 1, k + 4).join(' ') === 'if not exists' ? 3 : 0);
@@ -212,7 +260,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
         400, 'Restricted SQL identifier or command: ' + name);
     }
     check(
-      !blocked.test(name) && !forbidden.has(name) && (!ident.test(name) || name.length <= 63),
+      !blocked.test(name) && (!forbidden.has(name) || command?.drops?.includes(i)) && (!ident.test(name) || name.length <= 63),
       400,
       'Restricted SQL identifier or command: ' + name.slice(0, 64),
     );
@@ -229,6 +277,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
               (name === 'do' && ['nothing', 'update'].includes(next)) ||
               (name === 'update' && prev === 'do') ||
               (name === 'set' && prev === 'update'))) ||
+          (command?.refactor.kind === 'drop_not_null' && i === 3) ||
           (head === 'update' && name === 'set') ||
           // Row-lock clause of a nested SELECT (FOR UPDATE / FOR NO KEY UPDATE [SKIP LOCKED]),
           // so concurrent writers can claim different rows inside one commit.
@@ -323,6 +372,8 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
     returning,
     // Schema-changing statements, gated by circles.allow_agent_ddl for agents.
     ddl: isDdl(head),
+    refactor: command?.refactor,
+    createView: !command && head === 'create' && w[1] === 'view' ? parts.slice(target + 2).join(' ') : undefined,
   };
 }
 

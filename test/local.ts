@@ -4,6 +4,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import { postgres } from '../src/postgres.ts';
+import { isTrashName } from '../src/sql-guard.ts';
+import { identifier } from '../src/schema-refactor.ts';
 
 // Execute 002's actual DDL and backfill, translating only PostgreSQL syntax.
 export function migrateWorkspaces(sql: DatabaseSync) {
@@ -100,6 +102,18 @@ export function migrateTableActivity(sql: DatabaseSync) {
     .replaceAll(/REFERENCES \w+/g, '$& (id)'));
 }
 
+export function migrateProposalsTrash(sql: DatabaseSync) {
+  const added = sql.prepare("SELECT 1 FROM pragma_table_info('commits') WHERE name='schema_changes'").get();
+  sql.exec(readFileSync('migrations/014_proposals_trash.sql', 'utf8').split('-- The gateway drops')[0]
+    .replace(/SET LOCAL .*;/, '')
+    .replace(/ALTER TABLE commits ADD COLUMN IF NOT EXISTS (.*);/, added ? '' : 'ALTER TABLE commits ADD COLUMN $1;')
+    .replace(/REVOKE ALL .*;/, '')
+    .replace(/ AND slug ~ '[^']+'/g, '')
+    .replaceAll('DEFAULT gen_random_uuid()', 'DEFAULT (gen_random_uuid())')
+    .replaceAll('DEFAULT now()', 'DEFAULT (now())')
+    .replaceAll(/REFERENCES \w+/g, '$& (id)'));
+}
+
 export function local(legacy = false) {
   const sql = new DatabaseSync(':memory:');
   let seq = 0;
@@ -142,16 +156,19 @@ export function local(legacy = false) {
     sql.exec(readFileSync('migrations/011_token_history_rotation.sql', 'utf8')
       .replaceAll('ADD COLUMN IF NOT EXISTS', 'ADD COLUMN')
       .replace(/^REVOKE .*;$/gm, ''));
+    migrateProposalsTrash(sql);
   }
   const calls: string[] = [];
   let schema = '',
     cid = '',
     revision = '';
   const arrays = ['allowed_circle_ids', 'scopes', 'redirect_uris', 'tables_touched', 'tables_filter'];
-  const json = ['pk', 'before_diff', 'after_diff', 'circle_ids'];
+  const json = ['pk', 'before_diff', 'after_diff', 'circle_ids', 'schema_changes'];
   function instrument() {
+    for (const row of sql.prepare("SELECT name FROM temp.sqlite_schema WHERE type='trigger' AND name LIKE ?").all('audit_' + schema + '_%'))
+      sql.exec('DROP TRIGGER temp.' + identifier(String(row.name)));
     const tables = sql.prepare(`SELECT name FROM ${schema}.sqlite_schema WHERE type='table'`).all();
-    return tables.map(({ name }) => {
+    return tables.filter(({ name }) => !isTrashName(String(name))).map(({ name }) => {
       const columns = sql.prepare(`PRAGMA ${schema}.table_info("${name}")`).all();
       const keys = columns.filter((c) => c.pk);
       if (!keys.length)
@@ -165,7 +182,7 @@ export function local(legacy = false) {
       }
       return {
         name,
-        columns: columns.map((c) => ({
+        columns: columns.filter(c => !isTrashName(String(c.name))).map((c) => ({
           name: c.name,
           type: c.type,
           pk: !!c.pk,
@@ -200,6 +217,39 @@ export function local(legacy = false) {
         .run(revision, cid, name, op, pk, before, after);
     return null;
   });
+  function sqliteColumns(targetSchema: string, table: string) {
+    return sql.prepare(`PRAGMA ${identifier(targetSchema)}.table_info(${identifier(table)})`).all();
+  }
+  function existsSchema(name: string) {
+    return sql.prepare('PRAGMA database_list').all().some(d => d.name === name);
+  }
+  function changeNullability(table: string, column: string, required: boolean) {
+    const target = identifier(schema) + '.' + identifier(table);
+    const catalog = identifier(schema) + '.sqlite_schema';
+    const row = sql.prepare(`SELECT sql FROM ${catalog} WHERE name=? AND type='table'`).get(table);
+    if (required && sql.prepare(`SELECT 1 FROM ${target} WHERE ${identifier(column)} IS NULL LIMIT 1`).get())
+      throw Object.assign(Error('Column ' + column + ' contains null values'), { code: '23502' });
+    const ddl = String(row?.sql);
+    const start = ddl.indexOf('(') + 1;
+    const end = ddl.lastIndexOf(')');
+    const definitions = ddl.slice(start, end).match(/(?:'[^']*'|"[^"]*"|\([^()]*\)|[^,])+?(?=,|$)/g) ?? [];
+    const updated = definitions.map(def => {
+      const match = /^\s*(?:"([^"]+)"|([\w]+))/.exec(def);
+      if ((match?.[1] ?? match?.[2]) !== column) return def;
+      return required ? def + ' NOT NULL' : def.replace(/\bNOT\s+NULL\b/i, '');
+    });
+    // SQLite's defensive mode blocks catalog writes even with writable_schema enabled.
+    sql.enableDefensive?.(false);
+    try {
+      sql.exec('PRAGMA writable_schema=ON');
+      sql.prepare(`UPDATE ${catalog} SET sql=? WHERE name=?`).run(ddl.slice(0, start) + updated.join(',') + ddl.slice(end), table);
+      const { schema_version } = sql.prepare(`PRAGMA ${identifier(schema)}.schema_version`).get()!;
+      sql.exec(`PRAGMA ${identifier(schema)}.schema_version=${Number(schema_version) + 1}`);
+    } finally {
+      sql.exec('PRAGMA writable_schema=RESET');
+      sql.enableDefensive?.(true);
+    }
+  }
   function execute(statement: string, params: unknown[]): Record<string, unknown>[] {
     calls.push(statement);
     let s = statement;
@@ -208,16 +258,59 @@ export function local(legacy = false) {
       settings.clear();
       s = 'BEGIN';
     }
-    if (s.startsWith('SET LOCAL search_path = "')) schema = s.split('"')[1].replace(/^r_/, '');
-    if (/^(SET LOCAL|RESET ROLE|GRANT |REVOKE |SELECT pg_advisory|EXPLAIN |SELECT public\.sc_read_view|DROP VIEW IF EXISTS)/.test(s)) return [];
+    if (s.startsWith('SET LOCAL search_path = "')) schema = s.split('"')[1].replace(/^[rw]_/, '');
+    if (/^(SET LOCAL|RESET ROLE|GRANT |REVOKE |SELECT pg_advisory|EXPLAIN |SELECT public\.sc_read_view|DROP VIEW IF EXISTS "[rw]_|CREATE SCHEMA IF NOT EXISTS|CREATE OR REPLACE VIEW "w_)/.test(s)) return [];
     if (/^CREATE VIEW "c_/.test(s) && s.includes('security_barrier')) return [];
+    if (/^COMMENT ON VIEW "c_[a-f0-9]+"\./.test(s)) return [];
+    if (s.includes('a.attidentity') && s.includes('pg_attrdef')) return [];
+    if (s === 'SET CONSTRAINTS ALL IMMEDIATE') return [];
+    if (s.startsWith('SELECT t.oid::text AS id,t.relkind::text AS kind')) {
+      const [targetSchema, name] = params as [string, string];
+      if (!existsSchema(targetSchema)) return [];
+      const row = sql.prepare(`SELECT rowid,type,sql FROM ${identifier(targetSchema)}.sqlite_schema WHERE name=?`).get(name);
+      return row ? [{ id: String(row.rowid), kind: row.type === 'view' ? 'v' : 'r',
+        definition: row.type === 'view' ? String(row.sql).replace(/^.*?\sAS\s/is, '') : null, comment: null }] : [];
+    }
+    if (s.startsWith('SELECT a.attnum AS id,a.attname AS name')) {
+      return sqliteColumns(String(params[0]), String(params[1])).map(c => ({
+        id: Number(c.cid) + 1, name: c.name, not_null: !!c.notnull || !!c.pk,
+      }));
+    }
+    if (s.startsWith('SELECT 1 AS dependency FROM pg_depend')) return [];
+    const nullability = /^ALTER TABLE "([^"]+)" ALTER COLUMN "([^"]+)" (SET|DROP) NOT NULL$/.exec(s);
+    if (nullability) {
+      changeNullability(nullability[1], nullability[2], nullability[3] === 'SET');
+      return [];
+    }
+    const replaceView = /^CREATE OR REPLACE VIEW ("c_[a-f0-9]+"\."[^"]+") AS /.exec(s);
+    if (replaceView) {
+      sql.exec('DROP VIEW IF EXISTS ' + replaceView[1]);
+      s = s.replace('CREATE OR REPLACE VIEW', 'CREATE VIEW');
+    }
+    const purgeColumn = /^ALTER TABLE IF EXISTS ("c_[a-f0-9]+")\.("[^"]+") DROP COLUMN IF EXISTS ("[^"]+")$/.exec(s);
+    if (purgeColumn) {
+      const [, sch, table, col] = purgeColumn;
+      const targetSchema = sch.slice(1, -1);
+      const targetTable = table.slice(1, -1);
+      if (sqliteColumns(targetSchema, targetTable).some(c => c.name === col.slice(1, -1))) {
+        for (const op of ['INSERT', 'UPDATE', 'DELETE'])
+          sql.exec('DROP TRIGGER IF EXISTS temp.' + identifier(`audit_${targetSchema}_${targetTable}_${op}`));
+        sql.exec(`ALTER TABLE ${sch}.${table} DROP COLUMN ${col}`);
+      }
+      return [];
+    }
     if (s.startsWith('SELECT coalesce(jsonb_agg(jsonb_build_array(c.oid')) {
       const rows = sql.prepare('SELECT type,name,sql FROM "' + params[0] + '".sqlite_schema ORDER BY name').all();
       return [{ fingerprint: JSON.stringify(rows) }];
     }
     if (s.startsWith('WITH bounded_diff AS')) {
       const rows = execute('SELECT id,table_name,op,pk,before_diff,after_diff FROM commit_changes WHERE circle_id=$1 AND commit_id=$2 ORDER BY id LIMIT 500', params);
-      return rows.map((payload) => ({ payload }));
+      return rows.map((payload) => {
+        for (const key of ['pk', 'before_diff', 'after_diff']) if (payload[key]) {
+          payload[key] = Object.fromEntries(Object.entries(payload[key] as object).filter(([name]) => !isTrashName(name)));
+        }
+        return { payload };
+      });
     }
     if (s.includes('to_json(sql_text)')) {
       s = s.replace(/CASE WHEN octet_length\(to_json\((sql_text|tables_touched)\)[\s\S]*?END AS \1/g, '$1');
@@ -272,10 +365,11 @@ export function local(legacy = false) {
     if (s.includes('pg_total_relation_size')) return [];
     if (s.startsWith('SELECT t.relname')) {
       schema = String(params[0]);
-      const views = sql.prepare("SELECT name FROM " + schema + ".sqlite_schema WHERE type='view'").all();
+      const views = sql.prepare("SELECT name,sql AS definition FROM " + schema + ".sqlite_schema WHERE type='view'").all();
       return [
         ...instrument().map((t) => ({ ...t, kind: 'table' })),
-        ...views.map(({ name }) => ({ name, kind: 'view', columns: [] })),
+        ...views.map(({ name, definition }) => ({ name, kind: 'view',
+          definition: String(definition).replace(/^.*?\sAS\s/is, ''), columns: [] })),
       ];
     }
     // SQLite has no data-modifying WITH. Execute the inner statement and mirror boundRows.
@@ -331,18 +425,34 @@ export function local(legacy = false) {
     }
     if (schema && s.startsWith('CREATE VIEW ')) {
       // SQLite views resolve unqualified names in their own (attached) database.
-      s = s.replace('CREATE VIEW ', 'CREATE VIEW ' + schema + '.');
+      if (!s.startsWith('CREATE VIEW "c_')) s = s.replace('CREATE VIEW ', 'CREATE VIEW ' + schema + '.');
     } else if (
       schema &&
       (read ||
-        (/^(INSERT INTO|CREATE TABLE|UPDATE |DELETE FROM)/i.test(s) &&
-          !s.startsWith('UPDATE circles') &&
-          !s.startsWith('UPDATE commits') &&
+        (/^(INSERT INTO|CREATE TABLE|ALTER TABLE|UPDATE |DELETE FROM)/i.test(s) &&
+          !/^(INSERT INTO|UPDATE) (circles|commits|circle_trash|circle_proposals)\b/.test(s) &&
           s !== 'DELETE FROM commits WHERE id=$1'))
     ) {
       s = s
         .replaceAll('"r_c_', '"c_')
         .replace(/(?<!\bDO )\b(FROM|INTO|TABLE|UPDATE) (?!"c_)/gi, '$1 ' + schema + '.');
+    }
+    const implicitInsert = /^(INSERT INTO \w+\.("[^"]+"|\w+)) (VALUES\b)/i.exec(s);
+    if (implicitInsert) {
+      const cols = sqliteColumns(schema, implicitInsert[2].replaceAll('"', ''));
+      if (cols.some(c => isTrashName(String(c.name)))) {
+        const visible = cols.filter(c => !isTrashName(String(c.name))).map(c => identifier(String(c.name)));
+        s = s.replace(implicitInsert[0], `${implicitInsert[1]} (${visible.join(',')}) ${implicitInsert[3]}`);
+      }
+    }
+    if (read) {
+      s = s.replace(/\b(FROM|JOIN) (c_[a-f0-9]+)\.("[^"]+"|\w+)/gi, (original, verb, targetSchema, table) => {
+        const name = table.replaceAll('"', '');
+        const cols = sqliteColumns(targetSchema, name);
+        if (!cols.some(c => isTrashName(String(c.name)))) return original;
+        const visible = cols.filter(c => !isTrashName(String(c.name))).map(c => identifier(String(c.name)));
+        return `${verb} (SELECT ${visible.join(',')} FROM ${targetSchema}.${table}) AS ${table}`;
+      });
     }
     const raw = s.includes('pk::text');
     s = s
@@ -365,7 +475,7 @@ export function local(legacy = false) {
     if (bounds) {
       let used = 0;
       return rows.slice(0, bounds.sample).map((row, i) => {
-        const capped = Object.fromEntries(Object.entries(row).map(([key, value]) => {
+        const capped = Object.fromEntries(Object.entries(row).filter(([key]) => !isTrashName(key)).map(([key, value]) => {
           const size = Buffer.byteLength(JSON.stringify(value));
           return [key, size > bounds.columnBytes ? { $truncated_bytes: size } : value];
         }));
@@ -380,7 +490,7 @@ export function local(legacy = false) {
     return rows.map((row) => {
       for (const k of [...arrays, ...(raw ? [] : json)])
         if (row[k]) row[k] = JSON.parse(String(row[k]));
-      for (const k of ['truncated', 'shared_executor', 'allow_agent_ddl', 'ignore_self', 'enabled', 'writer'])
+      for (const k of ['truncated', 'shared_executor', 'allow_agent_ddl', 'ignore_self', 'enabled', 'writer', 'was_not_null', 'expired', 'has_seed_sql', 'admin'])
         if (k in row) Object.assign(row, { [k]: !!row[k] });
       return row;
     });
@@ -415,6 +525,12 @@ export function local(legacy = false) {
       } catch (e) {
         if (e instanceof Error && e.message.includes('UNIQUE constraint'))
           throw Object.assign(e, { code: '23505' });
+        if (e instanceof Error && e.message.includes('NOT NULL constraint'))
+          throw Object.assign(e, { code: '23502' });
+        if (e instanceof Error && e.message.includes('no such table'))
+          throw Object.assign(e, { code: '42P01' });
+        if (e instanceof Error && e.message.includes('no such column'))
+          throw Object.assign(e, { code: '42703' });
         if (!String(e).includes('PRIMARY KEY')) console.error(s, e);
         throw e;
       }

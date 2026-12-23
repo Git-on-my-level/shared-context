@@ -147,13 +147,14 @@ export const commit = z.strictObject({
 });
 export const history = z.strictObject({
   ...selector,
-  action: z.enum(['log', 'diff', 'blame', 'revert']),
+  action: z.enum(['log', 'diff', 'blame', 'revert', 'trash', 'purge_trash']),
   commit_id: id.optional(),
   table: z.string().min(1).max(63).optional(),
   pk: z.union([z.record(z.string(), z.unknown()), z.string(), z.number(), z.boolean()]).optional(),
   author: z.string().max(254).optional(),
   agent: z.string().optional(),
   token_id: z.string().describe('Author token UUID').optional(),
+  offset: z.int().min(0).optional(),
   agent_label: z.string().max(200).optional(),
   limit: z.int().min(1).max(500).optional(),
 }).refine((v) => v.action === 'revert' || v.agent_label === undefined, {

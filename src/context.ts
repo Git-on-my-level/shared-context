@@ -2,6 +2,7 @@ import { jsonBytes, LIST_BYTES, previewText, takeWithin } from './bounds.ts';
 import type { DiscoverCaller } from './discover-index.ts';
 import { touchTables, type Activity } from './usage.ts';
 import { readTables } from './sql-guard.ts';
+import { propose, type proposalInput } from './proposals.ts';
 import {
   check,
   found,
@@ -29,6 +30,7 @@ import {
 } from './model.ts';
 import { fileKey, gone, HASH_MAX_BYTES, ttl, type Storage } from './s3.ts';
 import { filesColumns, freshness, registeredIds, registerSql, sweepExpiredPendingFiles } from './files.ts';
+import { listTrash, purgeExpiredTrash } from './schema-refactor.ts';
 import { describe, diff, lockSchema, log, read, write } from './engine.ts';
 import { createProjection, boundProjections, formatProjection, revokeProjection, type ProjectionDetailRow } from './projections.ts';
 import {
@@ -513,6 +515,14 @@ export async function context(
     };
   }
   return {
+    async me() {
+      const { session_epoch: _, ...user } = p.user as typeof p.user & { session_epoch?: number };
+      const { id, label, scopes, workspace_id, expires_at } = agent;
+      return { user, token: { id, label, scopes, workspace_id, expires_at, allowed_circle_ids: agent.allowed_circle_ids } };
+    },
+    proposals(input: z.output<typeof proposalInput>) {
+      return propose(db, p, input);
+    },
     files,
     projections,
     webhooks,
@@ -568,12 +578,27 @@ export async function context(
       return { ...provenance(c, actor), ...done };
     },
     async history(input: z.infer<typeof history>, diffByteBudget?: number) {
-      const c = select(input.circle, input.action === 'revert');
+      const c = select(input.circle);
+      if (input.action === 'trash')
+        return { ...provenance(c), ...await listTrash(q, c, Math.min(input.limit ?? 50, 100), input.offset ?? 0) };
+      if (input.action === 'purge_trash') {
+        check(agent.scopes.includes('write'), 403, 'Write scope required');
+        await lockSchema(q, c.id);
+        const [access] = await q<{ allowed: boolean }>(
+          `SELECT (m.role='owner' OR w.role IN ('owner','admin')) AS allowed FROM circles c
+           JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
+           JOIN circle_members m ON m.circle_id=c.id AND m.user_id=w.user_id WHERE c.id=$1`, [c.id, p.user.id],
+        );
+        check(access?.allowed, 403, 'Circle owner or workspace admin required');
+        return { ...provenance(c, actor), ...await purgeExpiredTrash(q, c) };
+      }
       if (input.action === 'log' || input.action === 'blame')
         return { ...provenance(c), ...await log(q, c, input, provenance(c)) };
       check(input.commit_id, 400, 'Supply commit_id');
       if (input.action === 'diff')
         return historyDiff(db, c, input.commit_id, diffByteBudget);
+      requireActiveCircle(c.archived_at);
+      check(agent.scopes.includes('write'), 403, 'Write access required');
       const written = await write(q, c, p, input.commit_id, agentLabel(input.agent_label ?? labelHeader));
       const done = await committed(c, written);
       return { ...provenance(c, actor), ...done };

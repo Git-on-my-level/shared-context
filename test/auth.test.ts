@@ -255,13 +255,12 @@ test('OAuth authorize sends stale sessions back to Google and clears the cookie'
   assert.equal(tampered.headers.get('location'), missing.headers.get('location'));
   assert.match(tampered.headers.get('set-cookie')!, /Max-Age=0/);
 });
-test('the human profile explains where agents can discover their identity', async () => {
+test('the profile supports either a bearer token or a signed-in person', async () => {
   const f = await setup();
   const authorization = 'Bearer ' + f.token.token;
-  assert.deepEqual(await json(await f.request('/api/me', { headers: { authorization } }), 403), {
-    error: 'This route needs a signed-in person; agents use the MCP discover tool',
-    code: 'human_session_required',
-  });
+  const agent = await json(await f.request('/api/me', { headers: { authorization } }));
+  assert.equal(agent.user.id, f.user.id);
+  assert.equal(agent.token.id, f.token.id);
   const noSession: HeadersInit[] = [{}, { authorization: 'Bearer sc_short' }, { cookie: '__Host-sc=invalid' }];
   for (const headers of noSession)
     assert.deepEqual(await json(await f.request('/api/me', { headers }), 401), { error: 'Login required' });
@@ -275,15 +274,20 @@ test('bearer-only REST calls are limited to token routes and cookie writes still
   const denied = await json(await f.request('/api/query', { method: 'POST', headers, body }), 403);
   assert.equal(denied.code, 'use_mcp_or_token_route');
   assert.match(denied.error, /GET \/api\/discover.*POST \/api\/circles\/:slug\/query.*POST \/api\/changes/);
-  assert.match(denied.error, /writes go through the MCP commit tool/);
+  assert.match(denied.error, /POST \/api\/circles\/:slug\/commit.*MCP commit tool/);
   assert.equal((await json(await f.request('/api/circles', { headers }), 403)).code, denied.code);
   assert.equal((await json(await f.request('/api/discover', { method: 'POST', headers, body: '{}' }), 403)).code, denied.code);
 
   const path = '/api/circles/family/query';
   assert.deepEqual((await json(await f.request(path, { method: 'POST', headers, body }))).rows, [{ n: 1 }]);
-  for (const cookie of [undefined, f.cookie]) {
-    const requestHeaders = cookie ? { ...headers, cookie } : { ...headers, origin: 'https://other.test' };
-    assert.deepEqual(await json(await f.request(path, { method: 'POST', headers: requestHeaders, body }), 403),
+  assert.deepEqual((await json(await f.request(path, {
+    method: 'POST', headers: { ...headers, origin: 'https://other.test' }, body,
+  }))).rows, [{ n: 1 }]);
+  const cookieHeaders: Record<string, string>[] = [
+    { cookie: f.cookie },
+    { cookie: f.cookie, origin: 'https://other.test' },
+  ];
+  for (const extra of cookieHeaders)
+    assert.deepEqual(await json(await f.request(path, { method: 'POST', headers: { ...headers, ...extra }, body }), 403),
       { error: 'Invalid origin' });
-  }
 });

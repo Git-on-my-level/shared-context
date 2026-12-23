@@ -6,6 +6,7 @@ import { openPglite } from '../dev/pglite.ts';
 test('history records agent tokens, including reverts, and preserves attribution after deletion', async () => {
   const f = await setup();
   const { circle } = await f.a('/circles', 'POST', { name: 'Notes', template: 'starter' }, 201);
+  await f.a('/circles/' + circle.id, 'PATCH', { allow_agent_ddl: true });
   const token = await f.a('/tokens', 'POST', {
     label: 'Writer', scopes: ['read', 'write'], allowed_circle_ids: [circle.id],
   }, 201);

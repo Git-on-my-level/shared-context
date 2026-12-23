@@ -37,7 +37,7 @@ export interface Env extends StorageConfig {
 // deliver is the fetch used for outbound webhooks, injectable so tests never reach the internet.
 export type Bindings = {
   Bindings: Env;
-  Variables: { db: Database; s3: Storage; usage: Activity; deliver: (url: string, init: RequestInit) => Promise<Response> };
+  Variables: { verifiedBearer?: Principal; db: Database; s3: Storage; usage: Activity; deliver: (url: string, init: RequestInit) => Promise<Response> };
 };
 export type Ctx = Context<Bindings>;
 const cookie = '__Host-sc';

@@ -8,7 +8,8 @@ export const publicTools = [
   { name: 'discover', summary: 'Start here to see your token reach, accessible circles, descriptions, permissions, heads and table or view comments. Use tables to narrow schema detail or tables_offset to continue a circle’s table list.' },
   { name: 'query', summary: 'Run one read-only SELECT with $1 parameters, optionally across circles.' },
   { name: 'commit', summary: 'Apply an atomic SQL batch in a circle with a required message. Up to 50 statements excluding COMMENT ON, with a cap of 250 statements total. Single statements accept params. Empty claims return the current head. Pass the integer head as expected_head for writes that depend on what you read. A future head returns 409 head_ahead. Use dry_run to preview per-statement row counts with rollback. A preview may skip an internal sequence number. Heads stay gap-free.' },
-  { name: 'history', summary: 'Filter the commit log by author (email or case-insensitive label), agent (case-insensitive exact bot, token or combined label), or token_id (UUID). Entries include head and author_token_id. Read bounded diff or blame by scalar or record primary key. Authors with write access and circle owners can revert recorded row changes.' },
+  { name: 'history', summary: 'Filter the commit log by author (email or case-insensitive label), agent (case-insensitive exact bot, token or combined label), or token_id (UUID). Entries include head and author_token_id. Read bounded diff or blame by scalar or record primary key. List hidden drops with trash. Authors with write access, circle owners and workspace admins can revert recorded row changes and supported schema refactors.' },
+  { name: 'proposals', summary: 'Propose a circle or a description edit with a write token. List proposals in your token’s workspaces. Workspace owners and admins decide in the web app.' },
   { name: 'files', summary: 'Upload, list, download and delete S3-backed files for a circle. Page the file list with offset.' },
   { name: 'projections', summary: 'List, create or revoke published, read-only cross-circle views with schema commits in both circles.' },
   { name: 'changes', summary: 'Pull commits oldest first with circle and since_head or up to 20 circles and since_heads. Reuse next_since_head or next_since_heads for the next poll.' },
@@ -16,8 +17,10 @@ export const publicTools = [
 ] as const;
 
 export const agentRestRoutes = [
+  ['GET', '/api/me', 'Valid agent token or signed-in person'],
   ['GET', '/api/discover', 'Read-scoped token or signed-in person'],
   ['POST', '/api/circles/:slug/query', 'Circle readers'],
+  ['POST', '/api/circles/:slug/commit', 'Write-scoped token with circle write access'],
   ['POST', '/api/changes', 'Readers of every requested circle'],
   ['GET', '/api/circles/:slug/changes', 'Circle readers'],
   ['GET', '/api/circles/:slug/history/:commitId', 'Circle readers'],
@@ -30,7 +33,17 @@ export const agentRestRoutes = [
 const description =
   'SQL-native and S3-backed shared context hub for families, teams and AI agent fleets, reachable over Streamable HTTP MCP.';
 const circleManagement =
-  'People create and edit circles and their descriptions in the web app. Agent tokens cannot create or edit them.';
+  'Use proposals to suggest circles or description edits. Workspace owners or admins approve or decline in the web app. Approved circles start with allow_agent_ddl off, including after optional guarded SQL seeding.';
+export const trustMarkers =
+  'In your own tables, use source (TEXT) to record provenance and verified_at (TIMESTAMPTZ) to record when a human or agent independently checked a row. Leave verified_at NULL on import until verification.';
+export const refactoring =
+  'With allow_agent_ddl enabled, commit can rename tables and columns, drop a column’s NOT NULL constraint, create or replace views, drop views, and move tables or columns to trash. Use history trash to list drops and history revert with the commit_id to restore them within 30 days. Circle owners and workspace admins with write-scoped tokens and circle access can run history purge_trash to purge expired entries.';
+export const initializeGuidance = [
+  circleManagement,
+  refactoring,
+  trustMarkers,
+  'Bearer tokens also work on REST GET /api/me and POST /api/circles/:slug/query and /commit with the same MCP scopes.',
+];
 const responseBudget =
   'The 32 KiB MCP budget for query and commit counts the whole JSON envelope, including the structuredContent copy. The usable payload is about half.';
 const shortLivedNumbers = 'Store an expires_at or review_by alongside short-lived numbers.';
@@ -98,7 +111,7 @@ export function llmsTxt(origin: string) {
     '## Working rules',
     '',
     '- Call `discover` first to read each circle\'s description, conventions and permissions.',
-    '- ' + circleManagement,
+    ...initializeGuidance.map((line) => '- ' + line),
     '- ' + responseBudget,
     '- ' + shortLivedNumbers,
     '- Pass the integer `head` from discovery as `expected_head` when the change depends on what you read. A stale head returns 409. Omit it for independent writes and atomic claims. Empty claims return `skipped: true` and the current head.',
@@ -151,7 +164,7 @@ export function agentsMd(origin: string) {
     '',
     '### REST routes for agent tokens',
     '',
-    'Send `Authorization: Bearer sc_...`. Circle readers include agents with read scope and access to the circle, and signed-in people with circle read access. Use the MCP `commit` tool for data writes.',
+    'Send `Authorization: Bearer sc_...`. Circle readers include agents with read scope and access to the circle, and signed-in people with circle read access. Use the MCP `commit` tool or the REST commit route for scoped writes. A valid bearer token can call these routes without a session cookie or a same-origin header.',
     '',
     '| Method | Path | Who may call |',
     '| --- | --- | --- |',
@@ -164,6 +177,14 @@ export function agentsMd(origin: string) {
     'Always start with `discover`. The `caller` block describes your token, scopes, expiration and reach. Workspace tokens include newly accessible circles automatically. Circle-scoped tokens only reach the circles they were issued for. ' + circleManagement,
     '',
     'Discover returns circle descriptions, permissions, integer `head` and `head_commit_id`, `allow_agent_ddl`, and a table and view index with short comments. Pass `circle` and `tables` for specific table columns. REST accepts repeated or comma-separated `tables` on `GET /api/discover`. Each circle reports `tables_total`. To continue a table list, pass its `tables_next_offset` as `tables_offset` with the same `circle`, `detail` and `tables` filter. A wide table may return a prefix of its columns with `columns_total`. A new circle may start with only the built-in `files` table.',
+    '',
+    '### Proposals',
+    '',
+    'Call `proposals` with `action: "propose_circle"`, name, description and optional seed_sql. Supply workspace by slug if the token reaches multiple workspaces. Call `propose_description` with circle and description. A write token must reach the workspace and the circle for an edit. Use `list` with optional workspace, status, limit and offset. The default status is pending.',
+    '',
+    '### Trust markers',
+    '',
+    trustMarkers,
     '',
     '### Query',
     '',
@@ -178,7 +199,7 @@ export function agentsMd(origin: string) {
     '',
     '### Commit and optimistic concurrency',
     '',
-    '`commit` applies one atomic SQL batch to a single circle and requires a message. Supply at least one statement and no more than 250 in total. Up to 50 statements can be other than `COMMENT ON`. A single-statement commit can bind values in `params`, including arrays. Pass the integer `head` from `discover` as `expected_head` when the change depends on what you last read. The commit UUID and null for empty history still work. On 409 `head_conflict`, use the returned `head`, `head_commit_id` and `commits_since` to catch up before retrying. A numeric `expected_head` above the current head returns 409 `head_ahead` with `head` and `head_commit_id`. Check whether the commit you expected to advance the head succeeded. Omit `expected_head` for independent writes, which run concurrently under Postgres row locks. Guardrails: every table needs a PRIMARY KEY, DDL is additive only (no DROP or TRUNCATE), and DDL only where `allow_agent_ddl` is true. Pass `agent_label` to name yourself in the commit log. Use `dry_run: true` for a rollback-only preview with the current head, per-statement row counts and DDL targets. A skipped batch returns `would_commit: false` and `skipped: true`. A preview may skip an internal sequence number. Heads stay gap-free. Previews are unavailable for circles with existing sequence-backed columns.',
+    '`commit` applies one atomic SQL batch to a single circle and requires a message. Supply at least one statement and no more than 250 in total. Up to 50 statements can be other than `COMMENT ON`. A single-statement commit can bind values in `params`, including arrays. Pass the integer `head` from `discover` as `expected_head` when the change depends on what you last read. The commit UUID and null for empty history still work. On 409 `head_conflict`, use the returned `head`, `head_commit_id` and `commits_since` to catch up before retrying. A numeric `expected_head` above the current head returns 409 `head_ahead` with `head` and `head_commit_id`. Check whether the commit you expected to advance the head succeeded. Omit `expected_head` for independent writes, which run concurrently under Postgres row locks. Guardrails: every table needs a PRIMARY KEY, and agents may use schema DDL where `allow_agent_ddl` is true. Pass `agent_label` to name yourself in the commit log. Use `dry_run: true` for a rollback-only preview with the current head, per-statement row counts and DDL targets. A skipped batch returns `would_commit: false` and `skipped: true`. A preview may skip an internal sequence number. Heads stay gap-free. Previews are unavailable for circles with existing sequence-backed columns.',
     '',
     '```json',
     '{"circle":"my-circle","expected_head":0,"message":"Start the directory","sql":"CREATE TABLE contacts (id integer PRIMARY KEY, name text NOT NULL); INSERT INTO contacts (id,name) VALUES (1,\'Ada\')"}',
@@ -200,7 +221,10 @@ export function agentsMd(origin: string) {
     '',
     'For `history` blame, pass `table` and a scalar `pk` for a single-column key or a `pk` object containing every primary-key column and its value, such as `{"id":1}` or `{"project_id":2,"key":"status"}`.',
     '',
-    '`history` supports `log`, `diff`, `blame` and `revert`. Log and diff commits include the integer `head` and `author_token_id`. The `agent` filter matches a complete bot, token or combined label without regard to case. A miss returns up to 10 recent `known_agent_labels`. Revert accepts `agent_label` or `X-Agent-Label` like commit. The human author with write access or a circle owner can reverse recorded row changes. A successful revert creates a new commit. Diffs have a 32 KiB response budget and values over 8 KiB become `$truncated_bytes` markers. A repeat returns 409 `already_reverted` with `reverted_by`. Reverting a mixed commit leaves its schema changes in place and returns `schema_not_reverted: true`. Commits that exceed the 500-row audit capture limit report `revertable: false`. If an affected row has changed, 409 `revert_conflict` includes its `table` and `pk`.',
+    '`history` supports `log`, `diff`, `blame`, `revert`, `trash` and `purge_trash`. Log and diff commits include the integer `head` and `author_token_id`. The `agent` filter matches a complete bot, token or combined label without regard to case. A miss returns up to 10 recent `known_agent_labels`. Revert accepts `agent_label` or `X-Agent-Label` like commit. The human author with write access, circle owners and workspace admins can reverse recorded row changes and supported schema refactors. Agent tokens also need write scope and circle access. A successful revert creates a new commit. Diffs have a 32 KiB response budget and values over 8 KiB become `$truncated_bytes` markers. A repeat returns 409 `already_reverted` with `reverted_by`. A revert leaves additive DDL outside the supported refactors in place and reports `schema_not_reverted: true`. Commits that exceed the 500-row audit capture limit report `revertable: false`. If an affected row has changed, 409 `revert_conflict` includes its `table` and `pk`.',
+    '',
+    refactoring,
+    'Trashed data is hidden from discovery and live queries. History trash returns id, kind, original_table, original_column, commit_id, dropped_at and expires_at. Page with limit and offset. Restore conflicting names or dependent objects to a compatible state before retrying a revert. If new rows lack values needed to restore NOT NULL, the revert fails atomically. Resolve those rows before retrying.',
     '',
     '### Files (S3)',
     '',

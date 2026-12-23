@@ -50,7 +50,7 @@ test('wildcard detection distinguishes column expansion from expressions', async
 
 test('SQL guard distinguishes unsupported commands from column names', async () => {
   const commands = [
-    ['DROP TABLE "campaigns"', 'DROP TABLE'],
+    ['DROP TABLE "campaigns" CASCADE', 'DROP TABLE'],
     ['GRANT SELECT ON campaigns TO someone', 'GRANT'],
     ['COPY campaigns TO STDOUT', 'COPY'],
     ['CREATE RULE r AS ON UPDATE TO campaigns DO NOTHING', 'CREATE RULE'],
@@ -63,7 +63,7 @@ test('SQL guard distinguishes unsupported commands from column names', async () 
     ['ALTER TABLE "campaigns" DISABLE RULE "r"', 'ALTER TABLE DISABLE RULE'],
     ['ALTER TABLE "campaigns" DISABLE TRIGGER "t"', 'ALTER TABLE DISABLE TRIGGER'],
     ['ALTER TABLE "campaigns" ENABLE REPLICA RULE "r"', 'ALTER TABLE ENABLE REPLICA RULE'],
-    ['ALTER TABLE "campaigns" RENAME COLUMN "owner" TO other', 'ALTER TABLE RENAME'],
+    ['ALTER TABLE "campaigns" RENAME COLUMN "owner" TO other, ADD COLUMN ignored text', 'ALTER TABLE RENAME'],
     ['ALTER TABLE "campaigns" ATTACH PARTITION "child" DEFAULT', 'ALTER TABLE ATTACH PARTITION'],
     ['ALTER TABLE "campaigns" DETACH PARTITION "child"', 'ALTER TABLE DETACH PARTITION'],
     ['ALTER TABLE "campaigns" ADD COLUMN "rule" text, OWNER TO someone', 'ALTER TABLE OWNER TO'],

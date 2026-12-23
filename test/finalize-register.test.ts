@@ -150,6 +150,7 @@ test('discover reports freshness per circle in structuredContent and the text in
   // The blank circle has no commits, no files table and no stale view.
   assert.deepEqual((await blank.run('discover')).circles[0].freshness, { last_commit_at: null, stale_count: null, stale_reason: 'no_v_stale_queue', unregistered_files_count: null });
   const head = first.head_commit_id;
+  await t.a('/circles/' + docs.circle.id, 'PATCH', { allow_agent_ddl: true });
   await docs.run('commit', {
     message: 'stale view', expected_head: head,
     sql: "CREATE TABLE items(id text PRIMARY KEY, review_by timestamptz); CREATE VIEW v_stale_queue AS SELECT id FROM items WHERE review_by < now(); INSERT INTO items VALUES ('a','2020-01-01'),('b','2999-01-01'),('c','2020-01-02'); INSERT INTO files(file_id,title) VALUES ('" + id + "','Reg')",

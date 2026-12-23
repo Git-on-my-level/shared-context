@@ -1962,15 +1962,50 @@ function pulseList(pulse, showCircle = true) {
 function pulseCard(pulse) {
   return h('section', { class: 'card flush' }, cardHead('Recent commits', { pad: true }), pulseList(pulse));
 }
+function proposalCard(proposals, seq) {
+  const card = $('#circle-proposals').content.firstElementChild.cloneNode(true);
+  const list = card.querySelector('ul');
+  for (const proposal of proposals) {
+    const action = async (decision) => {
+      approve.disabled = decline.disabled = true;
+      try {
+        await api('proposals/' + enc(proposal.id) + '/' + decision, 'POST', {});
+        if (!current(seq)) return;
+        toast(decision === 'approve' ? 'Proposal approved' : 'Proposal declined');
+        if (decision === 'approve') await refreshMe();
+        await route();
+      } catch (error) {
+        if (!current(seq)) return;
+        toast(error.message);
+        approve.disabled = decline.disabled = false;
+      }
+    };
+    const approve = h('button', { type: 'button', onclick: () => action('approve') }, 'Approve');
+    const decline = h('button', { type: 'button', class: 'secondary', onclick: () => action('decline') }, 'Decline');
+    list.append(h('li', { class: 'proposal-row' },
+      h('div', { class: 'proposal-copy' },
+        h('h3', null, proposal.kind === 'create_circle' ? 'Create ' + proposal.name : 'Edit description for ' + proposal.circle_name),
+        h('p', { class: 'proposal-description' }, proposal.description || 'Empty description'),
+        h('small', null, proposal.proposed_by_label || 'Workspace member', proposal.has_seed_sql ? ' · Includes seed SQL' : '')),
+      h('div', { class: 'proposal-actions' }, approve, decline)));
+  }
+  return card;
+}
 async function viewOverview(seq) {
   const head = page('Overview', { subtitle: 'What is growing and what is going stale in ' + state.ws.name });
   if (!view.querySelector('.map-card')) mount(seq, head, skeleton(4, 'tiles'), skeleton(5));
-  const r = await api('workspaces/' + enc(state.ws.slug) + '/radar');
+  const base = 'workspaces/' + enc(state.ws.slug);
+  const [r, review] = await Promise.all([
+    api(base + '/radar'),
+    isAdmin() ? api(base + '/proposals') : null,
+  ]);
   if (!current(seq)) return;
+  const pending = review?.proposals.length ? [proposalCard(review.proposals, seq)] : [];
   if (!r.circles.length) {
     return mount(
       seq,
       head,
+      ...pending,
       isAdmin()
         ? emptyState('radar', 'Nothing to map yet', 'Create a circle, then connect an agent. What it stores shows up here.', h('button', { type: 'button', onclick: () => editCircle() }, icon('plus'), 'New circle'))
         : emptyState('radar', 'Nothing to map yet', 'Ask an admin of ' + state.ws.name + ' to add you to a circle.'),
@@ -1987,7 +2022,7 @@ async function viewOverview(seq) {
     tile('Commits this week', num(t.commits_7d), num(t.commits_30d) + ' in the last 30 days'),
     overdue,
   );
-  mount(seq, head, tiles, mapCard(r), h('div', { class: 'overview-grid' }, treeCard(r), pulseCard(r.pulse)));
+  mount(seq, head, ...pending, tiles, mapCard(r), h('div', { class: 'overview-grid' }, treeCard(r), pulseCard(r.pulse)));
 }
 /* Circle drill-down: the same abstract shapes for one circle. */
 function stat(label, value, tone = '') {
@@ -2092,7 +2127,8 @@ function buildPrompt({ origin, workspaceName, workspaceSlug = '', circle = null,
     '- discover {circle?}: circles (none yet is fine; new ones appear automatically), conventions, permissions, schemas, row counts, recent commits, head_commit_id',
     '- query {circle | circles[], sql, params?}: one SELECT with $1 params; across circles use slug.table, hyphens → underscores; max 500 rows / 32 KiB',
     '- commit {circle, message, sql, expected_head, agent_label?}: one atomic SQL batch in one circle; see SQL guardrails below. Sharing a token with other bots? Pass agent_label (your bot name) so commits show who wrote them',
-    '- history {circle, action: log|diff|blame|revert, commit_id?, table?, pk?}: revert makes a new commit and reverses row changes only',
+    '- proposals: suggest a circle or description edit for a workspace owner or admin to approve.',
+    '- history {circle, action: log|diff|blame|revert|trash|purge_trash, commit_id?, table?, pk?}: revert recorded row changes and supported schema refactors',
     '- files {action: request_upload|finalize_upload|get_download_url|list|delete}: request a PUT URL, PUT the bytes, finalize_upload (add register: {} to also save the row in the circle’s files table; optional sha256 is verified); download URLs expire; list shows which files are registered, delete removes one. Then register the file_id in the circle’s built-in files table (see below)',
     '',
     '## How circles work',
@@ -2102,10 +2138,10 @@ function buildPrompt({ origin, workspaceName, workspaceSlug = '', circle = null,
     '- Once tables exist, extend them instead of adding more. Put a short note about each table’s meaning in the circle purpose or a commit message.',
     '',
     '## SQL guardrails',
-    '- Every table needs a PRIMARY KEY. Additive DDL and row changes only: no DROP or TRUNCATE; add columns instead of renaming.',
+    '- Every table needs a PRIMARY KEY. Supported schema refactors include table and column renames, dropping NOT NULL, replacing and dropping views, and moving tables and columns to trash for 30 days.',
     '- Intra-circle foreign keys (REFERENCES / FOREIGN KEY) are supported and enforced. Violations return 409 constraint_violation (23503), including when reverting a parent row that a child still references. Cross-schema references are blocked.',
     '- Avoid reserved or blocked names: use owned_by, not owner.',
-    '- DDL works where discover shows allow_agent_ddl: true (the default for new circles). If a statement is rejected, read the error and adjust; nothing was written.',
+    '- DDL works where discover shows allow_agent_ddl: true. If a statement is rejected, read the error and adjust; nothing was written.',
     '',
     '## First run',
     '1. Call discover' + (circle ? ' ' + JSON.stringify({ circle: circle.id }) : '') + '.',
