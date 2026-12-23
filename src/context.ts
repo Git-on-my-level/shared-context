@@ -207,7 +207,8 @@ export async function context(
     return done;
   };
   const actor = 'agent:' + agent.id;
-  const circles = (await db.memberships(p, true)).filter(
+  const memberships = await db.memberships(p, true);
+  const circles = memberships.filter(
     (c) => agent.scopes.includes('read') && reaches(agent, c),
   );
   // Radar telemetry must never fail the call it describes.
@@ -234,6 +235,7 @@ export async function context(
     r: Register,
     commitControls: { expected_head?: ExpectedHead; agent_label?: string } = {},
   ) {
+    let registration: { done: Awaited<ReturnType<typeof write>>; register_note?: string };
     try {
       await q('SAVEPOINT register_file');
       try {
@@ -242,9 +244,8 @@ export async function context(
         const done = await write(q, c, p, { circle: c.id, message: 'Register file ' + file.filename, sql, expected_head: commitControls.expected_head },
           commitControls.agent_label,
         );
-        await committed(c, done);
         await q('RELEASE SAVEPOINT register_file');
-        return { registered: true as const, commit_id: done.commit_id, head: done.head, ...notes };
+        registration = { done, ...notes };
       } catch (error) {
         await q('ROLLBACK TO SAVEPOINT register_file').catch(() => undefined);
         await q('RELEASE SAVEPOINT register_file').catch(() => undefined);
@@ -264,6 +265,9 @@ export async function context(
         ...(typeof head === 'number' ? { head, commits_since } : {}),
       };
     }
+    const { done, ...notes } = registration;
+    await committed(c, done);
+    return { registered: true as const, commit_id: done.commit_id, head: done.head, ...notes };
   }
   async function files(input: FileAction) {
     if (input.action === 'request_upload') {
@@ -529,16 +533,13 @@ export async function context(
           ...caller, reach: { workspace: found(workspace).slug },
         });
       }
-      const workspaceIds = [...new Set(circles.map((c) => c.workspace_id))];
-      const [{ count }] = workspaceIds.length ? await q<{ count: number }>(
-        'SELECT count(*)::int AS count FROM circles WHERE workspace_id=ANY($1::uuid[]) AND NOT (id=ANY($2::uuid[]))',
-        [workspaceIds, agent.allowed_circle_ids],
-      ) : [{ count: 0 }];
+      const workspaceIds = new Set(circles.map((c) => c.workspace_id));
+      const count = memberships.filter((c) => !c.archived_at && workspaceIds.has(c.workspace_id) && !reaches(agent, c)).length;
       return discoverCircles(q, selected, agent, key, detail, names, tablesOffset, circles, {
         ...caller,
         reach: { circles: circles.map((c) => c.slug) },
         other_circles_count: count,
-        ...(count ? { hint: 'ask the human to re-issue this token with workspace access to include them' } : {}),
+        ...(count ? { hint: 'ask the human to re-issue this token with access to the circles you need' } : {}),
       });
     },
     async query(input: z.infer<typeof query>) {

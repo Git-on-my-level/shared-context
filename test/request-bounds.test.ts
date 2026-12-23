@@ -57,6 +57,34 @@ test('human readers can fetch REST commit diffs and other sessions cannot', asyn
   await f.api(await f.login('admin@example.test'))(path, 'GET', undefined, 403);
 });
 
+test('single-circle changes counts commas in both arrays at the maximum page limit', async () => {
+  const f = await setup();
+  await f.commit('CREATE TABLE items(id int PRIMARY KEY)', 'Schema');
+  for (let i = 1; i < 100; i++) await f.commit('INSERT INTO items VALUES (' + i + ')', 'Row');
+  const path = '/circles/family/changes';
+  const baseline = await f.a(path + '?limit=50');
+  assert.equal(baseline.commits.length, 50);
+  // Tune the first 50 entries to overflow by a few bytes, well below the 98 bytes of commas.
+  const budget = 32 * 1024;
+  const padding = Math.ceil((budget - bytes({ ...baseline, truncated: true })) / 2) + 2;
+  const pad = f.sql.prepare('UPDATE commits SET message=message || ? WHERE circle_id=? AND seq<=?');
+  pad.run('x'.repeat(Math.floor(padding / 50)), f.circle.id, 50);
+  pad.run('x'.repeat(padding % 50), f.circle.id, 1);
+
+  const response = await f.request('/api' + path + '?limit=100', { headers: { cookie: f.cookie } });
+  assert.equal(response.status, 200);
+  const body = await response.text();
+  assert.ok(Buffer.byteLength(body) <= budget);
+  const page = JSON.parse(body);
+  assert.equal(page.current_head, 100);
+  assert.equal(page.truncated, true);
+  assert.equal(page.has_more, true);
+  assert.equal(page.next_since_head, 49);
+  assert.equal(page.commits.length, 49);
+  assert.deepEqual(page.changes, page.commits);
+  assert.equal((await f.a(path + '?limit=100&since_head=49')).commits[0].head, 50);
+});
+
 test('history and changes bound legacy messages and continue after the last returned head', async () => {
   const f = await setup();
   await f.commit('CREATE TABLE items(id int PRIMARY KEY)');

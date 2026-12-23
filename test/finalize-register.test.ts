@@ -2,6 +2,7 @@ import { test } from './runner.ts';
 import assert from 'node:assert/strict';
 import { appFixture, setupAgent, setup, file } from './fixture.ts';
 import { openPglite } from '../dev/pglite.ts';
+import type { Database, Query } from '../src/model.ts';
 
 async function circles() {
   const s = await setup();
@@ -239,6 +240,22 @@ test('registration adapts to hand-made files tables and reports all preflight pr
     assert.equal(noTags.registered, true);
     assert.match(noTags.register_note, /no tags column/);
 
+    const generated = await custom('generated-columns', 'CREATE TABLE files(file_id uuid PRIMARY KEY, title text)');
+    const [{ schema_name }] = (await pg.query<{ schema_name: string }>(
+      "SELECT schema_name FROM circles WHERE slug='generated-columns'",
+    )).rows;
+    await pg.exec(`ALTER TABLE "${schema_name}".files
+      ADD COLUMN mime_type text GENERATED ALWAYS AS ('text/plain'::text) STORED NOT NULL,
+      ADD COLUMN notes text GENERATED ALWAYS AS (upper(title)) STORED NOT NULL,
+      ADD COLUMN title_length int GENERATED ALWAYS AS (length(title)) STORED NOT NULL`);
+    assert.equal((await generated('discover', { detail: 'summary' })).circles[0].freshness.files_table_issue, undefined);
+    const computed = await upload(generated, { title: 'Plan', notes: 'ignored' });
+    assert.equal(computed.registered, true);
+    const patch = await generated('files', { action: 'finalize_upload', file_id: computed.file_id, register: { title: 'Revised', notes: 'ignored' } });
+    assert.equal(patch.registered, true);
+    assert.deepEqual((await generated('query', { sql: 'SELECT title, mime_type, notes, title_length FROM files' })).rows,
+      [{ title: 'Revised', mime_type: 'text/plain', notes: 'REVISED', title_length: 7 }]);
+
     const strict = await custom('strict',
       'CREATE TABLE files(file_id uuid PRIMARY KEY, title int, kind text NOT NULL, category text NOT NULL)');
     const discovery = await strict('discover', { detail: 'summary' });
@@ -251,6 +268,60 @@ test('registration adapts to hand-made files tables and reports all preflight pr
       'kind is NOT NULL without a default', 'category is NOT NULL without a default'])
       assert.ok(incompatible.register_error.includes(problem), incompatible.register_error);
     assert.deepEqual((await strict('query', { sql: 'SELECT file_id FROM files' })).rows, []);
+  } finally {
+    await pg.close();
+  }
+});
+
+test('a failed registration savepoint release leaves the upload ready without commit side effects', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    let failRelease = false;
+    let webhookLookups = 0;
+    const controlled: Database = {
+      transaction(fn, readOnly) {
+        return database.transaction((db) => {
+          const query: Query = async (sql, ...args) => {
+            if (sql.startsWith('SELECT DISTINCT circle_id FROM circle_webhooks')) webhookLookups++;
+            if (failRelease && sql === 'RELEASE SAVEPOINT register_file') {
+              failRelease = false;
+              return db.query('SELECT 1 / 0');
+            }
+            return db.query(sql, ...args);
+          };
+          return fn({ ...db, query });
+        }, readOnly);
+      },
+    };
+    const f = await setupAgent(appFixture(controlled));
+    const initial = await f.commit('CREATE TABLE files(file_id uuid PRIMARY KEY, title text)');
+    await f.run('webhooks', { action: 'create', url: 'https://receiver.example.com/register', ignore_self: false });
+    const up = await f.run('files', { action: 'request_upload', ...file });
+    f.objects.set(up.upload_url.split('/put/')[1], file.size_bytes);
+    const commitUsage = async () => (await pg.query<{ n: string }>(
+      'SELECT sum(commits)::bigint AS n FROM usage_daily WHERE token_id=$1', [f.token.id],
+    )).rows[0].n;
+    const before = await commitUsage();
+    const lookups = webhookLookups;
+    const input = { action: 'finalize_upload', file_id: up.file_id, register: {} };
+    failRelease = true;
+    const failed = await f.run('files', input);
+    assert.equal(failed.status, 'ready');
+    assert.equal(failed.registered, false);
+    assert.match(failed.register_error, /division by zero/);
+    assert.equal(webhookLookups, lookups);
+    assert.equal(await commitUsage(), before);
+    assert.equal(f.deliveries.length, 0);
+    assert.deepEqual((await f.run('query', { sql: 'SELECT file_id FROM files' })).rows, []);
+    assert.equal((await f.run('discover')).circles[0].head, initial.head);
+
+    const retried = await f.run('files', input);
+    assert.equal(retried.registered, true);
+    assert.equal(retried.head, initial.head + 1);
+    assert.equal(webhookLookups, lookups + 1);
+    assert.equal(Number(await commitUsage()), Number(before) + 1);
+    assert.equal(f.deliveries.length, 1);
+    assert.equal(JSON.parse(f.deliveries[0].body).commit_id, retried.commit_id);
   } finally {
     await pg.close();
   }

@@ -61,7 +61,7 @@ type FileColumn = { name: string; type: string; required: boolean; unique_key: b
 export function filesColumns(q: Query, schema: string) {
   return q<FileColumn>(
     `SELECT a.attname AS name,format_type(a.atttypid,a.atttypmod) AS type,
-      a.attnotnull AND NOT a.atthasdef AND a.attidentity='' AS required,
+      a.attnotnull AND NOT a.atthasdef AND a.attidentity='' AND a.attgenerated='' AS required,
       a.attgenerated<>'' OR a.attidentity='a' AS generated,
       EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid=t.oid AND i.indisunique
         AND i.indisvalid AND i.indimmediate AND i.indpred IS NULL
@@ -94,23 +94,29 @@ function registrationProblems(columns: FileColumn[], supplied: Set<string>) {
 
 // Fields left out of register keep their stored value.
 export function registerSql(columns: FileColumn[], file: { id: string; filename: string; mime_type: string }, r: Register) {
-  const set: [string, string][] = [];
-  if (columns.some((col) => col.name === 'mime_type')) set.push(['mime_type', literal(file.mime_type)]);
-  if (r.title !== undefined) set.push(['title', literal(r.title)]);
-  const tags = columns.find((col) => col.name === 'tags');
-  if (r.tags !== undefined && tags) set.push(['tags', tags.type.endsWith('[]')
+  const generated = new Set(columns.filter((col) => col.generated).map((col) => col.name));
+  const supplied: [string, string][] = [];
+  if (columns.some((col) => col.name === 'mime_type')) supplied.push(['mime_type', literal(file.mime_type)]);
+  if (r.title !== undefined) supplied.push(['title', literal(r.title)]);
+  const tags = columns.find((col) => col.name === 'tags' && !col.generated);
+  if (r.tags !== undefined && tags) supplied.push(['tags', tags.type.endsWith('[]')
     ? 'ARRAY[' + r.tags.map(literal).join(',') + ']::text[]'
     : literal(r.tags.join(','))]);
-  if (r.owned_by !== undefined) set.push(['owned_by', literal(r.owned_by)]);
-  if (r.notes !== undefined) set.push(['notes', literal(r.notes)]);
-  const cols = [['file_id', literal(file.id)], ['title', literal(r.title ?? file.filename)], ...set.filter(([c]) => c !== 'title')];
+  if (r.owned_by !== undefined) supplied.push(['owned_by', literal(r.owned_by)]);
+  if (r.notes !== undefined) supplied.push(['notes', literal(r.notes)]);
+  const set = supplied.filter(([name]) => !generated.has(name));
+  const cols = [['file_id', literal(file.id)]];
+  if (!generated.has('title')) cols.push(['title', literal(r.title ?? file.filename)]);
+  cols.push(...set.filter(([name]) => name !== 'title'));
   const problems = registrationProblems(columns, new Set(cols.map(([name]) => name)));
   if (problems.length)
     throw new Problem(400, 'Incompatible files table: ' + problems.join('; '), { code: 'files_table_incompatible' });
   return {
     sql: 'INSERT INTO files(' + cols.map(([c]) => c).join(',') + ') VALUES (' + cols.map(([, v]) => v).join(',') + ')' +
       ' ON CONFLICT (file_id) DO ' + (set.length ? 'UPDATE SET ' + set.map(([c]) => c + '=EXCLUDED.' + c).join(',') : 'NOTHING'),
-    ...(r.tags !== undefined && !tags ? { register_note: 'Skipped tags because the files table has no tags column.' } : {}),
+    ...(r.tags !== undefined && !tags ? { register_note: generated.has('tags')
+      ? 'Skipped tags because the files table generates them.'
+      : 'Skipped tags because the files table has no tags column.' } : {}),
   };
 }
 
@@ -167,9 +173,10 @@ export async function freshness(q: Query, c: Circle, tables: { name: string; kin
   const stale_reason: StaleReason | undefined = stale !== null ? undefined : has('v_stale_queue', 'view') ? 'unavailable' : 'no_v_stale_queue';
   const problems = has('files', 'table') ? await probe(q, 'fresh_files_columns', async () => {
     const columns = await filesColumns(q, c.schema_name);
-    const supplied = new Set(['file_id', 'title']);
+    const supplied = new Set(['file_id']);
+    if (!columns.some((col) => col.name === 'title' && col.generated)) supplied.add('title');
     for (const col of columns)
-      if (col.name === 'mime_type' || (col.required && ['tags', 'owned_by', 'notes'].includes(col.name)))
+      if (!col.generated && (col.name === 'mime_type' || (col.required && ['tags', 'owned_by', 'notes'].includes(col.name))))
         supplied.add(col.name);
     return registrationProblems(columns, supplied);
   }) : null;

@@ -150,6 +150,8 @@ async function leave(q: Query) {
   await q('RESET ROLE');
   await q('SET LOCAL search_path = public');
 }
+const readTimeout = "SET LOCAL statement_timeout = '2000ms'";
+
 export async function read(
   q: Query,
   p: Principal,
@@ -169,7 +171,7 @@ export async function read(
     }
   const statement = guardQuery(sql, aliases);
   if (multi) await checkAmbiguousTables(q, selected, statement);
-  await q("SET LOCAL statement_timeout = '2000ms'");
+  await q(readTimeout);
   if (mirror)
     await q("SELECT set_config('app.read_ids',$1,true)", [selected.map((c) => c.id).join(',')]);
   await identify(q, p);
@@ -236,6 +238,7 @@ export async function log(q: Query, c: Circle, input: History, metadata: Record<
         lower(regexp_replace(author_agent_label,'^.* \\(([^()]+)\\)$','\\1')))
     )
   )`;
+  if (input.agent !== undefined) await q(readTimeout);
   const commits = await q<Record<string, unknown> & { truncated: boolean; head: number | string }>(
     `SELECT seq AS head,${summary} FROM commits h WHERE circle_id=$1 AND ($2::text IS NULL OR author_email=$2 OR lower(author_agent_label)=lower($2))
     ${agentFilter}
@@ -581,8 +584,8 @@ const gateSql = `SELECT c.head_commit_id,c.allow_agent_ddl,c.archived_at,coalesc
 type PreviewStatement = { statement: number; row_count: number };
 type PreviewSchema = { statement: number; table: string };
 type PreviewResult = {
-  dry_run: true; would_commit: true; head: number; statements: PreviewStatement[]; schema_changes: PreviewSchema[];
-};
+  dry_run: true; head: number; statements: PreviewStatement[]; schema_changes: PreviewSchema[];
+} & ({ would_commit: true } | { would_commit: false; skipped: true });
 // Escape the transaction so the database rolls back even on successful validation.
 export class CommitPreview extends Error {
   readonly result: PreviewResult;
@@ -729,7 +732,8 @@ export async function write(
     // Surface deferred constraints just as COMMIT would, while the head and user rows are still locked.
     await q('SET CONSTRAINTS ALL IMMEDIATE');
     throw new CommitPreview({
-      dry_run: true, would_commit: true, head, statements: preview,
+      dry_run: true, head, statements: preview,
+      ...(skipped ? { would_commit: false, skipped: true } : { would_commit: true }),
       schema_changes: skipped ? [] : statements.flatMap((s, statement) => s.ddl ? [{ statement, table: s.table }] : []),
     });
   }
@@ -769,6 +773,7 @@ type CommitMetadata = {
 
 async function insertCommit(q: Query, circleId: string, p: Principal, meta: CommitMetadata) {
   const id = crypto.randomUUID();
+  // A rolled-back preview can consume a temporary sequence value. advanceHead assigns the gap-free public head.
   // parent_commit_id and created_at are set when the head moves, so history order matches the chain.
   await q(
     `INSERT INTO commits(id,circle_id,parent_commit_id,author_user_id,author_email,author_agent_label,author_token_id,

@@ -12,8 +12,12 @@ test('commit dry run executes DDL and row writes and rolls back the entire batch
       action: 'create', url: 'https://receiver.example.com/preview', ignore_self: false,
     });
     const count = async () => (await pg.query<{ n: string }>('SELECT count(*) AS n FROM commit_changes')).rows[0].n;
+    const temporarySequence = async () => (await pg.query<{ last_value: string }>(
+      'SELECT last_value FROM public.sc_commit_seq_tmp',
+    )).rows[0].last_value;
     const usage = (await pg.query('SELECT * FROM usage_daily ORDER BY token_id,circle_id')).rows;
     const audited = await count();
+    const before = await temporarySequence();
     const preview = await f.run('commit', {
       message: 'Preview batch', expected_head: initial.head, dry_run: true,
       sql: 'CREATE TABLE extra(id int PRIMARY KEY); INSERT INTO extra VALUES (1), (2); ' +
@@ -31,6 +35,35 @@ test('commit dry run executes DDL and row writes and rolls back the entire batch
     assert.equal(f.deliveries.length, 0);
     assert.equal((await f.run('discover')).circles[0].head, initial.head);
     assert.equal((await f.run('history', { action: 'log' })).commits.length, 1);
+    assert.equal(BigInt(await temporarySequence()), BigInt(before) - 1n);
+    const next = await f.commit('INSERT INTO items VALUES (3)');
+    assert.equal(next.head, initial.head + 1);
+    assert.equal(next.parent_commit_id, initial.commit_id);
+    assert.notEqual(next.commit_id, initial.commit_id);
+    assert.deepEqual((await f.run('changes', { since_head: initial.head })).commits.map(
+      ({ commit_id, head }: { commit_id: string; head: number }) => ({ commit_id, head }),
+    ), [{ commit_id: next.commit_id, head: next.head }]);
+  } finally {
+    await pg.close();
+  }
+});
+
+test('commit dry run reports a skipped batch just like the real commit', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = await setupAgent(appFixture(database));
+    const initial = await f.commit('CREATE TABLE items(id int PRIMARY KEY)');
+    for (const sql of ['DELETE FROM items WHERE id=1 RETURNING id', 'CREATE TABLE IF NOT EXISTS items(id int PRIMARY KEY)']) {
+      const args = { message: 'No changes', sql, expected_head: initial.head };
+      const real = await f.run('commit', args);
+      assert.equal(real.commit_id, null);
+      assert.equal(real.skipped, true);
+      assert.equal(real.head, initial.head);
+      assert.deepEqual(await f.run('commit', { ...args, dry_run: true }), {
+        dry_run: true, would_commit: false, skipped: real.skipped, head: real.head,
+        statements: [{ statement: 0, row_count: 0 }], schema_changes: [],
+      });
+    }
   } finally {
     await pg.close();
   }

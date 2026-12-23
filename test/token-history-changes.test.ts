@@ -141,9 +141,17 @@ test('history matches complete token and agent labels and lists recent distinct 
   assert.equal((await log('bot 11')).commits.length, 2);
   assert.equal((await log('WRITER (NIGHT) (BOT 11)')).commits.length, 2);
   for (const label of ['Writer', 'night', 'bot']) {
+    const start = f.calls.length;
     const missed = await log(label);
     assert.deepEqual(missed.commits, []);
     assert.deepEqual(missed.known_agent_labels, Array.from({ length: 10 }, (_, i) => 'Writer (night) (Bot ' + (11 - i) + ')'));
+    const calls = f.calls.slice(start);
+    for (const query of ['FROM commits h WHERE circle_id=', 'SELECT author_agent_label AS label FROM commits']) {
+      const index = calls.findIndex((sql) => sql.includes(query));
+      assert.ok(index >= 0, query);
+      assert.equal(calls.slice(0, index).findLast((sql) => sql.startsWith('SET LOCAL statement_timeout')),
+        "SET LOCAL statement_timeout = '2000ms'", query);
+    }
   }
 });
 
