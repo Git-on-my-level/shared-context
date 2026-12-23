@@ -250,10 +250,8 @@ test('OAuth authorize sends stale sessions back to Google and clears the cookie'
   assert.equal(signedOut.headers.get('location'), missing.headers.get('location'));
   assert.equal(new URL(signedOut.headers.get('location')!, origin).searchParams.get('next'), path);
   assert.match(signedOut.headers.get('set-cookie')!, /^__Host-sc=;.*Max-Age=0.*Path=\/.*Secure/i);
-  const fresh = await f.login();
-  f.env.ALLOWED_EMAILS = '';
-  const disallowed = await f.request(path, { headers: { cookie: fresh } });
-  assert.equal(disallowed.status, 302);
-  assert.equal(disallowed.headers.get('location'), missing.headers.get('location'));
-  assert.match(disallowed.headers.get('set-cookie')!, /Max-Age=0/);
+  const tampered = await f.request(path, { headers: { cookie: '__Host-sc=invalid.signature' } });
+  assert.equal(tampered.status, 302);
+  assert.equal(tampered.headers.get('location'), missing.headers.get('location'));
+  assert.match(tampered.headers.get('set-cookie')!, /Max-Age=0/);
 });
