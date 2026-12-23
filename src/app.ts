@@ -3,7 +3,7 @@ import { getMimeType } from 'hono/utils/mime';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import { api } from './api.ts';
-import { agentBearer, auth, hasSessionCookie, type Bindings, type Env } from './auth.ts';
+import { agentBearer, auth, bearer, hasSessionCookie, type Bindings, type Env } from './auth.ts';
 import { mcp } from './mcp.ts';
 import { bootstrap, exchangePath } from './bootstrap.ts';
 import { radarRoutes } from './radar.ts';
@@ -19,7 +19,7 @@ const tokenRoutes = agentRestRoutes.map(([method, path]) => ({
 }));
 const tokenRouteMessage = 'Agent tokens can use MCP and these REST routes: ' +
   agentRestRoutes.map(([method, path]) => method + ' ' + path).join(', ') +
-  '. Data writes go through the MCP commit tool.';
+  '. Data writes use the commit route or MCP commit tool.';
 
 function staticAsset(served: Response, contentType: string, cache: string) {
   const response = new Response(served.body, served);
@@ -51,18 +51,22 @@ export function createApp(
     // The bootstrap exchange is called by curl and authenticated only by its scb_ code.
     const form = (path === '/oauth/authorize' || path === '/auth/logout' || path.startsWith('/api/')) &&
       path !== exchangePath;
-    // Bearer-only requests to these agent routes carry no ambient credential.
-    const token = path.startsWith('/api/') && !c.req.header('cookie') && agentBearer(c);
+    const db = connect(c.env);
+    c.set('db', db);
+    const token = path.startsWith('/api/') && path !== exchangePath && !hasSessionCookie(c) && agentBearer(c);
     const method = c.req.method;
-    if (token && !(method === 'GET' && path === '/api/me') &&
-        !tokenRoutes.some((route) => route.method === method && route.path.test(path)))
+    const originAllowed = origin === c.env.APP_ORIGIN || (!origin && (!form || method === 'GET'));
+    if ((path === '/mcp' || form) && !originAllowed) {
+      // A token-shaped string alone never exempts a request from the browser origin check.
+      const principal = token ? await db.transaction((store) => bearer(c, store), true).catch((error) => {
+        if (error instanceof Problem && error.status === 401) return undefined;
+        throw error;
+      }) : undefined;
+      check(principal, 403, 'Invalid origin');
+      c.set('verifiedBearer', principal);
+    }
+    if (token && !tokenRoutes.some((route) => route.method === method && route.path.test(path)))
       throw new Problem(403, tokenRouteMessage, { code: 'use_mcp_or_token_route' });
-    if (path === '/mcp' || form)
-      check(
-        (!origin && (!form || method === 'GET' || token)) || origin === c.env.APP_ORIGIN,
-        403,
-        'Invalid origin',
-      );
     // A bare curl -X POST to the exchange sends no body and no Content-Type; any body it does send must be JSON.
     const bareExchange = path === exchangePath && !c.req.header('content-type');
     const emptyLifecycle = c.req.method === 'POST' &&
@@ -81,7 +85,6 @@ export function createApp(
       if (text.includes('\0') || containsNul(parsed)) return c.json({ error: nulInput }, 400);
     }
     c.set('usage', {});
-    c.set('db', connect(c.env));
     c.set('s3', objects(c.env));
     c.set('deliver', deliver);
     await next();

@@ -2954,3 +2954,42 @@ summary.tree-row:focus-visible {
     font-size: 16px;
   }
 }
+
+.proposal-card {
+  padding: 1rem;
+}
+.proposal-card h2,
+.proposal-row h3,
+.proposal-description {
+  margin: 0;
+}
+.proposal-list {
+  margin: 0.75rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+.proposal-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+  padding-block: 0.75rem;
+  border-top: 1px solid var(--line);
+}
+.proposal-row:last-child {
+  padding-bottom: 0;
+}
+.proposal-copy {
+  flex: 1 1 25rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.proposal-description {
+  margin-block: 0.25rem;
+  white-space: pre-wrap;
+}
+.proposal-actions {
+  display: flex;
+  gap: 0.5rem;
+}

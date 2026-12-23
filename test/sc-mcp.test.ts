@@ -30,7 +30,10 @@ async function mock(handler: Handler) {
     seen.push(entry);
     handler(entry, res);
   });
-  await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
+  await new Promise<void>((ok, fail) => {
+    server.once('error', fail);
+    server.listen(0, '127.0.0.1', ok);
+  });
   const port = (server.address() as { port: number }).port;
   return { seen, url: 'http://127.0.0.1:' + port, close: () => new Promise<void>((ok) => server.close(() => ok())) };
 }

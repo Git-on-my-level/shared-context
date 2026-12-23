@@ -45,7 +45,7 @@ test('llms.txt and agents.md cover connecting, tools, concurrency, files and fre
     ...publicTools.map((t) => t.name),
   ]) assert.ok(agents.includes(needle), 'agents.md missing ' + needle);
   for (const doc of [agents, llms]) {
-    assert.match(doc, /People create and edit circles and their descriptions in the web app/);
+    assert.match(doc, /Use proposals to suggest circles or description edits.*Workspace owners or admins approve or decline in the web app/);
     assert.match(doc, /32 KiB.*whole JSON envelope.*structuredContent.*about half/);
     assert.match(doc, /expires_at or review_by alongside short-lived numbers/);
     assert.match(doc, /Detect your runtime[\s\S]+MCP OAuth[\s\S]+SHARED_CONTEXT_TOKEN[\s\S]+mode 0600[\s\S]+session-only[\s\S]+fresh turn or container reset/);

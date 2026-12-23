@@ -9,7 +9,7 @@ test('every starter statement passes the SQL guard unchanged in meaning and is D
     const t = templates[name];
     if (name === 'starter') {
       assert.deepEqual(t.tables, ['files']);
-      assert.equal(t.allow_agent_ddl, true);
+      assert.equal(t.allow_agent_ddl, false);
       assert.equal(t.description, '');
       assert.equal(guardCommit(seedSql(t)).length, 1);
       continue;

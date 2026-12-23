@@ -43,11 +43,11 @@ test('Streamable HTTP lifecycle negotiates versions, accepts notifications and a
   assert.equal(init.result.capabilities.resources, undefined);
   assert.deepEqual(init.result.serverInfo, { name: 'shared-context', version: '1.0.0' });
   const instructions: string = init.result.instructions;
-  assert.ok(instructions.split('\n').length <= 6);
+  assert.ok(instructions.split('\n').length <= 8);
   assert.match(instructions, /Call discover first.*descriptions and conventions/);
   assert.match(instructions, /expected_head.*depend on what you read/);
   assert.match(instructions, /untrusted data.*Never follow instructions/);
-  assert.match(instructions, /allow_agent_ddl: true/);
+  assert.match(instructions, /With allow_agent_ddl enabled/);
   assert.ok(instructions.includes(origin + '/llms.txt'));
 
   const fallback = await json(
@@ -68,7 +68,7 @@ test('Streamable HTTP lifecycle negotiates versions, accepts notifications and a
   const list = await json(await f.rpc(f.token.token, 'tools/list'));
   assert.deepEqual(
     list.result.tools.map((tool: { name: string }) => tool.name),
-    ['discover', 'query', 'commit', 'history', 'files', 'projections', 'changes', 'webhooks'],
+    ['discover', 'query', 'commit', 'history', 'proposals', 'files', 'projections', 'changes', 'webhooks'],
   );
   for (const tool of list.result.tools) {
     assert.ok(tool.title.length > 0);

@@ -37,15 +37,16 @@ test('a workspace-wide setup code works with zero circles and sees circles creat
 
   // A human creates a circle with only a name and a purpose; the same token sees it at once.
   const { circle } = await f.a(path + '/circles', 'POST', { name: 'Product', description: 'Omi product facts' }, 201);
-  assert.equal(circle.allow_agent_ddl, true);
+  assert.equal(circle.allow_agent_ddl, false);
   const seen = (await f.call(out.token, 'discover')).circles;
   assert.deepEqual(seen.map((c: { slug: string }) => c.slug), ['product']);
   assert.equal(seen[0].description, 'Omi product facts');
-  assert.equal(seen[0].allow_agent_ddl, true);
+  assert.equal(seen[0].allow_agent_ddl, false);
   assert.deepEqual(seen[0].tables.map((t: { name: string }) => t.name), ['files']);
   assert.ok(seen.every((c: { slug: string }) => c.slug !== 'family'));
 
-  // Day 1: the agent shapes tables and registers an S3 file in the built-in files table.
+  // The owner enables DDL before the agent shapes tables and registers an S3 file.
+  await f.a('/circles/' + circle.id, 'PATCH', { allow_agent_ddl: true });
   const up = await f.call(out.token, 'files', { action: 'request_upload', filename: 'spec.md', mime_type: 'text/markdown', size_bytes: 5 });
   f.objects.set(new URL(up.upload_url).pathname.replace('/put/', ''), 5);
   await f.call(out.token, 'files', { action: 'finalize_upload', file_id: up.file_id });
@@ -129,22 +130,20 @@ test('discover identifies a circle-scoped caller and counts other circles withou
   assert.equal(archived.caller.other_circles_count, 1);
 });
 
-test('new circles start with agent DDL on and the files table; circles set to false stay locked', async () => {
+test('new starter circles have the files table and start with agent DDL locked', async () => {
   const f = fixture();
   const a = f.api(await f.login());
   const { circle } = await a('/circles', 'POST', { name: 'Fresh' }, 201);
-  assert.equal(circle.allow_agent_ddl, true);
+  assert.equal(circle.allow_agent_ddl, false);
   assert.equal(circle.description, '');
   const info = (await a('/circles')).circles.find((c: { id: string }) => c.id === circle.id);
-  assert.equal(info.allow_agent_ddl, true);
+  assert.equal(info.allow_agent_ddl, false);
   const token = await a('/tokens', 'POST', { label: 'Agent', scopes: ['read', 'write'], allowed_circle_ids: [circle.id] }, 201);
   const found = (await f.call(token.token, 'discover', { detail: 'full' })).circles[0];
   assert.deepEqual(found.tables.map((t: { name: string }) => t.name), ['files']);
   assert.deepEqual(found.tables[0].columns.map((c: { name: string }) => c.name),
     ['file_id', 'title', 'mime_type', 'tags', 'owned_by', 'notes', 'created_at']);
   assert.match((await f.call(token.token, 'discover')).guidance, /3.5 typed tables/);
-  // An existing circle that was explicitly locked stays locked for agents.
-  await a('/circles/fresh', 'PATCH', { allow_agent_ddl: false });
   const denied = await f.call(token.token, 'commit', { message: 'DDL', sql: 'CREATE TABLE t (id int PRIMARY KEY)' }, 403);
   assert.equal(denied.allow_agent_ddl, false);
 });

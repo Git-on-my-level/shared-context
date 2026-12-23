@@ -194,6 +194,7 @@ test('sweepExpiredPendingFiles removes old pending rows only, and request_upload
 
 test('discover puts a compact index in content[0].text and the full structure in structuredContent', async () => {
   const t = await starter();
+  await t.a('/circles/' + t.circle.id, 'PATCH', { allow_agent_ddl: true });
   const stmts = ['CREATE TABLE items (id text PRIMARY KEY, title text, status text, review_by text, notes text)'];
   for (let i = 0; i < 6; i++) stmts.push('CREATE TABLE t' + i + ' (id text PRIMARY KEY, a text, b text, c text, d text)');
   stmts.push('CREATE VIEW v_stale AS SELECT id FROM items');

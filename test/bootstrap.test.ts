@@ -86,7 +86,7 @@ test('bootstrap exchange rejects expired, unknown and malformed codes and suppor
   f.sql.exec(`UPDATE bootstrap_tokens SET expires_at='${new Date(Date.now() - 1000).toISOString()}'`);
   assert.match((await json(await exchange(f, expired.bootstrap_token), 410)).error, /expired/);
   await json(await exchange(f, 'scb_' + 'x'.repeat(43)), 401);
-  assert.equal((await json(await exchange(f, 'sc_' + 'x'.repeat(43)), 403)).code, 'use_mcp_or_token_route');
+  assert.deepEqual(await json(await exchange(f, 'sc_' + 'x'.repeat(43)), 401), { error: 'Invalid bootstrap token' });
   const missing = await json(await f.request('/api/tokens/exchange', { method: 'POST' }), 401);
   assert.match(missing.error, /Send the scb_ code as Authorization: Bearer <code>/);
   await json(await f.request('/api/tokens/exchange', {

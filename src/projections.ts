@@ -129,7 +129,7 @@ export async function createProjection(
 
   // Create the security_barrier view owned by the runtime login, resolving unqualified
   // table/view references strictly against source.schema_name.
-  await q('SET LOCAL search_path = ' + quote(source.schema_name));
+  await q('SET LOCAL search_path = ' + quote('w_' + source.schema_name) + ',' + quote(source.schema_name));
   await q(
     `CREATE VIEW ${quote(target.schema_name)}.${quote(viewName)} WITH (security_barrier=true) AS ${guarded}`,
   );

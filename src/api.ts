@@ -8,15 +8,17 @@ import {
 } from './webhooks.ts';
 import { createInvite, listInvites, preview, redeem } from './invites.ts';
 import { lockMembership, offboard, offboardCircle, revokePendingInvites } from './offboard.ts';
-import { createWorkspace, freeSlug, makeSlug, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
+import { createWorkspace, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
 import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
-import { read, write } from './engine.ts';
+import { CommitPreview, read } from './engine.ts';
+import { provisionCircle } from './circles.ts';
+import { decideProposal, listProposals, proposalInput, propose } from './proposals.ts';
 import { createProjection, boundProjections, formatProjection, revokeProjection, type ProjectionDetailRow } from './projections.ts';
 import { seedSql, templateList, templateName, templates } from './templates.ts';
 import { z } from 'zod';
 import {
-  discover, changesInput, validChangesSelection, circleInput, circleKey, resolveCircle, lockActiveCircle, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
-  fileList, Problem, query, scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
+  commit, discover, changesInput, validChangesSelection, circleInput, circleKey, resolveCircle, lockActiveCircle, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
+  fileList, query, scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
 type Operation = (c: Ctx, db: Store, p: Principal, outbox: CommitEvent[]) => Promise<unknown>;
@@ -90,33 +92,17 @@ async function createCircle(c: Ctx, db: Store, p: Principal) {
     target = memberships[0]?.slug ?? (await primaryWorkspace(db, p.user)).slug;
   }
   const w = await workspace(db, p.user, slug.parse(target));
-  const cid = crypto.randomUUID();
-  const handle = await freeSlug(db, 'circles', input.slug ?? makeSlug(input.name, 'circle-' + cid.slice(0, 8)), !!input.slug, w.id);
-  const schema = 'c_' + cid.replaceAll('-', '').slice(0, 12);
-  const role = 'role_' + schema;
-  await db.query(
-    `INSERT INTO circles(id,slug,name,description,schema_name,role_name,created_by,workspace_id,allow_agent_ddl)
-     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-    [cid, handle, input.name, input.description || template.description, schema, role, p.user.id, w.id,
-      input.allow_agent_ddl ?? template.allow_agent_ddl],
-  );
-  await db.query(
-    "INSERT INTO circle_members(circle_id,email,user_id,role,invited_by) VALUES($1,$2,$3,'owner',$3)",
-    [cid, p.user.email, p.user.id],
-  );
-  await db.query('SELECT public.sc_provision_circle($1,$2,$3)', [cid, schema, role]);
+  const seeds = template.statements.length ? [{
+    message: template.name === 'starter' ? 'Add the built-in files table' : `Start from the ${template.label} template`,
+    sql: seedSql(template),
+  }] : [];
+  const created = await provisionCircle(db, p, w.id, {
+    ...input, description: input.description || template.description,
+    allow_agent_ddl: input.allow_agent_ddl ?? template.allow_agent_ddl,
+  }, seeds);
   c.var.usage.workspace_id = w.id;
-  c.var.usage.circle_id = cid;
-  const created = found((await db.memberships(p)).find(x => x.id === cid));
-  if (!template.statements.length) return { circle: visible(created), template: template.name };
-  // One initial commit through the same guard and audit path agents use.
-  const seed = await write(db.query, created, p, {
-    message: template.name === 'starter' ? 'Add the built-in files table' : `Start from the ${template.label} template`, sql: seedSql(template), expected_head: null,
-  });
-  return {
-    circle: visible({ ...created, head_commit_id: seed.commit_id as string }),
-    template: template.name,
-  };
+  c.var.usage.circle_id = created.id;
+  return { circle: visible(created), template: template.name };
 }
 
 // Circle routes that agents may also call with their bearer token (curl pollers, webhook setup).
@@ -125,18 +111,23 @@ function viaToken(run: (hub: Hub, c: Ctx) => Promise<unknown>, readOnly = false,
   return async (c: Ctx) => {
     const outbox: CommitEvent[] = [];
     let principal: Principal | undefined;
-    const result = await c.var.db.transaction(async (db) => {
-      const p = await bearer(c, db, undefined, createPipe);
-      principal = p;
-      const hub = await context(db, p, c.var.s3, c.var.usage, c.req.header('x-agent-label'), {
-        sessionSecret: c.env.SESSION_SECRET,
-        outbox,
-      });
-      return run(hub, c);
-    }, readOnly);
-    scheduleUsage(c, principal);
-    scheduleWebhooks(c, outbox);
-    return c.json(result, createPipe ? 201 : 200);
+    try {
+      const result = await c.var.db.transaction(async (db) => {
+        const p = c.var.verifiedBearer ?? await bearer(c, db, undefined, createPipe);
+        principal = p;
+        const hub = await context(db, p, c.var.s3, c.var.usage, c.req.header('x-agent-label'), {
+          sessionSecret: c.env.SESSION_SECRET,
+          outbox,
+        });
+        return run(hub, c);
+      }, readOnly);
+      scheduleUsage(c, principal);
+      scheduleWebhooks(c, outbox);
+      return c.json(result, createPipe ? 201 : 200);
+    } catch (error) {
+      if (error instanceof CommitPreview) return c.json(error.result);
+      throw error;
+    }
   };
 }
 const either = (token: ReturnType<typeof viaToken>, session: ReturnType<typeof route>) => (c: Ctx) =>
@@ -260,6 +251,7 @@ const fileListQuery = fileList.extend({
   offset: z.preprocess((raw) => raw === undefined ? raw : Number(raw), fileList.shape.offset),
 });
 const circleQuery = query.omit({ circle: true, circles: true });
+const circleCommit = commit.omit({ circle: true });
 
 async function readableCircle(c: Ctx, db: Store, p: Principal) {
   const row = resolveCircle(await db.memberships(p, true), circleKey.parse(c.req.param('slug')));
@@ -288,6 +280,20 @@ export function api(app: Hono<Bindings>) {
       return { ...await read(db.query, p, [await readableCircle(c, db, p)], false, sql, params), untrusted_content: true };
     }, 200, true),
   ));
+  app.post('/api/circles/:slug/commit', viaToken(async (hub, c) => hub.commit({
+    ...circleCommit.parse(await c.req.json()), circle: circleKey.parse(c.req.param('slug')),
+  })));
+  app.post('/api/proposals', route(async (c, db, p) => propose(db, p, proposalInput.parse(await c.req.json()))));
+  app.get(scope + '/proposals', scoped(async (c, db, _, w) => {
+    const { limit, offset } = adminPage.parse({ limit: c.req.query('limit') ?? 50, offset: c.req.query('offset') });
+    return listProposals(db, [w.id], 'pending', Math.min(limit, 100), offset);
+  }));
+  for (const action of ['approve', 'decline'] as const) {
+    app.post('/api/proposals/:id/' + action, route(async (c, db, p) => {
+      check(!agentBearer(c), 403, 'Workspace owner or admin session required');
+      return decideProposal(db, p, id.parse(c.req.param('id')), action);
+    }));
+  }
   app.get(base, route(async (_, db, p) => ({ workspaces: await workspaces(db, p.user) })));
   app.post(base, route(async (c, db, p) => {
     const { name, slug } = workspaceInput.parse(await c.req.json());
@@ -412,9 +418,8 @@ export function api(app: Hono<Bindings>) {
 
   const me = route(async (c, db, p) => ({ user: p.user, circles: await listCircles(db, p, undefined, c.req.query('include_archived') === 'true') }));
   app.get('/api/me', (c) => {
-    if (!hasSessionCookie(c) && agentBearer(c))
-      throw new Problem(403, 'This route needs a signed-in person; agents use the MCP discover tool', { code: 'human_session_required' });
-    return me(c);
+    if (hasSessionCookie(c) || !agentBearer(c)) return me(c);
+    return viaToken((hub) => hub.me(), true)(c);
   });
   app.get('/api/circles', route(async (c, db, p) => ({ circles: await listCircles(db, p, undefined, c.req.query('include_archived') === 'true') })));
   app.get('/api/circles/:slug', route(async (c, db, p) => {

@@ -17,9 +17,9 @@ test('guard accepts additive statements and literals, blocks control commands, c
     ['contacts', 'contacts', 'people'],
   );
   for (const sql of [
-    'DROP TABLE t',
+    'DROP TABLE t CASCADE',
     'truncate t',
-    'ALTER TABLE t DROP COLUMN x',
+    'ALTER TABLE t DROP COLUMN x CASCADE',
     'GRANT SELECT ON t TO me',
     'REVOKE ALL ON t FROM me',
     'CREATE ROLE r',
@@ -68,7 +68,7 @@ test('MCP discovery, handshake, query plan, statement boundaries and limits', as
   const list = (await json(await rpc(token.token, 'tools/list'))).result.tools;
   assert.deepEqual(
     list.map((t: { name: string }) => t.name),
-    ['discover', 'query', 'commit', 'history', 'files', 'projections', 'changes', 'webhooks'],
+    ['discover', 'query', 'commit', 'history', 'proposals', 'files', 'projections', 'changes', 'webhooks'],
   );
   const result = await run('query', {
     sql: 'SELECT $1 AS x',
@@ -79,7 +79,7 @@ test('MCP discovery, handshake, query plan, statement boundaries and limits', as
   assert.ok(calls.includes('BEGIN TRANSACTION READ ONLY'));
   assert.ok(calls.includes("SET LOCAL statement_timeout = '2000ms'"));
   assert.ok(calls.some((s) => s.startsWith('SET LOCAL ROLE "role_c_')));
-  assert.ok(calls.some((s) => s.startsWith('SET LOCAL search_path = "c_')));
+  assert.ok(calls.some((s) => s.startsWith('SET LOCAL search_path = "w_c_')));
   await run('query', { sql: 'DELETE FROM t' }, 400);
   const response = await rpc(token.token, 'tools/call', {
     name: 'query',
