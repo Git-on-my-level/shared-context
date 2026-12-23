@@ -76,7 +76,7 @@ const workingWithOtherTeams = [
   '## Working with other teams',
   '',
   '- A workspace is the trust boundary. Workspace admins are root and can grant themselves circle access. Teams that need a hard boundary use separate workspaces. A circle is the unit of sharing.',
-  '- Circle owners manage access, editors write, and readers can read and register webhooks. Reverting a commit requires write access and either authorship or circle ownership.',
+  '- Circle owners manage access, editors write, and readers can read and register webhooks. The human author with write access, circle owners and workspace admins with circle access can revert a commit.',
   '- A token has a strict subset of its human’s authority. Workspace tokens follow that human’s circle memberships within one workspace. Revoking a token deletes its webhooks.',
   '- ' + tokenScopeGuidance,
   '- Use the integer `head` from `discover` and `commit` as a cursor. Pass it as `since_head` to `changes` or as `expected_head` for dependent writes. A 409 `head_conflict` or `head_ahead` includes the latest integer head. Empty non-DDL commits are skipped.',

@@ -319,7 +319,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
       from.delete(depth);
     check(depth >= 0 && depth <= 64, 400, 'Invalid SQL nesting');
     if (head === 'alter' && depth === 0 && name === ',' && !(next === 'add' && w[i + 2] === 'column'))
-      unsupported('ALTER TABLE ' + alterCommand(w.slice(i + 1)), 'Only ADD COLUMN is allowed.');
+      unsupported('ALTER TABLE ' + alterCommand(w.slice(i + 1)), 'Only ADD COLUMN can be chained in one ALTER TABLE statement.');
     if (name === 'current_setting' && next === '(')
       check(
         prev !== '.' &&
