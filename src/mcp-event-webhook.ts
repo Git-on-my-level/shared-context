@@ -52,6 +52,7 @@ async function verify(send:VerifiedEventTransport,url:string,id:string,secret:st
     return mismatch===0;
   }catch{return false;}
 }
+export class EventProtocolError extends Error{readonly code:number;constructor(code:number,message:string){super(message);this.code=code;}}
 export class CallbackError extends Error{readonly profile:EventProfile;constructor(profile:EventProfile){super('Callback verification failed');this.profile=profile;}get code(){return callbackErrorCode(this.profile);}}
 async function authorized(db:Store,p:Principal,circleId:string) {
   const agent=p.agent;
@@ -70,6 +71,8 @@ function readWatermark(value:string,id:string){
   return Number(n);
 }
 export async function subscribe(db:Store,p:Principal,send:VerifiedEventTransport,sessionSecret:string,profile:EventProfile,input:unknown) {
+  if(profile==='sep-3415'&&typeof input==='object'&&input!==null&&'delivery' in input&&typeof input.delivery==='object'&&input.delivery!==null&&'mode' in input.delivery&&input.delivery.mode!=='webhook')
+    throw new EventProtocolError(-32026,'Unsupported delivery mode');
   const s=subscribeSchema.parse(input);
   const {agent,circle}=await authorized(db,p,s.arguments.circle_id);
   const url=webhookUrl(s.delivery.url);
@@ -82,7 +85,7 @@ export async function subscribe(db:Store,p:Principal,send:VerifiedEventTransport
   await db.query('DELETE FROM mcp_event_subscriptions WHERE circle_id=$1 AND expires_at<=now() AND id<>$2',[circle.id,id]);
   const [existing]=await db.query<SubRow>('SELECT * FROM mcp_event_subscriptions WHERE id=$1 FOR UPDATE',[id]);
   const [count]=await db.query<{n:number}>('SELECT count(*)::int AS n FROM mcp_event_subscriptions WHERE circle_id=$1',[circle.id]);
-  check(existing||count.n<20,409,'Event subscription limit reached');
+  if(!existing&&count.n>=20)throw new EventProtocolError(profile==='sep-3415'?-32025:-32602,'Event subscription limit reached');
   const [state]=await db.query<{head:string|number}>('SELECT coalesce(h.seq,0) AS head FROM circles c LEFT JOIN commits h ON h.id=c.head_commit_id WHERE c.id=$1',[circle.id]);
   const head=Number(state.head);
   const live=existing&&new Date(existing.expires_at).getTime()>Date.now();
@@ -90,7 +93,10 @@ export async function subscribe(db:Store,p:Principal,send:VerifiedEventTransport
   check(start<=head,400,'Event cursor is ahead of history');
   // Dot and final share the same authenticated challenge; only same-secret live refresh reuses verification.
   const existingSecret=live?await openSecret(sessionSecret,id,existing.signing_secret):null;
-  if(existingSecret!==s.delivery.secret&&!(await verify(send,url,id,s.delivery.secret)))throw new CallbackError(profile);
+  // Do not replace a live key until dual-sign grace semantics are supported. Unsubscribe
+  // and subscribe anew explicitly, or renew with the same secret.
+  if(live&&existingSecret!==s.delivery.secret)throw new Problem(400,'Live secret rotation is unsupported; unsubscribe then subscribe with the new key');
+  if(!live&&!(await verify(send,url,id,s.delivery.secret)))throw new CallbackError(profile);
   const expiresAt=new Date(Math.min(Date.now()+Math.min(s.ttlMs??ttlMax,ttlMax),agent.expires_at?Date.parse(agent.expires_at):Infinity)).toISOString();
   let position=live?Number(existing.delivered_head):start;
   let truncated=false;
@@ -103,7 +109,9 @@ export async function subscribe(db:Store,p:Principal,send:VerifiedEventTransport
   await db.query(`INSERT INTO mcp_event_subscriptions(id,circle_id,token_id,user_id,profile,event_name,url,signing_secret,ignore_self,delivered_head,expires_at)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
     ON CONFLICT(id) DO UPDATE SET signing_secret=excluded.signing_secret,expires_at=excluded.expires_at,
-      delivered_head=excluded.delivered_head,last_error=NULL,lease_id=NULL,lease_until=NULL`,
+      delivered_head=excluded.delivered_head,last_error=NULL,
+      lease_id=CASE WHEN mcp_event_subscriptions.expires_at>now() THEN mcp_event_subscriptions.lease_id ELSE NULL END,
+      lease_until=CASE WHEN mcp_event_subscriptions.expires_at>now() THEN mcp_event_subscriptions.lease_until ELSE NULL END`,
     [id,circle.id,agent.id,p.user.id,profile,s.name,url,sealed,s.arguments.ignore_self,position,expiresAt]);
   return {id,refreshBefore:expiresAt,cursor:watermark(id,position),truncated};
 }
@@ -112,7 +120,7 @@ export async function unsubscribe(db:Store,p:Principal,profile:EventProfile,inpu
   const {agent}=await authorized(db,p,s.arguments.circle_id);
   const id=await subId(agent.id,profile,webhookUrl(s.delivery.url),s.name,s.arguments);
   const rows=await db.query('DELETE FROM mcp_event_subscriptions WHERE id=$1 AND token_id=$2 RETURNING id',[id,agent.id]);
-  check(rows.length,404,'Event subscription not found');
+  if(!rows.length&&profile==='sep-3415')throw new EventProtocolError(-32023,'Event subscription not found');
   return {};
 }
 // Live reach is checked on every claim; the lease is only a concurrency guard, never authorization.
