@@ -1,16 +1,10 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
-    version: '2026-12-23.2',
-    date: '2026-12-23',
-    title: 'Working rules and guidance reminders',
-    summary: 'The live agent guide restores working rules for queries, schema design, commits and reverts. Discover shows recent guidance changes in its text index. Setup and reconnect use client-neutral wording.',
-  },
-  {
     version: '2026-12-23.1',
     date: '2026-12-23',
     title: 'Live guidance and thin setup prompts',
-    summary: 'Setup and reconnect prompts point to MCP initialize, discover and the live /agents.md guide. Read the guide each session and save only a pointer. Discover, initialize, /agents.md and /llms.txt now show the guidance version and changelog.',
+    summary: 'Setup and reconnect prompts now point to MCP initialize, discover and the live /agents.md guide. Read the guide each session and save only a pointer. /agents.md lists the working rules. Discover, initialize, /agents.md and /llms.txt now show the guidance version and changelog.',
   },
   {
     version: 'PR #48',
