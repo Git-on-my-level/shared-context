@@ -1,6 +1,6 @@
 import type { Hono } from 'hono';
 import { authorizeGrant, bearer, human, issue, type Bindings, type Ctx } from './auth.ts';
-import { context, discoverCircles, historyDiff, visible, type Hub } from './context.ts';
+import { context, discoverCircles, historyDiff, listFiles, visible, type Hub } from './context.ts';
 import {
   changes, multiChanges, createWebhook, deleteWebhook, formatWebhook, getWebhook, listWebhooks, queueCommitWebhooks,
   scheduleWebhooks,
@@ -10,23 +10,23 @@ import { createInvite, listInvites, preview, redeem } from './invites.ts';
 import { lockMembership, offboard, offboardCircle, revokePendingInvites } from './offboard.ts';
 import { createWorkspace, freeSlug, makeSlug, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
 import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
-import { write } from './engine.ts';
+import { read, write } from './engine.ts';
 import { createProjection, boundProjections, formatProjection, revokeProjection, type ProjectionDetailRow } from './projections.ts';
 import { seedSql, templateList, templateName, templates } from './templates.ts';
 import { z } from 'zod';
 import {
   discover, changesInput, validChangesSelection, circleInput, circleKey, resolveCircle, lockActiveCircle, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
-  scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
+  fileList, query, scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
 type Operation = (c: Ctx, db: Store, p: Principal, outbox: CommitEvent[]) => Promise<unknown>;
-function route(fn: Operation, status: 200 | 201 = 200) {
+function route(fn: Operation, status: 200 | 201 = 200, readOnly = false) {
   return async (c: Ctx) => {
     const outbox: CommitEvent[] = [];
     const { result, p } = await c.var.db.transaction(async (db) => {
       const p = await human(c, db);
       return { result: await fn(c, db, p, outbox), p };
-    });
+    }, readOnly);
     scheduleUsage(c, p);
     scheduleWebhooks(c, outbox);
     return c.json(result, status);
@@ -250,9 +250,44 @@ const base = '/api/workspaces';
 const scope = base + '/:slug';
 const members = scope + '/members';
 const invites = scope + '/invites';
+const offsetQuery = z.coerce.number().int().min(0);
+const adminPage = z.object({
+  limit: z.coerce.number().int().min(1).max(500).default(200),
+  offset: offsetQuery.default(0),
+});
+const fileListQuery = fileList.extend({
+  limit: z.preprocess((raw) => raw === undefined ? raw : Number(raw), fileList.shape.limit),
+  offset: z.preprocess((raw) => raw === undefined ? raw : Number(raw), fileList.shape.offset),
+});
+const circleQuery = query.omit({ circle: true, circles: true });
+
+async function readableCircle(c: Ctx, db: Store, p: Principal) {
+  const row = resolveCircle(await db.memberships(p, true), circleKey.parse(c.req.param('slug')));
+  c.var.usage.workspace_id = row.workspace_id;
+  c.var.usage.circle_id = row.id;
+  return row;
+}
 
 export function api(app: Hono<Bindings>) {
   circleWebhookRoutes(app);
+  app.get('/api/circles/:slug/files', either(
+    viaToken((hub, c) => hub.files({
+      action: 'list', circle: circleKey.parse(c.req.param('slug')), ...fileListQuery.parse(c.req.query()),
+    })),
+    route(async (c, db, p) => {
+      const input = fileListQuery.parse(c.req.query());
+      return listFiles(db.query, c.var.s3, await readableCircle(c, db, p), input);
+    }),
+  ));
+  app.post('/api/circles/:slug/query', either(
+    viaToken(async (hub, c) => hub.query({
+      ...circleQuery.parse(await c.req.json()), circle: circleKey.parse(c.req.param('slug')),
+    }), true),
+    route(async (c, db, p) => {
+      const { sql, params } = circleQuery.parse(await c.req.json());
+      return { ...await read(db.query, p, [await readableCircle(c, db, p)], false, sql, params), untrusted_content: true };
+    }, 200, true),
+  ));
   app.get(base, route(async (_, db, p) => ({ workspaces: await workspaces(db, p.user) })));
   app.post(base, route(async (c, db, p) => {
     const { name, slug } = workspaceInput.parse(await c.req.json());
@@ -265,10 +300,17 @@ export function api(app: Hono<Bindings>) {
     await db.query('UPDATE workspaces SET name=$1 WHERE id=$2', [name, w.id]);
     return { workspace: { ...w, name } };
   }));
-  app.get(members, scoped(async (_, db, p, w) => ({
-    members: await db.query(
-      `SELECT ${memberFields} FROM workspace_members WHERE workspace_id=$1 ORDER BY email`, [w.id]),
-  })));
+  app.get(members, scoped(async (c, db, _, w) => {
+    const { limit, offset } = adminPage.parse(c.req.query());
+    const members = await db.query(
+      `SELECT ${memberFields} FROM workspace_members WHERE workspace_id=$1 ORDER BY email LIMIT $2 OFFSET $3`,
+      [w.id, limit, offset],
+    );
+    const [{ total }] = await db.query<{ total: number }>(
+      'SELECT count(*)::int AS total FROM workspace_members WHERE workspace_id=$1', [w.id],
+    );
+    return { members, total };
+  }));
   app.post(members, scoped(async (c, db, p, w) => {
     const input = workspaceMember.extend({
       role: workspaceMember.shape.role.default('member'),
@@ -314,7 +356,7 @@ export function api(app: Hono<Bindings>) {
     }
     return remove ? { ok: true } : { member };
   }));
-  app.get(invites, scoped(async (_, db, p, w) => ({ invites: await listInvites(db, w) })));
+  app.get(invites, scoped((c, db, _, w) => listInvites(db, w, adminPage.parse(c.req.query()))));
   app.post(invites, scoped(async (c, db, p, w) =>
     createInvite(db, w, p.user, inviteInput.parse(await c.req.json()), c.env.APP_ORIGIN), true, 201));
   app.delete(invites + '/:id', scoped(async (c, db, _, w) => {
@@ -349,21 +391,23 @@ export function api(app: Hono<Bindings>) {
     ({ circles: await listCircles(db, p, w.id, c.req.query('include_archived') === 'true') }), false));
   app.post(scope + '/circles', route(createCircle, 201));
   function discoverRequest(c: Ctx) {
+    const offset = c.req.query('tables_offset');
     return discover.parse({
       circle: c.req.query('circle'),
       detail: c.req.query('detail'),
       include_archived: c.req.query('include_archived') === 'true',
       tables: c.req.queries('tables')?.flatMap(value => value.split(',')),
+      tables_offset: offset === undefined ? undefined : Number(offset),
     });
   }
   app.get('/api/discover', either(viaToken((hub, c) => {
-    const { circle, detail, include_archived, tables } = discoverRequest(c);
-    return hub.discover(circle, detail, include_archived, tables);
+    const { circle, detail, include_archived, tables, tables_offset } = discoverRequest(c);
+    return hub.discover(circle, detail, include_archived, tables, tables_offset);
   }, true), route(async (c, db, p) => {
-    const { circle, detail, include_archived, tables } = discoverRequest(c);
+    const { circle, detail, include_archived, tables, tables_offset } = discoverRequest(c);
     const accessible = await db.memberships(p, !!circle || include_archived);
     const selected = circle ? [resolveCircle(accessible, circle)] : accessible;
-    return discoverCircles(db.query, selected, undefined, circle, detail, tables);
+    return discoverCircles(db.query, selected, undefined, circle, detail, tables, tables_offset);
   })));
 
   app.get('/api/me', route(async (c, db, p) => ({ user: p.user, circles: await listCircles(db, p, undefined, c.req.query('include_archived') === 'true') })));
@@ -404,7 +448,7 @@ export function api(app: Hono<Bindings>) {
   app.get(
     '/api/circles/:slug/projections',
     route(async (c, db, p) => {
-      const offset = z.coerce.number().int().min(0).default(0).parse(c.req.query('offset'));
+      const offset = offsetQuery.default(0).parse(c.req.query('offset'));
       const target = await circle(c, db, p, false);
       const rows = await db.query<ProjectionDetailRow>(
         `SELECT p.id,p.source_circle_id,p.target_circle_id,p.view_name,p.select_sql,

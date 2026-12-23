@@ -44,6 +44,33 @@ async function invitations() {
   return { ...f, create, path, begin, assertJoinRedirect };
 }
 
+test('workspace invite and member lists validate paging and return the total', async () => {
+  const f = await invitations();
+  const { invite } = await f.create();
+  const clone = f.sql.prepare(`INSERT INTO invites(token_hash,workspace_id,workspace_role,circle_ids,circle_role,created_by,created_at)
+    SELECT ?,workspace_id,workspace_role,circle_ids,circle_role,created_by,created_at FROM invites WHERE id=?`);
+  for (let i = 0; i < 204; i++) clone.run('invite-' + i, invite.id);
+  const first = await f.a(f.path);
+  const last = await f.a(f.path + '?offset=200');
+  const all = await f.a(f.path + '?limit=500');
+  assert.equal(first.total, 205);
+  assert.equal(first.invites.length, 200);
+  assert.equal(last.total, 205);
+  assert.equal(last.invites.length, 5);
+  assert.deepEqual([...first.invites, ...last.invites], all.invites);
+  assert.deepEqual(await f.a(f.path + '?offset=300'), { invites: [], total: 205 });
+  for (const query of ['limit=0', 'limit=501', 'offset=-1', 'offset=1.5'])
+    await f.a(f.path + '?' + query, 'GET', undefined, 400);
+
+  const members = '/workspaces/' + f.circle.workspace_slug + '/members';
+  await f.a(members, 'POST', { email }, 201);
+  const page = await f.a(members + '?limit=1&offset=1');
+  assert.equal(page.total, 2);
+  assert.equal(page.members.length, 1);
+  assert.equal(page.members[0].email, email);
+  assert.deepEqual(await f.a(members + '?offset=2'), { members: [], total: 2 });
+});
+
 test('invite landing serves the same SPA shell without looking up or redeeming any token', async () => {
   const f = await invitations();
   const active = await f.create({ max_uses: 1 });

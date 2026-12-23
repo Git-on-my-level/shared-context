@@ -117,7 +117,10 @@ export const discover = z.strictObject({
   detail: z.enum(['summary', 'full']).optional(),
   include_archived: z.boolean().optional(),
   tables: z.array(z.string().trim().min(1).max(63)).max(100).optional(),
+  tables_offset: z.int().min(0).optional(),
   format: z.enum(['index', 'json']).optional(),
+}).refine((v) => v.tables_offset === undefined || v.circle !== undefined, {
+  path: ['tables_offset'], message: 'Supply circle when paging tables',
 });
 export const query = z.strictObject({
   ...selector,
@@ -156,8 +159,13 @@ const fileFields = {
   finalize_upload: ['file_id', 'sha256', 'register', 'expected_head', 'agent_label'],
   get_download_url: ['file_id'],
   delete: ['file_id'],
-  list: ['status', 'limit'],
+  list: ['status', 'limit', 'offset'],
 } as const;
+export const fileList = z.strictObject({
+  status: z.enum(['ready', 'pending', 'all']).default('ready'),
+  limit: z.int().min(1).max(200).default(50),
+  offset: z.int().min(0).default(0),
+});
 const required = new Set(['filename', 'mime_type', 'size_bytes', 'file_id']);
 const plain = (max: number) => z.string().transform((s) => cleanText(s, max)).pipe(z.string().min(1));
 // What finalize_upload writes into the circle's built-in files table. {} registers with the filename as title.
@@ -180,8 +188,9 @@ export const fileAction = z
     register: register.optional(),
     expected_head: expectedHead.optional(),
     agent_label: z.string().max(200).optional(),
-    status: z.enum(['ready', 'pending', 'all']).optional(),
-    limit: z.int().min(1).max(200).optional(),
+    status: fileList.shape.status.removeDefault().optional(),
+    limit: fileList.shape.limit.removeDefault().optional(),
+    offset: fileList.shape.offset.removeDefault().optional(),
   })
   .superRefine((v, ctx) => {
     const used: readonly string[] = fileFields[v.action];
@@ -196,7 +205,7 @@ export const fileAction = z
     v.action === 'request_upload'
       ? { action: v.action, circle: v.circle, filename: v.filename!, mime_type: v.mime_type!, size_bytes: v.size_bytes! }
       : v.action === 'list'
-        ? { action: v.action, circle: v.circle, status: v.status ?? 'ready', limit: v.limit ?? 50 }
+        ? { action: v.action, circle: v.circle, ...fileList.parse({ status: v.status, limit: v.limit, offset: v.offset }) }
         : v.action === 'finalize_upload'
           ? { action: v.action, circle: v.circle, file_id: v.file_id!, sha256: v.sha256?.toLowerCase(), register: v.register, expected_head: v.expected_head, agent_label: v.agent_label }
           : { action: v.action, circle: v.circle, file_id: v.file_id! },
@@ -205,7 +214,7 @@ export type FileAction =
   | ({ action: 'request_upload'; circle?: string } & Upload)
   | { action: 'get_download_url' | 'delete'; circle?: string; file_id: string }
   | { action: 'finalize_upload'; circle?: string; file_id: string; sha256?: string; register?: Register; expected_head?: ExpectedHead; agent_label?: string }
-  | { action: 'list'; circle?: string; status: 'ready' | 'pending' | 'all'; limit: number };
+  | ({ action: 'list'; circle?: string } & z.output<typeof fileList>);
 export const viewName = z
   .string()
   .regex(/^[a-z][a-z0-9_]{0,62}$/, 'view_name must be lowercase letters, digits or underscores starting with a letter')

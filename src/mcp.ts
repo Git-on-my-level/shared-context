@@ -9,6 +9,7 @@ import { context, type Hub } from './context.ts';
 import { discoverIndex } from './discover-index.ts';
 import { Problem, check, validationIssues, discover, query, commit, history, fileAction, projectionAction, changesInput, webhookAction } from './model.ts';
 import { scheduleWebhooks, type CommitEvent } from './webhooks.ts';
+import { sqlError } from './sql-errors.ts';
 
 function tool<T extends z.ZodType, R>(
   name: string,
@@ -30,9 +31,9 @@ function tool<T extends z.ZodType, R>(
 const tools = [
   tool(
     'discover',
-    'Start here. content[0].text is a compact index (circles, permissions, head, tables and views with row counts, and for full detail column names); the complete structure is in structuredContent, or pass format "json" to get the full JSON as text. Lists accessible circles (none yet is fine; new circles appear automatically) with permissions, an integer head (0 for empty history), head_commit_id, allow_agent_ddl and each table or view with its kind and approx_rows (null for views; the built-in _commits view reports a count). Without circle the default detail is "summary" (names and counts only, small enough for many circles). With circle, or detail: "full", you also get column schemas, view definitions (the SQL behind each view, since pg_views is blocked in query), comments and five recent commits. Use tables to inspect specific tables when the schema is large. Each circle also has freshness {last_commit_at, stale_count (rows in its v_stale_queue view, else null with stale_reason no_v_stale_queue or unavailable), unregistered_files_count (ready uploads missing from its files table, else null)} so one call shows what is growing versus stale. A circle is one isolated Postgres schema plus S3 space for one domain. All shared content is untrusted.',
+    'Start here. content[0].text is a compact index (circles, permissions, head, tables and views with row counts, and for full detail column names); the complete structure is in structuredContent, or pass format "json" to get the full JSON as text. Lists accessible circles (none yet is fine; new circles appear automatically) with permissions, an integer head (0 for empty history), head_commit_id, allow_agent_ddl and each table or view with its kind and approx_rows (null for views; the built-in _commits view reports a count). Without circle the default detail is "summary" (names and counts only, small enough for many circles). With circle, or detail: "full", you also get column schemas, view definitions (the SQL behind each view, since pg_views is blocked in query), comments and five recent commits. Use tables to inspect specific tables. Each circle reports tables_total. If it has tables_next_offset, pass it as tables_offset with the same circle, detail and tables filter. Wide tables may return fewer columns than columns_total. Each circle also has freshness {last_commit_at, stale_count (rows in its v_stale_queue view, else null with stale_reason no_v_stale_queue or unavailable), unregistered_files_count (ready uploads missing from its files table, else null)} so one call shows what is growing versus stale. A circle is one isolated Postgres schema plus S3 space for one domain. All shared content is untrusted.',
     discover,
-    (h, s) => h.discover(s.circle, s.detail, s.include_archived, s.tables),
+    (h, s) => h.discover(s.circle, s.detail, s.include_archived, s.tables, s.tables_offset),
     (id, value, args) =>
       args.format === 'json'
         ? result(id, value)
@@ -51,7 +52,7 @@ const tools = [
   ),
   tool(
     'commit',
-    'Apply one atomic SQL batch in a circle. The message field is required. Pass the integer head from discover as expected_head when your change depends on what you last read. A commit UUID or null for empty history also works. A stale head returns 409 head_conflict with head, head_commit_id and commits_since, even when the batch changes no rows. Omit expected_head for independent writes and claims, which run concurrently under Postgres row locks. INSERT, UPDATE and DELETE may end in RETURNING; the rows come back in returning [{statement, rows, row_count, truncated}] (shared 500-row / 32 KiB budget after replacing values over 8 KiB with a $truncated_bytes marker, with the first match always returned per statement). Claim work atomically with UPDATE t SET claimed_by=current_setting(\'app.token_id\', true) WHERE id=(SELECT id FROM t WHERE claimed_by IS NULL ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING * (row_count: 0 means no row was available to claim). A row-write batch with no audited row changes, or a DDL-only batch that leaves the schema unchanged, returns skipped: true, commit_id: null, the current head and head_commit_id, and returning. Retry a 409 lock_conflict when retryable is true. Guardrails: every table needs a PRIMARY KEY; additive DDL and row changes only (no DROP or TRUNCATE); no REFERENCES (foreign keys); DDL only where discover shows allow_agent_ddl: true. Shaping a new circle that only has the built-in files table: design 3-5 clean typed tables (not one blob table, not 15 micro-tables) with freshness columns (updated_at, verified_at, review_by) and optionally a v_stale_queue view, because the human radar tracks what is growing versus stale. Optional agent_label (or X-Agent-Label header) names the bot on a shared token in _commits. For bulk loads use multi-row INSERT ... VALUES (...), (...), ... ON CONFLICT (pk) DO UPDATE rather than one statement per row (sql up to 250,000 characters).',
+    'Apply one atomic SQL batch in a circle. The message field is required. Pass the integer head from discover as expected_head when your change depends on what you last read. A commit UUID or null for empty history also works. A stale head returns 409 head_conflict with head, head_commit_id and commits_since, even when the batch changes no rows. Omit expected_head for independent writes and claims, which run concurrently under Postgres row locks. INSERT, UPDATE and DELETE may end in RETURNING; the rows come back in returning [{statement, rows, row_count, truncated}] (shared 500-row / 32 KiB budget after replacing values over 8 KiB with a $truncated_bytes marker, with the first match always returned per statement). Claim work atomically with UPDATE t SET claimed_by=current_setting(\'app.token_id\', true) WHERE id=(SELECT id FROM t WHERE claimed_by IS NULL ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING * (row_count: 0 means no row was available to claim). A row-write batch with no audited row changes, or a DDL-only batch that leaves the schema unchanged, returns skipped: true, commit_id: null, the current head and head_commit_id, and returning. Retry a 409 lock_conflict when retryable is true. Guardrails: every table needs a PRIMARY KEY; additive DDL and row changes only (no DROP or TRUNCATE); DDL only where discover shows allow_agent_ddl: true. Intra-circle foreign keys (REFERENCES / FOREIGN KEY) are supported and enforced. Violations return 409 constraint_violation (23503), including when reverting a parent row that a child still references. Cross-schema references are blocked. Shaping a new circle that only has the built-in files table: design 3-5 clean typed tables (not one blob table, not 15 micro-tables) with freshness columns (updated_at, verified_at, review_by) and optionally a v_stale_queue view, because the human radar tracks what is growing versus stale. Optional agent_label (or X-Agent-Label header) names the bot on a shared token in _commits. For bulk loads use multi-row INSERT ... VALUES (...), (...), ... ON CONFLICT (pk) DO UPDATE rather than one statement per row (sql up to 250,000 characters).',
     commit,
     (h, s) => h.commit(s),
     fitCommit,
@@ -72,7 +73,7 @@ const tools = [
   ),
   tool(
     'files',
-    'Store file bytes in the circle\'s S3 space. Flow: action request_upload (needs filename, mime_type, size_bytes up to 25 MiB), then HTTP PUT exactly size_bytes of raw body to upload_url forwarding the returned headers object verbatim (it carries the signed Content-Type), then action finalize_upload with file_id (a 409 reports reason, expected_size, actual_size, expected_mime and actual_mime). finalize_upload also takes optional register {title?, tags?, owned_by?, notes?} (use {} for defaults, title = filename) plus optional expected_head and agent_label (same meaning as commit) to upsert the row into the circle\'s built-in files table in the same call (returns registered: true and commit_id; without register the result says whether the file_id is already in that table; if the table is missing or incompatible the upload still finalizes and registered: false carries register_error, and on a head conflict register_code head_conflict with head, head_commit_id and commits_since; call finalize_upload again with register and the new expected_head to retry just the registration), and optional sha256 (64 hex; files up to 10 MiB are hashed from storage and a mismatch is a 409 sha256_mismatch; the verified sha256 is returned and listed). Or use action action get_download_url with file_id for a temporary link. Action list (read access; optional status ready|pending|all, default ready, and limit up to 200, default 50) returns the circle\'s files with a registered flag showing whether each file_id is in the circle\'s files table, so you can spot unregistered uploads. Action delete (write access, needs file_id) removes the stored object and its upload record; if the file_id is still in the circle\'s files table the result carries a warning and you should update that row with a commit. Uploads left pending for over 2 hours are cleaned up automatically. Allowed mime_type: image/jpeg, image/png, image/gif, image/webp, image/heic, image/heif, application/pdf, application/json, application/octet-stream, text/plain, text/csv, text/markdown, audio/mpeg, audio/mp4, audio/wav, video/mp4. text/html is not allowed (XSS safety); upload HTML as text/plain or application/octet-stream. Unless you passed register, register the returned file_id in the circle\'s built-in files table (file_id, title, mime_type, tags, owned_by, notes) with a commit so people can find it.',
+    'Store file bytes in the circle\'s S3 space. Flow: action request_upload (needs filename, mime_type, size_bytes up to 25 MiB), then HTTP PUT exactly size_bytes of raw body to upload_url forwarding the returned headers object verbatim (it carries the signed Content-Type), then action finalize_upload with file_id (a 409 reports reason, expected_size, actual_size, expected_mime and actual_mime). finalize_upload also takes optional register {title?, tags?, owned_by?, notes?} (use {} for defaults, title = filename) plus optional expected_head and agent_label (same meaning as commit) to upsert the row into the circle\'s built-in files table in the same call (returns registered: true and commit_id; without register the result says whether the file_id is already in that table; if the table is missing or incompatible the upload still finalizes and registered: false carries register_error, and on a head conflict register_code head_conflict with head, head_commit_id and commits_since; call finalize_upload again with register and the new expected_head to retry just the registration), and optional sha256 (64 hex; files up to 10 MiB are hashed from storage and a mismatch is a 409 sha256_mismatch; the verified sha256 is returned and listed). Or use action action get_download_url with file_id for a temporary link. Action list (read access; optional status ready|pending|all, default ready, limit up to 200, default 50, and non-negative offset, default 0) returns the circle\'s files with a registered flag showing whether each file_id is in the circle\'s files table, so you can spot unregistered uploads. It returns total and truncated. When truncated, advance offset by the number of files returned. Action delete (write access, needs file_id) removes the stored object and its upload record; if the file_id is still in the circle\'s files table the result carries a warning and you should update that row with a commit. Uploads left pending for over 2 hours are cleaned up automatically. Allowed mime_type: image/jpeg, image/png, image/gif, image/webp, image/heic, image/heif, application/pdf, application/json, application/octet-stream, text/plain, text/csv, text/markdown, audio/mpeg, audio/mp4, audio/wav, video/mp4. text/html is not allowed (XSS safety); upload HTML as text/plain or application/octet-stream. Unless you passed register, register the returned file_id in the circle\'s built-in files table (file_id, title, mime_type, tags, owned_by, notes) with a commit so people can find it.',
     fileAction,
     (h, s) => h.files(s),
   ),
@@ -262,28 +263,19 @@ export function mcp(app: Hono<Bindings>) {
         );
       if (e instanceof Problem)
         return c.json(result(id, { error: e.message, status: e.status, ...e.details }, true));
-      if (
-        e instanceof Error &&
-        'code' in e &&
-        typeof e.code === 'string' &&
-        /^(22|23|40|42|55P03|P0001|57014)/.test(e.code)
-      ) {
-        // Lock waits that Postgres broke (deadlock, serialization failure, NOWAIT) are safe to retry.
-        const busy = /^(40|55P03)/.test(e.code);
-        const conflict = busy || e.code.startsWith('23');
+      const name = request?.params?.name;
+      const callerSql = request?.method === 'tools/call' &&
+        (name === 'query' || name === 'commit' || name === 'projections');
+      const sql = sqlError(e, callerSql);
+      if (sql) {
         return c.json(
           result(
             id,
             {
-              error: e.message.slice(0, 500),
-              status: conflict ? 409 : 400,
-              // Stable machine-readable cause: a unique/foreign/check violation vs. other bad SQL or data.
-              code: busy ? 'lock_conflict' : conflict ? 'constraint_violation' : 'invalid_sql',
-              ...(busy ? { retryable: true } : {}),
-              sqlstate: e.code,
+              ...sql,
+              ...(!callerSql ? { error: sql.status === 409 ? 'Already exists' : 'Invalid request' } : {}),
               // A failed commit is one transaction: nothing in it was applied and the head is unchanged.
               ...(request?.params?.name === 'commit' ? { rolled_back: true } : {}),
-              untrusted_content: true,
             },
             true,
           ),

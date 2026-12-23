@@ -44,8 +44,9 @@ test('same-slug circles isolate data and archive protects writes while preservin
     }
     const acme = await create('Acme');
     const beta = await create('Beta');
+    const { circle: source } = await owner('/workspaces/acme/circles', 'POST', { name: 'Source', template: 'blank' }, 201);
     assert.equal((await pg.query('SELECT DISTINCT schema_name FROM circles WHERE id IN ($1,$2)', [acme.id, beta.id])).rows.length, 2);
-    const { token } = await owner('/tokens', 'POST', { label: 'Agent', scopes: ['read', 'write'], allowed_circle_ids: [acme.id, beta.id] }, 201);
+    const { token } = await owner('/tokens', 'POST', { label: 'Agent', scopes: ['read', 'write'], allowed_circle_ids: [acme.id, beta.id, source.id] }, 201);
     const run = (name: string, args: object, status = 200) => f.call(token, name, args, status);
     const path = '/circles/' + encodeURIComponent('acme/general');
     const commit = (circle: string, sql: string, status = 200) => run('commit', { circle, sql, message: 'Update ledger' }, status);
@@ -66,25 +67,28 @@ test('same-slug circles isolate data and archive protects writes while preservin
     await bob(path + '/archive', 'POST', undefined, 403);
     await owner(path + '/members/' + email, 'PATCH', { role: 'reader' });
     await bob(path + '/archive', 'POST', undefined, 403);
+    await commit(source.id, 'CREATE TABLE ledger (id int PRIMARY KEY); INSERT INTO ledger VALUES (3)');
     const upload = await run('files', { action: 'request_upload', circle: acme.id, ...file });
     const { webhook } = await owner(path + '/webhooks', 'POST', { url: 'https://hooks.example.com/sc' }, 201);
-    const { projection } = await run('projections', {
-      action: 'create', source_circle: beta.id, target_circle: acme.id, view_name: 'published', select_sql: 'SELECT id FROM ledger',
-    });
+    const publish = { action: 'create', source_circle: source.id, target_circle: acme.id, view_name: 'published', select_sql: 'SELECT id FROM ledger' };
+    const { projection } = await run('projections', publish);
     // Creating the projection committed in both circles, so the webhook already fired once. Count only deliveries after archive.
     const before = f.deliveries.length;
+    assert.equal(before, 1);
     assert.ok((await owner(path + '/archive', 'POST')).circle.archived_at);
     await bob(path + '/unarchive', 'POST', undefined, 403);
-    assert.deepEqual((await owner('/workspaces/acme/circles')).circles, []);
-    assert.equal((await owner('/workspaces/acme/circles?include_archived=true')).circles[0].id, acme.id);
-    assert.equal((await run('discover', {})).circles.length, 1);
-    assert.equal((await run('discover', { include_archived: true })).circles.length, 2);
+    const circleIds = ({ circles }: { circles: { id: string }[] }) => new Set(circles.map(({ id }) => id));
+    assert.deepEqual(circleIds(await owner('/workspaces/acme/circles')), new Set([source.id]));
+    assert.deepEqual(circleIds(await owner('/workspaces/acme/circles?include_archived=true')), new Set([acme.id, source.id]));
+    assert.deepEqual(circleIds(await run('discover', {})), new Set([beta.id, source.id]));
+    assert.deepEqual(circleIds(await run('discover', { include_archived: true })), new Set([acme.id, beta.id, source.id]));
     assert.deepEqual((await query(acme.id)).rows, [{ id: 1 }]);
+    assert.deepEqual((await run('query', { circle: acme.id, sql: 'SELECT id FROM published' })).rows, [{ id: 3 }]);
     const archived = (error: { code: string }) => assert.equal(error.code, 'circle_archived');
     archived(await commit(acme.id, 'INSERT INTO ledger VALUES (3)', 409));
     archived(await run('files', { action: 'request_upload', circle: acme.id, ...file }, 409));
     archived(await owner(path + '/webhooks', 'POST', { url: 'https://hooks.example.com/sc' }, 409));
-    archived(await run('projections', { action: 'create', source_circle: beta.id, target_circle: acme.id, view_name: 'published', select_sql: 'SELECT id FROM ledger' }, 409));
+    archived(await run('projections', publish, 409));
     archived(await run('files', { action: 'finalize_upload', file_id: upload.file_id, register: {} }, 409));
     archived(await run('files', { action: 'delete', file_id: upload.file_id }, 409));
     archived(await owner(path + '/webhooks/' + webhook.id, 'DELETE', undefined, 409));
