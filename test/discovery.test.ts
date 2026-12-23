@@ -44,6 +44,8 @@ test('llms.txt and agents.md cover connecting, tools, concurrency, files and fre
     'author_token_id', 'since_heads', 'next_since_heads', '/api/changes', 'current secret works until exchange',
     ...publicTools.map((t) => t.name),
   ]) assert.ok(agents.includes(needle), 'agents.md missing ' + needle);
+  assert.match(agents, /\*\*Scheduled polling\.\*\*.*`changes`.*`since_head`.*`next_since_head`.*`events\/poll`.*`cursor`/);
+  assert.match(agents, /\*\*Webhook-triggered runs\.\*\*.*`webhooks`.*"auth_header".*`X-Shared-Context-Signature`.*`X-Shared-Context-Delivery`/);
   for (const doc of [agents, llms]) {
     assert.match(doc, /Use proposals to suggest circles or description edits.*Workspace owners or admins approve or decline in the web app/);
     assert.match(doc, /32 KiB.*whole JSON envelope.*structuredContent.*about half/);

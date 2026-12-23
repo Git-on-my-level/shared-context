@@ -2,6 +2,7 @@ import type { LookupAddress } from 'node:dns';
 import { lookup } from 'node:dns/promises';
 import { request } from 'node:https';
 import { isIP } from 'node:net';
+import { Problem } from '../src/model.ts';
 import { blockedWebhookIp, webhookUrl, type Deliver } from '../src/webhooks.ts';
 
 type Resolve = (host: string) => Promise<LookupAddress[]>;
@@ -18,7 +19,7 @@ export function nodeWebhookDeliver(resolve: Resolve = (host) => lookup(host, { a
     signal?.throwIfAborted();
     if (!addresses.length || addresses.some(({ address, family }) => !isIP(address) ||
       isIP(address) !== family || blockedWebhookIp(address))) {
-      throw new Error('Webhook DNS must resolve only to public IP addresses');
+      throw new Problem(400, 'Webhook DNS must resolve only to public IP addresses');
     }
     const { address, family: pinnedFamily } = addresses[0];
     return new Promise<Response>((resolve, reject) => {

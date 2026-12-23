@@ -157,6 +157,9 @@ export function local(legacy = false) {
       .replaceAll('ADD COLUMN IF NOT EXISTS', 'ADD COLUMN')
       .replace(/^REVOKE .*;$/gm, ''));
     migrateProposalsTrash(sql);
+    sql.exec(readFileSync('migrations/016_webhook_auth_header.sql', 'utf8')
+      .replaceAll('ADD COLUMN IF NOT EXISTS', 'ADD COLUMN')
+      .replace(/^REVOKE .*;$/gm, ''));
   }
   const calls: string[] = [];
   let schema = '',

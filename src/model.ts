@@ -23,6 +23,8 @@ export function found<T>(value: T | undefined | null): T {
 }
 export function validationIssues(error: z.ZodError) {
   return error.issues.flatMap((issue) => {
+    if (issue.code === 'unrecognized_keys' && issue.path[0] === 'auth_header')
+      return [{ field: 'auth_header', message: 'auth_header: Only name and value are allowed' }];
     const paths = issue.code === 'unrecognized_keys'
       ? issue.keys.map((key) => [...issue.path, key].join('.'))
       : [issue.path.join('.')];
@@ -308,16 +310,26 @@ export const validChangesSelection = (input: z.infer<typeof changesInput>) =>
 export function isWebhookTable(name: string) {
   return name.length <= 63 && /^[a-z_][a-z0-9_]*$/i.test(name);
 }
+const blockedWebhookHeaders = new Set([
+  'host', 'content-length', 'content-type', 'transfer-encoding', 'connection', 'keep-alive', 'upgrade', 'te', 'trailer',
+]);
 export const webhookInput = z.strictObject({
   url: z.string().trim().min(1).max(2048),
   tables_filter: z.array(z.string().superRefine((name, ctx) => {
     if (!isWebhookTable(name)) ctx.addIssue({ code: 'custom', message: 'Invalid SQL identifier ' + JSON.stringify(name.slice(0, 80)) });
   })).max(50).optional(),
   ignore_self: z.boolean().optional(),
+  auth_header: z.strictObject({
+    name: z.string().regex(/^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/, 'Use an HTTP header name up to 64 characters')
+      .refine((name) => !blockedWebhookHeaders.has(name.toLowerCase()) && !/^(proxy-|x-shared-context-|sec-|cf-)/i.test(name),
+        'This header is reserved'),
+    value: z.string().regex(/^[\x20-\x7e\xa0-\xff]{1,2048}$/, 'Use 1 to 2048 Latin-1 characters without control characters'),
+  }).nullable().optional(),
 });
+export type WebhookInput = z.infer<typeof webhookInput>;
 const webhookFields = {
   list: [],
-  create: ['url', 'tables_filter', 'ignore_self'],
+  create: ['url', 'tables_filter', 'ignore_self', 'auth_header'],
   delete: ['webhook_id'],
 } as const;
 export const webhookAction = z
@@ -338,14 +350,14 @@ export const webhookAction = z
   })
   .transform((v): WebhookAction =>
     v.action === 'create'
-      ? { action: 'create', circle: v.circle, url: v.url!, tables_filter: v.tables_filter, ignore_self: v.ignore_self }
+      ? { action: 'create', circle: v.circle, url: v.url!, tables_filter: v.tables_filter, ignore_self: v.ignore_self, auth_header: v.auth_header }
       : v.action === 'delete'
         ? { action: 'delete', circle: v.circle, webhook_id: v.webhook_id! }
         : { action: 'list', circle: v.circle },
   );
 export type WebhookAction =
   | { action: 'list'; circle?: string }
-  | { action: 'create'; circle?: string; url: string; tables_filter?: string[]; ignore_self?: boolean }
+  | ({ action: 'create'; circle?: string } & WebhookInput)
   | { action: 'delete'; circle?: string; webhook_id: string };
 export const scopes = z
   .array(z.enum(['read', 'write']))

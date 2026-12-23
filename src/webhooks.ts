@@ -6,13 +6,14 @@ import { clipText, jsonBytes, LIST_BYTES, takeWithin } from './bounds.ts';
 // source of truth, so a receiver that misses a delivery catches up from its last head.
 import type { Ctx } from './auth.ts';
 import { base64, bytes, hex, hmac, random, unbase64 } from './crypto.ts';
-import { lockActiveCircle, check, found, Problem, reaches, isWebhookTable, type Circle, type Database, type Query, type Token } from './model.ts';
+import { lockActiveCircle, check, found, Problem, reaches, isWebhookTable, type Circle, type Database, type Query, type Token, type WebhookInput } from './model.ts';
 import { hasSchemaStatements } from './sql-guard.ts';
 
 export const WEBHOOK_CAP = 20;
 // Consecutive failed deliveries before a webhook switches itself off (enabled: false).
 export const DISABLE_AFTER = 50;
 const TIMEOUT_MS = 10_000;
+const RETRY_DELAYS_MS = [500, 2_000];
 
 // ---------------------------------------------------------------------------------------------
 // URL and SSRF validation. The URL parser already canonicalizes IPv4 shorthand (2130706433,
@@ -111,8 +112,9 @@ export function webhookUrl(raw: string) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Signing secrets are needed in plaintext to sign each delivery, so they are sealed with AES-GCM
-// under a key derived from SESSION_SECRET and bound to the webhook id (additional data).
+// Signing secrets and auth header values are sealed with AES-GCM under a key derived from
+// SESSION_SECRET. The additional data binds each value to its webhook and purpose.
+const authHeaderBinding = (webhookId: string) => webhookId + ':auth-header';
 async function sealingKey(sessionSecret: string) {
   check(sessionSecret && sessionSecret.length >= 32, 502, 'Webhook signing is not configured');
   const raw = await crypto.subtle.digest('SHA-256', bytes('shared-context/webhook-secret/v1\0' + sessionSecret));
@@ -302,10 +304,13 @@ type WebhookRow = {
   last_error: string | null;
   failure_count: number;
   created_at: string | Date;
+  auth_header_name: string | null;
+  has_auth_header: boolean;
 };
 const fields =
   'w.id,w.circle_id,w.url,w.tables_filter,w.ignore_self,w.enabled,w.created_by_token_id,w.created_by_user_id,' +
-  'w.last_delivered_at,w.last_status,w.last_error,w.failure_count,w.created_at,u.email AS created_by_email';
+  'w.last_delivered_at,w.last_status,w.last_error,w.failure_count,w.created_at,u.email AS created_by_email,' +
+  'w.auth_header_name,(w.auth_header_name IS NOT NULL OR w.auth_header_sealed IS NOT NULL) AS has_auth_header';
 const iso = (v: string | Date | null) => (v === null ? null : new Date(v).toISOString());
 export type Creator = { user_id: string; token_id: string | null };
 /** Who may delete: the creating token (or, for a human, the creating user), or an admin. */
@@ -322,6 +327,8 @@ export function formatWebhook(w: WebhookRow, c: Pick<Circle, 'id' | 'slug'> & Pa
     tables_filter: w.tables_filter ?? [],
     ignore_self: !!w.ignore_self,
     enabled: !!w.enabled,
+    has_auth_header: !!w.has_auth_header,
+    auth_header_name: w.auth_header_name,
     ...(!w.creator_revoked_at && w.creator_expires_at && new Date(w.creator_expires_at).getTime() <= Date.now()
       ? { paused: 'creator token expired' }
       : {}),
@@ -361,7 +368,6 @@ export async function deleteWebhook(q: Query, circleId: string, webhookId: strin
   await q('DELETE FROM circle_webhooks WHERE circle_id=$1 AND id=$2', [circleId, webhookId]);
   return { ok: true, deleted: true, id: webhookId };
 }
-export type WebhookInput = { url: string; tables_filter?: string[]; ignore_self?: boolean };
 export async function createWebhook(
   q: Query,
   sessionSecret: string,
@@ -397,16 +403,22 @@ export async function createWebhook(
   const id = existing?.id ?? crypto.randomUUID();
   const secret = 'whsec_' + random();
   const sealed = await sealSecret(sessionSecret, id, secret);
+  const authHeaderName = input.auth_header?.name ?? null;
+  const authHeaderSealed = input.auth_header
+    ? await sealSecret(sessionSecret, authHeaderBinding(id), input.auth_header.value)
+    : null;
   const ignoreSelf = input.ignore_self ?? true;
   if (existing) await q(
     `UPDATE circle_webhooks SET url=$2,signing_secret=$3,tables_filter=$4,ignore_self=$5,created_by_token_id=$6,
+       auth_header_name=CASE WHEN $7 THEN $8 ELSE auth_header_name END,
+       auth_header_sealed=CASE WHEN $7 THEN $9 ELSE auth_header_sealed END,
        enabled=true,failure_count=0 WHERE id=$1`,
-    [id, url, sealed, tables, ignoreSelf, by.token_id],
+    [id, url, sealed, tables, ignoreSelf, by.token_id, input.auth_header !== undefined, authHeaderName, authHeaderSealed],
   );
   else await q(
-    `INSERT INTO circle_webhooks(id,circle_id,workspace_id,url,signing_secret,tables_filter,ignore_self,created_by_token_id,created_by_user_id)
-     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-    [id, c.id, c.workspace_id, url, sealed, tables, ignoreSelf, by.token_id, by.user_id],
+    `INSERT INTO circle_webhooks(id,circle_id,workspace_id,url,signing_secret,tables_filter,ignore_self,created_by_token_id,created_by_user_id,
+       auth_header_name,auth_header_sealed) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+    [id, c.id, c.workspace_id, url, sealed, tables, ignoreSelf, by.token_id, by.user_id, authHeaderName, authHeaderSealed],
   );
   return {
     webhook: formatWebhook(await getWebhook(q, c.id, id), c, { can_delete: true, mine: true }),
@@ -434,14 +446,14 @@ export async function queueCommitWebhooks(q: Query, outbox: CommitEvent[], event
 
 export type Deliver = (input: string, init: RequestInit) => Promise<Response>;
 
-type Target = WebhookRow & { slug: string; workspace_id: string; signing_secret: string };
+type Target = WebhookRow & { slug: string; workspace_id: string; signing_secret: string; auth_header_sealed: string | null };
 type Attempt = { id: string; signing_secret: string; ok: boolean; status: number | null; error: string | null };
 
 export function scheduleWebhooks(c: Ctx, events: CommitEvent[]) {
   if (!events.length) return;
   const native = c.var.eventTransport ? dispatchEvents(c.var.db,c.var.eventTransport,c.env.SESSION_SECRET,[...new Set(events.map(e=>e.circle_id))]) : Promise.resolve();
-  const task = Promise.all([deliverWebhooks(c.var.db, c.env.SESSION_SECRET, c.var.deliver, events),native]).catch((e) =>
-    console.warn('Webhook delivery failed', e instanceof Error ? e.name + ': ' + e.message.slice(0, 200) : typeof e),
+  const task = Promise.all([deliverWebhooks(c.var.db, c.env.SESSION_SECRET, c.var.deliver, events),native]).catch(() =>
+    console.warn('Webhook delivery failed'),
   );
   try {
     c.executionCtx.waitUntil(task);
@@ -450,31 +462,58 @@ export function scheduleWebhooks(c: Ctx, events: CommitEvent[]) {
   }
 }
 
-async function post(send: Deliver, w: Target, secret: string, event: ReturnType<typeof formatCommit>): Promise<Attempt> {
+async function post(send: Deliver, w: Target, secret: string, authHeader: string | null, event: ReturnType<typeof formatCommit>): Promise<Attempt> {
   const { event: name, ...rest } = event;
   const body = JSON.stringify({ event: name, circle: w.slug, circle_id: w.circle_id, ...rest });
+  let url: string;
   try {
-    const response = await send(webhookUrl(w.url), {
-      method: 'POST',
-      redirect: 'manual',
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': 'SharedContext-Webhooks/1',
-        'X-Shared-Context-Event': event.event,
-        'X-Shared-Context-Delivery': crypto.randomUUID(),
-        'X-Shared-Context-Webhook': w.id,
-        'X-Shared-Context-Signature': await signature(secret, body),
-      },
-      body,
-    });
-    await response.body?.cancel().catch(() => {});
-    const ok = response.status >= 200 && response.status < 300;
-    return { id: w.id, signing_secret: w.signing_secret, ok, status: response.status, error: ok ? null : 'HTTP ' + response.status };
-  } catch (e) {
-    const error = e instanceof Problem ? e.message : e instanceof Error ? (e.name === 'TimeoutError' ? 'Timed out after ' + TIMEOUT_MS / 1000 + 's' : e.name + ': ' + e.message) : 'Delivery failed';
-    return { id: w.id, signing_secret: w.signing_secret, ok: false, status: null, error: error.slice(0, 300) };
+    url = webhookUrl(w.url);
+  } catch {
+    return { id: w.id, signing_secret: w.signing_secret, ok: false, status: null, error: 'Invalid webhook URL' };
   }
+  const headers = new Headers({
+    'Content-Type': 'application/json',
+    'User-Agent': 'SharedContext-Webhooks/1',
+    'X-Shared-Context-Event': event.event,
+    'X-Shared-Context-Delivery': crypto.randomUUID(),
+    'X-Shared-Context-Webhook': w.id,
+    'X-Shared-Context-Signature': await signature(secret, body),
+  });
+  if (w.auth_header_name && authHeader !== null) headers.set(w.auth_header_name, authHeader);
+
+  let status: number | null = null;
+  let error: string | null = null;
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    if (attempt) await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt - 1] * (0.8 + Math.random() * 0.4)));
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Bound the wait even if a transport is still resolving DNS or misses the abort signal.
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(controller.signal.reason);
+      }, TIMEOUT_MS);
+    });
+    try {
+      const response = await Promise.race([timeout, send(url, { method: 'POST', redirect: 'manual', signal: controller.signal, headers, body })]);
+      void response.body?.cancel().catch(() => {});
+      status = response.status;
+      error = response.ok ? null : 'HTTP ' + status;
+      if (![408, 425, 429].includes(status) && !(status >= 500 && status < 600)) break;
+    } catch (e) {
+      // Transport errors can contain request headers. Record only fixed messages.
+      status = null;
+      if (e instanceof Problem) {
+        error = 'Delivery blocked';
+        break;
+      }
+      error = controller.signal.aborted || (e instanceof Error && e.name === 'TimeoutError')
+        ? 'Timed out after ' + TIMEOUT_MS / 1000 + 's' : 'Network error';
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return { id: w.id, signing_secret: w.signing_secret, ok: error === null, status, error };
 }
 
 export async function deliverWebhooks(db: Database, sessionSecret: string, send: Deliver, events: CommitEvent[]) {
@@ -482,7 +521,7 @@ export async function deliverWebhooks(db: Database, sessionSecret: string, send:
   const loaded = await db.transaction(async (s) => {
     // Only webhooks whose creator is still a circle member; token reach is checked below.
     const hooks = await s.query<Target>(
-      `SELECT ${fields},w.signing_secret,c.slug,c.workspace_id FROM circle_webhooks w
+      `SELECT ${fields},w.signing_secret,w.auth_header_sealed,c.slug,c.workspace_id FROM circle_webhooks w
        JOIN circles c ON c.id=w.circle_id
        JOIN circle_members m ON m.circle_id=w.circle_id AND m.user_id=w.created_by_user_id
        JOIN workspace_members wm ON wm.workspace_id=c.workspace_id AND wm.user_id=m.user_id
@@ -518,6 +557,8 @@ export async function deliverWebhooks(db: Database, sessionSecret: string, send:
     live.map(async (w) => {
       const done: Attempt[] = [];
       let secret: string | null | undefined;
+      let authHeader: string | null = null;
+      let error: string | null = null;
       for (const e of events) {
         const row = loaded.commits.get(e.commit_id);
         if (!row || e.circle_id !== w.circle_id) continue;
@@ -527,11 +568,19 @@ export async function deliverWebhooks(db: Database, sessionSecret: string, send:
         if (w.ignore_self && self) continue;
         const filter = w.tables_filter ?? [];
         if (filter.length && !(row.tables_touched ?? []).some((t) => filter.includes(t))) continue;
-        secret ??= await openSecret(sessionSecret, w.id, w.signing_secret);
+        if (secret === undefined) {
+          secret = await openSecret(sessionSecret, w.id, w.signing_secret);
+          if (!secret) error = 'Signing secret unreadable (server key changed). Re-register this webhook';
+          else if (w.has_auth_header) {
+            if (w.auth_header_name && w.auth_header_sealed)
+              authHeader = await openSecret(sessionSecret, authHeaderBinding(w.id), w.auth_header_sealed);
+            if (authHeader === null) error = 'Auth header unreadable. Re-register this webhook with a new auth_header or null';
+          }
+        }
         done.push(
-          secret
-            ? await post(send, w, secret, formatCommit(row))
-            : { id: w.id, signing_secret: w.signing_secret, ok: false, status: null, error: 'Signing secret unreadable (server key changed). Re-register this webhook' },
+          secret && !error
+            ? await post(send, w, secret, authHeader, formatCommit(row))
+            : { id: w.id, signing_secret: w.signing_secret, ok: false, status: null, error },
         );
       }
       return done;

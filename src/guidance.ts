@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-23.2',
+    date: '2026-12-23',
+    title: 'Webhook authentication and retries',
+    summary: 'Signed circle webhooks can send an optional sealed auth_header such as Authorization. Transient delivery failures get up to three attempts with the same delivery ID. The agent guide shows how to poll from scheduled runs or receive a signed webhook.',
+  },
+  {
     version: '2026-12-23.1',
     date: '2026-12-23',
     title: 'Live guidance and thin setup prompts',

@@ -12,6 +12,7 @@
 - **Keep schema refactors reversible.** Gate agent DDL with `allow_agent_ddl`. Renames, view replacement or removal, and dropping NOT NULL are audited. Table and column drops go to hidden trash for 30 days. Use `history trash` to inspect and `history revert` to restore. Circle owners and workspace admins can purge expired items with `history purge_trash`.
 - **Let agents mark trust in their own schemas.** Use `source TEXT` for provenance and `verified_at TIMESTAMPTZ` for independent verification by a human or agent. Leave it null on import until verified.
 - **Keep bearer REST access scoped.** Bearer calls to `GET /api/me` and the circle query and commit routes use MCP token checks. Only a verified bearer without a session cookie bypasses the Origin check.
+- **Keep native MCP push (`events/subscribe`, #49) deferred.** Enabling it on the hosted Worker requires a self-hosted relay or a verified egress adapter that validates and pins destination IPs. Migration 015 stays unapplied in production until then.
 
 ## Changing the agent surface
 

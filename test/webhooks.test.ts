@@ -5,11 +5,12 @@ import { PGlite } from '@electric-sql/pglite';
 import { test } from './runner.ts';
 import { fixture, json, origin, setup } from './fixture.ts';
 import { local, migrateWebhooks } from './local.ts';
-import { openPglite } from '../dev/pglite.ts';
+import { migrations, openPglite } from '../dev/pglite.ts';
 import { seed } from '../dev/seed.ts';
 import { devStorage } from '../dev/storage.ts';
 import { createApp } from '../src/app.ts';
 import { issue } from '../src/auth.ts';
+import { containsNul, nulInput } from '../src/http.ts';
 import { tokenInput } from '../src/model.ts';
 import { nodeWebhookDeliver } from '../dev/webhooks.ts';
 import { blockedWebhookIp, webhookUrl, openSecret, sealSecret, WEBHOOK_CAP } from '../src/webhooks.ts';
@@ -119,6 +120,116 @@ test('signing secrets are sealed per webhook and unreadable under another key or
   assert.equal(await openSecret(key, 'a', sealed), 'whsec_x');
   assert.equal(await openSecret(key, 'b', sealed), null);
   assert.equal(await openSecret('z'.repeat(40), 'a', sealed), null);
+});
+
+test('webhook auth header validation returns safe 400 errors for reserved names and invalid input', async () => {
+  const f = await setup();
+  const url = 'https://receiver.example.com/hook';
+  const marker = 'receiver-secret-marker';
+  const invalid = [
+    ...['Host', 'Content-Length', 'Content-Type', 'Transfer-Encoding', 'Connection', 'Keep-Alive',
+      'Upgrade', 'TE', 'Trailer', 'Proxy-Authorization', 'SEC-Fetch-Site', 'Cf-Connecting-IP',
+      'X-Shared-Context-Signature', 'X-Shared-Context-Custom', '', 'Bad Header', 'Bad:Header',
+      'é', 'Line\n', 'X'.repeat(65)].map((name) => ({ name, value: marker })),
+    ...['', marker.repeat(100), marker + '\r\nX-Injected: bad', marker + '\n', marker + '\0',
+      marker + '\t', marker + '\x7f', marker + '\x85', marker + '€'].map((value) => ({ name: 'Authorization', value })),
+    { name: 'Authorization', value: { [marker]: true } },
+    { name: 'Authorization', value: marker, [marker]: true },
+    marker,
+  ];
+  for (const auth_header of invalid) {
+    const input = { url, auth_header };
+    const rest = await json(await f.request('/api/circles/family/webhooks', {
+      method: 'POST', headers: { authorization: 'Bearer ' + f.token.token, 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    }), 400);
+    const mcp = await f.run('webhooks', { action: 'create', ...input }, 400);
+    if (containsNul(auth_header)) assert.equal(rest.error, nulInput);
+    else assert.match(rest.error, /auth_header/);
+    assert.match(mcp.error, /auth_header/);
+    for (const result of [rest, mcp]) {
+      assert.ok(!JSON.stringify(result).includes(marker));
+    }
+  }
+  const human = await f.a('/circles/family/webhooks', 'POST', { url, auth_header: { name: 'Authorization', value: marker + '\r\nbad' } }, 400);
+  assert.deepEqual(human.fields, ['auth_header.value']);
+  assert.ok(!JSON.stringify(human).includes(marker));
+  assert.deepEqual((await f.run('webhooks', { action: 'list' })).webhooks, []);
+});
+
+test('webhook auth values are sealed and write-only across create, keep, replace and clear', async () => {
+  const f = await setup();
+  const url = 'https://receiver.example.com/hook';
+  const path = '/circles/family/webhooks';
+  const original = 'Bearer receiver-key-é';
+  const replacement = 'receiver=new-cookie';
+  const contents = (id: string) => f.sql.prepare(
+    'SELECT auth_header_name,auth_header_sealed,signing_secret FROM circle_webhooks WHERE id=?',
+  ).get(id)!;
+  const responses = [];
+  const created = await f.run('webhooks', {
+    action: 'create', url, ignore_self: false, auth_header: { name: 'Authorization', value: original },
+  });
+  responses.push(created, await f.run('webhooks', { action: 'list' }), await f.a(path));
+  const id = created.webhook.id;
+  const sealed = contents(id).auth_header_sealed as string;
+  const binding = id + ':auth-header';
+  assert.match(sealed, /^v1\./);
+  assert.equal(await openSecret(f.env.SESSION_SECRET, binding, sealed), original);
+  assert.equal(await openSecret(f.env.SESSION_SECRET, id, sealed), null);
+  assert.equal(await openSecret(f.env.SESSION_SECRET, crypto.randomUUID() + ':auth-header', sealed), null);
+  assert.equal(await openSecret(f.env.SESSION_SECRET, binding, contents(id).signing_secret as string), null);
+  assert.deepEqual([created.webhook.has_auth_header, created.webhook.auth_header_name], [true, 'Authorization']);
+  await f.commit('CREATE TABLE auth_delivery(id int PRIMARY KEY)');
+  assert.equal(f.deliveries.at(-1)!.headers.authorization, original);
+
+  const kept = await f.a(path, 'POST', { url: 'https://RECEIVER.example.com.:443/hook', ignore_self: false }, 201);
+  responses.push(kept);
+  assert.equal(kept.webhook.id, id);
+  assert.notEqual(kept.secret, created.secret);
+  assert.equal(contents(id).auth_header_sealed, sealed);
+  assert.deepEqual([kept.webhook.has_auth_header, kept.webhook.auth_header_name], [true, 'Authorization']);
+  await f.commit('INSERT INTO auth_delivery VALUES (1)');
+  assert.equal(f.deliveries.at(-1)!.headers.authorization, original);
+  assert.ok(verify(kept.secret, f.deliveries.at(-1)!));
+
+  const replaced = await f.a(path, 'POST', { url, ignore_self: false, auth_header: { name: 'Cookie', value: replacement } }, 201);
+  responses.push(replaced, await f.a(path));
+  assert.equal(replaced.webhook.id, id);
+  assert.deepEqual([replaced.webhook.has_auth_header, replaced.webhook.auth_header_name], [true, 'Cookie']);
+  assert.equal(await openSecret(f.env.SESSION_SECRET, binding, contents(id).auth_header_sealed as string), replacement);
+  await f.commit('INSERT INTO auth_delivery VALUES (2)');
+  assert.equal(f.deliveries.at(-1)!.headers.cookie, replacement);
+  assert.equal(f.deliveries.at(-1)!.headers.authorization, undefined);
+
+  const cleared = await f.run('webhooks', { action: 'create', url, ignore_self: false, auth_header: null });
+  responses.push(cleared, await f.run('webhooks', { action: 'list' }));
+  assert.equal(cleared.webhook.id, id);
+  assert.deepEqual([cleared.webhook.has_auth_header, cleared.webhook.auth_header_name], [false, null]);
+  assert.deepEqual([contents(id).auth_header_name, contents(id).auth_header_sealed], [null, null]);
+  await f.commit('INSERT INTO auth_delivery VALUES (3)');
+  assert.equal(f.deliveries.length, 4);
+  assert.equal(f.deliveries.at(-1)!.headers.cookie, undefined);
+  responses.push(await f.run('history', { action: 'log' }));
+  for (const response of [...responses, f.deliveries.map((delivery) => delivery.body)]) {
+    for (const privateValue of [original, replacement, sealed, 'auth_header_sealed'])
+      assert.ok(!JSON.stringify(response).includes(privateValue));
+  }
+});
+
+test('an unreadable auth header skips delivery and records one failure', async () => {
+  const f = await setup();
+  const hook = await f.run('webhooks', {
+    action: 'create', url: 'https://receiver.example.com/hook', ignore_self: false,
+    auth_header: { name: 'Authorization', value: 'Bearer receiver-key' },
+  });
+  f.sql.prepare('UPDATE circle_webhooks SET auth_header_sealed=signing_secret WHERE id=?').run(hook.webhook.id);
+  const committed = await f.commit('CREATE TABLE auth_delivery(id int PRIMARY KEY)');
+  assert.ok(committed.commit_id);
+  assert.deepEqual(f.deliveries, []);
+  const [state] = (await f.run('webhooks', { action: 'list' })).webhooks;
+  assert.match(state.last_error, /^Auth header unreadable/);
+  assert.deepEqual([state.has_auth_header, state.last_status, state.failure_count], [true, null, 1]);
 });
 
 test('webhooks: read tokens subscribe, the secret is shown once, and only the creator or an admin deletes', async () => {
@@ -350,20 +461,79 @@ test('commits and reverts deliver signed payloads after the commit, honoring tab
   assert.deepEqual(urls(), ['https://alice.example.com/echo']);
 });
 
-test('webhook failures never fail the commit; outcomes are recorded and persistent failures disable', async () => {
+test('webhook retries only transient outcomes and preserve request identity and credentials', { timeout: 15_000 }, async () => {
+  const f = await setup();
+  const value = 'Bearer retry-test-key';
+  const hook = await f.run('webhooks', {
+    action: 'create', url: 'https://receiver.example.com/hook', ignore_self: false,
+    auth_header: { name: 'Authorization', value },
+  });
+  await f.commit('CREATE TABLE retry_delivery(id int PRIMARY KEY)');
+
+  for (const status of [500, 408, 425, 429, 400, 302]) {
+    f.deliveries.length = 0;
+    const signals: (AbortSignal | null | undefined)[] = [];
+    f.webhook.reply = async (_url, init) => {
+      assert.equal(init.redirect, 'manual');
+      signals.push(init.signal);
+      return signals.length === 1
+        ? new Response(null, { status, headers: { location: 'http://169.254.169.254/' } })
+        : new Response(null, { status: 204 });
+    };
+    await f.commit(`INSERT INTO retry_delivery VALUES (${status})`);
+    const [state] = (await f.run('webhooks', { action: 'list' })).webhooks;
+    const [first, second] = f.deliveries;
+    assert.equal(first.headers.authorization, value);
+    assert.ok(verify(hook.secret, first));
+    if (status === 400 || status === 302) {
+      assert.equal(f.deliveries.length, 1);
+      assert.equal(state.last_status, status);
+    } else {
+      assert.equal(f.deliveries.length, 2);
+      assert.deepEqual(second, first);
+      assert.ok(signals.every(Boolean));
+      assert.notEqual(signals[0], signals[1]);
+      assert.deepEqual([state.last_status, state.last_error, state.failure_count], [204, null, 0]);
+    }
+  }
+});
+
+test('webhook delivery retries after the per-attempt timeout even if the transport ignores abort', { timeout: 20_000 }, async () => {
+  const f = await setup();
+  await f.run('webhooks', { action: 'create', url: 'https://receiver.example.com/hook', ignore_self: false });
+  let original: AbortSignal | null | undefined;
+  f.webhook.reply = async (_url, init) => {
+    if (f.deliveries.length > 1) return new Response(null, { status: 204 });
+    original = init.signal;
+    return new Promise<Response>(() => {});
+  };
+  await f.commit('CREATE TABLE timeout_delivery(id int PRIMARY KEY)');
+  assert.ok(original?.aborted);
+  assert.equal(f.deliveries.length, 2);
+  assert.deepEqual(f.deliveries[0], f.deliveries[1]);
+  const [state] = (await f.run('webhooks', { action: 'list' })).webhooks;
+  assert.deepEqual([state.last_status, state.failure_count], [204, 0]);
+});
+
+test('webhook failures never fail the commit; outcomes are recorded and persistent failures disable', { timeout: 20_000 }, async () => {
   const f = await setup();
   const b = await withBob(f);
-  const hook = await b.run('webhooks', { action: 'create', url: 'https://bob.example.com/flaky' });
+  const value = 'Bearer retry-error-test-key';
+  const hook = await b.run('webhooks', {
+    action: 'create', url: 'https://bob.example.com/flaky', auth_header: { name: 'Authorization', value },
+  });
   const state = async () => (await b.run('webhooks', { action: 'list' })).webhooks[0];
 
   f.webhook.reply = async () => {
-    throw new TypeError('connection refused');
+    throw new TypeError('connection refused for Authorization: ' + value);
   };
   const c1 = await f.commit('CREATE TABLE t(id int PRIMARY KEY)', 'Create t');
   assert.ok(c1.commit_id, 'commit succeeds while the receiver is down');
   let s = await state();
   assert.deepEqual([s.last_status, s.failure_count, s.enabled], [null, 1, true]);
-  assert.match(s.last_error, /connection refused/);
+  assert.equal(s.last_error, 'Network error');
+  assert.ok(!JSON.stringify(s).includes(value));
+  assert.equal(f.deliveries.length, 3);
   assert.ok(s.last_delivered_at);
 
   f.webhook.reply = async () => new Response('nope', { status: 500 });
@@ -389,7 +559,9 @@ test('webhook failures never fail the commit; outcomes are recorded and persiste
   // Persistent failure switches the webhook off.
   f.sql.prepare('UPDATE circle_webhooks SET failure_count=49').run();
   f.webhook.reply = async () => new Response(null, { status: 503 });
+  f.deliveries.length = 0;
   await f.commit('INSERT INTO t VALUES(4)');
+  assert.equal(f.deliveries.length, 3);
   s = await state();
   assert.deepEqual([s.failure_count, s.enabled], [50, false]);
   f.deliveries.length = 0;
@@ -532,12 +704,38 @@ test('007 migrates on Postgres: seq backfill, trigger, idempotent re-run and cir
   migrateWebhooks(sql);
   const cols = sql.prepare("SELECT name FROM pragma_table_info('circle_webhooks') ORDER BY cid").all().map((c) => c.name);
   assert.deepEqual(cols, ['id', 'circle_id', 'workspace_id', 'url', 'signing_secret', 'tables_filter', 'ignore_self',
-    'created_by_token_id', 'created_by_user_id', 'enabled', 'last_delivered_at', 'last_status', 'last_error', 'failure_count', 'created_at']);
+    'created_by_token_id', 'created_by_user_id', 'enabled', 'last_delivered_at', 'last_status', 'last_error', 'failure_count', 'created_at',
+    'auth_header_name', 'auth_header_sealed']);
   const ddl = readFileSync('migrations/007_webhooks.sql', 'utf8');
   for (const line of ddl.split('\n').filter((l) => /^(CREATE (TABLE|INDEX|UNIQUE)|ALTER TABLE \w+ ADD)/.test(l)))
     assert.match(line, /IF NOT EXISTS/, line);
   assert.doesNotMatch(ddl, /\b(DROP TABLE|TRUNCATE|DROP COLUMN)\b/);
   assert.match(ddl, /REVOKE ALL ON circle_webhooks FROM PUBLIC, shared_context_sql_exec/);
+});
+
+test('016 applies twice after 001–014 and keeps existing webhooks private', { timeout: 30_000 }, async () => {
+  const pg = await PGlite.create();
+  try {
+    const apply = (file: string) => pg.exec('BEGIN;\n' + readFileSync('migrations/' + file, 'utf8') + '\nCOMMIT;');
+    for (const file of migrations.filter((name) => name < '015')) await apply(file);
+    await pg.exec(`
+      INSERT INTO users(id,email,display_name) VALUES('00000000-0000-4000-8000-000000000001','owner@example.test','Owner');
+      INSERT INTO workspaces(id,slug,name) VALUES('00000000-0000-4000-8000-000000000002','test','Test');
+      INSERT INTO circles(id,slug,name,schema_name,role_name,workspace_id) VALUES
+        ('00000000-0000-4000-8000-000000000003','one','One','c_111111111111','role_c_111111111111','00000000-0000-4000-8000-000000000002');
+      INSERT INTO circle_webhooks(circle_id,workspace_id,url,signing_secret,created_by_user_id) VALUES
+        ('00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000002','https://receiver.example.com/','sealed','00000000-0000-4000-8000-000000000001');`);
+    await apply('016_webhook_auth_header.sql');
+    await apply('016_webhook_auth_header.sql');
+    const { rows } = await pg.query('SELECT signing_secret,auth_header_name,auth_header_sealed FROM circle_webhooks');
+    assert.deepEqual(rows, [{ signing_secret: 'sealed', auth_header_name: null, auth_header_sealed: null }]);
+    const [privileges] = (await pg.query(`
+      SELECT has_table_privilege('shared_context_sql_exec', 'circle_webhooks', 'SELECT') AS can_read,
+             to_regclass('public.mcp_event_subscriptions') AS native_subscriptions`)).rows;
+    assert.deepEqual(privileges, { can_read: false, native_subscriptions: null });
+  } finally {
+    await pg.close();
+  }
 });
 
 test('cascade cleanup in the offline fixture: deleting a circle drops its webhooks', async () => {
@@ -584,14 +782,21 @@ test('on real Postgres (PGlite): commit heads, changes with a tables filter and 
       assert.equal(r.result.isError, false, JSON.stringify(r));
       return r.result.structuredContent;
     };
-    const hook = await call('webhooks', { action: 'create', url: 'https://receiver.example.com/sc', tables_filter: ['b'], ignore_self: false });
+    const hook = await call('webhooks', {
+      action: 'create', url: 'https://receiver.example.com/sc', tables_filter: ['b'], ignore_self: false,
+      auth_header: { name: 'Authorization', value: 'Bearer initial-test-key' },
+    });
     assert.deepEqual(hook.warnings, ['Table "b" does not exist in this circle yet']);
     const one = await call('commit', { message: 'Tables', sql: 'CREATE TABLE a(id int PRIMARY KEY); CREATE TABLE b(id int PRIMARY KEY)' });
     const renewed = await request('/api/circles/family/webhooks', 'POST', {
       url: 'https://Receiver.example.com.:443/sc', tables_filter: ['b'], ignore_self: false,
+      auth_header: { name: 'Authorization', value: 'Bearer renewed-test-key' },
     }, 201);
     assert.equal(renewed.webhook.id, hook.webhook.id);
     assert.deepEqual(renewed.warnings, []);
+    assert.equal(renewed.webhook.has_auth_header, true);
+    assert.equal(renewed.webhook.auth_header_name, 'Authorization');
+    assert.ok(!JSON.stringify(renewed).includes('renewed-test-key'));
     const two = await call('commit', { message: 'Only a', sql: 'INSERT INTO a VALUES (1)' });
     const three = await call('commit', { message: 'Only b', sql: 'INSERT INTO b VALUES (1)' });
     assert.deepEqual([one.head, two.head, three.head], [1, 2, 3]);
@@ -602,6 +807,7 @@ test('on real Postgres (PGlite): commit heads, changes with a tables filter and 
     assert.deepEqual([paged.commits[0].summary, paged.has_more], ['Only a', true]);
 
     assert.deepEqual(sent.map((d) => JSON.parse(d.body).head), [1, 3]);
+    assert.deepEqual(sent.map((d) => d.headers.authorization), ['Bearer initial-test-key', 'Bearer renewed-test-key']);
     assert.ok(verify(hook.secret, sent[0]));
     assert.ok(verify(renewed.secret, sent[1]));
     const [listed] = (await request('/api/circles/family/webhooks')).webhooks;
