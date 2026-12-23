@@ -3,7 +3,7 @@ import { getMimeType } from 'hono/utils/mime';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import { api } from './api.ts';
-import { auth, type Bindings, type Env } from './auth.ts';
+import { auth, hasSessionCookie, type Bindings, type Env } from './auth.ts';
 import { mcp } from './mcp.ts';
 import { bootstrap, exchangePath } from './bootstrap.ts';
 import { radarRoutes } from './radar.ts';
@@ -150,6 +150,20 @@ export function createApp(
     return response;
   });
   discovery(app);
+  // Signed-out visitors and crawlers get the landing page; anyone holding a session cookie gets the app.
+  app.get('/', async (c) => {
+    const page = (path: string) => c.env.ASSETS.fetch(new Request(new URL(path, c.req.url)));
+    let served = await page(hasSessionCookie(c) ? '/' : '/landing.html');
+    if (served.status === 404) served = await page('/');
+    const response = staticAsset(served, 'text/html; charset=utf-8', 'private, no-cache');
+    response.headers.set('Content-Type', 'text/html; charset=utf-8');
+    response.headers.set('Vary', 'Cookie');
+    return response;
+  });
+  app.get('/signin', async (c) => {
+    const shell = await c.env.ASSETS.fetch(new Request(new URL('/', c.req.url)));
+    return staticAsset(shell, 'text/html; charset=utf-8', 'no-store');
+  });
   app.get('/invite/:token', async (c) => {
     // Always serve the SPA index without forwarding the invite URL or session to ASSETS.
     const shell = await c.env.ASSETS.fetch(new Request(new URL('/', c.req.url)));

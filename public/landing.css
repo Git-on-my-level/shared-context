@@ -1,0 +1,174 @@
+/* Tokens match app.css. The dark set appears twice: once for the system setting, once for the theme button. */
+:root {
+  color-scheme: light;
+  --bg: #f6f6f3;
+  --surface: #ffffff;
+  --hover: #eeeee9;
+  --ink: #1a1d1b;
+  --ink-2: #3f4440;
+  --muted: #5d625e;
+  --line: #e4e4df;
+  --line-strong: #d0d2ca;
+  --track: #7f847d;
+  --accent: #1f5c47;
+  --accent-hover: #184b3a;
+  --accent-ink: #ffffff;
+  --focus: #3a8a6c;
+  --stage: #f1f1ec;
+  --card: #ffffff;
+  --card-line: #dcddd7;
+  --wire: #d4d6ce;
+  --lift: drop-shadow(0 1px 1px rgb(26 29 27 / 0.05)) drop-shadow(0 4px 6px rgb(26 29 27 / 0.05));
+  font: 15px/1.5 ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', Roboto, sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+    --bg: #101211;
+    --surface: #171a18;
+    --hover: #1f2321;
+    --ink: #eceeec;
+    --ink-2: #c9cdc9;
+    --muted: #9aa19c;
+    --line: #2a2e2c;
+    --line-strong: #3b413d;
+    --track: #626a65;
+    --accent: #63bd96;
+    --accent-hover: #7bcaa7;
+    --accent-ink: #07130d;
+    --focus: #6cc59f;
+    --stage: #121413;
+    --card: #1a1d1b;
+    --card-line: #2d322f;
+    --wire: #2e3330;
+    --lift: none;
+  }
+}
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #101211;
+  --surface: #171a18;
+  --hover: #1f2321;
+  --ink: #eceeec;
+  --ink-2: #c9cdc9;
+  --muted: #9aa19c;
+  --line: #2a2e2c;
+  --line-strong: #3b413d;
+  --track: #626a65;
+  --accent: #63bd96;
+  --accent-hover: #7bcaa7;
+  --accent-ink: #07130d;
+  --focus: #6cc59f;
+  --stage: #121413;
+  --card: #1a1d1b;
+  --card-line: #2d322f;
+  --wire: #2e3330;
+  --lift: none;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body, h1, h2, p, dl, dd, ol, ul { margin: 0; padding: 0; }
+ol, ul { list-style: none; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+a { color: inherit; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.wrap { width: min(1180px, 100% - 48px); margin-inline: auto; }
+
+/* Top bar */
+.top { display: flex; align-items: center; justify-content: space-between; height: 64px; }
+.brand { display: inline-flex; align-items: center; gap: 10px; min-height: 40px; font-weight: 600; letter-spacing: -0.01em; text-decoration: none; }
+.mark { position: relative; flex: none; width: 26px; height: 26px; border-radius: 7px; background: var(--accent); }
+.mark::before, .mark::after { content: ''; position: absolute; top: 7px; left: 4px; width: 12px; height: 12px; border: 1.6px solid var(--accent-ink); border-radius: 50%; }
+.mark::after { left: 10px; opacity: 0.7; }
+.top-actions { display: flex; align-items: center; gap: 4px; margin-right: -12px; }
+.icon-button { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 8px; color: var(--muted); }
+.quiet-link { display: inline-flex; align-items: center; min-height: 40px; padding: 0 12px; border-radius: 8px; font-size: 14px; font-weight: 550; text-decoration: none; }
+.icon-button:hover, .quiet-link:hover { background: var(--hover); color: var(--ink); }
+.ic { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.4; }
+.ic .solid { fill: currentColor; stroke: none; }
+
+/* Hero */
+.hero { padding: 20px 0 28px; text-align: center; }
+h1 { font-size: clamp(30px, 3.5vw, 44px); line-height: 1.08; font-weight: 620; letter-spacing: -0.034em; text-wrap: balance; }
+.hero p { margin-top: 12px; color: var(--ink-2); font-size: 17px; text-wrap: balance; }
+.cta { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; margin-top: 18px; padding: 0 20px; border-radius: 10px; background: var(--accent); color: var(--accent-ink); font-weight: 570; text-decoration: none; transition: background 0.12s; }
+.cta:hover { background: var(--accent-hover); }
+.cta-arrow { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; transition: transform 0.15s ease-out; }
+.cta:hover .cta-arrow { transform: translateX(2px); }
+
+/* Stage. landing.js fits its camera to whatever box this gives it. */
+.stage { position: relative; height: clamp(500px, 100svh - 292px, 660px); border: 1px solid var(--line); border-radius: 20px; background: var(--stage); overflow: hidden; }
+.film { position: absolute; inset: 0; width: 100%; height: 100%; font-weight: 600; text-anchor: middle; text-rendering: geometricPrecision; user-select: none; -webkit-user-select: none; transition: opacity 0.16s; }
+.film[data-cut='true'] { opacity: 0; }
+.captions { position: absolute; inset: 22px 20px auto; display: grid; justify-items: center; text-align: center; pointer-events: none; }
+.captions li { grid-area: 1 / 1; max-width: 100%; font-size: 20px; line-height: 1.3; font-weight: 560; letter-spacing: -0.015em; text-wrap: balance; opacity: 0; transform: translateY(6px); transition: opacity 0.3s, transform 0s 0.3s; }
+.captions li[data-on='true'] { opacity: 1; transform: none; transition: opacity 0.6s 0.25s, transform 0.9s 0.25s cubic-bezier(0.16, 1, 0.3, 1); }
+.controls { position: absolute; inset: auto 0 4px; display: flex; justify-content: center; }
+.scenes { display: flex; }
+.scenes button { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 8px; }
+.scenes svg { width: 32px; height: 4px; }
+.track { fill: var(--track); transition: fill 0.15s; }
+.scenes button:hover .track { fill: var(--muted); }
+.fill { fill: var(--accent); }
+.play { position: absolute; right: 6px; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 8px; color: var(--muted); }
+.play:hover { color: var(--ink); }
+.play svg { width: 16px; height: 16px; fill: currentColor; }
+.play[data-playing='true'] .when-paused, .play[data-playing='false'] .when-playing { display: none; }
+
+/* Inside the film. Every surface is one flat shape with a 1px edge; the only highlight is that edge turning green. */
+.card, .lit, .frame, .row :is(line, path) { vector-effect: non-scaling-stroke; }
+.card { fill: var(--card); stroke: var(--card-line); }
+.circle > .card { filter: var(--lift); }
+.lit { fill: var(--accent); fill-opacity: 0.04; stroke: var(--accent); stroke-width: 1.5; }
+.wire { fill: none; stroke: var(--wire); }
+.wire-lit { fill: none; stroke: var(--accent); stroke-width: 1.5; }
+.dot { fill: var(--accent); stroke: var(--stage); stroke-width: 1.5; }
+.title { fill: var(--ink); font-weight: 620; letter-spacing: -0.015em; }
+.hint { fill: var(--muted); font-weight: 450; }
+.row text { fill: var(--ink-2); font-weight: 500; text-anchor: start; }
+.row line { stroke: var(--line); }
+.row path { fill: none; stroke: var(--muted); stroke-linecap: round; stroke-linejoin: round; }
+.logo { color: var(--ink); }
+.frame { fill: var(--surface); stroke: var(--line-strong); }
+.you { fill: var(--accent); }
+.you-figure { fill: var(--accent-ink); }
+.name { fill: var(--ink); }
+.name, .agent-name { paint-order: stroke; stroke: var(--stage); stroke-width: 4px; stroke-linejoin: round; }
+.agent-name { fill: var(--muted); font-weight: 500; }
+
+/* Below the film */
+.how { padding: 64px 0 56px; }
+.how dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 32px 48px; }
+.how dt { font-size: 17px; font-weight: 600; letter-spacing: -0.012em; }
+.how dd { margin-top: 6px; color: var(--ink-2); text-wrap: pretty; }
+.tech { margin-top: 40px; color: var(--muted); font-size: 14px; }
+.foot { display: flex; align-items: center; justify-content: space-between; min-height: 72px; border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; }
+.foot nav { display: flex; gap: 20px; }
+.foot a { display: inline-flex; align-items: center; min-height: 44px; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
+.foot a:hover { color: var(--ink); }
+
+/* Same page, narrower. landing.js switches to its taller coordinates at the same breakpoint. */
+@media (max-width: 847px) {
+  .stage { height: clamp(460px, 128vw, 620px); }
+  .how { padding-top: 48px; }
+  .how dl { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+  .tech { margin-top: 32px; }
+}
+@media (max-width: 640px) {
+  .wrap { width: calc(100% - 32px); }
+  .top { height: 56px; }
+  .hero { padding: 12px 0 20px; }
+  .hero p { margin-top: 10px; font-size: 16px; }
+  .cta { margin-top: 14px; }
+  .stage { border-radius: 16px; }
+  .captions { top: 16px; }
+  .captions li { font-size: 17px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; }
+}

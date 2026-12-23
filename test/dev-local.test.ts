@@ -74,7 +74,7 @@ test('dev:local boots with real migrations, local sign-in and seeded personas', 
       "SELECT count(*)::int AS n FROM pg_roles WHERE rolname='shared_context_sql_exec'",
     );
     assert.equal(rows[0].n, 1);
-    const shell = await fetch(dev.origin + '/');
+    const shell = await fetch(dev.origin + '/', { headers: { cookie: '__Host-sc=any' } });
     assert.match(shell.headers.get('content-security-policy')!, /script-src 'self'/);
     assert.match(await shell.text(), /<script type="module" src="\/app.js">/);
     assert.equal((await fetch(dev.origin + '/api/me')).status, 401);
@@ -92,8 +92,11 @@ test('dev:local boots with real migrations, local sign-in and seeded personas', 
       assert.equal(workspaces[0].slug, 'dev');
       assert.equal(workspaces[0].role, role);
     }
-    // A fresh invitee is not on the allowlist: sign-in fails closed until they use an invite.
-    assert.equal((await signIn(dev, 'invitee@dev.local')).status, 403);
+    // Anyone can sign up, but the seeded workspace stays closed until they use an invite.
+    const invitee = await signIn(dev, 'invitee@dev.local');
+    assert.equal(invitee.status, 302);
+    const { workspaces } = await client(dev, invitee.cookie)('/workspaces');
+    assert.deepEqual(workspaces.map((w: { name: string; role: string }) => [w.name, w.role]), [['Personal', 'owner']]);
     const token = dev.seeded!.invite_url.split('/').pop()!;
     const preview = await (await fetch(dev.origin + '/api/invites/' + token)).json();
     assert.equal(preview.workspace_slug, 'dev');
