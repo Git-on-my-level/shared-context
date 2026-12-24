@@ -837,12 +837,12 @@ async function fetchWsCircles(force = false) {
 /* Circles home */
 let showArchivedCircles = false;
 async function viewCircles(seq) {
-  const actions = isAdmin() ? [h('button', { type: 'button', onclick: () => editCircle() }, icon('plus'), 'New circle')] : [];
-  actions.push(h('label', { class: 'meta-line' },
+  const actions = [h('label', { class: 'check-inline' },
     h('input', { type: 'checkbox', checked: showArchivedCircles, onchange: (e) => {
       showArchivedCircles = e.currentTarget.checked;
       route();
-    } }), 'Archived'));
+    } }), 'Archived')];
+  if (isAdmin()) actions.push(h('button', { type: 'button', onclick: () => editCircle() }, icon('plus'), 'New circle'));
   const head = page('Circles', { actions });
   if (!view.querySelector('.circle-grid') || !state.wsCirclesFor) mount(seq, head, skeleton(3, 'cards'));
   const circles = showArchivedCircles
@@ -1080,7 +1080,7 @@ function loadCircleProjections(circle, slot, seq) {
                     route();
                   },
                 }),
-              'ghost danger sm',
+              'secondary sm',
             ),
           );
         }
@@ -1125,7 +1125,7 @@ function loadCircleWebhooks(circle, slot, seq) {
                     route();
                   },
                 }),
-              'ghost danger sm',
+              'secondary sm',
             ),
           );
         list.append(row);
@@ -2633,7 +2633,7 @@ function mintToken() {
       field('Name', input('label', { required: true, maxlength: 80, placeholder: 'Claude on my laptop', autofocus: true })),
       kind,
       picker,
-      h('div', { class: 'grid-2' }, choiceField('Permission', 'scope', { read: 'Read only', write: 'Read & write' }, 'read'), field('Expires', expires)),
+      h('div', { class: 'grid-2 stack' }, choiceField('Permission', 'scope', { read: 'Read only', write: 'Read & write' }, 'read'), field('Expires', expires)),
     ],
     footer: footer('Cancel', 'Create token'),
     onSubmit: async (data) => {
