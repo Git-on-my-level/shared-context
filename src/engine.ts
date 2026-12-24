@@ -27,6 +27,8 @@ const EXACT_ROWS_LIMIT = 1000;
 const commitsComment =
   'Read-only commit history (use the history tool). Columns: ' + summary.replaceAll(',', ', ');
 const projectionComment = 'Read-only cross-circle projection';
+// The most tables and views one summary page lists. The caller's byte budget can lower it.
+export const SUMMARY_TABLES = 30;
 type Described = {
   name: string;
   kind: string;
@@ -67,8 +69,7 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
   // _commits is a view over the circle's own history, so it is counted too. Other views have no cheap
   // row estimate (reltuples is always 0 for them), so they report null rather than a misleading 0.
   for (const t of tables) if (t.kind === 'view' && t.name !== '_commits') t.approx_rows = null;
-  // A 2 KiB summary page cannot include more than 50 table entries.
-  const counted = detail === 'summary' ? tables.slice(0, 50) : tables;
+  const counted = detail === 'summary' ? tables.slice(0, SUMMARY_TABLES) : tables;
   const small = counted.filter(
     (t) => (t.kind === 'table' || t.name === '_commits') && Number(t.approx_rows) <= EXACT_ROWS_LIMIT,
   );
@@ -613,6 +614,36 @@ export class CommitPreview extends Error {
   }
 }
 
+// sql is one batch, with params only for a single statement. statements binds params per entry, so each
+// entry must hold exactly one statement to keep its placeholders unambiguous.
+function commitStatements({ sql, params, statements: entries }: z.infer<typeof commit>, dryRun: boolean): Statement[] {
+  if (!entries) {
+    check(sql !== undefined, 400, 'Supply sql or statements');
+    const statements: Statement[] = guardCommit(sql, dryRun);
+    if (params?.length) {
+      check(statements.length === 1, 400, 'Commit params require a single SQL statement. Use statements to bind params per statement.');
+      statements[0].params = params;
+    }
+    return statements;
+  }
+  check(sql === undefined && params === undefined, 400, 'Use sql with optional params, or statements, not both');
+  const statements = entries.map((entry, index): Statement => {
+    try {
+      const guarded = guardCommit(entry.sql);
+      check(guarded.length === 1, 400, 'Each statements entry must hold one SQL statement. Split it into separate entries.');
+      return { ...guarded[0], params: entry.params };
+    } catch (error) {
+      if (error instanceof Problem) error.details.statement = index;
+      throw error;
+    }
+  });
+  const received = statements.filter((s) => !/^COMMENT\b/i.test(s.sql)).length;
+  if (received > 50)
+    throw new Problem(400, `Supply up to 50 SQL statements (COMMENT ON statements do not count, up to 250 in total); received ${received}`,
+      { limit: 50, received });
+  return statements;
+}
+
 // Concurrency: row changes from many agents run in parallel under Postgres row locks (claim with
 // UPDATE ... WHERE claimed_by IS NULL RETURNING *, or a FOR UPDATE SKIP LOCKED subquery). Only the
 // final head move takes the circle row lock, so the history stays one linear chain without
@@ -635,13 +666,10 @@ export async function write(
   const revert = reverting ? await revertPlan(q, c, input, p, initial) : null;
   const { message, statements }: { message: string; statements: Statement[] } = typeof input === 'string'
     ? found(revert)
-    : { message: input.message, statements: guardCommit(input.sql, dryRun) };
-  if (typeof input !== 'string' && input.params?.length) {
-    check(statements.length === 1, 400, 'Commit params require a single SQL statement');
-    statements[0].params = input.params;
-  }
+    : { message: input.message, statements: commitStatements(input, dryRun) };
+  const indexErrors = dryRun || (typeof input !== 'string' && input.statements !== undefined);
   const ddl = statements.find((s) => s.ddl);
-  if (ddl && dryRun) ddl.index = statements.indexOf(ddl);
+  if (ddl && indexErrors) ddl.index = statements.indexOf(ddl);
   if (ddl || c.shared_executor || dryRun) {
     // A preview on a dedicated executor shares this lock with other previews while excluding schema changes.
     if (!reverting) await lockSchema(q, c.id, dryRun && !ddl && !c.shared_executor);
@@ -671,7 +699,8 @@ export async function write(
   const schemaBefore = mayBeNoOp ? await schemaFingerprint(q, c.schema_name) : null;
   const id = await insertCommit(q, c.id, p, {
     message,
-    sqlText: typeof input === 'string' ? statements.map((s) => s.sql).join(';\n') : input.sql.trim(),
+    // Placeholders stay as $1. Param values are never recorded here.
+    sqlText: typeof input !== 'string' && input.sql !== undefined ? input.sql.trim() : statements.map((s) => s.sql).join(';\n'),
     reverts: typeof input === 'string' ? input : null,
     tablesTouched: [...new Set(statements.map((s) => s.table))],
     attribution,
@@ -753,12 +782,12 @@ export async function write(
         await q('SELECT public.sc_instrument($1)', [c.id]);
       }
     } catch (error) {
-      if (dryRun) {
+      if (indexErrors) {
         if (error instanceof Problem) error.details.statement = index;
-        else {
+        else if (dryRun) {
           const mapped = sqlError(error);
           if (mapped) throw new Problem(mapped.status, mapped.error, { ...mapped, rolled_back: true, statement: index });
-        }
+        } else if (error instanceof Error) Object.assign(error, { statement: index }); // Keep the raw error so REST still maps its sqlstate.
       }
       if (reverting && s.refactor) {
         const mapped = sqlError(error);

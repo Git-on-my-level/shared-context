@@ -137,7 +137,8 @@ export async function lockActiveCircle(q: Query, id: string) {
 }
 
 // Keep leading whitespace so guard diagnostics use the caller's character positions.
-const sql = z.string().refine((value) => value.trim().length <= 250_000, 'SQL must be at most 250,000 characters');
+const maxSql = 250_000;
+const sql = z.string().refine((value) => value.trim().length <= maxSql, 'SQL must be at most 250,000 characters');
 const sqlParams = z.array(z.unknown()).max(100).optional();
 // format "json" also puts the full JSON in content[0].text, for clients that show only text and ignore structuredContent.
 export const discover = z.strictObject({
@@ -165,8 +166,11 @@ export type ExpectedHead = z.infer<typeof expectedHead>;
 export const commit = z.strictObject({
   ...selector,
   message: z.string().trim().min(1).max(500).describe('Required commit message'),
-  sql,
-  params: sqlParams,
+  sql: sql.optional().describe('SQL batch. Supply either sql or statements.'),
+  params: sqlParams.describe('Values for a single-statement sql'),
+  statements: z.array(z.strictObject({ sql, params: sqlParams })).min(1).max(250)
+    .refine((list) => list.reduce((n, s) => n + s.sql.trim().length, 0) <= maxSql, 'SQL must be at most 250,000 characters in total')
+    .optional().describe('Use instead of sql and params to bind params per statement. Each entry holds one SQL statement.'),
   expected_head: expectedHead.optional(),
   agent_label: z.string().max(200).optional(),
   dry_run: z.boolean().optional(),

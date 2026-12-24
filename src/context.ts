@@ -33,7 +33,7 @@ import {
 import { fileKey, gone, HASH_MAX_BYTES, ttl, type Storage } from './s3.ts';
 import { filesColumns, freshness, registeredIds, registerSql, sweepExpiredPendingFiles } from './files.ts';
 import { listTrash, purgeExpiredTrash } from './schema-refactor.ts';
-import { describe, diff, lockSchema, log, read, write } from './engine.ts';
+import { describe, diff, lockSchema, log, read, write, SUMMARY_TABLES } from './engine.ts';
 import { createProjection, boundProjections, formatProjection, revokeProjection, type ProjectionDetailRow } from './projections.ts';
 import {
   changes,
@@ -113,6 +113,10 @@ export async function listFiles(q: Store['query'], s3: Storage, c: Circle, input
 
 // outbox collects committed changes; the caller delivers webhooks only after the transaction commits.
 export type HubOptions = { sessionSecret?: string; outbox?: CommitEvent[]; eventDelivery?: boolean };
+// Every circle keeps at least this much of a summary, even when many circles share the response.
+const SUMMARY_CIRCLE_BYTES = 2048;
+// MCP can send a result twice, as structuredContent and as escaped JSON text.
+const envelopeBytes = (value: unknown) => jsonBytes(value) + jsonBytes(JSON.stringify(value));
 export async function discoverCircles(
   q: Store['query'], circles: Circle[], agent: Principal['agent'], key?: string,
   detail: 'summary' | 'full' = key ? 'full' : 'summary', names?: string[], tablesOffset = 0,
@@ -153,19 +157,27 @@ export async function discoverCircles(
   const paging = 'Pass tables_next_offset as tables_offset with the same circle, detail and tables filter.';
   const clipping = 'When present, columns_total gives the full column count.';
   const hintText = (parts: string[]) => parts.filter(Boolean).join(' ');
-  let remaining = 64 * 1024 - jsonBytes({ ...response, truncated: true, hint: hintText([...advice, paging, clipping]) });
+  const largest = { ...response, truncated: true, hint: hintText([...advice, paging, clipping]) };
+  let remaining = 64 * 1024 - jsonBytes(largest);
+  // Summaries grow past their minimum only while the whole MCP envelope fits 32 KiB. Leave room for the JSON-RPC wrapper.
+  let envelope = LIST_BYTES - 512 - envelopeBytes(largest);
   let truncated = false;
   let hasMoreTables = false;
   let clippedColumns = false;
-  for (const c of circles) {
+  for (const [index, c] of circles.entries()) {
     const { entry, tables, clipped } = await describeCircle(c);
     const overhead = jsonBytes({ ...entry, tables_next_offset: entry.tables_total }) + Number(result.length > 0);
     if (overhead > remaining) {
       truncated = true;
       break;
     }
-    const budget = Math.min(remaining, detail === 'summary' ? 2048 : remaining) - overhead;
-    const page = takeWithin<(typeof tables)[number]>(tables, budget);
+    const budget = remaining - overhead;
+    const page = takeWithin<(typeof tables)[number]>(detail === 'summary' ? tables.slice(0, SUMMARY_TABLES) : tables, budget);
+    if (detail === 'summary') {
+      const share = envelope / (circles.length - index);
+      const sized = { ...entry, tables: page.kept, tables_next_offset: entry.tables_total };
+      while (page.kept.length > 1 && jsonBytes(sized) > SUMMARY_CIRCLE_BYTES && envelopeBytes(sized) > share) page.kept.pop();
+    }
     const first = tables[0];
     if (page.truncated && !page.kept.length && !result.length && first && 'columns' in first) {
       const reduced = { ...first, columns: [] as typeof first.columns, columns_total: first.columns.length };
@@ -185,7 +197,8 @@ export async function discoverCircles(
     }
     result.push(entry);
     remaining -= jsonBytes(entry) + Number(result.length > 1);
-    truncated ||= !!clipped || page.truncated;
+    envelope -= envelopeBytes(entry) + 2;
+    truncated ||= !!clipped || page.truncated || entry.tables_next_offset !== undefined;
     if (page.truncated && detail === 'full') break;
   }
   const hint = hintText([...advice, hasMoreTables ? paging : '', clippedColumns ? clipping : '']);
@@ -591,7 +604,7 @@ export async function context(
     async commit(input: z.infer<typeof commit>) {
       const c = select(input.circle, true);
       const label = attribution(input.agent_label ?? labelHeader);
-      assertNoSecrets(input.message, input.sql, input.params);
+      assertNoSecrets(input.message, input.sql, input.params, input.statements);
       const written = await write(q, c, p, input, label);
       const done = await committed(c, written);
       return { ...provenance(c, actor), ...done };

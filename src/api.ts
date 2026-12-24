@@ -12,6 +12,7 @@ import { createWorkspace, primaryWorkspace, workspace, workspaces } from './work
 import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
 import { withViewRepair } from './schema-refactor.ts';
 import { CommitPreview, read } from './engine.ts';
+import { browse } from './browse.ts';
 import { provisionCircle } from './circles.ts';
 import { decideProposal, listProposals, proposalInput, propose } from './proposals.ts';
 import { createProjection, boundProjections, formatProjection, revokeProjection, type ProjectionDetailRow } from './projections.ts';
@@ -281,6 +282,12 @@ export function api(app: Hono<Bindings>) {
       return { ...await read(db.query, p, [await readableCircle(c, db, p)], false, sql, params), untrusted_content: true };
     }, 200, true),
   ));
+  // Rows are for circle members only. Workspace admins outside the circle get 403, as on the other data routes.
+  app.get('/api/circles/:slug/relations/:relation', route(async (c, db, p) => {
+    const { id } = reader(await circleAccess(c, db, p));
+    const member = found((await db.memberships(p, true)).find((m) => m.id === id));
+    return browse(db, p, member, c.req.param('relation'), c.req.query());
+  }, 200, true));
   app.post('/api/circles/:slug/commit', viaToken(async (hub, c) => hub.commit({
     ...circleCommit.parse(await c.req.json()), circle: circleKey.parse(c.req.param('slug')),
   })));

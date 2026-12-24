@@ -32,8 +32,13 @@ const HELP = [
   '  --workspace <handle> Use ~/.config/shared-context/<handle>.token (env SHARED_CONTEXT_WORKSPACE)',
   '  --help, --version',
   '',
-  'Token lookup order: --token-file, SHARED_CONTEXT_TOKEN_FILE, SHARED_CONTEXT_TOKEN,',
-  '--workspace, SHARED_CONTEXT_WORKSPACE, then ~/.config/shared-context/token.',
+  'Flags always beat environment variables. Token lookup order:',
+  '  1. --token-file <path>',
+  '  2. --workspace <handle>      (~/.config/shared-context/<handle>.token)',
+  '  3. SHARED_CONTEXT_TOKEN_FILE',
+  '  4. SHARED_CONTEXT_TOKEN',
+  '  5. SHARED_CONTEXT_WORKSPACE  (~/.config/shared-context/<handle>.token)',
+  '  6. ~/.config/shared-context/token',
   'Token files are re-read on a 401, so a rotated token needs no restart.',
   '',
 ].join('\n');
@@ -78,20 +83,19 @@ function normalizeUrl(input) {
 /** Where the token comes from: a file (re-readable) or a fixed value. Never reads the network. */
 function resolveToken(args, env, home = homedir()) {
   const file = (p, source) => ({ file: p.startsWith('~/') ? join(home, p.slice(2)) : p, source });
-  const handle = args.workspace || env.SHARED_CONTEXT_WORKSPACE;
-  if (args.tokenFile) return file(args.tokenFile, '--token-file');
-  if (env.SHARED_CONTEXT_TOKEN_FILE) return file(env.SHARED_CONTEXT_TOKEN_FILE, 'SHARED_CONTEXT_TOKEN_FILE');
-  const envToken = env.SHARED_CONTEXT_TOKEN?.trim();
-  if (envToken || (env.SHARED_CONTEXT_TOKEN !== undefined && !handle))
-    return { value: envToken, source: 'SHARED_CONTEXT_TOKEN' };
-  if (handle) {
+  const workspace = (handle, source) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(handle) || handle.includes('..'))
       throw new Error('Invalid workspace handle: ' + handle);
-    return {
-      ...file(join(home, '.config', 'shared-context', handle + '.token'), args.workspace ? '--workspace' : 'SHARED_CONTEXT_WORKSPACE'),
-      handle, home,
-    };
-  }
+    return { ...file(join(home, '.config', 'shared-context', handle + '.token'), source), handle, home };
+  };
+  // Flags first: an ambient variable must never redirect an explicit choice to another token.
+  if (args.tokenFile) return file(args.tokenFile, '--token-file');
+  if (args.workspace) return workspace(args.workspace, '--workspace');
+  if (env.SHARED_CONTEXT_TOKEN_FILE) return file(env.SHARED_CONTEXT_TOKEN_FILE, 'SHARED_CONTEXT_TOKEN_FILE');
+  const envToken = env.SHARED_CONTEXT_TOKEN?.trim();
+  if (envToken || (env.SHARED_CONTEXT_TOKEN !== undefined && !env.SHARED_CONTEXT_WORKSPACE))
+    return { value: envToken, source: 'SHARED_CONTEXT_TOKEN' };
+  if (env.SHARED_CONTEXT_WORKSPACE) return workspace(env.SHARED_CONTEXT_WORKSPACE, 'SHARED_CONTEXT_WORKSPACE');
   return file(join(home, '.config', 'shared-context', 'token'), 'default home token file');
 }
 

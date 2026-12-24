@@ -94,7 +94,7 @@ test('the script has no dependencies beyond Node built-ins', async () => {
   for (const name of imports) assert.match(name, /^node:/);
 });
 
-test('token precedence: explicit token files, host env token, workspace files, default file', async () => {
+test('token precedence: flags, then env token file, env token, env workspace, default file', async () => {
   const home = mkdtempSync(join(tmpdir(), 'sc-mcp-home-'));
   mkdirSync(join(home, '.config', 'shared-context'), { recursive: true });
   const dir = join(home, '.config', 'shared-context');
@@ -116,17 +116,41 @@ test('token precedence: explicit token files, host env token, workspace files, d
     };
     const all = { SHARED_CONTEXT_TOKEN_FILE: envFile, SHARED_CONTEXT_WORKSPACE: 'envws', SHARED_CONTEXT_TOKEN: 'env-token' };
     assert.equal(await call(['--token-file', flagFile, '--workspace', 'team'], all, '--token-file'), 'Bearer flag-file-token');
-    assert.equal(await call(['--workspace', 'team'], all, 'SHARED_CONTEXT_TOKEN_FILE'), 'Bearer env-file-token');
+    assert.equal(await call(['--workspace', 'team'], all, '--workspace'), 'Bearer team-token');
+    assert.equal(await call([], all, 'SHARED_CONTEXT_TOKEN_FILE'), 'Bearer env-file-token');
     const { SHARED_CONTEXT_TOKEN_FILE: _f, ...noFile } = all;
-    assert.equal(await call(['--workspace', 'team'], noFile, 'SHARED_CONTEXT_TOKEN'), 'Bearer env-token');
-    assert.equal(await call(['--workspace', 'missing'], noFile, 'SHARED_CONTEXT_TOKEN'), 'Bearer env-token');
-    assert.equal(await call(['--workspace', 'team'], { ...noFile, SHARED_CONTEXT_TOKEN: ' ' }, '--workspace'), 'Bearer team-token');
+    assert.equal(await call(['--workspace=team'], noFile, '--workspace'), 'Bearer team-token');
     assert.equal(await call([], noFile, 'SHARED_CONTEXT_TOKEN'), 'Bearer env-token');
+    assert.equal(await call([], { ...noFile, SHARED_CONTEXT_TOKEN: ' ' }, 'SHARED_CONTEXT_WORKSPACE'), 'Bearer env-workspace-token');
     assert.equal(await call([], { SHARED_CONTEXT_WORKSPACE: 'envws' }, 'SHARED_CONTEXT_WORKSPACE'), 'Bearer env-workspace-token');
     assert.equal(await call([], { SHARED_CONTEXT_TOKEN: ' env-token \n' }, 'SHARED_CONTEXT_TOKEN'), 'Bearer env-token');
     assert.equal(await call([], {}, 'default home token file'), 'Bearer default-token');
     const tilde = await call(['--token-file', '~/.config/shared-context/team.token'], {}, '--token-file');
     assert.equal(tilde, 'Bearer team-token');
+  } finally {
+    await server.close();
+  }
+});
+
+test('explicit --workspace and --url win over ambient environment variables', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'sc-mcp-home-'));
+  const dir = join(home, '.config', 'shared-context');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'omi.token'), 'omi-token');
+  const server = await mock((_s, res) => res.writeHead(200, { 'content-type': 'application/json' }).end(ok(1)));
+  const env = { HOME_OVERRIDE: home, SHARED_CONTEXT_TOKEN: 'sc_other', SHARED_CONTEXT_WORKSPACE: 'other', SHARED_CONTEXT_URL: 'http://127.0.0.1:1' };
+  try {
+    const explicit = await run(['--url', server.url, '--workspace', 'omi'], [rpc(1, 'ping')], env);
+    assert.deepEqual(explicit.out, [{ jsonrpc: '2.0', id: 1, result: {} }], explicit.stderr);
+    assert.deepEqual(server.seen.map((s) => s.auth), ['Bearer omi-token']);
+    // A missing workspace file is an error, never a fallback to the ambient token of another workspace.
+    const missing = await run(['--url', server.url, '--workspace', 'absent'], [rpc(1, 'ping')], env);
+    assert.match(missing.out[0].error.message, /No token file at .*absent\.token/);
+    assert.equal(server.seen.length, 1);
+    const help = (await run(['--help'], [])).stdout;
+    const order = [...help.matchAll(/^ {2}\d\. (\S+)/gm)].map((m) => m[1]);
+    assert.deepEqual(order, ['--token-file', '--workspace', 'SHARED_CONTEXT_TOKEN_FILE', 'SHARED_CONTEXT_TOKEN',
+      'SHARED_CONTEXT_WORKSPACE', '~/.config/shared-context/token']);
   } finally {
     await server.close();
   }
@@ -425,8 +449,8 @@ test('the bridge reports its token source and hub error code with a mocked fetch
   const stdout = openSync(output, 'w');
   const stderr = openSync(diagnostics, 'w');
   try {
-    const child = spawnSync(process.execPath, ['--import', preload, script, '--workspace', 'team'], {
-      env: { SHARED_CONTEXT_TOKEN: 'pretend-host-secret' },
+    const child = spawnSync(process.execPath, ['--import', preload, script], {
+      env: { SHARED_CONTEXT_TOKEN: 'pretend-host-secret', SHARED_CONTEXT_WORKSPACE: 'team' },
       stdio: [stdin, stdout, stderr],
     });
     assert.ifError(child.error);

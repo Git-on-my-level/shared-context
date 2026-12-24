@@ -1,0 +1,170 @@
+import assert from 'node:assert/strict';
+import { openPglite } from '../dev/pglite.ts';
+import { appFixture, json, origin, setupAgent } from './fixture.ts';
+import { test } from './runner.ts';
+
+// Assembled at run time so no scanner mistakes this file for a leak.
+const secret = 'gh' + 'p_' + 'aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5';
+
+async function withItems(run: (f: Awaited<ReturnType<typeof open>>) => Promise<void>) {
+  const f = await open();
+  try {
+    await run(f);
+  } finally {
+    await f.pg.close();
+  }
+}
+async function open() {
+  const { pg, database } = await openPglite();
+  const f = await setupAgent(appFixture(database));
+  const initial = await f.commit("CREATE TABLE items(id int PRIMARY KEY, note text NOT NULL); INSERT INTO items VALUES (1,'one'),(2,'two')");
+  const batch = (statements: unknown, extra: object = {}, status = 200) =>
+    f.run('commit', { message: 'Batch', statements, ...extra }, status);
+  const rows = async () => (await f.run('query', { sql: 'SELECT id, note FROM items ORDER BY id' })).rows;
+  const head = async () => (await f.run('discover')).circles[0].head;
+  return { ...f, pg, initial, batch, rows, head };
+}
+const seeded = [{ id: 1, note: 'one' }, { id: 2, note: 'two' }];
+
+test('statements bind their own params and land in one commit with one head bump', () => withItems(async (f) => {
+  const done = await f.batch([
+    { sql: 'UPDATE items SET note=$1 WHERE id=$2', params: ["it's; -- fine", 1] },
+    { sql: 'INSERT INTO items(id,note) VALUES ($1,$2);', params: [3, 'three'] },
+    { sql: "UPDATE items SET note='TWO' WHERE id=2 -- trailing comment" },
+  ], { expected_head: f.initial.head });
+  assert.equal(done.head, f.initial.head + 1);
+  assert.equal(done.parent_commit_id, f.initial.commit_id);
+  assert.equal(done.row_changes_count, 3);
+  assert.deepEqual(done.tables_touched, ['items']);
+  assert.deepEqual(await f.rows(), [{ id: 1, note: "it's; -- fine" }, { id: 2, note: 'TWO' }, { id: 3, note: 'three' }]);
+  assert.equal((await f.run('history', { action: 'log' })).commits.length, 2);
+
+  // As with single-statement params, the audit keeps the placeholders and never the bound values.
+  const diff = await f.run('history', { action: 'diff', commit_id: done.commit_id });
+  assert.equal(diff.commit.sql_text.split(';\n').length, 3);
+  assert.match(diff.commit.sql_text, /note = \$1 WHERE id = \$2;\nINSERT INTO items/);
+  assert.ok(!diff.commit.sql_text.includes('fine') && !diff.commit.sql_text.includes('three'));
+
+  await f.run('history', { action: 'revert', commit_id: done.commit_id });
+  assert.deepEqual(await f.rows(), seeded);
+}));
+
+test('a failing statement rolls back every statement and names its index', () => withItems(async (f) => {
+  const update = { sql: 'UPDATE items SET note=$1 WHERE id=1', params: ['changed'] };
+  const duplicate = await f.batch([update, { sql: 'INSERT INTO items VALUES ($1,$2)', params: [2, 'again'] }], {}, 409);
+  assert.deepEqual([duplicate.code, duplicate.sqlstate, duplicate.statement, duplicate.rolled_back],
+    ['constraint_violation', '23505', 1, true]);
+  const invalid = await f.batch([update, { sql: 'UPDATE items SET missing=$1', params: ['x'] }], {}, 400);
+  assert.deepEqual([invalid.code, invalid.statement], ['invalid_sql', 1]);
+  const unbound = await f.batch([update, { sql: 'UPDATE items SET note=$1 WHERE id=$2', params: ['x'] }], {}, 400);
+  assert.equal(unbound.statement, 1);
+  assert.deepEqual(await f.rows(), seeded);
+  assert.equal(await f.head(), f.initial.head);
+  const stale = await f.batch([update], { expected_head: f.initial.head - 1 }, 409);
+  assert.equal(stale.code, 'head_conflict');
+}));
+
+test('every entry is guarded as exactly one statement before anything runs', () => withItems(async (f) => {
+  const good = { sql: 'DELETE FROM items' };
+  for (const [entry, message] of [
+    [{ sql: "UPDATE items SET note='x'; DELETE FROM items" }, /one SQL statement/],
+    [{ sql: 'UPDATE items SET note=$1; DELETE FROM items WHERE note=$1', params: ['x'] }, /one SQL statement/],
+    [{ sql: ' ; ' }, /received 0/],
+    [{ sql: 'SELECT 1' }, /not supported/],
+    [{ sql: 'UPDATE public.users SET email=$1', params: ['x'] }, /./],
+  ] as const) {
+    const failed = await f.batch([good, entry], {}, 400);
+    assert.match(failed.error, message);
+    assert.equal(failed.statement, 1);
+  }
+  const comment = { sql: "COMMENT ON TABLE items IS 'Things'" };
+  const insert = (id: number) => ({ sql: 'INSERT INTO items VALUES ($1,$2)', params: [id, 'bulk'] });
+  const inserts = Array.from({ length: 51 }, (_, i) => insert(i + 10));
+  const many = await f.batch(inserts, {}, 400);
+  assert.deepEqual([many.limit, many.received], [50, 51]);
+  assert.deepEqual(await f.rows(), seeded);
+  assert.equal((await f.batch([...inserts.slice(1), comment])).row_changes_count, 50);
+
+  await f.a('/circles/family', 'PATCH', { allow_agent_ddl: false });
+  const locked = await f.batch([insert(100), { sql: 'CREATE TABLE extra(id int PRIMARY KEY)' }], {}, 403);
+  assert.deepEqual([locked.allow_agent_ddl, locked.statement], [false, 1]);
+}));
+
+test('statements and sql are mutually exclusive, and statements cannot be empty', () => withItems(async (f) => {
+  const statements = [{ sql: 'DELETE FROM items' }];
+  assert.match((await f.batch(statements, { sql: 'DELETE FROM items' }, 400)).error, /not both/);
+  assert.match((await f.batch(statements, { params: [1] }, 400)).error, /not both/);
+  assert.match((await f.run('commit', { message: 'Nothing' }, 400)).error, /Supply sql or statements/);
+  for (const invalid of [[], Array(251).fill(statements[0]), [{ sql: 'x'.repeat(130_000) }, { sql: 'x'.repeat(130_000) }], [{ params: [1] }], [{ ...statements[0], extra: 1 }]]) {
+    const response = await json(await f.rpc(f.token.token, 'tools/call', { name: 'commit', arguments: { message: 'Bad', statements: invalid } }));
+    assert.equal(response.error.code, -32602);
+    assert.match(response.error.message, /statements/);
+  }
+  assert.deepEqual(await f.rows(), seeded);
+}));
+
+test('secrets in any statement or its params are rejected before anything is written', () => withItems(async (f) => {
+  const good = { sql: 'UPDATE items SET note=$1', params: ['changed'] };
+  for (const bad of [
+    { sql: "UPDATE items SET note='" + secret + "' WHERE id=1" },
+    { sql: 'UPDATE items SET note=$1 WHERE id=1', params: [secret] },
+    { sql: 'UPDATE items SET note=$1 WHERE id=1', params: [{ nested: [secret] }] },
+  ]) {
+    for (const dry_run of [false, true]) {
+      const rejected = await f.batch([good, bad], { dry_run }, 400);
+      assert.deepEqual([rejected.code, rejected.rule], ['secret_rejected', 'github_token']);
+      assert.ok(!JSON.stringify(rejected).includes(secret));
+    }
+  }
+  assert.deepEqual(await f.rows(), seeded);
+  assert.equal(await f.head(), f.initial.head);
+}));
+
+test('dry_run previews statements and an unmatched batch is skipped', () => withItems(async (f) => {
+  const statements = [
+    { sql: 'UPDATE items SET note=$1 WHERE id = ANY($2)', params: ['x', [1, 2]] },
+    { sql: 'INSERT INTO items VALUES ($1,$2) RETURNING id', params: [3, 'three'] },
+    { sql: 'CREATE TABLE extra(id int PRIMARY KEY)' },
+  ];
+  assert.deepEqual(await f.batch(statements, { dry_run: true, expected_head: f.initial.head }), {
+    dry_run: true, would_commit: true, head: f.initial.head,
+    statements: [2, 1, 0].map((row_count, statement) => ({ statement, row_count })),
+    schema_changes: [{ statement: 2, table: 'extra' }],
+  });
+  assert.deepEqual(await f.rows(), seeded);
+  assert.equal(await f.head(), f.initial.head);
+  const skipped = await f.batch([{ sql: 'DELETE FROM items WHERE id=$1 RETURNING id', params: [99] }]);
+  assert.deepEqual([skipped.skipped, skipped.commit_id, skipped.head], [true, null, f.initial.head]);
+}));
+
+test('RETURNING reports each statement and shares the row budget', () => withItems(async (f) => {
+  const done = await f.batch([
+    { sql: 'UPDATE items SET note=$1 WHERE id=$2 RETURNING id, note', params: ['ONE', 1] },
+    { sql: 'DELETE FROM items WHERE id=$1', params: [2] },
+    { sql: 'INSERT INTO items SELECT n, $1 FROM generate_series(10, 509) AS n RETURNING id', params: ['bulk'] },
+  ]);
+  const [first, second] = done.returning;
+  assert.equal(done.returning.length, 2);
+  assert.deepEqual(first, { statement: 0, rows: [{ id: 1, note: 'ONE' }], row_count: 1, truncated: false });
+  assert.deepEqual([second.statement, second.row_count, second.truncated, second.truncated_by, second.rows.length],
+    [2, 500, true, 'rows', 499]);
+}));
+
+test('REST commit accepts statements with the same checks', () => withItems(async (f) => {
+  const post = async (body: object, status = 200) => json(await f.request('/api/circles/family/commit', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + f.token.token, origin, 'content-type': 'application/json' },
+    body: JSON.stringify({ message: 'REST batch', ...body }),
+  }), status);
+  const statements = [
+    { sql: 'UPDATE items SET note=$1 WHERE id=$2', params: ['ONE', 1] },
+    { sql: 'INSERT INTO items VALUES ($1,$2)', params: [3, 'three'] },
+  ];
+  const done = await post({ statements });
+  assert.equal(done.head, f.initial.head + 1);
+  assert.deepEqual(await f.rows(), [{ id: 1, note: 'ONE' }, { id: 2, note: 'two' }, { id: 3, note: 'three' }]);
+  assert.match((await post({ statements, sql: 'DELETE FROM items' }, 400)).error, /not both/);
+  assert.deepEqual((await post({ statements: [] }, 400)).fields, ['statements']);
+  const duplicate = await post({ statements }, 409);
+  assert.deepEqual([duplicate.code, duplicate.sqlstate], ['constraint_violation', '23505']);
+}));

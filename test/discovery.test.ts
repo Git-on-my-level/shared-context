@@ -66,7 +66,7 @@ test('llms.txt and agents.md cover connecting, tools, concurrency, files and fre
   assert.match(agents, /\| GET \| `\/api\/discover` \| Read-scoped token or signed-in person \|/);
   assert.match(agents, /file_id uuid.*title text.*mime_type text.*tags text.*owned_by text.*notes text.*created_at timestamptz.*comma-joined/);
   assert.match(agents, /pk` object containing every primary-key column and its value/);
-  assert.match(agents, /first configured source.*`--token-file`.*`SHARED_CONTEXT_TOKEN_FILE`.*`SHARED_CONTEXT_TOKEN`.*`--workspace`.*`SHARED_CONTEXT_WORKSPACE`/);
+  assert.match(agents, /first configured source.*`--token-file`.*`--workspace`.*`SHARED_CONTEXT_TOKEN_FILE`.*`SHARED_CONTEXT_TOKEN`.*`SHARED_CONTEXT_WORKSPACE`/);
   const rules = agents.match(/^## 5\. Working rules\n\n([\s\S]+?)\n\n## 6\. Safety$/m)?.[1];
   assert.ok(rules, 'agents.md missing Working rules');
   for (const rule of [

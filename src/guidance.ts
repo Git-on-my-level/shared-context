@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-24.2',
+    date: '2026-12-24',
+    title: 'Parameterized multi-statement commits',
+    summary: 'Commit accepts statements [{sql, params}, ...] to bind params per statement in one atomic commit. Discover summaries list up to 30 tables per circle. In sc-mcp, --workspace now beats token environment variables.',
+  },
+  {
     version: '2026-12-24.1',
     date: '2026-12-24',
     title: 'Credentials are rejected on write',

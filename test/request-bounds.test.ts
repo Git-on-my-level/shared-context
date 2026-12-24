@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from './runner.ts';
-import { appFixture, json, origin, setup } from './fixture.ts';
+import { appFixture, json, origin, setup, setupAgent } from './fixture.ts';
 import { openPglite } from '../dev/pglite.ts';
 import { seed } from '../dev/seed.ts';
 
@@ -213,6 +213,66 @@ test('projection list and discover enforce byte budgets and the incoming project
   }
 });
 
+test('one discover summary lists a 20-table circle and stays inside the MCP envelope for hostile comments', { timeout: 30_000 }, async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = await setupAgent(appFixture(database));
+    const { schema_name } = (await pg.query<{ schema_name: string }>('SELECT schema_name FROM circles')).rows[0];
+    const create = (from: number, to: number, name: string, comment: string) => pg.exec(
+      Array.from({ length: to - from }, (_, i) => name + '_' + String(from + i).padStart(2, '0')).map((table) =>
+        `CREATE TABLE "${schema_name}".${table}(id int PRIMARY KEY); COMMENT ON TABLE "${schema_name}".${table} IS '${comment}';`).join('\n'));
+    await create(0, 20, 'project_records', 'Tracks one kind of project record with owner, status and review date');
+    for (const args of [{ detail: 'summary' }, { circle: 'family', detail: 'summary' }]) {
+      const page = await f.run('discover', args);
+      const [circle] = page.circles;
+      assert.ok(circle.tables_total >= 20 && circle.tables_total <= 30);
+      assert.equal(circle.tables.length, circle.tables_total);
+      assert.equal(circle.tables_next_offset, undefined);
+      assert.equal(page.truncated, undefined);
+    }
+
+    // Quotes escape twice in the JSON text copy, so this is the largest page a circle can produce.
+    await create(20, 60, 'z'.repeat(55), '"'.repeat(80));
+    for (const format of ['index', 'json']) {
+      const seen: string[] = [];
+      for (let offset: number | undefined = 0; offset !== undefined;) {
+        const response = await f.rpc(f.token.token, 'tools/call', {
+          name: 'discover', arguments: { circle: 'family', detail: 'summary', format, tables_offset: offset },
+        });
+        const text = await response.text();
+        assert.ok(Buffer.byteLength(text) <= 32 * 1024, 'envelope is ' + Buffer.byteLength(text) + ' bytes');
+        const [circle] = JSON.parse(text).result.structuredContent.circles;
+        assert.ok(circle.tables.length > 0 && circle.tables.length <= 30);
+        seen.push(...circle.tables.map((t: { name: string }) => t.name));
+        offset = circle.tables_next_offset;
+        if (offset === undefined) assert.equal(seen.length, circle.tables_total);
+      }
+      assert.equal(new Set(seen).size, seen.length);
+    }
+  } finally {
+    await pg.close();
+  }
+});
+
+test('discover shares the summary budget so many circles all stay listed', { timeout: 30_000 }, async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = await setupAgent(appFixture(database));
+    for (let i = 0; i < 11; i++) await f.a('/circles', 'POST', { name: 'Circle ' + i }, 201);
+    const schemas = (await pg.query<{ schema_name: string }>('SELECT schema_name FROM circles')).rows;
+    assert.equal(schemas.length, 12);
+    for (const { schema_name } of schemas)
+      await pg.exec(Array.from({ length: 25 }, (_, i) => `CREATE TABLE "${schema_name}".shared_table_${i}(id int PRIMARY KEY);`).join('\n'));
+    const page = await f.a('/discover');
+    assert.equal(page.circles.length, 12);
+    assert.ok(page.circles.every((c: { tables: unknown[]; tables_next_offset?: number }) => c.tables.length >= 8 && c.tables_next_offset === c.tables.length));
+    assert.equal(page.truncated, true);
+    assert.ok(bytes(page) <= 65536);
+  } finally {
+    await pg.close();
+  }
+});
+
 test('discover pages large table lists and retains a wide table with clipped columns', { timeout: 30_000 }, async () => {
   const { pg, database } = await openPglite();
   try {
@@ -247,7 +307,7 @@ test('discover pages large table lists and retains a wide table with clipped col
       assert.deepEqual(rest.circles[0].tables, page.tables);
       assert.equal(rest.circles[0].tables_next_offset, page.tables_next_offset);
       assert.equal(page.tables_total, expected.length);
-      assert.ok(bytes(page) <= 2048);
+      assert.ok(page.tables.length <= 30);
       assert.ok(bytes(mcp) <= 65536 && bytes(rest) <= 65536);
       seen.push(...page.tables.map((t: { name: string }) => t.name));
       if (page.tables_next_offset === undefined) break;
