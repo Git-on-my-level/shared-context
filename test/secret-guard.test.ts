@@ -348,3 +348,29 @@ test('validation errors redact credentials sent as field names', async () => {
     await pg.close();
   }
 });
+
+test('stored token label containing a credential is rejected on commit, revert, delete and projections', async () => {
+  const { pg, f } = await open();
+  try {
+    const { circle } = await f.a('/circles', 'POST', { name: 'Work', slug: 'work', template: 'blank' }, 201);
+    await f.a('/tokens/' + f.token.id, 'PATCH', { allowed_circle_ids: [f.circle.id, circle.id], workspace_id: null, scopes: ['read', 'write'] });
+    await f.run('commit', { circle: 'family', message: 'Init', sql: 'CREATE TABLE notes(id int PRIMARY KEY); INSERT INTO notes VALUES (1)' });
+    const { commit_id } = await f.run('commit', { circle: 'family', message: 'Add 2', sql: 'INSERT INTO notes VALUES (2)' });
+    const { projection } = await f.run('projections', {
+      action: 'create', source_circle: 'family', target_circle: 'work', view_name: 'v1', select_sql: 'SELECT id FROM notes',
+    });
+
+    await pg.query('UPDATE agent_tokens SET label=$1 WHERE id=$2', [github, f.token.id]);
+    await rejected(f, 'github_token', github, 'commit', { circle: 'family', message: 'Write', sql: 'INSERT INTO notes VALUES (3)' });
+    await rejected(f, 'github_token', github, 'history', { circle: 'family', action: 'revert', commit_id });
+    await rejected(f, 'github_token', github, 'projections', {
+      action: 'create', source_circle: 'family', target_circle: 'work', view_name: 'v2', select_sql: 'SELECT id FROM notes',
+    });
+    await rejected(f, 'github_token', github, 'projections', { action: 'revoke', projection_id: projection.id });
+
+    await pg.query("UPDATE agent_tokens SET label='Agent' WHERE id=$1", [f.token.id]);
+    assert.equal((await f.run('projections', { action: 'revoke', projection_id: projection.id })).ok, true);
+  } finally {
+    await pg.close();
+  }
+});

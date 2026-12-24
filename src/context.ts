@@ -227,10 +227,10 @@ export async function context(
       // Best effort only.
     }
   }
-  // Scan the raw label too: agentLabel clips it to 40 characters, which can hide a longer credential.
+  // Scan the raw label and stored token label too: agentLabel clips to 40 chars, and engine persists agent.label.
   function attribution(raw?: string | null) {
     const label = agentLabel(raw);
-    assertNoSecrets(raw, label);
+    assertNoSecrets(agent?.label, raw, label);
     return label;
   }
   function select(key?: string, edit = false) {
