@@ -1,4 +1,4 @@
-import { jsonBytes, LIST_BYTES, previewText, takeWithin } from './bounds.ts';
+import { jsonBytes, largestFit, LIST_BYTES, previewText, takeWithin } from './bounds.ts';
 import type { DiscoverCaller } from './discover-index.ts';
 import { guidanceChangelog, guidanceReminder, guidanceVersion } from './guidance.ts';
 import { touchTables, type Activity } from './usage.ts';
@@ -33,7 +33,7 @@ import {
 import { fileKey, gone, HASH_MAX_BYTES, ttl, type Storage } from './s3.ts';
 import { filesColumns, freshness, registeredIds, registerSql, sweepExpiredPendingFiles } from './files.ts';
 import { listTrash, purgeExpiredTrash } from './schema-refactor.ts';
-import { describe, diff, lockSchema, log, read, write } from './engine.ts';
+import { describe, diff, lockSchema, log, read, write, SUMMARY_TABLES } from './engine.ts';
 import { createProjection, boundProjections, formatProjection, revokeProjection, type ProjectionDetailRow } from './projections.ts';
 import {
   changes,
@@ -113,6 +113,46 @@ export async function listFiles(q: Store['query'], s3: Storage, c: Circle, input
 
 // outbox collects committed changes; the caller delivers webhooks only after the transaction commits.
 export type HubOptions = { sessionSecret?: string; outbox?: CommitEvent[]; eventDelivery?: boolean };
+const DISCOVER_BYTES = 64 * 1024;
+const paging = 'Pass tables_next_offset as tables_offset with the same circle, detail and tables filter.';
+const circleAdvice = 'Filter by circle to inspect one circle.';
+const tableAdvice = 'Filter by tables: [...] to inspect specific tables.';
+type SummaryCircle = { description: string; tables: unknown[]; tables_next_offset?: number };
+type Summary = { circles: SummaryCircle[]; guidance_changelog: readonly unknown[]; truncated?: boolean; hint?: string };
+// Fit a summary without hiding circles: lower one shared cap on tables per circle first, then shorten the guidance
+// changelog and descriptions, then keep only identity, access and head. Circles drop only when even that cannot fit.
+export function fitSummary<T extends Summary>(value: T, offset: number, fits: (value: T) => boolean): T {
+  if (fits(value)) return value;
+  const reduced: T = {
+    ...value, truncated: true,
+    hint: value.hint ?? (value.circles.length > 1 ? circleAdvice : tableAdvice) + ' ' + paging,
+  };
+  const cap = (base: T, count: number): T => ({
+    ...base,
+    circles: base.circles.map((c) => c.tables.length > count
+      ? { ...c, tables: c.tables.slice(0, count), tables_next_offset: offset + count } : c),
+  });
+  const most = (base: T) => largestFit(SUMMARY_TABLES, (n) => fits(cap(base, n)));
+  const tables = most(reduced);
+  if (tables) return cap(reduced, tables);
+  const brief: T = {
+    ...reduced,
+    guidance_changelog: value.guidance_changelog.slice(0, 1),
+    circles: value.circles.map((c) => ({ ...c, description: previewText(c.description, 100) })),
+  };
+  if (fits(cap(brief, 0))) return cap(brief, most(brief));
+  const extras = ['workspace_name', 'head_commit_id', 'archived_at', 'members_count', 'source_actor', 'untrusted_content', 'freshness'];
+  const minimal: T = {
+    ...brief,
+    circles: value.circles.map((c) => ({
+      ...Object.fromEntries(Object.entries(c).filter(([key]) => !extras.includes(key))), description: '', tables: c.tables,
+    })),
+  };
+  if (fits(cap(minimal, 0))) return cap(minimal, most(minimal));
+  const bare = cap(minimal, 0);
+  const first = (count: number): T => ({ ...bare, circles: bare.circles.slice(0, count) });
+  return first(largestFit(bare.circles.length, (n) => fits(first(n))));
+}
 export async function discoverCircles(
   q: Store['query'], circles: Circle[], agent: Principal['agent'], key?: string,
   detail: 'summary' | 'full' = key ? 'full' : 'summary', names?: string[], tablesOffset = 0,
@@ -147,13 +187,25 @@ export async function discoverCircles(
       ' ' + guidanceReminder(),
   };
   const advice = [
-    !key ? 'Filter by circle to inspect one circle.' : !names ? 'Filter by tables: [...] to inspect specific tables.' : '',
+    !key ? circleAdvice : !names ? tableAdvice : '',
     detail === 'full' && !names ? 'Use detail: "summary" for a compact table index.' : '',
   ];
-  const paging = 'Pass tables_next_offset as tables_offset with the same circle, detail and tables filter.';
   const clipping = 'When present, columns_total gives the full column count.';
   const hintText = (parts: string[]) => parts.filter(Boolean).join(' ');
-  let remaining = 64 * 1024 - jsonBytes({ ...response, truncated: true, hint: hintText([...advice, paging, clipping]) });
+  if (detail === 'summary') {
+    for (const c of circles) {
+      const { entry, tables } = await describeCircle(c);
+      entry.tables = tables.slice(0, SUMMARY_TABLES);
+      if (entry.tables.length < tables.length) entry.tables_next_offset = tablesOffset + entry.tables.length;
+      result.push(entry);
+    }
+    const more = result.some((entry) => entry.tables_next_offset !== undefined);
+    const summary: typeof response & { truncated?: boolean; hint?: string } =
+      { ...response, ...(more ? { truncated: true, hint: hintText([...advice, paging]) } : {}) };
+    // MCP fits its own envelope, which repeats the result as text.
+    return fitSummary(summary, tablesOffset, (value) => jsonBytes(value) <= DISCOVER_BYTES);
+  }
+  let remaining = DISCOVER_BYTES - jsonBytes({ ...response, truncated: true, hint: hintText([...advice, paging, clipping]) });
   let truncated = false;
   let hasMoreTables = false;
   let clippedColumns = false;
@@ -164,7 +216,7 @@ export async function discoverCircles(
       truncated = true;
       break;
     }
-    const budget = Math.min(remaining, detail === 'summary' ? 2048 : remaining) - overhead;
+    const budget = remaining - overhead;
     const page = takeWithin<(typeof tables)[number]>(tables, budget);
     const first = tables[0];
     if (page.truncated && !page.kept.length && !result.length && first && 'columns' in first) {
@@ -185,8 +237,8 @@ export async function discoverCircles(
     }
     result.push(entry);
     remaining -= jsonBytes(entry) + Number(result.length > 1);
-    truncated ||= !!clipped || page.truncated;
-    if (page.truncated && detail === 'full') break;
+    truncated ||= !!clipped || page.truncated || entry.tables_next_offset !== undefined;
+    if (page.truncated) break;
   }
   const hint = hintText([...advice, hasMoreTables ? paging : '', clippedColumns ? clipping : '']);
   return { ...response, ...(truncated ? { truncated: true, ...(hint ? { hint } : {}) } : {}) };
@@ -591,7 +643,7 @@ export async function context(
     async commit(input: z.infer<typeof commit>) {
       const c = select(input.circle, true);
       const label = attribution(input.agent_label ?? labelHeader);
-      assertNoSecrets(input.message, input.sql, input.params);
+      assertNoSecrets(input.message, input.sql, input.params, input.statements);
       const written = await write(q, c, p, input, label);
       const done = await committed(c, written);
       return { ...provenance(c, actor), ...done };

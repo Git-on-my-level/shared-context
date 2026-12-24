@@ -124,7 +124,7 @@ test('PGlite runs full-text indexing and search, soft column names and array par
     const invalid = await f.call(token, 'commit', {
       message: 'Reject ambiguous bindings', sql: 'UPDATE docs SET role = $1; DELETE FROM docs', params: ['writer'],
     }, 400);
-    assert.equal(invalid.error, 'Commit params require a single SQL statement');
+    assert.equal(invalid.error, 'Commit params require a single SQL statement. Use statements to bind params per statement.');
   } finally {
     await pg.close();
   }

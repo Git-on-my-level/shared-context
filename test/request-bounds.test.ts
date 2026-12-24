@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from './runner.ts';
-import { appFixture, json, origin, setup } from './fixture.ts';
+import { appFixture, json, origin, setup, setupAgent } from './fixture.ts';
 import { openPglite } from '../dev/pglite.ts';
 import { seed } from '../dev/seed.ts';
 
@@ -213,6 +213,101 @@ test('projection list and discover enforce byte budgets and the incoming project
   }
 });
 
+test('one discover summary lists a 20-table circle and stays inside the MCP envelope for hostile comments', { timeout: 30_000 }, async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = await setupAgent(appFixture(database));
+    const { schema_name } = (await pg.query<{ schema_name: string }>('SELECT schema_name FROM circles')).rows[0];
+    const create = (from: number, to: number, name: string, comment: string) => pg.exec(
+      Array.from({ length: to - from }, (_, i) => name + '_' + String(from + i).padStart(2, '0')).map((table) =>
+        `CREATE TABLE "${schema_name}".${table}(id int PRIMARY KEY); COMMENT ON TABLE "${schema_name}".${table} IS '${comment}';`).join('\n'));
+    await create(0, 20, 'project_records', 'Tracks one kind of project record with owner, status and review date');
+    for (const args of [{ detail: 'summary' }, { circle: 'family', detail: 'summary' }]) {
+      const page = await f.run('discover', args);
+      const [circle] = page.circles;
+      assert.ok(circle.tables_total >= 20 && circle.tables_total <= 30);
+      assert.equal(circle.tables.length, circle.tables_total);
+      assert.equal(circle.tables_next_offset, undefined);
+      assert.equal(page.truncated, undefined);
+    }
+
+    // Quotes escape twice in the JSON text copy, so this is the largest page a circle can produce.
+    await create(20, 60, 'z'.repeat(55), '"'.repeat(80));
+    for (const format of ['index', 'json']) {
+      const seen: string[] = [];
+      for (let offset: number | undefined = 0; offset !== undefined;) {
+        const response = await f.rpc(f.token.token, 'tools/call', {
+          name: 'discover', arguments: { circle: 'family', detail: 'summary', format, tables_offset: offset },
+        });
+        const text = await response.text();
+        assert.ok(Buffer.byteLength(text) <= 32 * 1024, 'envelope is ' + Buffer.byteLength(text) + ' bytes');
+        const [circle] = JSON.parse(text).result.structuredContent.circles;
+        assert.ok(circle.tables.length > 0 && circle.tables.length <= 30);
+        seen.push(...circle.tables.map((t: { name: string }) => t.name));
+        offset = circle.tables_next_offset;
+        if (offset === undefined) assert.equal(seen.length, circle.tables_total);
+      }
+      assert.equal(new Set(seen).size, seen.length);
+    }
+  } finally {
+    await pg.close();
+  }
+});
+
+test('discover shares the summary budget so many circles all stay listed', { timeout: 60_000 }, async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = await setupAgent(appFixture(database));
+    for (let i = 0; i < 11; i++) await f.a('/circles', 'POST', { name: 'Circle ' + i }, 201);
+    const schemas = (await pg.query<{ schema_name: string }>('SELECT schema_name FROM circles')).rows;
+    assert.equal(schemas.length, 12);
+    for (const { schema_name } of schemas)
+      await pg.exec(Array.from({ length: 25 }, (_, i) => `CREATE TABLE "${schema_name}".shared_table_${i}(id int PRIMARY KEY);`).join('\n'));
+    type Entry = { id: string; slug: string; tables: unknown[]; tables_total: number; tables_next_offset?: number; freshness?: object };
+    // REST sends the result once, so everything fits its 64 KiB budget.
+    const page = await f.a('/discover');
+    assert.equal(page.circles.length, 12);
+    assert.ok(page.circles.every((c: Entry) => c.tables.length === c.tables_total && c.tables.length > 25));
+    assert.ok(bytes(page) <= 65536);
+
+    // MCP repeats the result as text. The whole envelope, with the longest request ID, has to fit 32 KiB.
+    const discoverAll = async (format: string, count: number, headers?: Record<string, string>) => {
+      const { circles } = await f.a('/circles');
+      assert.equal(circles.length, count);
+      const { token } = await f.a('/tokens', 'POST', {
+        label: 'All circles', scopes: ['read'], allowed_circle_ids: circles.map((c: Entry) => c.id),
+      }, 201);
+      const response = await f.rpc(token, 'tools/call', {
+        name: 'discover', arguments: { format },
+        ...(headers ? { _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' } } : {}),
+      }, '\u0001'.repeat(128), headers);
+      const text = await response.text();
+      assert.ok(Buffer.byteLength(text) <= 32 * 1024, format + ' envelope is ' + Buffer.byteLength(text) + ' bytes');
+      const { content, structuredContent } = JSON.parse(text).result;
+      if (format === 'json') assert.deepEqual(JSON.parse(content[0].text), structuredContent);
+      assert.deepEqual(structuredContent.circles.map((c: Entry) => c.slug).sort(), circles.map((c: Entry) => c.slug).sort());
+      for (const c of structuredContent.circles as Entry[]) {
+        assert.ok(content[0].text.includes(c.slug));
+        assert.equal(c.tables_next_offset, c.tables.length < c.tables_total ? c.tables.length : undefined);
+      }
+      return structuredContent;
+    };
+    const modern = { 'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'tools/call', 'Mcp-Name': 'discover' };
+    for (const format of ['index', 'json']) for (const headers of [undefined, modern]) {
+      const { circles, truncated, hint } = await discoverAll(format, 12, headers);
+      assert.equal(truncated, true);
+      assert.match(hint, /Filter by circle.*tables_offset/);
+      assert.ok(circles.every((c: Entry) => c.tables.length >= 1 && c.freshness));
+    }
+    // Long descriptions and more circles give up detail before any circle goes missing.
+    for (let i = 11; i < 29; i++) await f.a('/circles', 'POST', { name: 'Circle ' + i }, 201);
+    await pg.query('UPDATE circles SET description=$1', ['"quoted" '.repeat(60)]);
+    for (const format of ['index', 'json']) assert.equal((await discoverAll(format, 30)).truncated, true);
+  } finally {
+    await pg.close();
+  }
+});
+
 test('discover pages large table lists and retains a wide table with clipped columns', { timeout: 30_000 }, async () => {
   const { pg, database } = await openPglite();
   try {
@@ -247,7 +342,7 @@ test('discover pages large table lists and retains a wide table with clipped col
       assert.deepEqual(rest.circles[0].tables, page.tables);
       assert.equal(rest.circles[0].tables_next_offset, page.tables_next_offset);
       assert.equal(page.tables_total, expected.length);
-      assert.ok(bytes(page) <= 2048);
+      assert.ok(page.tables.length <= 30);
       assert.ok(bytes(mcp) <= 65536 && bytes(rest) <= 65536);
       seen.push(...page.tables.map((t: { name: string }) => t.name));
       if (page.tables_next_offset === undefined) break;

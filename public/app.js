@@ -953,7 +953,7 @@ async function viewCircle(seq, r) {
   }
   const head = page(c.name, {
     eyebrow: back,
-    subtitle: h('span', { class: 'meta-line' }, h('span', { class: 'mono' }, c.slug), c.archived_at ? pill('Archived', 'outline') : null, c.role ? pill(CIRCLE_ROLES[c.role], c.role === 'owner' ? 'accent' : '') : pill('Workspace admin', 'outline')),
+    subtitle: h('span', { class: 'meta-line' }, h('span', { class: 'mono' }, c.slug), c.archived_at ? pill('Archived', 'outline') : null, c.role ? pill(CIRCLE_ROLES[c.role], c.role === 'owner' ? 'accent' : '') : pill('Workspace admin', 'outline'), schemaLock(c, manage && !c.archived_at)),
     actions,
   });
   // The purpose is one or two sentences, so it reads as the page's lede rather than a card.
@@ -1008,6 +1008,36 @@ async function viewCircle(seq, r) {
   const list = h('ul', { class: 'rows' });
   for (const m of members) list.append(circleMemberRow(m, path, manage && !c.archived_at, c));
   membersCard.querySelector('.skeleton').replaceWith(list);
+}
+
+// Whether agents may change this circle's tables, with a one-click switch for people who manage it.
+function schemaLock(circle, canToggle) {
+  const root = h('span', { class: 'schema-lock' });
+  const status = h('span', { class: 'schema-status', role: 'status' });
+  const toggle = canToggle ? btn('', null, 'secondary sm') : null;
+  const paint = () => {
+    const open = circle.allow_agent_ddl;
+    const chip = pill(open ? 'Agents can add tables' : 'Schema locked', 'outline');
+    if (!open) chip.prepend(icon('lock'));
+    status.replaceChildren(chip);
+    if (toggle) toggle.textContent = open ? 'Lock schema' : 'Unlock schema';
+  };
+  if (toggle)
+    toggle.onclick = async () => {
+      toggle.disabled = true;
+      try {
+        const { circle: saved } = await api('circles/' + enc(circle.id), 'PATCH', { allow_agent_ddl: !circle.allow_agent_ddl });
+        circle.allow_agent_ddl = saved.allow_agent_ddl;
+        paint();
+      } catch (e) {
+        fail(e);
+      } finally {
+        toggle.disabled = false;
+      }
+    };
+  paint();
+  append(root, [status, toggle]);
+  return root;
 }
 
 function loadCircleProjections(circle, slot, seq) {
@@ -1877,14 +1907,19 @@ function mapCard(r) {
     freshLegend(r.totals.freshness),
   );
 }
-function tableRow(t, max, circle) {
+// On a circle's page the name opens the read-only viewer; elsewhere it is plain text.
+function relationName(name, open) {
+  const text = h('span', { class: 'mono truncate', title: name }, name);
+  return open ? h('button', { type: 'button', class: 'row-open', dataset: { relation: name }, 'aria-expanded': 'false', onclick: () => open(name) }, text, icon('arrow', 'ic flip')) : text;
+}
+function tableRow(t, max, circle, open) {
   const review = t.review && t.review.stale ? pill(nf.format(t.review.stale) + ' overdue', 'warn') : null;
   const meta = t.kind === 'view' ? 'view' : num(t.rows) + (t.rows_exact ? '' : '≈') + ' rows · ' + (t.last_write_at ? 'written ' + relTime(t.last_write_at) : 'no writes yet');
   return h(
     'li',
     { class: 'tree-row child' },
     freshDot(t.freshness),
-    h('span', { class: 'tree-name' }, h('span', { class: 'mono truncate', title: t.name }, t.name), review, rwMeter(t.activity, circle + ' / ' + t.name)),
+    h('span', { class: 'tree-name' }, relationName(t.name, open), review, rwMeter(t.activity, circle + ' / ' + t.name)),
     sizeBar(t.bytes, max, t.freshness, circle + ' / ' + t.name + ' · ' + bytes(t.bytes)),
     h('span', { class: 'tree-size' }, t.kind === 'view' ? '—' : bytes(t.bytes)),
     h('small', { class: 'tree-meta' }, meta + rwMeta(t.activity)),
@@ -1902,14 +1937,18 @@ function filesRow(c, max) {
     h('small', { class: 'tree-meta' }, plural(c.files.count, 'file') + (kinds ? ' · ' + kinds : '')),
   );
 }
-function circleChildren(c) {
+function viewRow(name, meta, open) {
+  return h('li', { class: 'tree-row child view-row' }, h('span', { class: 'tree-name' }, relationName(name, open)), h('small', { class: 'tree-meta' }, meta));
+}
+function circleChildren(c, open) {
   const list = h('ul', { class: 'tree-children' });
   const tables = (c.tables || []).filter((t) => t.kind === 'table');
   const max = Math.max(c.bytes, 1);
-  for (const t of tables) list.append(tableRow(t, max, c.name));
+  for (const t of tables) list.append(tableRow(t, max, c.name, open));
   if (c.files.count) list.append(filesRow(c, max));
   const views = (c.tables || []).filter((t) => t.kind === 'view');
-  if (views.length) list.append(h('li', { class: 'tree-note' }, h('small', null, 'Views: ', views.map((v) => v.name).join(', '))));
+  if (open) list.append(...views.map((v) => viewRow(v.name, 'view', open)), viewRow('_commits', 'view · every commit in this circle', open));
+  else if (views.length) list.append(h('li', { class: 'tree-note' }, h('small', null, 'Views: ', views.map((v) => v.name).join(', '))));
   if (!tables.length && !c.files.count) list.append(h('li', { class: 'tree-note' }, h('small', null, 'No tables or files yet.')));
   return list;
 }
@@ -2041,6 +2080,72 @@ async function viewOverview(seq) {
   );
   mount(seq, head, ...pending, tiles, mapCard(r), h('div', { class: 'overview-grid' }, treeCard(r), pulseCard(r.pulse)));
 }
+/* Read-only viewer: one page of one table or view, every value rendered as text. */
+function cellView(value) {
+  if (value === null) return h('span', { class: 'cell-null' }, 'null');
+  if (value === undefined) return pill('Too large to show', 'outline');
+  if (typeof value === 'object' && typeof value.$truncated_bytes === 'number') return pill(bytes(value.$truncated_bytes) + ' not shown', 'outline');
+  const text = typeof value === 'object' ? JSON.stringify(value) : String(value);
+  return h('span', { class: 'cell-value truncate' + (typeof value === 'string' ? '' : ' mono'), title: text }, text);
+}
+function relationViewer(circle) {
+  const slot = h('div', { class: 'viewer-slot' });
+  let run = 0;
+  const mark = (name) => {
+    for (const b of slot.parentNode.querySelectorAll('.row-open')) b.setAttribute('aria-expanded', String(b.dataset.relation === name));
+  };
+  function close(name) {
+    run++;
+    mark(null);
+    slot.replaceChildren();
+    [...slot.parentNode.querySelectorAll('.row-open')].find((b) => b.dataset.relation === name)?.focus();
+  }
+  function open(name) {
+    const kind = h('span', { class: 'viewer-kind' });
+    const body = h('div', { class: 'viewer-body' }, skeleton(3, 'flat'));
+    const range = h('span', { class: 'muted small', role: 'status' });
+    const previous = btn('Previous', null, 'secondary sm', { disabled: true });
+    const next = btn('Next', null, 'secondary sm', { disabled: true });
+    const panel = h(
+      'section',
+      { class: 'viewer', tabindex: '-1', 'aria-label': 'Rows in ' + name },
+      h('div', { class: 'viewer-head' }, h('h3', { class: 'mono truncate', title: name }, name), kind, h('small', null, 'Read-only · stored data is untrusted'), h('button', { type: 'button', class: 'icon-button sm', 'aria-label': 'Close ' + name, onclick: () => close(name) }, icon('x'))),
+      body,
+      h('div', { class: 'viewer-foot' }, range, previous, next),
+    );
+    // Offsets of the pages opened so far. A size-capped page can hold fewer rows than asked for, so
+    // Next continues after the last row received instead of skipping a fixed 50.
+    async function load(offsets) {
+      const mine = ++run;
+      const offset = offsets.at(-1);
+      body.setAttribute('aria-busy', 'true');
+      let r;
+      try {
+        r = await api('circles/' + enc(circle.id) + '/relations/' + enc(name) + '?limit=50&offset=' + offset);
+      } catch (e) {
+        if (mine !== run) return;
+        body.replaceChildren(h('p', { class: 'muted pad-block' }, 'Could not read ' + name + '. ' + e.message + ' ', btn('Try again', () => load(offsets), 'link')));
+        return;
+      } finally {
+        if (mine === run) body.removeAttribute('aria-busy');
+      }
+      if (mine !== run) return;
+      kind.replaceChildren(pill(r.kind, r.kind === 'table' ? '' : 'accent'));
+      const columns = r.columns.map((c) => ({ label: h('span', { class: 'mono', title: c.type }, c.name), cell: (row) => cellView(row[c.name]) }));
+      body.replaceChildren(r.rows.length ? table(columns, r.rows, 'Rows in ' + name) : h('p', { class: 'muted pad-block' }, offset ? 'No more rows.' : 'No rows yet.'));
+      range.textContent = r.rows.length ? 'Rows ' + nf.format(offset + 1) + '–' + nf.format(offset + r.rows.length) + (r.has_more && r.rows.length < r.limit ? ' · shorter page, rows are large' : '') : '';
+      previous.disabled = offsets.length < 2;
+      next.disabled = !r.has_more;
+      previous.onclick = () => load(offsets.slice(0, -1));
+      next.onclick = () => load([...offsets, offset + r.rows.length]);
+    }
+    slot.replaceChildren(panel);
+    mark(name);
+    panel.focus({ preventScroll: true });
+    load([0]).then(() => panel.isConnected && panel.scrollIntoView({ block: 'nearest' }));
+  }
+  return { slot, open };
+}
 /* Circle drill-down: the same abstract shapes for one circle. */
 function stat(label, value, tone = '') {
   return h('div', { class: 'stat ' + tone }, h('dt', null, label), h('dd', null, value));
@@ -2062,7 +2167,8 @@ function circleShapeCard(c) {
         stat('Commits this week', num(s.commits_7d)),
         stat('Overdue for review', num(overdue), overdue ? 'warn' : ''),
       );
-      card.querySelector('.skeleton').replaceWith(h('div', { class: 'shape-body' }, stats, s.activity ? h('div', { class: 'rw-head' }, rwLegend(s.activity)) : null, circleChildren(s), h('h3', { class: 'section-label' }, 'Recent commits'), pulseList(pulse, false)));
+      const viewer = relationViewer(c);
+      card.querySelector('.skeleton').replaceWith(h('div', { class: 'shape-body' }, stats, s.activity ? h('div', { class: 'rw-head' }, rwLegend(s.activity)) : null, circleChildren(s, viewer.open), viewer.slot, h('h3', { class: 'section-label' }, 'Recent commits'), pulseList(pulse, false)));
     })
     .catch((e) => card.isConnected && card.querySelector('.skeleton')?.replaceWith(h('p', { class: 'muted pad-block' }, e.message)));
   return card;
@@ -2193,70 +2299,122 @@ function quickStartCard() {
   const access = choiceField('Permission', 'prompt-access', ACCESS, 'write');
   const chosen = () => circles.find((c) => c.id === scope.value) || null;
   const handle = workspaceHandle(ws.slug, state.workspaces.map((w) => w.slug));
-  const promptText = (bootstrap) => buildPrompt({ origin: location.origin, workspaceName: ws.name, workspaceSlug: handle, circle: chosen(), bootstrap });
+  const promptText = (bootstrap, circle) => buildPrompt({ origin: location.origin, workspaceName: ws.name, workspaceSlug: handle, circle, bootstrap });
   const preview = h('pre', { class: 'prompt-preview', tabindex: '0', 'aria-label': 'Setup prompt preview' });
-  const render = () => (preview.textContent = promptText({ code: '<SETUP_CODE>', expires_at: null }));
+  const render = () => (preview.textContent = promptText({ code: '<SETUP_CODE>', expires_at: null }, chosen()));
   render();
-  scope.onchange = render;
   const note = h('p', { class: 'quick-note', role: 'status', 'aria-live': 'polite' });
   const idleNote = () => {
     note.className = 'quick-note';
     note.replaceChildren('Paste it into Claude Code, Codex or any MCP agent. The code inside works once, for 10 minutes.');
   };
   idleNote();
-  const fallback = h('textarea', { class: 'mono prompt-fallback', rows: 6, readOnly: true, hidden: true, 'aria-label': 'Setup prompt', spellcheck: 'false' });
-  const label = h('span', null, 'Copy setup prompt');
-  const setup = h('button', { type: 'button', class: 'prompt-copy' }, icon('copy'), label);
-  let timer;
-  setup.onclick = async () => {
-    // A whole-workspace grant has no circle list, so it also reaches circles created later.
-    clearTimeout(timer);
-    setup.disabled = true;
-    setup.setAttribute('aria-busy', 'true');
+  const fallback = h('div', { class: 'copy-fallback', hidden: true });
+  // A code belongs to the selection it was minted for. Any change or new mint retires earlier replies and hides the last code.
+  let generation = 0;
+  let uncopy = () => {};
+  const retire = () => {
+    uncopy();
     fallback.hidden = true;
-    const pending = api('bootstrap-tokens', 'POST', {
-      label: 'Quick start · ' + (chosen()?.name || ws.name),
-      scopes: access.querySelector('input:checked').value === 'read' ? ['read'] : ['read', 'write'],
-      allowed_circle_ids: chosen() ? [chosen().id] : [],
-      workspace_id: chosen() ? null : ws.id,
-      expires_at: null,
-    }).then((b) => ({ b, text: promptText({ code: b.bootstrap_token, expires_at: b.expires_at }) }));
-    pending.catch(() => {});
-    const copied = await copyPending(pending.then((r) => r.text));
-    let minted;
-    try {
-      minted = await pending;
-    } catch (e) {
-      fail(e);
-      return;
-    } finally {
-      setup.disabled = false;
-      setup.removeAttribute('aria-busy');
-    }
-    const until = timeFmt.format(new Date(minted.b.expires_at));
-    note.className = 'quick-note done';
-    if (!copied) {
-      note.replaceChildren(icon('alert'), h('span', null, 'Copy the prompt below and paste it before ' + until + '.'));
-      fallback.value = minted.text;
-      fallback.hidden = false;
-      fallback.focus();
-      fallback.select();
-      return;
-    }
-    setup.classList.add('copied');
-    setup.replaceChildren(icon('check'), h('span', null, 'Copied'));
-    note.replaceChildren(icon('check'), h('span', null, 'Copied. Paste it into your agent before ' + until + '.'));
-    timer = setTimeout(() => {
-      setup.classList.remove('copied');
-      setup.replaceChildren(icon('copy'), label);
-    }, 4000);
+    fallback.replaceChildren();
+    idleNote();
+    return ++generation;
   };
+  scope.onchange = access.onchange = () => {
+    retire();
+    render();
+  };
+  const promptFallback = (text) => {
+    const area = h('textarea', { class: 'mono prompt-fallback', rows: 6, readOnly: true, 'aria-label': 'Setup prompt', spellcheck: 'false' });
+    area.value = text;
+    return area;
+  };
+  // Both buttons mint the same single-use code. One copies the whole prompt, the other only the code.
+  const mintButton = ({ label, cls, text, done, manual, field }) => {
+    const idle = [icon('copy'), h('span', null, label)];
+    const b = h('button', { type: 'button', class: cls }, idle);
+    b.onclick = async () => {
+      const mine = retire();
+      // Read the selection once. The request and the prompt both use this snapshot.
+      const circle = chosen();
+      const scopes = access.querySelector('input:checked').value === 'read' ? ['read'] : ['read', 'write'];
+      const controls = [scope, access, ...buttons];
+      controls.forEach((x) => (x.disabled = true));
+      b.setAttribute('aria-busy', 'true');
+      // A whole-workspace grant has no circle list, so it also reaches circles created later.
+      const pending = api('bootstrap-tokens', 'POST', {
+        label: 'Quick start · ' + (circle?.name || ws.name),
+        scopes,
+        allowed_circle_ids: circle ? [circle.id] : [],
+        workspace_id: circle ? null : ws.id,
+        expires_at: null,
+      }).then((minted) => ({ minted, text: text(minted, circle) }));
+      const fresh = pending.then((r) => {
+        if (mine !== generation) throw new Error('Selection changed');
+        return r.text;
+      });
+      fresh.catch(() => {});
+      const copied = await copyPending(fresh);
+      let result;
+      try {
+        result = await pending;
+      } catch (e) {
+        fail(e);
+        return;
+      } finally {
+        controls.forEach((x) => (x.disabled = false));
+        b.removeAttribute('aria-busy');
+      }
+      if (mine !== generation) return;
+      const until = timeFmt.format(new Date(result.minted.expires_at));
+      note.className = 'quick-note done';
+      if (!copied) {
+        note.replaceChildren(icon('alert'), h('span', null, manual(until)));
+        fallback.replaceChildren(field(result.text));
+        fallback.hidden = false;
+        const box = fallback.querySelector('input, textarea');
+        box.focus();
+        // On touch the Cut/Copy/Paste bar would cover the controls, so only select with a mouse.
+        if (matchMedia('(pointer: fine)').matches) box.select();
+        return;
+      }
+      b.classList.add('copied');
+      b.replaceChildren(icon('check'), h('span', null, 'Copied'));
+      note.replaceChildren(icon('check'), h('span', null, done(until)));
+      const timer = setTimeout(() => uncopy(), 4000);
+      uncopy = () => {
+        clearTimeout(timer);
+        b.classList.remove('copied');
+        b.replaceChildren(...idle);
+        uncopy = () => {};
+      };
+    };
+    return b;
+  };
+  const buttons = [
+    mintButton({
+      label: 'Copy setup prompt',
+      cls: 'prompt-copy',
+      text: (minted, circle) => promptText({ code: minted.bootstrap_token, expires_at: minted.expires_at }, circle),
+      done: (until) => 'Copied. Paste it into your agent before ' + until + '.',
+      manual: (until) => 'Copy the prompt below and paste it before ' + until + '.',
+      field: promptFallback,
+    }),
+    mintButton({
+      label: 'Copy setup code',
+      cls: 'secondary prompt-copy',
+      text: (minted) => minted.bootstrap_token,
+      done: () => 'Copied setup code · valid 10 min',
+      manual: (until) => 'Copy the setup code below and use it before ' + until + '.',
+      field: (code) => copyField(code, 'Setup code'),
+    }),
+  ];
   const disclosure = h('details', { class: 'disclosure' }, h('summary', null, 'View prompt'), preview);
   return h(
     'section',
     { class: 'card quick-start' },
     cardHead('Connect an agent', { sub: 'One prompt lets your agent choose how to connect and learn the workspace rules.' }),
-    h('div', { class: 'quick-row' }, field('Access to', scope), access, h('div', { class: 'quick-action' }, setup)),
+    h('div', { class: 'quick-row' }, field('Access to', scope), access, h('div', { class: 'quick-action' }, buttons)),
     note,
     fallback,
     disclosure,

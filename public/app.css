@@ -1060,6 +1060,7 @@ select.compact {
 }
 .meta-line {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   color: var(--muted);
@@ -1876,6 +1877,10 @@ dialog::backdrop {
 .segmented label:hover {
   color: var(--ink);
 }
+.segmented input:disabled + label {
+  opacity: 0.6;
+  cursor: default;
+}
 .segmented input:checked + label {
   background: var(--raised);
   color: var(--ink);
@@ -2025,6 +2030,18 @@ dialog::backdrop {
 }
 .quick-action {
   display: flex;
+  gap: 8px;
+}
+.copy-fallback .prompt-fallback {
+  width: 100%;
+}
+@media (max-width: 1180px) {
+  .quick-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .quick-action {
+    grid-column: 1 / -1;
+  }
 }
 
 .copy-btn.prompt-copy.copied {
@@ -2371,6 +2388,9 @@ dialog::backdrop {
   .quick-row {
     grid-template-columns: minmax(0, 1fr);
     gap: 14px;
+  }
+  .quick-action {
+    flex-direction: column;
   }
   .quick-row .quick-action .prompt-copy {
     width: 100%;
@@ -2997,4 +3017,138 @@ summary.tree-row:focus-visible {
 .proposal-actions {
   display: flex;
   gap: 0.5rem;
+}
+
+/* ---------- circle: schema lock and read-only table viewer ---------- */
+.schema-lock {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.schema-status {
+  display: inline-flex;
+}
+/* The name is a real button; its hit area covers the whole row. */
+.tree-children .tree-row.child {
+  position: relative;
+}
+.row-open {
+  justify-content: flex-start;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  gap: 4px;
+  background: none;
+  box-shadow: none;
+  color: var(--ink);
+  font-weight: inherit;
+  font-size: inherit;
+}
+.row-open::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+.row-open:hover {
+  background: none;
+}
+.row-open:focus-visible {
+  outline: none;
+}
+.row-open:focus-visible::after {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.row-open .ic {
+  width: 13px;
+  height: 13px;
+  color: var(--muted);
+}
+.row-open[aria-expanded='true'] {
+  font-weight: 620;
+}
+.row-open[aria-expanded='true'] .ic {
+  color: var(--accent-text);
+}
+.tree-row.child:has(.row-open:hover),
+.tree-row.child:has(.row-open[aria-expanded='true']) {
+  background: var(--hover);
+}
+.view-row .tree-name {
+  grid-column: 2;
+}
+.view-row .tree-meta {
+  grid-column: 3 / -1;
+  grid-row: 1;
+  text-align: right;
+}
+.viewer {
+  border-top: 1px solid var(--line);
+  outline: none;
+  scroll-margin: 16px;
+}
+.viewer-head,
+.viewer-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px 10px 20px;
+}
+.viewer-head .icon-button {
+  margin-left: auto;
+  flex: none;
+}
+.viewer-foot > :first-child {
+  margin-right: auto;
+}
+.viewer-body[aria-busy='true'] {
+  opacity: 0.6;
+}
+.viewer .table-wrap {
+  max-height: 60vh;
+  overflow: auto;
+  border-block: 1px solid var(--line);
+}
+.viewer table.data thead th {
+  position: sticky;
+  top: 0;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.viewer table.data th,
+.viewer table.data td {
+  padding-top: 7px;
+  padding-bottom: 7px;
+}
+.cell-value {
+  display: block;
+  max-width: 320px;
+}
+.cell-null {
+  color: var(--muted);
+  font-style: italic;
+}
+@media (max-width: 760px) {
+  .view-row .tree-meta {
+    grid-column: 2 / 4;
+    grid-row: 2;
+    text-align: left;
+  }
+  .tree-row.child:has(.row-open) {
+    min-height: 44px;
+  }
+  .viewer-head {
+    flex-wrap: wrap;
+    padding: 10px 12px 10px 16px;
+  }
+  .viewer-head small {
+    order: 4;
+    flex-basis: 100%;
+  }
+  .viewer-foot {
+    padding: 10px 16px;
+  }
+  .cell-value {
+    max-width: 220px;
+  }
 }
