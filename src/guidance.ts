@@ -4,7 +4,7 @@ const entries = [
     version: '2026-12-24.2',
     date: '2026-12-24',
     title: 'Parameterized multi-statement commits',
-    summary: 'Commit accepts statements [{sql, params}, ...] to bind params per statement in one atomic commit. Discover summaries list up to 30 tables per circle. In sc-mcp, --workspace now beats token environment variables.',
+    summary: 'Commit accepts statements [{sql, params}, ...] to bind params per statement in one atomic commit. Discover summaries list up to 30 tables per circle. Integers beyond 9007199254740991 return as exact strings. In sc-mcp, --workspace now beats token environment variables.',
   },
   {
     version: '2026-12-24.1',

@@ -168,3 +168,23 @@ test('REST commit accepts statements with the same checks', () => withItems(asyn
   const duplicate = await post({ statements }, 409);
   assert.deepEqual([duplicate.code, duplicate.sqlstate], ['constraint_violation', '23505']);
 }));
+
+test('a 250-entry dry_run preview stays inside the MCP envelope and keeps its totals', () => withItems(async (f) => {
+  const name = 'long_' + 'n'.repeat(58);
+  await f.commit(`CREATE TABLE ${name}(id int PRIMARY KEY)`);
+  for (const table of ['items', name]) {
+    const statements = Array.from({ length: 250 }, (_, i) => ({ sql: `COMMENT ON TABLE ${table} IS 'Note ${i}'` }));
+    const text = await (await f.rpc(f.token.token, 'tools/call', {
+      name: 'commit', arguments: { message: 'Preview', statements, dry_run: true },
+    })).text();
+    assert.ok(Buffer.byteLength(text) <= 32 * 1024, 'envelope is ' + Buffer.byteLength(text) + ' bytes');
+    const { content, structuredContent: preview } = JSON.parse(text).result;
+    assert.deepEqual(JSON.parse(content[0].text), preview);
+    assert.deepEqual([preview.dry_run, preview.would_commit, preview.truncated, preview.statements_total, preview.schema_changes_total],
+      [true, true, true, 250, 250]);
+    const kept = preview.statements.length;
+    assert.ok(kept > 50 && kept < 250);
+    assert.deepEqual(preview.statements, Array.from({ length: kept }, (_, statement) => ({ statement, row_count: 0 })));
+    assert.deepEqual(preview.schema_changes, Array.from({ length: kept }, (_, statement) => ({ statement, table })));
+  }
+}));

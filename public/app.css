@@ -1877,6 +1877,10 @@ dialog::backdrop {
 .segmented label:hover {
   color: var(--ink);
 }
+.segmented input:disabled + label {
+  opacity: 0.6;
+  cursor: default;
+}
 .segmented input:checked + label {
   background: var(--raised);
   color: var(--ink);

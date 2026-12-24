@@ -315,7 +315,7 @@ export function local(legacy = false) {
         for (const key of ['pk', 'before_diff', 'after_diff']) if (payload[key]) {
           payload[key] = Object.fromEntries(Object.entries(payload[key] as object).filter(([name]) => !isTrashName(name)));
         }
-        return { payload };
+        return { payload: JSON.stringify(payload) };
       });
     }
     if (s.includes('to_json(sql_text)')) {

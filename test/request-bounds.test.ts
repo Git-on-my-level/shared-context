@@ -254,7 +254,7 @@ test('one discover summary lists a 20-table circle and stays inside the MCP enve
   }
 });
 
-test('discover shares the summary budget so many circles all stay listed', { timeout: 30_000 }, async () => {
+test('discover shares the summary budget so many circles all stay listed', { timeout: 60_000 }, async () => {
   const { pg, database } = await openPglite();
   try {
     const f = await setupAgent(appFixture(database));
@@ -263,11 +263,46 @@ test('discover shares the summary budget so many circles all stay listed', { tim
     assert.equal(schemas.length, 12);
     for (const { schema_name } of schemas)
       await pg.exec(Array.from({ length: 25 }, (_, i) => `CREATE TABLE "${schema_name}".shared_table_${i}(id int PRIMARY KEY);`).join('\n'));
+    type Entry = { id: string; slug: string; tables: unknown[]; tables_total: number; tables_next_offset?: number; freshness?: object };
+    // REST sends the result once, so everything fits its 64 KiB budget.
     const page = await f.a('/discover');
     assert.equal(page.circles.length, 12);
-    assert.ok(page.circles.every((c: { tables: unknown[]; tables_next_offset?: number }) => c.tables.length >= 8 && c.tables_next_offset === c.tables.length));
-    assert.equal(page.truncated, true);
+    assert.ok(page.circles.every((c: Entry) => c.tables.length === c.tables_total && c.tables.length > 25));
     assert.ok(bytes(page) <= 65536);
+
+    // MCP repeats the result as text. The whole envelope, with the longest request ID, has to fit 32 KiB.
+    const discoverAll = async (format: string, count: number, headers?: Record<string, string>) => {
+      const { circles } = await f.a('/circles');
+      assert.equal(circles.length, count);
+      const { token } = await f.a('/tokens', 'POST', {
+        label: 'All circles', scopes: ['read'], allowed_circle_ids: circles.map((c: Entry) => c.id),
+      }, 201);
+      const response = await f.rpc(token, 'tools/call', {
+        name: 'discover', arguments: { format },
+        ...(headers ? { _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' } } : {}),
+      }, '\u0001'.repeat(128), headers);
+      const text = await response.text();
+      assert.ok(Buffer.byteLength(text) <= 32 * 1024, format + ' envelope is ' + Buffer.byteLength(text) + ' bytes');
+      const { content, structuredContent } = JSON.parse(text).result;
+      if (format === 'json') assert.deepEqual(JSON.parse(content[0].text), structuredContent);
+      assert.deepEqual(structuredContent.circles.map((c: Entry) => c.slug).sort(), circles.map((c: Entry) => c.slug).sort());
+      for (const c of structuredContent.circles as Entry[]) {
+        assert.ok(content[0].text.includes(c.slug));
+        assert.equal(c.tables_next_offset, c.tables.length < c.tables_total ? c.tables.length : undefined);
+      }
+      return structuredContent;
+    };
+    const modern = { 'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'tools/call', 'Mcp-Name': 'discover' };
+    for (const format of ['index', 'json']) for (const headers of [undefined, modern]) {
+      const { circles, truncated, hint } = await discoverAll(format, 12, headers);
+      assert.equal(truncated, true);
+      assert.match(hint, /Filter by circle.*tables_offset/);
+      assert.ok(circles.every((c: Entry) => c.tables.length >= 1 && c.freshness));
+    }
+    // Long descriptions and more circles give up detail before any circle goes missing.
+    for (let i = 11; i < 29; i++) await f.a('/circles', 'POST', { name: 'Circle ' + i }, 201);
+    await pg.query('UPDATE circles SET description=$1', ['"quoted" '.repeat(60)]);
+    for (const format of ['index', 'json']) assert.equal((await discoverAll(format, 30)).truncated, true);
   } finally {
     await pg.close();
   }

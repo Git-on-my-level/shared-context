@@ -1,4 +1,4 @@
-import { jsonBytes, LIST_BYTES, previewText, takeWithin } from './bounds.ts';
+import { jsonBytes, largestFit, LIST_BYTES, previewText, takeWithin } from './bounds.ts';
 import type { DiscoverCaller } from './discover-index.ts';
 import { guidanceChangelog, guidanceReminder, guidanceVersion } from './guidance.ts';
 import { touchTables, type Activity } from './usage.ts';
@@ -113,10 +113,46 @@ export async function listFiles(q: Store['query'], s3: Storage, c: Circle, input
 
 // outbox collects committed changes; the caller delivers webhooks only after the transaction commits.
 export type HubOptions = { sessionSecret?: string; outbox?: CommitEvent[]; eventDelivery?: boolean };
-// Every circle keeps at least this much of a summary, even when many circles share the response.
-const SUMMARY_CIRCLE_BYTES = 2048;
-// MCP can send a result twice, as structuredContent and as escaped JSON text.
-const envelopeBytes = (value: unknown) => jsonBytes(value) + jsonBytes(JSON.stringify(value));
+const DISCOVER_BYTES = 64 * 1024;
+const paging = 'Pass tables_next_offset as tables_offset with the same circle, detail and tables filter.';
+const circleAdvice = 'Filter by circle to inspect one circle.';
+const tableAdvice = 'Filter by tables: [...] to inspect specific tables.';
+type SummaryCircle = { description: string; tables: unknown[]; tables_next_offset?: number };
+type Summary = { circles: SummaryCircle[]; guidance_changelog: readonly unknown[]; truncated?: boolean; hint?: string };
+// Fit a summary without hiding circles: lower one shared cap on tables per circle first, then shorten the guidance
+// changelog and descriptions, then keep only identity, access and head. Circles drop only when even that cannot fit.
+export function fitSummary<T extends Summary>(value: T, offset: number, fits: (value: T) => boolean): T {
+  if (fits(value)) return value;
+  const reduced: T = {
+    ...value, truncated: true,
+    hint: value.hint ?? (value.circles.length > 1 ? circleAdvice : tableAdvice) + ' ' + paging,
+  };
+  const cap = (base: T, count: number): T => ({
+    ...base,
+    circles: base.circles.map((c) => c.tables.length > count
+      ? { ...c, tables: c.tables.slice(0, count), tables_next_offset: offset + count } : c),
+  });
+  const most = (base: T) => largestFit(SUMMARY_TABLES, (n) => fits(cap(base, n)));
+  const tables = most(reduced);
+  if (tables) return cap(reduced, tables);
+  const brief: T = {
+    ...reduced,
+    guidance_changelog: value.guidance_changelog.slice(0, 1),
+    circles: value.circles.map((c) => ({ ...c, description: previewText(c.description, 100) })),
+  };
+  if (fits(cap(brief, 0))) return cap(brief, most(brief));
+  const extras = ['workspace_name', 'head_commit_id', 'archived_at', 'members_count', 'source_actor', 'untrusted_content', 'freshness'];
+  const minimal: T = {
+    ...brief,
+    circles: value.circles.map((c) => ({
+      ...Object.fromEntries(Object.entries(c).filter(([key]) => !extras.includes(key))), description: '', tables: c.tables,
+    })),
+  };
+  if (fits(cap(minimal, 0))) return cap(minimal, most(minimal));
+  const bare = cap(minimal, 0);
+  const first = (count: number): T => ({ ...bare, circles: bare.circles.slice(0, count) });
+  return first(largestFit(bare.circles.length, (n) => fits(first(n))));
+}
 export async function discoverCircles(
   q: Store['query'], circles: Circle[], agent: Principal['agent'], key?: string,
   detail: 'summary' | 'full' = key ? 'full' : 'summary', names?: string[], tablesOffset = 0,
@@ -151,20 +187,29 @@ export async function discoverCircles(
       ' ' + guidanceReminder(),
   };
   const advice = [
-    !key ? 'Filter by circle to inspect one circle.' : !names ? 'Filter by tables: [...] to inspect specific tables.' : '',
+    !key ? circleAdvice : !names ? tableAdvice : '',
     detail === 'full' && !names ? 'Use detail: "summary" for a compact table index.' : '',
   ];
-  const paging = 'Pass tables_next_offset as tables_offset with the same circle, detail and tables filter.';
   const clipping = 'When present, columns_total gives the full column count.';
   const hintText = (parts: string[]) => parts.filter(Boolean).join(' ');
-  const largest = { ...response, truncated: true, hint: hintText([...advice, paging, clipping]) };
-  let remaining = 64 * 1024 - jsonBytes(largest);
-  // Summaries grow past their minimum only while the whole MCP envelope fits 32 KiB. Leave room for the JSON-RPC wrapper.
-  let envelope = LIST_BYTES - 512 - envelopeBytes(largest);
+  if (detail === 'summary') {
+    for (const c of circles) {
+      const { entry, tables } = await describeCircle(c);
+      entry.tables = tables.slice(0, SUMMARY_TABLES);
+      if (entry.tables.length < tables.length) entry.tables_next_offset = tablesOffset + entry.tables.length;
+      result.push(entry);
+    }
+    const more = result.some((entry) => entry.tables_next_offset !== undefined);
+    const summary: typeof response & { truncated?: boolean; hint?: string } =
+      { ...response, ...(more ? { truncated: true, hint: hintText([...advice, paging]) } : {}) };
+    // MCP fits its own envelope, which repeats the result as text.
+    return fitSummary(summary, tablesOffset, (value) => jsonBytes(value) <= DISCOVER_BYTES);
+  }
+  let remaining = DISCOVER_BYTES - jsonBytes({ ...response, truncated: true, hint: hintText([...advice, paging, clipping]) });
   let truncated = false;
   let hasMoreTables = false;
   let clippedColumns = false;
-  for (const [index, c] of circles.entries()) {
+  for (const c of circles) {
     const { entry, tables, clipped } = await describeCircle(c);
     const overhead = jsonBytes({ ...entry, tables_next_offset: entry.tables_total }) + Number(result.length > 0);
     if (overhead > remaining) {
@@ -172,12 +217,7 @@ export async function discoverCircles(
       break;
     }
     const budget = remaining - overhead;
-    const page = takeWithin<(typeof tables)[number]>(detail === 'summary' ? tables.slice(0, SUMMARY_TABLES) : tables, budget);
-    if (detail === 'summary') {
-      const share = envelope / (circles.length - index);
-      const sized = { ...entry, tables: page.kept, tables_next_offset: entry.tables_total };
-      while (page.kept.length > 1 && jsonBytes(sized) > SUMMARY_CIRCLE_BYTES && envelopeBytes(sized) > share) page.kept.pop();
-    }
+    const page = takeWithin<(typeof tables)[number]>(tables, budget);
     const first = tables[0];
     if (page.truncated && !page.kept.length && !result.length && first && 'columns' in first) {
       const reduced = { ...first, columns: [] as typeof first.columns, columns_total: first.columns.length };
@@ -197,9 +237,8 @@ export async function discoverCircles(
     }
     result.push(entry);
     remaining -= jsonBytes(entry) + Number(result.length > 1);
-    envelope -= envelopeBytes(entry) + 2;
     truncated ||= !!clipped || page.truncated || entry.tables_next_offset !== undefined;
-    if (page.truncated && detail === 'full') break;
+    if (page.truncated) break;
   }
   const hint = hintText([...advice, hasMoreTables ? paging : '', clippedColumns ? clipping : '']);
   return { ...response, ...(truncated ? { truncated: true, ...(hint ? { hint } : {}) } : {}) };

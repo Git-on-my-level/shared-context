@@ -79,6 +79,32 @@ test('the relation viewer pages through tables, views, projections and _commits'
   }
 });
 
+test('64-bit integers keep their exact value in the viewer, query, RETURNING, diff and blame', { timeout: 60_000 }, async () => {
+  const f = await viewerFixture();
+  try {
+    const exact = ['9007199254740992', '9007199254740993'];
+    await f.commit('CREATE TABLE big (id bigint PRIMARY KEY, small bigint, amount numeric, ratio float8, extra jsonb)');
+    const sql = `INSERT INTO big VALUES (${exact[0]}, 9007199254740991, 12345678901234567890.5, 1e20, '{"n":-9007199254740993}'), (${exact[1]}, 7, 1.5, 0.1, NULL) RETURNING *`;
+    const done = await f.commit(sql);
+    const rows = [
+      { id: exact[0], small: 9007199254740991, amount: '12345678901234567890.5', ratio: 1e20, extra: { n: '-9007199254740993' } },
+      { id: exact[1], small: 7, amount: 1.5, ratio: 0.1, extra: null },
+    ];
+    assert.deepEqual((await f.owner('/circles/family/relations/big')).rows, rows);
+    assert.deepEqual((await f.call(f.token, 'query', { circle: 'family', sql: 'SELECT * FROM big ORDER BY id' })).rows, rows);
+    assert.deepEqual(done.returning[0].rows, rows);
+    const diff = await f.call(f.token, 'history', { circle: 'family', action: 'diff', commit_id: done.commit_id });
+    assert.deepEqual(diff.changes.map((c: { pk: unknown }) => c.pk), exact.map((id) => ({ id })));
+    // The returned key works as a blame key, alone or as a record.
+    for (const pk of [exact[1], { id: exact[1] }]) {
+      const blame = await f.call(f.token, 'history', { circle: 'family', action: 'blame', table: 'big', pk });
+      assert.deepEqual(blame.commits.map((c: { id: string }) => c.id), [done.commit_id]);
+    }
+  } finally {
+    await f.pg.close();
+  }
+});
+
 test('size-capped pages lose no rows and hide trashed tables and columns', { timeout: 60_000 }, async () => {
   const f = await viewerFixture();
   try {
@@ -219,5 +245,110 @@ test('the setup code button copies only the code from the shared mint call', asy
     assert.match(minted.bootstrap_token, /^scb_[\w-]+$/);
   } finally {
     await f.pg.close();
+  }
+});
+
+// Just enough DOM to run the real quickStartCard and buildPrompt.
+class El {
+  children: unknown[] = [];
+  hidden = false;
+  disabled = false;
+  class = '';
+  className = '';
+  textContent = '';
+  value = '';
+  onclick?: () => Promise<void>;
+  onchange?: () => void;
+  classList = { add: () => {}, remove: () => {} };
+  tag: string;
+  constructor(tag: string, props?: object | null, ...children: unknown[]) {
+    this.tag = tag;
+    Object.assign(this, props);
+    this.children = children.flat();
+  }
+  replaceChildren(...children: unknown[]) { this.children = children; }
+  setAttribute() {}
+  removeAttribute() {}
+  focus() {}
+  select() {}
+  all(): El[] { return [this, ...this.children.flatMap((c) => (c instanceof El ? c.all() : []))]; }
+  text(): string { return this.textContent + this.value + this.children.map((c) => (c instanceof El ? c.text() : c ?? '')).join(''); }
+  querySelector(selector: string) {
+    return this.all().find((e) => selector === 'input:checked' ? e.tag === 'input' : ['input', 'textarea'].includes(e.tag));
+  }
+}
+
+function quickStart(copyWorks: boolean) {
+  type Mint = { body: { scopes: string[]; allowed_circle_ids: string[]; workspace_id: string | null }; reply: () => void };
+  const mints: Mint[] = [];
+  const copied: string[] = [];
+  const h = (tag: string, props?: object | null, ...children: unknown[]) => new El(tag, props, ...children);
+  const scope = h('select');
+  const permission = h('input', { value: 'write' });
+  const access = h('fieldset', null, permission);
+  const deps = {
+    h, state: {
+      ws: { id: 'ws-1', slug: 'acme', name: 'Acme' }, workspaces: [{ slug: 'acme' }],
+      circles: ['alpha', 'beta'].map((slug) => ({ id: 'id-' + slug, slug, name: slug, workspace_slug: 'acme', role: 'owner' })),
+    },
+    selectEl: () => scope, choiceField: () => access, ACCESS: {}, icon: () => null, location: { origin },
+    api: (_path: string, _method: string, body: Mint['body']) => new Promise((resolve) => mints.push({
+      body, reply: () => resolve({ bootstrap_token: 'scb_' + mints.length, expires_at: '2026-12-24T12:00:00Z' }),
+    })),
+    copyPending: async (pending: Promise<string>) => {
+      const text = await pending.catch(() => null);
+      if (text === null || !copyWorks) return false;
+      copied.push(text);
+      return true;
+    },
+    fail: assert.fail, timeFmt: { format: () => 'noon' }, matchMedia: () => ({ matches: false }),
+    cardHead: () => null, field: (_label: string, control: El) => control, copyField: (value: string) => h('input', { value }),
+    setTimeout: () => 0, clearTimeout: () => {},
+  };
+  const source = ['workspaceHandle', 'setupCredentialSteps', 'promptGuidance', 'buildPrompt', 'quickStartCard'].map(pick).join('\n');
+  const card: El = new Function(...Object.keys(deps), source + '\nreturn quickStartCard();')(...Object.values(deps));
+  const [prompt, code] = card.all().filter((e) => e.tag === 'button');
+  const fallback = card.all().find((e) => e.class === 'copy-fallback')!;
+  return { mints, copied, scope, permission, access, prompt, code, fallback, controls: [scope, access, prompt, code] };
+}
+
+test('a setup prompt always matches the scope and permission its code was minted for', async () => {
+  const q = quickStart(true);
+  q.scope.value = 'id-alpha';
+  q.permission.value = 'read';
+  const done = q.prompt.onclick!();
+  assert.ok(q.controls.every((c) => c.disabled), 'the selection is frozen while minting');
+  // Even a selection that moves without a change event cannot leak into the prompt.
+  q.scope.value = 'id-beta';
+  q.permission.value = 'write';
+  q.mints[0].reply();
+  await done;
+  assert.ok(q.controls.every((c) => !c.disabled));
+  assert.deepEqual([q.mints[0].body.scopes, q.mints[0].body.allowed_circle_ids, q.mints[0].body.workspace_id], [['read'], ['id-alpha'], null]);
+  assert.equal(q.copied.length, 1);
+  assert.match(q.copied[0], /circle alpha \(alpha\)[\s\S]*scb_1[\s\S]*"id-alpha"/);
+  assert.doesNotMatch(q.copied[0], /beta/);
+});
+
+test('a scope or permission change drops the pending reply and clears a shown code', async () => {
+  for (const copyWorks of [true, false]) for (const control of ['scope', 'access'] as const) for (const button of ['prompt', 'code'] as const) {
+    const q = quickStart(copyWorks);
+    const stale = q[button].onclick!();
+    q[control].onchange!();
+    q.mints[0].reply();
+    await stale;
+    assert.deepEqual([q.copied, q.fallback.hidden, q.fallback.text()], [[], true, ''], 'a late reply is neither copied nor shown');
+    assert.ok(q.controls.every((c) => !c.disabled));
+
+    const fresh = q[button].onclick!();
+    q.mints[1].reply();
+    await fresh;
+    if (copyWorks) assert.match(q.copied[0], /scb_2/);
+    else {
+      assert.equal(q.fallback.hidden, false);
+      assert.match(q.fallback.text(), /scb_2/);
+      q[control].onchange!();
+      assert.deepEqual([q.fallback.hidden, q.fallback.text()], [true, '']);
+    }
   }
 });

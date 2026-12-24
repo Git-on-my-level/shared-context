@@ -1,4 +1,4 @@
-import { clipText, jsonBytes, LIST_BYTES, previewText, takeWithin } from './bounds.ts';
+import { clipText, jsonBytes, LIST_BYTES, parseExact, previewText, takeWithin } from './bounds.ts';
 import {
   check,
   found,
@@ -232,7 +232,10 @@ export async function log(q: Query, c: Circle, input: History, metadata: Record<
       pk = { [keys[0].name]: pk };
     }
     check(Object.keys(pk).length, 400, 'Supply table and pk');
-    params.push(input.table, JSON.stringify(pk));
+    // Integers past 2^53 are returned as strings, so match a quoted one against the stored number too.
+    const numeric = Object.entries(pk).map(([key, value]) => JSON.stringify(key) + ':' +
+      (typeof value === 'string' && /^-?[1-9]\d{15,}$/.test(value) ? value : JSON.stringify(value)));
+    params.push(input.table, JSON.stringify(pk), '{' + numeric.join(',') + '}');
   }
   // Match the stored label first. A token's literal label can itself end in parentheses.
   const agentFilter = `AND (
@@ -247,7 +250,7 @@ export async function log(q: Query, c: Circle, input: History, metadata: Record<
     `SELECT seq AS head,${summary} FROM commits h WHERE circle_id=$1 AND ($2::text IS NULL OR author_email=$2 OR lower(author_agent_label)=lower($2))
     ${agentFilter}
     AND ($5::uuid IS NULL OR author_token_id=$5)
-    ${blame ? 'AND EXISTS (SELECT 1 FROM commit_changes d WHERE d.circle_id=$1 AND d.commit_id=h.id AND d.table_name=$6 AND d.pk=$7::jsonb)' : ''}
+    ${blame ? 'AND EXISTS (SELECT 1 FROM commit_changes d WHERE d.circle_id=$1 AND d.commit_id=h.id AND d.table_name=$6 AND (d.pk=$7::jsonb OR d.pk=$8::jsonb))' : ''}
     ORDER BY created_at DESC LIMIT $3`,
     params,
   );
@@ -273,7 +276,7 @@ export async function log(q: Query, c: Circle, input: History, metadata: Record<
   return { commits: kept, ...(labels ? { known_agent_labels: labels.map(({ label }) => label) } : {}),
     ...(truncated || clipped ? { truncated: true } : {}) };
 }
-type DiffChange = { payload: Record<string, unknown> | null };
+type DiffChange = { payload: string | null };
 
 export async function diff(q: Query, c: Circle, id: string, provenance: Record<string, unknown> = {}, byteBudget = RETURNING_BYTES) {
   const commit = found(
@@ -289,7 +292,7 @@ export async function diff(q: Query, c: Circle, id: string, provenance: Record<s
     `WITH bounded_diff AS (SELECT id,table_name,op,${images.map((key) =>
       `CASE WHEN ${key} IS NOT NULL THEN ${boundedObject(key + '::json', true)} END AS ${key}`).join(',')}
      FROM commit_changes WHERE circle_id=$1 AND commit_id=$2 ORDER BY id LIMIT ${RETURNING_ROWS})
-     SELECT CASE WHEN seq=1 OR used <= ${RETURNING_BYTES} THEN payload END AS payload
+     SELECT CASE WHEN seq=1 OR used <= ${RETURNING_BYTES} THEN payload::text END AS payload
      FROM (SELECT row_number() OVER (ORDER BY id) AS seq,
        sum(octet_length(payload::text)) OVER (ORDER BY id) AS used, payload
        FROM (SELECT id,row_to_json(bounded_diff) AS payload FROM bounded_diff) p) b ORDER BY seq`,
@@ -303,7 +306,7 @@ export async function diff(q: Query, c: Circle, id: string, provenance: Record<s
       result.truncated = true;
       break;
     }
-    const { id: _id, ...change } = payload;
+    const { id: _id, ...change }: Record<string, unknown> = parseExact(payload);
     const keys = images.filter((key) => change[key] != null);
     const overhead = jsonBytes({ ...change, ...Object.fromEntries(keys.map((key) => [key, null])) })
       - keys.length * 4 + Number(result.changes.length > 0);
@@ -519,7 +522,7 @@ async function boundRows(
       clippedBytes = true;
       break;
     }
-    const bounded = boundRow(JSON.parse(payload), ceiling);
+    const bounded = boundRow(parseExact(payload), ceiling);
     bytes += bounded.bytes + (rows.length ? 1 : 2);
     rows.push(bounded.row);
     clippedBytes ||= bounded.truncated;
@@ -915,7 +918,7 @@ function revertConflict(table: string, pk: string) {
   return new Problem(409, 'Revert conflict: the row has changed', {
     code: 'revert_conflict',
     table,
-    pk: JSON.parse(pk),
+    pk: parseExact(pk),
   });
 }
 export { lockSchema } from './schema-refactor.ts';

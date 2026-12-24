@@ -2299,11 +2299,10 @@ function quickStartCard() {
   const access = choiceField('Permission', 'prompt-access', ACCESS, 'write');
   const chosen = () => circles.find((c) => c.id === scope.value) || null;
   const handle = workspaceHandle(ws.slug, state.workspaces.map((w) => w.slug));
-  const promptText = (bootstrap) => buildPrompt({ origin: location.origin, workspaceName: ws.name, workspaceSlug: handle, circle: chosen(), bootstrap });
+  const promptText = (bootstrap, circle) => buildPrompt({ origin: location.origin, workspaceName: ws.name, workspaceSlug: handle, circle, bootstrap });
   const preview = h('pre', { class: 'prompt-preview', tabindex: '0', 'aria-label': 'Setup prompt preview' });
-  const render = () => (preview.textContent = promptText({ code: '<SETUP_CODE>', expires_at: null }));
+  const render = () => (preview.textContent = promptText({ code: '<SETUP_CODE>', expires_at: null }, chosen()));
   render();
-  scope.onchange = render;
   const note = h('p', { class: 'quick-note', role: 'status', 'aria-live': 'polite' });
   const idleNote = () => {
     note.className = 'quick-note';
@@ -2311,6 +2310,20 @@ function quickStartCard() {
   };
   idleNote();
   const fallback = h('div', { class: 'copy-fallback', hidden: true });
+  // A code belongs to the selection it was minted for. Any change or new mint retires earlier replies and hides the last code.
+  let generation = 0;
+  let uncopy = () => {};
+  const retire = () => {
+    uncopy();
+    fallback.hidden = true;
+    fallback.replaceChildren();
+    idleNote();
+    return ++generation;
+  };
+  scope.onchange = access.onchange = () => {
+    retire();
+    render();
+  };
   const promptFallback = (text) => {
     const area = h('textarea', { class: 'mono prompt-fallback', rows: 6, readOnly: true, 'aria-label': 'Setup prompt', spellcheck: 'false' });
     area.value = text;
@@ -2320,23 +2333,28 @@ function quickStartCard() {
   const mintButton = ({ label, cls, text, done, manual, field }) => {
     const idle = [icon('copy'), h('span', null, label)];
     const b = h('button', { type: 'button', class: cls }, idle);
-    let timer;
     b.onclick = async () => {
-      // A whole-workspace grant has no circle list, so it also reaches circles created later.
-      clearTimeout(timer);
-      buttons.forEach((x) => (x.disabled = true));
+      const mine = retire();
+      // Read the selection once. The request and the prompt both use this snapshot.
+      const circle = chosen();
+      const scopes = access.querySelector('input:checked').value === 'read' ? ['read'] : ['read', 'write'];
+      const controls = [scope, access, ...buttons];
+      controls.forEach((x) => (x.disabled = true));
       b.setAttribute('aria-busy', 'true');
-      fallback.hidden = true;
-      fallback.replaceChildren();
+      // A whole-workspace grant has no circle list, so it also reaches circles created later.
       const pending = api('bootstrap-tokens', 'POST', {
-        label: 'Quick start · ' + (chosen()?.name || ws.name),
-        scopes: access.querySelector('input:checked').value === 'read' ? ['read'] : ['read', 'write'],
-        allowed_circle_ids: chosen() ? [chosen().id] : [],
-        workspace_id: chosen() ? null : ws.id,
+        label: 'Quick start · ' + (circle?.name || ws.name),
+        scopes,
+        allowed_circle_ids: circle ? [circle.id] : [],
+        workspace_id: circle ? null : ws.id,
         expires_at: null,
-      }).then((minted) => ({ minted, text: text(minted) }));
-      pending.catch(() => {});
-      const copied = await copyPending(pending.then((r) => r.text));
+      }).then((minted) => ({ minted, text: text(minted, circle) }));
+      const fresh = pending.then((r) => {
+        if (mine !== generation) throw new Error('Selection changed');
+        return r.text;
+      });
+      fresh.catch(() => {});
+      const copied = await copyPending(fresh);
       let result;
       try {
         result = await pending;
@@ -2344,9 +2362,10 @@ function quickStartCard() {
         fail(e);
         return;
       } finally {
-        buttons.forEach((x) => (x.disabled = false));
+        controls.forEach((x) => (x.disabled = false));
         b.removeAttribute('aria-busy');
       }
+      if (mine !== generation) return;
       const until = timeFmt.format(new Date(result.minted.expires_at));
       note.className = 'quick-note done';
       if (!copied) {
@@ -2362,10 +2381,13 @@ function quickStartCard() {
       b.classList.add('copied');
       b.replaceChildren(icon('check'), h('span', null, 'Copied'));
       note.replaceChildren(icon('check'), h('span', null, done(until)));
-      timer = setTimeout(() => {
+      const timer = setTimeout(() => uncopy(), 4000);
+      uncopy = () => {
+        clearTimeout(timer);
         b.classList.remove('copied');
         b.replaceChildren(...idle);
-      }, 4000);
+        uncopy = () => {};
+      };
     };
     return b;
   };
@@ -2373,7 +2395,7 @@ function quickStartCard() {
     mintButton({
       label: 'Copy setup prompt',
       cls: 'prompt-copy',
-      text: (minted) => promptText({ code: minted.bootstrap_token, expires_at: minted.expires_at }),
+      text: (minted, circle) => promptText({ code: minted.bootstrap_token, expires_at: minted.expires_at }, circle),
       done: (until) => 'Copied. Paste it into your agent before ' + until + '.',
       manual: (until) => 'Copy the prompt below and paste it before ' + until + '.',
       field: promptFallback,
