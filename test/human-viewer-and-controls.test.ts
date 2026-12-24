@@ -100,6 +100,18 @@ test('64-bit integers keep their exact value in the viewer, query, RETURNING, di
       const blame = await f.call(f.token, 'history', { circle: 'family', action: 'blame', table: 'big', pk });
       assert.deepEqual(blame.commits.map((c: { id: string }) => c.id), [done.commit_id]);
     }
+    // Mixed-type composite PK: numeric-looking text column must stay text while bigint column coerces to number.
+    await f.commit('CREATE TABLE ledger (acct text, id bigint, PRIMARY KEY (acct, id))');
+    const mixed = await f.commit(`INSERT INTO ledger VALUES ('1234567890123456', ${exact[0]}), ('1234567890123456', ${exact[1]})`);
+    const mixedDiff = await f.call(f.token, 'history', { circle: 'family', action: 'diff', commit_id: mixed.commit_id });
+    assert.deepEqual(
+      mixedDiff.changes.map((c: { pk: unknown }) => c.pk),
+      exact.map((id) => ({ acct: '1234567890123456', id })),
+    );
+    for (const change of mixedDiff.changes) {
+      const blame = await f.call(f.token, 'history', { circle: 'family', action: 'blame', table: 'ledger', pk: change.pk });
+      assert.deepEqual(blame.commits.map((c: { id: string }) => c.id), [mixed.commit_id]);
+    }
   } finally {
     await f.pg.close();
   }

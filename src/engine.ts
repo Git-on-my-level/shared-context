@@ -220,21 +220,35 @@ export async function log(q: Query, c: Circle, input: History, metadata: Record<
   if (blame) {
     let pk = input.pk;
     check(input.table && pk !== undefined, 400, 'Supply table and pk');
+    const cols = await q<{ name: string; type: string; is_pk: boolean }>(
+      `SELECT a.attname AS name, format_type(a.atttypid, NULL) AS type,
+        EXISTS (
+          SELECT 1 FROM pg_constraint p
+          WHERE p.conrelid=t.oid AND p.contype='p' AND a.attnum=ANY(p.conkey)
+        ) AS is_pk
+       FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
+       JOIN pg_attribute a ON a.attrelid=t.oid
+       WHERE n.nspname=$1 AND t.relname=$2 AND a.attnum > 0 AND NOT a.attisdropped`,
+      [c.schema_name, input.table],
+    );
     if (typeof pk !== 'object') {
-      const keys = await q<{ name: string }>(
-        `SELECT a.attname AS name FROM pg_constraint p
-         JOIN pg_class t ON t.oid=p.conrelid JOIN pg_namespace n ON n.oid=t.relnamespace
-         JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=ANY(p.conkey)
-         WHERE n.nspname=$1 AND t.relname=$2 AND p.contype='p'`,
-        [c.schema_name, input.table],
-      );
+      const keys = cols.filter((col) => col.is_pk);
       check(keys.length === 1, 400, 'Scalar pk requires a table with a single-column primary key. Supply pk as a record.');
       pk = { [keys[0].name]: pk };
     }
     check(Object.keys(pk).length, 400, 'Supply table and pk');
-    // Integers past 2^53 are returned as strings, so match a quoted one against the stored number too.
-    const numeric = Object.entries(pk).map(([key, value]) => JSON.stringify(key) + ':' +
-      (typeof value === 'string' && /^-?[1-9]\d{15,}$/.test(value) ? value : JSON.stringify(value)));
+    // Integers/numerics past 2^53 are returned as strings; coerce only numeric columns back to JSON numbers.
+    const colTypes = new Map(cols.map((col) => [col.name, col.type]));
+    const numericTypes = new Set(['bigint', 'integer', 'smallint', 'numeric']);
+    const numeric = Object.entries(pk).map(([key, value]) => {
+      const type = colTypes.get(key);
+      const isNum = typeof value === 'string' && (
+        type !== undefined
+          ? numericTypes.has(type) && /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)
+          : /^-?[1-9]\d{15,}$/.test(value)
+      );
+      return JSON.stringify(key) + ':' + (isNum ? value : JSON.stringify(value));
+    });
     params.push(input.table, JSON.stringify(pk), '{' + numeric.join(',') + '}');
   }
   // Match the stored label first. A token's literal label can itself end in parentheses.
