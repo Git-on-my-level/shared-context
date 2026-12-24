@@ -481,6 +481,10 @@ input[type='checkbox']:checked {
     background 0.12s,
     color 0.12s;
 }
+.segmented input:disabled + label {
+  opacity: 0.6;
+  cursor: default;
+}
 .segmented label:hover {
   background: var(--hover);
   color: var(--ink);
