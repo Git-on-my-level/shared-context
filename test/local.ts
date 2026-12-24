@@ -221,6 +221,13 @@ export function local(legacy = false) {
         .run(revision, cid, name, op, pk, before, after);
     return null;
   });
+  const pgTypeNames = new Map([
+    ['int', 'integer'], ['int4', 'integer'], ['serial', 'integer'],
+    ['int8', 'bigint'], ['bigserial', 'bigint'],
+    ['int2', 'smallint'], ['smallserial', 'smallint'],
+    ['real', 'double precision'], ['float8', 'double precision'],
+    ['decimal', 'numeric'], ['bool', 'boolean'], ['varchar', 'character varying'],
+  ]);
   function sqliteColumns(targetSchema: string, table: string) {
     return sql.prepare(`PRAGMA ${identifier(targetSchema)}.table_info(${identifier(table)})`).all();
   }
@@ -346,6 +353,14 @@ export function local(legacy = false) {
       const [targetSchema, names] = params as [string, string[]];
       return sql.prepare('SELECT name AS relname FROM "' + targetSchema +
         '".sqlite_schema WHERE type=\'table\' AND name IN (SELECT value FROM json_each(?))').all(JSON.stringify(names));
+    }
+    if (s.startsWith('SELECT a.attname AS name, format_type(a.atttypid, NULL) AS type,')) {
+      const [targetSchema, table] = params as [string, string];
+      if (!existsSchema(targetSchema)) return [];
+      return sqliteColumns(targetSchema, table).map(col => {
+        const type = String(col.type).split('(')[0].trim().toLowerCase();
+        return { name: col.name, type: pgTypeNames.get(type) ?? type, is_pk: Number(col.pk) > 0 };
+      });
     }
     if (s.startsWith('SELECT a.attname AS name,format_type')) {
       return sql.prepare(`PRAGMA "${params[0]}".table_info(files)`).all().map((col, _, cols) => ({
