@@ -1080,7 +1080,7 @@ function loadCircleProjections(circle, slot, seq) {
                     route();
                   },
                 }),
-              'ghost danger sm',
+              'secondary sm',
             ),
           );
         }
@@ -1125,7 +1125,7 @@ function loadCircleWebhooks(circle, slot, seq) {
                     route();
                   },
                 }),
-              'ghost danger sm',
+              'secondary sm',
             ),
           );
         list.append(row);

@@ -27,8 +27,10 @@
   --s2: #5b6bd6;
   --track: #e9e9e4;
   --field: #ffffff;
-  --thumb: #e6e7e1;
-  --control-line: #8a8f8a;
+  --pressed: #e4e5df;
+  --thumb: #e5efe9;
+  --thumb-line: #6d9587;
+  --control-line: #8f948e;
   --control-line-hover: #5d625e;
   --button-line: #c3c6bf;
   --danger-ink: #ffffff;
@@ -90,7 +92,9 @@
     --s2: #8d9bf0;
     --track: #262a28;
     --field: #121513;
-    --thumb: #303633;
+    --pressed: #303633;
+    --thumb: #1c352c;
+    --thumb-line: #437a62;
     --control-line: #666d69;
     --control-line-hover: #9aa19c;
     --button-line: #454b48;
@@ -211,7 +215,9 @@ code,
 /* ---------- controls ---------- */
 /* One family. Three heights (--control-sm, --control, --control-lg), one radius (--control-radius), one
    focus ring. Fields, selects, segmented controls and checkboxes share --field and --control-line (3:1, since
-   the line is what identifies them); secondary buttons are raised with the quieter --button-line. Size and state live here; components below only place controls. */
+   the line is what identifies them). Everything its content already identifies uses the quieter --button-line:
+   secondary buttons, compact row selects, read-only fields and list frames. "On" is always the accent.
+   Size and state live here; components below only place controls. */
 button,
 .button,
 input,
@@ -332,6 +338,14 @@ button.icon-button:hover:not(:disabled) {
   background: var(--hover);
   color: var(--ink);
 }
+/* Quiet controls press to a visible fill; a brightness filter alone does not show on them. */
+button:is(.secondary, .icon-button, .menu-item, .ws-button):active:not(:disabled) {
+  background: var(--pressed);
+  filter: none;
+}
+button.icon-button.danger-hover:active:not(:disabled) {
+  filter: brightness(0.94);
+}
 button.icon-button.danger-hover:hover:not(:disabled) {
   color: var(--danger);
   background: var(--danger-soft);
@@ -365,6 +379,7 @@ textarea:hover:not(:disabled, [readonly]),
 input[readonly],
 textarea[readonly] {
   background: var(--sunken);
+  border-color: var(--button-line);
 }
 input[aria-invalid] {
   border-color: var(--danger);
@@ -399,6 +414,10 @@ select.compact {
   padding-right: 30px;
   background-position: right 8px center;
   font-size: var(--control-font-sm);
+  border-color: var(--button-line);
+}
+select.compact:hover:not(:disabled) {
+  border-color: var(--control-line);
 }
 /* Native checkbox, drawn with the same border, fill and accent as everything else. */
 input[type='checkbox'] {
@@ -417,16 +436,16 @@ input[type='checkbox']:checked {
   background: var(--accent) var(--tick) center / 100% 100% no-repeat;
 }
 /* Segmented control: native radios inside a field-shaped track. The track is exactly as tall as the
-   select or input beside it, and the 5px segment radius is concentric with the 8px track. */
+   select or input beside it. The selected segment sits on the track's edge, so its accent outline replaces the
+   border there instead of nesting a second box inside it. */
 .segmented {
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: minmax(0, 1fr);
-  gap: 2px;
   height: var(--control);
   min-width: 0;
   margin: 0;
-  padding: 2px;
+  padding: 0;
   border: 1px solid var(--control-line);
   border-radius: var(--control-radius);
   background: var(--field);
@@ -441,15 +460,17 @@ input[type='checkbox']:checked {
   pointer-events: none;
 }
 .segmented label {
+  position: relative;
+  isolation: isolate;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
   min-width: 0;
   /* Explicit, because Chrome does not re-stretch the grid row of a <fieldset> after a change. */
-  min-height: calc(var(--control) - 6px);
+  min-height: calc(var(--control) - 2px);
   padding: 0 12px;
-  border-radius: 5px;
+  border-radius: calc(var(--control-radius) - 1px);
   cursor: pointer;
   font-weight: 500;
   font-size: var(--control-font);
@@ -461,11 +482,20 @@ input[type='checkbox']:checked {
     color 0.12s;
 }
 .segmented label:hover {
+  background: var(--hover);
   color: var(--ink);
 }
 .segmented input:checked + label {
+  color: var(--accent-text);
+}
+.segmented input:checked + label::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: -1px;
+  border: 1px solid var(--thumb-line);
+  border-radius: var(--control-radius);
   background: var(--thumb);
-  color: var(--ink);
 }
 /* Same ring everywhere. On fields it replaces the border instead of floating outside it, and composite
    controls draw it around the whole control, not around a part of it. */
@@ -491,6 +521,7 @@ details.inactive > summary,
   width: max-content;
   max-width: 100%;
   min-height: var(--control);
+  padding-right: 8px;
   border-radius: var(--control-radius);
   color: var(--ink-2);
   font-weight: 500;
@@ -1053,6 +1084,10 @@ details.inactive > summary:hover,
 .menu-item .ic.check {
   color: var(--accent-text);
 }
+/* 16px icons take the 22px avatar column, so every label in the menu starts on one line. */
+.menu-item > .ic:first-child {
+  margin-inline: 3px;
+}
 .menu-item > .ic:last-child {
   margin-left: auto;
 }
@@ -1338,6 +1373,10 @@ details.inactive > summary:hover,
   flex-direction: column;
   gap: 16px;
 }
+/* Optional cards load into these; while empty they must not add a second gap. */
+.circle-detail > div:empty {
+  display: none;
+}
 
 /* circle grid */
 .circle-grid {
@@ -1493,6 +1532,7 @@ details.inactive > summary:hover,
   text-decoration: none;
   font-weight: 540;
   border-bottom: 2px solid transparent;
+  border-radius: var(--control-radius) var(--control-radius) 0 0;
 }
 .tab:hover {
   color: var(--ink);
@@ -1985,7 +2025,7 @@ dialog::backdrop {
   flex-direction: column;
   max-height: 208px;
   overflow: auto;
-  border: 1px solid var(--control-line);
+  border: 1px solid var(--button-line);
   border-radius: var(--control-radius);
   background: var(--field);
 }
@@ -2324,7 +2364,7 @@ dialog::backdrop {
     flex: 1 0 auto;
     min-height: 44px;
     justify-content: center;
-    border-radius: 0;
+    border-radius: var(--control-radius) var(--control-radius) 0 0;
     border-bottom: 2px solid transparent;
     padding: 0 7px;
     gap: 6px;
@@ -2533,9 +2573,11 @@ dialog::backdrop {
     -webkit-appearance: auto;
   }
   .segmented input:checked + label {
-    background: Highlight;
     color: HighlightText;
     forced-color-adjust: none;
+  }
+  .segmented input:checked + label::before {
+    background: Highlight;
   }
   .meter-bar .s1,
   .meter-bar .s2 {
