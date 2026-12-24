@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { z } from 'zod';
 import { openPglite } from '../dev/pglite.ts';
 import { findSecret, type SecretRule } from '../src/secret-guard.ts';
+import { random } from '../src/crypto.ts';
+import { validationIssues } from '../src/model.ts';
 import { appFixture, setupAgent } from './fixture.ts';
 import { test } from './runner.ts';
 
@@ -32,6 +35,8 @@ const safe = [
   'Tokens start with "sc_" or scb_... and never go in rows',
   'sc_provision_circle sc_commit_seq_tmp sc_cleanup_circle_projections misc_settingsForAllUsers',
   'sc_YOUR_TOKEN_GOES_HERE scb_CODE sk-ant-... ghp_... github_pat_... whsec_... AIza... AKIA... xoxb-...',
+  'CREATE TABLE sc_UserPreferencesArchive(id uuid)',
+  'sc_2026_12_24_Backup.sql',
   'xoxb-your-token-here sk-proj-my-project-name-goes-here',
   'task-abcdefghijklmnopqrstuvwxyz disk-abcdefghijklmnopqrstuvwxyz',
   '/Volumes/scratch/worktrees/sc-secret-guard/src/secret-guard.ts',
@@ -53,6 +58,14 @@ test('each credential format is recognized wherever it is embedded', async () =>
 test('ordinary identifiers, digests and documentation pass', async () => {
   for (const text of safe) assert.equal(findSecret(text), undefined, text);
   assert.equal(findSecret([undefined, null, 1, true, {}]), undefined);
+});
+
+test('generated hub tokens and setup codes are recognized', async () => {
+  for (let i = 0; i < 200; i++)
+    for (const prefix of ['sc_', 'scb_']) {
+      const secret = prefix + random();
+      assert.equal(findSecret('backup_' + secret + '_old.txt'), 'shared_context_token');
+    }
 });
 
 test('repeated prefixes scan in linear time', async () => {
@@ -181,6 +194,156 @@ test('registration rejects a credential in a filename stored before the guard ex
     const [rule, secret] = secrets[0];
     await pg.query('UPDATE public.files SET filename=$1 WHERE id=$2', [secret, file_id]);
     await rejected(f, rule, secret, 'files', { action: 'finalize_upload', file_id, register: { title: 'Clean' } });
+  } finally {
+    await pg.close();
+  }
+});
+
+const hub = 'sc' + '_' + body;
+const github = 'ghp' + '_' + body;
+
+test('a hub token is rejected in labels and tags that are clipped to 40 characters', async () => {
+  const { pg, f } = await open();
+  try {
+    await f.commit('CREATE TABLE files(file_id uuid PRIMARY KEY, title text, tags text)');
+    const commit = { message: 'Label', sql: 'SELECT 1' };
+    await rejected(f, 'shared_context_token', hub, 'commit', { ...commit, agent_label: hub });
+    await rejected(f, 'shared_context_token', hub, 'commit', commit, { 'x-agent-label': hub });
+    const { file_id } = await f.run('files', { action: 'request_upload', filename: 'a.txt', mime_type: 'text/plain', size_bytes: 5 });
+    await rejected(f, 'shared_context_token', hub, 'files', { action: 'finalize_upload', file_id, register: { tags: [hub] } });
+  } finally {
+    await pg.close();
+  }
+});
+
+test('unregistering a file rejects credentials in the label and the stored filename', async () => {
+  const { pg, f } = await open();
+  try {
+    await f.commit('CREATE TABLE files(file_id uuid PRIMARY KEY, title text)');
+    const { file_id } = await f.run('files', { action: 'request_upload', filename: 'a.txt', mime_type: 'text/plain', size_bytes: 5 });
+    const { head } = await f.commit(`INSERT INTO files VALUES ('${file_id}','a')`);
+    const remove = { action: 'delete', file_id, unregister: true };
+    for (const [rule, secret] of [['github_token', github], ['shared_context_token', hub]] as const)
+      await rejected(f, rule, secret, 'files', remove, { 'x-agent-label': secret });
+    await pg.query('UPDATE public.files SET filename=$1 WHERE id=$2', [github, file_id]);
+    await rejected(f, 'github_token', github, 'files', remove);
+    assert.equal((await f.run('discover')).circles[0].head, head);
+    assert.equal((await f.run('files', { action: 'list', status: 'all' })).total, 1);
+    assert.deepEqual(f.deleted, []);
+
+    await pg.query("UPDATE public.files SET filename='a.txt' WHERE id=$1", [file_id]);
+    assert.equal((await f.run('files', remove)).unregistered, true);
+  } finally {
+    await pg.close();
+  }
+});
+
+test('revert rejects credentials in agent_label and X-Agent-Label', async () => {
+  const { pg, f } = await open();
+  try {
+    await f.commit('CREATE TABLE notes(id int PRIMARY KEY)');
+    const { commit_id, head } = await f.commit('INSERT INTO notes VALUES (1)');
+    const revert = { action: 'revert', commit_id };
+    for (const [rule, secret] of [['github_token', github], ['shared_context_token', hub]] as const) {
+      await rejected(f, rule, secret, 'history', { ...revert, agent_label: secret });
+      await rejected(f, rule, secret, 'history', revert, { 'x-agent-label': secret });
+    }
+    assert.equal((await f.run('discover')).circles[0].head, head);
+    assert.equal((await f.run('history', { ...revert, agent_label: 'Cleanup bot' })).head, head + 1);
+  } finally {
+    await pg.close();
+  }
+});
+
+test('proposals reject credentials in every stored field', async () => {
+  const { pg, f } = await open();
+  try {
+    const circle = { action: 'propose_circle', name: 'Plans', description: 'Shared plans' };
+    const count = async () => (await pg.query('SELECT id FROM circle_proposals')).rows.length;
+    for (const args of [
+      { ...circle, name: github }, { ...circle, description: 'Use ' + github },
+      { ...circle, seed_sql: `CREATE TABLE t(id text DEFAULT '${github}')` },
+      { action: 'propose_description', circle: 'family', description: github },
+    ]) await rejected(f, 'github_token', github, 'proposals', args);
+    const rest = await f.request('/api/proposals', {
+      method: 'POST',
+      headers: { cookie: f.cookie, origin: 'https://hub.test', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...circle, description: github }),
+    });
+    const text = await rest.text();
+    assert.equal(rest.status, 400);
+    assert.equal(JSON.parse(text).code, 'secret_rejected');
+    assert.ok(!text.includes(github));
+
+    // A token label is stored with the proposal as its author.
+    await pg.query('UPDATE agent_tokens SET label=$1', [github]);
+    await rejected(f, 'github_token', github, 'proposals', circle);
+    await pg.query("UPDATE agent_tokens SET label='Agent'");
+    assert.equal(await count(), 0);
+    await f.run('proposals', circle);
+    assert.equal(await count(), 1);
+  } finally {
+    await pg.close();
+  }
+});
+
+test('projections reject credentials on create and revoke', async () => {
+  const { pg, f } = await open();
+  try {
+    const { circle } = await f.a('/circles', 'POST', { name: 'Work', slug: 'work', template: 'blank' }, 201);
+    await f.a('/tokens/' + f.token.id, 'PATCH', { allowed_circle_ids: [f.circle.id, circle.id], workspace_id: null, scopes: ['read', 'write'] });
+    await f.run('commit', { circle: 'family', message: 'Add notes', sql: 'CREATE TABLE notes(id int PRIMARY KEY, body text)' });
+    const create = { action: 'create', source_circle: 'family', target_circle: 'work', view_name: 'shared_notes', select_sql: 'SELECT id FROM notes' };
+    const select_sql = `SELECT id FROM notes WHERE body='${github}'`;
+    for (const extra of [{ select_sql }, { description: github }, { agent_label: github }])
+      await rejected(f, 'github_token', github, 'projections', { ...create, ...extra });
+    await rejected(f, 'shared_context_token', hub, 'projections', create, { 'x-agent-label': hub });
+    const { action: _, ...input } = create;
+    const denied = await f.a('/projections', 'POST', { ...input, select_sql }, 400);
+    assert.equal(denied.code, 'secret_rejected');
+    assert.ok(!JSON.stringify(denied).includes(github));
+    assert.equal((await f.run('projections', { action: 'list' })).total, 0);
+
+    const { projection } = await f.run('projections', create);
+    const revoke = { action: 'revoke', projection_id: projection.id };
+    await rejected(f, 'github_token', github, 'projections', { ...revoke, agent_label: github });
+    await rejected(f, 'shared_context_token', hub, 'projections', revoke, { 'x-agent-label': hub });
+    assert.equal((await f.run('projections', { action: 'list' })).total, 1);
+    assert.equal((await f.run('projections', revoke)).ok, true);
+  } finally {
+    await pg.close();
+  }
+});
+
+test('validation errors redact credentials sent as field names', async () => {
+  const issues = (schema: z.ZodType, value: unknown) => validationIssues(schema.safeParse(value).error!);
+  const schema = z.strictObject({ nested: z.record(z.string(), z.int()).optional() });
+  const redacted = '[redacted_secret_key]';
+  assert.deepEqual(issues(schema, { extra: 1 }), [{ field: 'extra', message: 'extra: Unrecognized key: "extra"' }]);
+  for (const [, secret] of secrets) {
+    const message = `Unrecognized keys: "${redacted}", "extra"`;
+    assert.deepEqual(issues(schema, { [secret]: 1, extra: 1 }), [
+      { field: redacted, message: redacted + ': ' + message }, { field: 'extra', message: 'extra: ' + message },
+    ]);
+    const nested = issues(schema, { nested: { [secret]: 'x' } });
+    assert.equal(nested[0].field, 'nested.' + redacted);
+    assert.ok(!JSON.stringify(nested).includes(secret));
+  }
+
+  const { pg, f } = await open();
+  try {
+    const args = { message: 'Add', sql: 'SELECT 1', [github]: true };
+    const mcp = await (await f.rpc(f.token.token, 'tools/call', { name: 'commit', arguments: args })).text();
+    const rest = await f.request('/api/circles/family/commit', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + f.token.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify(args),
+    });
+    assert.equal(rest.status, 400);
+    for (const text of [mcp, await rest.text()]) {
+      assert.ok(text.includes(redacted), text);
+      assert.ok(!text.includes(body.slice(0, 12)));
+    }
   } finally {
     await pg.close();
   }

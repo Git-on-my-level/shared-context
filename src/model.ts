@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { upload, type Upload } from './s3.ts';
+import { assertNoSecrets, findSecret } from './secret-guard.ts';
 
 export class Problem extends Error {
   details: Record<string, unknown>;
@@ -21,14 +22,22 @@ export function found<T>(value: T | undefined | null): T {
   check(value != null, 404, 'Not found or inaccessible');
   return value;
 }
+// Unknown fields and record keys are caller text, so a credential sent as a key must not be echoed.
+const safeKey = (key: PropertyKey) => findSecret(String(key)) ? '[redacted_secret_key]' : String(key);
 export function validationIssues(error: z.ZodError) {
   return error.issues.flatMap((issue) => {
     if (issue.code === 'unrecognized_keys' && issue.path[0] === 'auth_header')
       return [{ field: 'auth_header', message: 'auth_header: Only name and value are allowed' }];
-    const paths = issue.code === 'unrecognized_keys'
-      ? issue.keys.map((key) => [...issue.path, key].join('.'))
-      : [issue.path.join('.')];
-    return paths.map((field) => ({ field, message: field ? field + ': ' + issue.message : issue.message }));
+    const path = issue.path.map(safeKey);
+    let { message } = issue;
+    let paths = [path.join('.')];
+    if (issue.code === 'unrecognized_keys') {
+      const keys = issue.keys.map(safeKey);
+      paths = keys.map((key) => [...path, key].join('.'));
+      // Zod's own message quotes the raw keys.
+      message = 'Unrecognized key' + (keys.length > 1 ? 's' : '') + ': ' + keys.map((key) => '"' + key + '"').join(', ');
+    }
+    return paths.map((field) => ({ field, message: field ? field + ': ' + message : message }));
   });
 }
 
@@ -192,7 +201,11 @@ export const fileList = z.strictObject({
   offset: z.int().min(0).default(0),
 });
 const required = new Set(['filename', 'mime_type', 'size_bytes', 'file_id']);
-const plain = (max: number) => z.string().transform((s) => cleanText(s, max)).pipe(z.string().min(1));
+const plain = (max: number) => z.string().transform((s) => {
+  // Scan before truncation: a clipped credential no longer matches its format but is still mostly exposed.
+  assertNoSecrets(s);
+  return cleanText(s, max);
+}).pipe(z.string().min(1));
 // What finalize_upload writes into the circle's files table. {} registers with the filename as title.
 export const register = z.strictObject({
   title: plain(200).optional(),
