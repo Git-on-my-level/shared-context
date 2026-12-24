@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { LIST_BYTES, takeWithin } from './bounds.ts';
 import { provisionCircle } from './circles.ts';
 import { check, circleInput, circleKey, found, lockActiveCircle, reaches, resolveCircle, slug, type Circle, type Principal, type Store } from './model.ts';
+import { assertNoSecrets } from './secret-guard.ts';
 import { guardCommit } from './sql-guard.ts';
 import { seedSql, templates } from './templates.ts';
 import type { Activity } from './usage.ts';
@@ -84,6 +85,7 @@ export async function propose(db: Store, p: Principal, input: z.output<typeof pr
       input.status, input.limit, input.offset);
   }
 
+  assertNoSecrets(input.name, input.description, input.seed_sql, agent?.label);
   if (circle) await lockActiveCircle(db.query, circle.id);
   const target = circle ? reachable.find(w => w.id === circle.workspace_id) : chosen[0];
   check(circle || chosen.length <= 1, 400, 'Choose a workspace for the proposal');

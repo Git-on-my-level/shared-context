@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-24.1',
+    date: '2026-12-24',
+    title: 'Credentials are rejected on write',
+    summary: 'Commit, revert, files, proposals and projections reject API keys, access tokens and private keys in SQL, params, messages, descriptions, labels, filenames and register fields with 400 secret_rejected. The error names the matched rule only and nothing is written. Store a reference to your secret store instead.',
+  },
+  {
     version: '2026-12-23.3',
     date: '2026-12-23',
     title: 'Webhook delivery deadline and header validation',

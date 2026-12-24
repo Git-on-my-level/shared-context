@@ -3,6 +3,7 @@ import type { DiscoverCaller } from './discover-index.ts';
 import { guidanceChangelog, guidanceReminder, guidanceVersion } from './guidance.ts';
 import { touchTables, type Activity } from './usage.ts';
 import { readTables } from './sql-guard.ts';
+import { assertNoSecrets } from './secret-guard.ts';
 import { propose, type proposalInput } from './proposals.ts';
 import {
   check,
@@ -226,6 +227,12 @@ export async function context(
       // Best effort only.
     }
   }
+  // Scan the raw label and stored token label too: agentLabel clips to 40 chars, and engine persists agent.label.
+  function attribution(raw?: string | null) {
+    const label = agentLabel(raw);
+    assertNoSecrets(agent?.label, raw, label);
+    return label;
+  }
   function select(key?: string, edit = false) {
     const active = key ? circles : circles.filter((c) => !c.archived_at);
     check(key || active.length === 1, 400, 'Select a circle by slug, workspace/slug, or id from discover');
@@ -279,6 +286,7 @@ export async function context(
   async function files(input: FileAction) {
     if (input.action === 'request_upload') {
       const c = select(input.circle, true);
+      assertNoSecrets(input.filename);
       await lockActiveCircle(q, c.id);
       const id = crypto.randomUUID();
       const { filename, mime_type, size_bytes } = input;
@@ -323,13 +331,16 @@ export async function context(
     if (input.action === 'delete') {
       let removal: Awaited<ReturnType<typeof write>> | undefined;
       if (input.unregister) {
+        // The unregister commit records the stored filename and the label.
+        const label = attribution(labelHeader);
+        assertNoSecrets(f.filename);
         await lockSchema(q, c.id);
         const columns = await filesColumns(q, c.schema_name);
         if (columns.some((col) => col.name === 'file_id')) {
           removal = await write(q, c, p, {
             message: 'Unregister file ' + f.filename,
             sql: "DELETE FROM files WHERE file_id::text='" + id + "'",
-          }, agentLabel(labelHeader));
+          }, label);
         }
       }
       await q('DELETE FROM files WHERE id=$1 AND circle_id=$2', [id, c.id]);
@@ -361,8 +372,10 @@ export async function context(
     check(f.uploaded_by === actor, 403, 'Only the uploader can finalize');
     const controls = {
       expected_head: input.expected_head,
-      agent_label: agentLabel(input.agent_label ?? (input.register ? labelHeader : undefined)),
+      agent_label: attribution(input.agent_label ?? (input.register ? labelHeader : undefined)),
     };
+    // Registration copies the stored filename into the row title and commit message.
+    if (input.register) assertNoSecrets(input.register, f.filename);
     if (f.status === 'ready' && input.register) {
       // A retry after a failed registration (for example a head conflict): the bytes are already verified, so only register.
       const again = await probeRegister(c, { id, filename: f.filename, mime_type: f.mime_type }, input.register, controls);
@@ -453,7 +466,7 @@ export async function context(
       usage.circle_id = target.id;
       const { projection, commits } = await createProjection(q, source, target, p, input.view_name, input.select_sql, {
         description: input.description,
-        attribution: agentLabel(input.agent_label ?? labelHeader),
+        attribution: attribution(input.agent_label ?? labelHeader),
       });
       await queueCommitWebhooks(q, outbox, commits, eventDelivery);
       usage.commits = commits.length;
@@ -482,7 +495,7 @@ export async function context(
     const chosen = src ?? tgt!;
     usage.workspace_id = chosen.workspace_id;
     usage.circle_id = chosen.id;
-    const commits = await revokeProjection(q, proj, p, agentLabel(input.agent_label ?? labelHeader));
+    const commits = await revokeProjection(q, proj, p, attribution(input.agent_label ?? labelHeader));
     await queueCommitWebhooks(q, outbox, commits, eventDelivery);
     usage.commits = commits.length;
     return { ok: true, id: proj.id };
@@ -577,7 +590,8 @@ export async function context(
     },
     async commit(input: z.infer<typeof commit>) {
       const c = select(input.circle, true);
-      const label = agentLabel(input.agent_label ?? labelHeader);
+      const label = attribution(input.agent_label ?? labelHeader);
+      assertNoSecrets(input.message, input.sql, input.params);
       const written = await write(q, c, p, input, label);
       const done = await committed(c, written);
       return { ...provenance(c, actor), ...done };
@@ -606,7 +620,7 @@ export async function context(
         return historyDiff(db, c, input.commit_id, diffByteBudget);
       requireActiveCircle(c.archived_at);
       check(agent.scopes.includes('write'), 403, 'Write access required');
-      const written = await write(q, c, p, input.commit_id, agentLabel(input.agent_label ?? labelHeader));
+      const written = await write(q, c, p, input.commit_id, attribution(input.agent_label ?? labelHeader));
       const done = await committed(c, written);
       return { ...provenance(c, actor), ...done };
     },

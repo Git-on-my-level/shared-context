@@ -1,5 +1,6 @@
 import { clipText, jsonBytes, LIST_BYTES, takeWithin } from './bounds.ts';
 import { lockActiveCircle, check, Problem, type Circle, type Principal, type Query } from './model.ts';
+import { assertNoSecrets } from './secret-guard.ts';
 import { guardQuery, hasSelectWildcard } from './sql-guard.ts';
 import { protectProjectionSource, validateViewDependencies } from './schema-refactor.ts';
 import { lockSchema, recordMetaCommit } from './engine.ts';
@@ -77,6 +78,7 @@ export async function createProjection(
   selectSql: string,
   { description, attribution }: { description?: string; attribution?: string } = {},
 ) {
+  assertNoSecrets(viewName, selectSql, description, p.agent?.label, attribution);
   check(source.id !== target.id, 400, 'Source and target circles must be different');
   check(source.workspace_id === target.workspace_id, 400, 'Projections stay inside one workspace');
   check(viewIdent.test(viewName) && viewName !== '_commits', 400, 'Invalid view_name');
@@ -185,6 +187,7 @@ export async function createProjection(
 }
 
 export async function revokeProjection(q: Query, proj: ProjectionDetailRow, p: Principal, attribution?: string) {
+  assertNoSecrets(p.agent?.label, attribution);
   const ordered = await lockProjectionCircles(q, proj.source_circle_id, proj.target_circle_id);
   const [existing] = await q('SELECT id FROM circle_projections WHERE id=$1', [proj.id]);
   check(existing, 404, 'Projection not found');

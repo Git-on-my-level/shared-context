@@ -12,6 +12,7 @@ import {
   type commit,
   type history,
 } from './model.ts';
+import { assertNoSecrets } from './secret-guard.ts';
 import { guardCommit, guardQuery, hasSchemaStatements, readTables } from './sql-guard.ts';
 import { applyRefactor, checkLegacyViews, lockSchema, purgeExpiredTrash, relation, syncAddedColumns, validateViewDependencies, type SchemaChange } from './schema-refactor.ts';
 import { sqlError } from './sql-errors.ts';
@@ -830,6 +831,7 @@ type CommitMetadata = {
 };
 
 async function insertCommit(q: Query, circleId: string, p: Principal, meta: CommitMetadata) {
+  assertNoSecrets(p.agent?.label, meta.attribution);
   const id = crypto.randomUUID();
   // A rolled-back preview can consume a temporary sequence value. advanceHead assigns the gap-free public head.
   // parent_commit_id and created_at are set when the head moves, so history order matches the chain.
