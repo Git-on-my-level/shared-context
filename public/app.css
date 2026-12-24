@@ -27,13 +27,27 @@
   --s2: #5b6bd6;
   --track: #e9e9e4;
   --field: #ffffff;
+  --thumb: #e6e7e1;
+  --control-line: #8a8f8a;
+  --control-line-hover: #5d625e;
+  --button-line: #c3c6bf;
+  --danger-ink: #ffffff;
+  --danger-hover: #971d16;
+  --tick: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 8.4 6.8 11 12 5.4' fill='none' stroke='%23ffffff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4.5 6.25 8 9.75l3.5-3.5' fill='none' stroke='%235d625e' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   --shadow: 0 1px 2px rgb(16 24 20 / 6%), 0 1px 1px rgb(16 24 20 / 4%);
   --shadow-lg: 0 18px 48px -12px rgb(16 24 20 / 28%), 0 2px 6px rgb(16 24 20 / 8%);
   --radius: 10px;
   --radius-lg: 14px;
   --sidebar: 256px;
+  --control-sm: 30px;
   --control: 36px;
+  --control-lg: 48px;
+  --control-radius: 8px;
+  --control-font: 14px;
+  --control-font-sm: 13px;
+  --field-font: 14px;
+  --check: 16px;
   font:
     14px/1.5 ui-sans-serif,
     -apple-system,
@@ -76,9 +90,28 @@
     --s2: #8d9bf0;
     --track: #262a28;
     --field: #121513;
+    --thumb: #303633;
+    --control-line: #666d69;
+    --control-line-hover: #9aa19c;
+    --button-line: #454b48;
+    --danger-ink: #1b0907;
+    --danger-hover: #f5a59d;
+    --tick: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 8.4 6.8 11 12 5.4' fill='none' stroke='%2307130d' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
     --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4.5 6.25 8 9.75l3.5-3.5' fill='none' stroke='%239aa19c' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
     --shadow: 0 1px 2px rgb(0 0 0 / 40%);
     --shadow-lg: 0 24px 60px -12px rgb(0 0 0 / 70%), 0 0 0 1px #2a2e2c;
+  }
+}
+/* Phones and any touch device (iPads are wider than 760px): both height tiers become 44px targets.
+   Fields are 16px because iOS Safari zooms the page when a smaller one is focused. */
+@media (max-width: 760px), (pointer: coarse) {
+  :root {
+    --control-sm: 44px;
+    --control: 44px;
+    --control-font: 15px;
+    --control-font-sm: 14px;
+    --field-font: 16px;
+    --check: 20px;
   }
 }
 * {
@@ -176,6 +209,9 @@ code,
 }
 
 /* ---------- controls ---------- */
+/* One family. Three heights (--control-sm, --control, --control-lg), one radius (--control-radius), one
+   focus ring. Fields, selects, segmented controls and checkboxes share --field and --control-line (3:1, since
+   the line is what identifies them); secondary buttons are raised with the quieter --button-line. Size and state live here; components below only place controls. */
 button,
 .button,
 input,
@@ -193,34 +229,33 @@ button,
   min-height: var(--control);
   padding: 0 14px;
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: var(--control-radius);
   background: var(--accent);
   color: var(--accent-ink);
-  font-weight: 560;
-  font-size: 13.5px;
+  font-weight: 550;
+  font-size: var(--control-font);
+  line-height: 1.25;
   text-decoration: none;
   white-space: nowrap;
   cursor: pointer;
   transition:
     background 0.12s,
     border-color 0.12s,
-    box-shadow 0.12s,
-    transform 0.06s;
-  box-shadow:
-    var(--shadow),
-    inset 0 1px 0 rgb(255 255 255 / 16%);
+    color 0.12s;
 }
-button:hover,
+button:hover:not(:disabled),
 .button:hover {
   background: var(--accent-hover);
 }
 button:active:not(:disabled),
 .button:active {
-  transform: translateY(0.5px);
-  filter: brightness(0.97);
+  filter: brightness(0.94);
 }
-button:disabled {
-  opacity: 0.55;
+button:disabled,
+select:disabled,
+input:disabled,
+textarea:disabled {
+  opacity: 0.5;
   cursor: default;
 }
 button[aria-busy='true'] {
@@ -230,27 +265,24 @@ button.secondary,
 .button.secondary {
   background: var(--raised);
   color: var(--ink);
-  border-color: var(--line-strong);
-  box-shadow: var(--shadow);
+  border-color: var(--button-line);
 }
-button.secondary:hover,
+button.secondary:hover:not(:disabled),
 .button.secondary:hover {
   background: var(--hover);
-  border-color: color-mix(in srgb, var(--line-strong) 70%, var(--muted));
+  border-color: var(--control-line);
 }
 button.danger {
   background: var(--danger);
-  color: #fff;
+  color: var(--danger-ink);
 }
-@media (prefers-color-scheme: dark) {
-  button.danger {
-    color: #1b0907;
-  }
+button.danger:hover:not(:disabled) {
+  background: var(--danger-hover);
 }
 button.sm {
-  min-height: 30px;
+  min-height: var(--control-sm);
   padding: 0 10px;
-  font-size: 13px;
+  font-size: var(--control-font-sm);
   gap: 5px;
 }
 button.sm .ic {
@@ -259,94 +291,88 @@ button.sm .ic {
 }
 button.lg,
 .button.lg {
-  min-height: 48px;
+  min-height: var(--control-lg);
   font-size: 15px;
   padding: 0 20px;
-  border-radius: 10px;
   width: 100%;
 }
 button.link {
   display: inline;
   background: none;
-  box-shadow: none;
   border: 0;
+  border-radius: 4px;
   min-height: 0;
   padding: 0;
   font-size: inherit;
+  line-height: inherit;
   color: var(--accent-text);
   text-decoration: underline;
   text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
   text-underline-offset: 3px;
   font-weight: 500;
 }
-button.link:hover {
+button.link:hover:not(:disabled) {
   background: none;
   text-decoration-color: currentColor;
 }
-.icon-button {
+button.icon-button {
   width: var(--control);
-  min-height: var(--control);
+  flex: none;
   padding: 0;
   background: transparent;
   color: var(--muted);
-  box-shadow: none;
 }
-.icon-button:hover {
+button.icon-button.sm,
+.row-actions > button.icon-button,
+.modal-head > button.icon-button {
+  width: var(--control-sm);
+  min-height: var(--control-sm);
+}
+button.icon-button:hover:not(:disabled) {
   background: var(--hover);
   color: var(--ink);
 }
-.icon-button.sm {
-  width: 26px;
-  min-height: 26px;
-}
-.icon-button.danger-hover:hover {
+button.icon-button.danger-hover:hover:not(:disabled) {
   color: var(--danger);
   background: var(--danger-soft);
 }
 input,
 select,
 textarea {
+  display: block;
   width: 100%;
-  min-height: var(--control);
-  padding: 7px 10px;
-  border: 1px solid var(--line-strong);
-  border-radius: 8px;
+  height: var(--control);
+  padding: 0 11px;
+  border: 1px solid var(--control-line);
+  border-radius: var(--control-radius);
   background: var(--field);
-  transition:
-    border-color 0.12s,
-    box-shadow 0.12s;
-}
-input:hover:not(:focus, :disabled, [readonly]),
-select:hover:not(:focus, :disabled),
-textarea:hover:not(:focus, [readonly]) {
-  border-color: color-mix(in srgb, var(--line-strong) 60%, var(--muted));
+  font-size: var(--field-font);
+  transition: border-color 0.12s;
 }
 textarea {
+  height: auto;
+  min-height: var(--control);
+  padding-block: 8px;
   resize: vertical;
   line-height: 1.5;
 }
-input:focus,
-select:focus,
-textarea:focus {
-  outline: none;
-  border-color: var(--focus);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus) 25%, transparent);
+input:hover:not(:disabled, [readonly]),
+select:hover:not(:disabled),
+textarea:hover:not(:disabled, [readonly]),
+.segmented:hover {
+  border-color: var(--control-line-hover);
+}
+input[readonly],
+textarea[readonly] {
+  background: var(--sunken);
 }
 input[aria-invalid] {
   border-color: var(--danger);
 }
 input::placeholder,
 textarea::placeholder {
-  color: color-mix(in srgb, var(--muted) 75%, transparent);
-}
-input[type='checkbox'],
-input[type='radio'] {
-  width: 16px;
-  height: 16px;
-  min-height: 0;
-  accent-color: var(--accent);
-  margin: 0;
-  flex: none;
+  color: var(--muted);
+  opacity: 1;
 }
 /* One select everywhere: the native element (keyboard, mobile pickers and screen readers for free)
    with the platform chrome removed and a crisp chevron that matches the icon set. */
@@ -354,20 +380,12 @@ select {
   appearance: none;
   -webkit-appearance: none;
   padding-right: 34px;
-  background-color: var(--field);
-  background-image: var(--chevron);
-  background-position: right 10px center;
-  background-size: 16px 16px;
-  background-repeat: no-repeat;
+  background: var(--field) var(--chevron) right 10px center / 16px 16px no-repeat;
   text-overflow: ellipsis;
   white-space: nowrap;
   overflow: hidden;
   font-weight: 500;
   cursor: pointer;
-}
-select:disabled {
-  opacity: 0.6;
-  cursor: default;
 }
 select option {
   background: var(--raised);
@@ -376,13 +394,137 @@ select option {
 select.compact {
   width: auto;
   min-width: 112px;
-  min-height: 30px;
-  padding-top: 3px;
-  padding-bottom: 3px;
-  padding-left: 10px;
-  font-size: 13px;
-  background-color: var(--raised);
-  box-shadow: var(--shadow);
+  height: var(--control-sm);
+  padding-left: 9px;
+  padding-right: 30px;
+  background-position: right 8px center;
+  font-size: var(--control-font-sm);
+}
+/* Native checkbox, drawn with the same border, fill and accent as everything else. */
+input[type='checkbox'] {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  width: var(--check);
+  height: var(--check);
+  margin: 0;
+  padding: 0;
+  border-radius: 4px;
+  cursor: pointer;
+}
+input[type='checkbox']:checked {
+  border-color: var(--accent);
+  background: var(--accent) var(--tick) center / 100% 100% no-repeat;
+}
+/* Segmented control: native radios inside a field-shaped track. The track is exactly as tall as the
+   select or input beside it, and the 5px segment radius is concentric with the 8px track. */
+.segmented {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 2px;
+  height: var(--control);
+  min-width: 0;
+  margin: 0;
+  padding: 2px;
+  border: 1px solid var(--control-line);
+  border-radius: var(--control-radius);
+  background: var(--field);
+  position: relative;
+  transition: border-color 0.12s;
+}
+.segmented input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+.segmented label {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+  /* Explicit, because Chrome does not re-stretch the grid row of a <fieldset> after a change. */
+  min-height: calc(var(--control) - 6px);
+  padding: 0 12px;
+  border-radius: 5px;
+  cursor: pointer;
+  font-weight: 500;
+  font-size: var(--control-font);
+  line-height: 1.25;
+  color: var(--muted);
+  white-space: nowrap;
+  transition:
+    background 0.12s,
+    color 0.12s;
+}
+.segmented label:hover {
+  color: var(--ink);
+}
+.segmented input:checked + label {
+  background: var(--thumb);
+  color: var(--ink);
+}
+/* Same ring everywhere. On fields it replaces the border instead of floating outside it, and composite
+   controls draw it around the whole control, not around a part of it. */
+input:not([type='checkbox']):focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+.segmented:has(input:focus-visible),
+.affix:has(input:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: -1px;
+}
+.affix input:focus-visible {
+  outline: none;
+}
+/* Disclosures: one quiet summary with a rotating chevron. */
+details.inactive > summary,
+.disclosure > summary,
+.daily-table > summary,
+.proposal-copy > details > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: max-content;
+  max-width: 100%;
+  min-height: var(--control);
+  border-radius: var(--control-radius);
+  color: var(--ink-2);
+  font-weight: 500;
+  font-size: var(--control-font);
+  list-style: none;
+  cursor: pointer;
+}
+details > summary::-webkit-details-marker {
+  display: none;
+}
+details.inactive > summary::before,
+.disclosure > summary::before,
+.daily-table > summary::before,
+.proposal-copy > details > summary::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  margin: 0 3px 0 2px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 0.12s;
+}
+details.inactive[open] > summary::before,
+.disclosure[open] > summary::before,
+.daily-table[open] > summary::before,
+.proposal-copy > details[open] > summary::before {
+  transform: rotate(45deg) translate(-1px, -1px);
+}
+details.inactive > summary:hover,
+.disclosure > summary:hover,
+.daily-table > summary:hover,
+.proposal-copy > details > summary:hover {
+  color: var(--ink);
 }
 
 /* ---------- boot + gate (sign-in, invite) ---------- */
@@ -491,18 +633,19 @@ select.compact {
   max-width: 32ch;
   margin: 0 auto;
 }
+/* Google's mark needs a neutral surface: a large secondary button. */
 .button.google {
+  width: 100%;
+  min-height: var(--control-lg);
+  gap: 10px;
   background: var(--raised);
   color: var(--ink);
-  border: 1px solid var(--line-strong);
-  min-height: 48px;
-  width: 100%;
+  border-color: var(--button-line);
   font-size: 15px;
-  border-radius: 10px;
-  gap: 10px;
 }
 .button.google:hover {
   background: var(--hover);
+  border-color: var(--control-line);
 }
 .g {
   width: 18px;
@@ -817,11 +960,9 @@ select.compact {
   padding: 6px 8px;
   background: transparent;
   color: var(--ink);
-  box-shadow: none;
-  border-radius: 10px;
   text-align: left;
 }
-.ws-button:hover,
+.ws-button:hover:not(:disabled),
 .ws-button[aria-expanded='true'] {
   background: var(--hover);
 }
@@ -866,7 +1007,7 @@ select.compact {
   border: 1px solid var(--line);
   border-radius: 12px;
   box-shadow: var(--shadow-lg);
-  padding: 6px;
+  padding: 4px;
   animation: pop 0.12s ease-out;
 }
 @keyframes pop {
@@ -894,16 +1035,20 @@ select.compact {
   gap: 10px;
   background: transparent;
   color: var(--ink);
-  box-shadow: none;
   font-weight: 500;
   padding: 6px 8px;
-  min-height: 40px;
   text-align: left;
 }
-.menu-item:hover,
+.menu-item:hover:not(:disabled),
 .menu-item:focus-visible {
   background: var(--hover);
-  outline: none;
+}
+/* Controls inside clipped or edge-to-edge containers draw the same ring just inside their edge. */
+.menu-item:focus-visible,
+.nav-link:focus-visible,
+.side-item:focus-visible,
+.tab:focus-visible {
+  outline-offset: -2px;
 }
 .menu-item .ic.check {
   color: var(--accent-text);
@@ -931,9 +1076,9 @@ select.compact {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 34px;
+  min-height: var(--control);
   padding: 0 10px;
-  border-radius: 8px;
+  border-radius: var(--control-radius);
   color: var(--ink-2);
   text-decoration: none;
   font-weight: 500;
@@ -984,7 +1129,7 @@ select.compact {
   gap: 1px;
 }
 .side-item {
-  min-height: 30px;
+  min-height: var(--control-sm);
   font-size: 13.5px;
 }
 .side-item.muted {
@@ -1055,8 +1200,22 @@ select.compact {
 }
 .page-actions {
   display: flex;
-  gap: 8px;
+  gap: 8px 16px;
   flex: none;
+}
+.page-actions > .button + .button,
+.page-actions > button + button {
+  margin-left: -8px;
+}
+.check-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--control);
+  color: var(--ink-2);
+  font-size: var(--control-font);
+  font-weight: 500;
+  cursor: pointer;
 }
 .meta-line {
   display: inline-flex;
@@ -1105,7 +1264,7 @@ select.compact {
   min-height: 30px;
 }
 .card-head.pad {
-  padding: 12px 16px 12px 20px;
+  padding: 12px 20px;
   min-height: 55px;
   border-bottom: 1px solid var(--line);
 }
@@ -1371,31 +1530,6 @@ select.compact {
 }
 .search {
   padding-left: 32px;
-}
-details.inactive summary {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  color: var(--muted);
-  font-weight: 540;
-  min-height: 36px;
-  list-style: none;
-}
-details.inactive summary::-webkit-details-marker {
-  display: none;
-}
-details.inactive summary::before {
-  content: '';
-  width: 6px;
-  height: 6px;
-  border-right: 1.5px solid currentColor;
-  border-bottom: 1.5px solid currentColor;
-  transform: rotate(-45deg);
-  transition: transform 0.12s;
-}
-details.inactive[open] summary::before {
-  transform: rotate(45deg);
 }
 details.inactive[open] > .card {
   margin-top: 8px;
@@ -1722,7 +1856,8 @@ dialog::backdrop {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 16px 16px 4px 22px;
+  /* The close glyph, not its hit area, lines up with the right edge of the fields. */
+  padding: 16px calc(22px - (var(--control-sm) - 16px) / 2) 4px 22px;
 }
 .modal-head h2 {
   font-size: 17px;
@@ -1762,15 +1897,19 @@ dialog::backdrop {
 }
 .field > label,
 .field legend {
-  font-weight: 560;
+  font-weight: 550;
   font-size: 13px;
+  line-height: 1.5;
   padding: 0;
+}
+/* A <legend> is not a flex item, so the field's 6px gap skips it: give it the same gap by margin. */
+.field legend:not(.sr-only) {
+  margin-bottom: 6px;
 }
 .field.group legend {
   display: flex;
   width: 100%;
   justify-content: space-between;
-  margin-bottom: 6px;
 }
 .hint {
   color: var(--muted);
@@ -1797,21 +1936,22 @@ dialog::backdrop {
 .affix {
   display: flex;
   align-items: stretch;
+  border-radius: var(--control-radius);
 }
 .affix-pre {
   display: inline-flex;
   align-items: center;
   padding: 0 10px;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--control-line);
   border-right: 0;
-  border-radius: 8px 0 0 8px;
+  border-radius: var(--control-radius) 0 0 var(--control-radius);
   background: var(--sunken);
   color: var(--muted);
   font-family: ui-monospace, Menlo, monospace;
   font-size: 12.5px;
 }
 .affix input {
-  border-radius: 0 8px 8px 0;
+  border-radius: 0 var(--control-radius) var(--control-radius) 0;
 }
 .grid-2 {
   display: grid;
@@ -1835,90 +1975,53 @@ dialog::backdrop {
   gap: 8px;
   align-items: flex-start;
   padding: 10px 12px;
-  border-radius: 10px;
+  border-radius: var(--control-radius);
   background: var(--danger-soft);
   color: var(--danger);
   font-weight: 500;
-}
-.segmented {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: 1fr;
-  gap: 2px;
-  padding: 3px;
-  margin: 0;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  background: var(--sunken);
-  position: relative;
-}
-.segmented input {
-  position: absolute;
-  opacity: 0;
-  pointer-events: none;
-}
-.segmented label {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  min-height: calc(var(--control) - 8px);
-  padding: 0 12px;
-  border-radius: 6px;
-  cursor: pointer;
-  font-weight: 540;
-  font-size: 13.5px;
-  color: var(--muted);
-  white-space: nowrap;
-  transition:
-    background 0.12s,
-    color 0.12s;
-}
-.segmented label:hover {
-  color: var(--ink);
-}
-.segmented input:disabled + label {
-  opacity: 0.6;
-  cursor: default;
-}
-.segmented input:checked + label {
-  background: var(--raised);
-  color: var(--ink);
-  box-shadow:
-    var(--shadow),
-    0 0 0 1px var(--line-strong);
-}
-.segmented input:focus-visible + label {
-  outline: 2px solid var(--focus);
-  outline-offset: 1px;
 }
 .check-list {
   display: flex;
   flex-direction: column;
   max-height: 208px;
   overflow: auto;
-  border: 1px solid var(--line-strong);
-  border-radius: 10px;
+  border: 1px solid var(--control-line);
+  border-radius: var(--control-radius);
+  background: var(--field);
 }
-.check + .check {
+.check-list > .check + .check {
   border-top: 1px solid var(--line);
 }
-.check {
+.check-list > .check {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 0 12px;
+  padding: 0 11px;
+  position: relative;
 }
-.check label {
+.check-list > .check:hover {
+  background: var(--hover);
+}
+/* The label covers the whole row, so the gap and the padding toggle it too; the box itself stays on top. */
+.check-list > .check input {
+  position: relative;
+  z-index: 1;
+}
+.check-list > .check label::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+.check-list > .check label {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 40px;
+  min-height: var(--control);
   flex: 1;
   min-width: 0;
   cursor: pointer;
 }
-.check label small {
+.check-list > .check label small {
   margin-left: auto;
   flex: none;
 }
@@ -1936,23 +2039,23 @@ dialog::backdrop {
   flex: 1;
   min-width: 0;
   font-size: 13px;
-  background: var(--sunken);
 }
 .copy-btn {
   flex: none;
   min-width: 96px;
 }
-.copy-btn.copied {
-  background: var(--ok);
-  color: var(--accent-ink);
-  border-color: transparent;
+.copy-btn.copied,
+.copy-btn.copied:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
 }
 .callout {
   display: flex;
   gap: 10px;
   align-items: flex-start;
   padding: 10px 12px;
-  border-radius: 10px;
+  border-radius: var(--control-radius);
   font-size: 13.5px;
 }
 .callout .ic {
@@ -2011,17 +2114,6 @@ dialog::backdrop {
 .quick-row .field select {
   max-width: none;
 }
-/* A <legend> is not a flex item, so the field's 6px gap skips it: give it the same gap by margin. */
-.quick-row .field legend {
-  margin-bottom: 6px;
-}
-/* Same box for the select, the segmented control and the action, so tops and bottoms line up. */
-.quick-row select,
-.quick-row .segmented,
-.quick-row .prompt-copy {
-  height: var(--control);
-  min-height: var(--control);
-}
 .quick-row .prompt-copy {
   /* Wide enough for "Copy setup prompt"; a fixed width keeps "✓ Copied" from moving the row. */
   width: 184px;
@@ -2044,12 +2136,6 @@ dialog::backdrop {
   }
 }
 
-.copy-btn.prompt-copy.copied {
-  background: var(--accent-soft);
-  color: var(--accent-text);
-  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
-  box-shadow: none;
-}
 .quick-note {
   display: flex;
   align-items: center;
@@ -2071,37 +2157,9 @@ dialog::backdrop {
   margin: 2px -20px -18px;
   padding: 0 20px;
 }
+/* Edge to edge under a hairline, so its row is a little taller than a control. */
 .disclosure > summary {
-  display: flex;
-  align-items: center;
-  gap: 8px;
   min-height: 44px;
-  cursor: pointer;
-  list-style: none;
-  color: var(--ink-2);
-  font-weight: 540;
-  font-size: 13.5px;
-  width: max-content;
-  max-width: 100%;
-}
-.disclosure > summary::-webkit-details-marker {
-  display: none;
-}
-.disclosure > summary::before {
-  content: '';
-  width: 6px;
-  height: 6px;
-  margin: 0 3px 0 2px;
-  border-right: 1.5px solid currentColor;
-  border-bottom: 1.5px solid currentColor;
-  transform: rotate(-45deg);
-  transition: transform 0.15s;
-}
-.disclosure[open] > summary::before {
-  transform: rotate(45deg) translate(-1px, -1px);
-}
-.disclosure > summary:hover {
-  color: var(--ink);
 }
 .disclosure[open] {
   padding-bottom: 18px;
@@ -2113,7 +2171,7 @@ dialog::backdrop {
   overscroll-behavior: contain;
   padding: 12px 14px;
   border: 1px solid var(--line);
-  border-radius: var(--radius);
+  border-radius: var(--control-radius);
   background: var(--sunken);
   color: var(--ink-2);
   font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
@@ -2134,15 +2192,6 @@ dialog::backdrop {
 }
 .prompt-fallback {
   font-size: 12.5px;
-  background: var(--sunken);
-}
-
-/* Segmented control (native radios). Same height as inputs and buttons. */
-.field.choice {
-  flex: none;
-}
-.field.choice .segmented {
-  min-height: var(--control);
 }
 
 /* Stat strip: label over value, hairline dividers, used in the circle header card. */
@@ -2232,19 +2281,7 @@ dialog::backdrop {
 }
 @media (max-width: 760px) {
   :root {
-    --control: 44px;
     font-size: 15px;
-  }
-  select.compact {
-    min-height: 44px;
-    min-width: 0;
-  }
-  button.sm {
-    min-height: 44px;
-  }
-  .icon-button.sm {
-    width: 44px;
-    min-height: 44px;
   }
   .shell {
     grid-template-columns: minmax(0, 1fr);
@@ -2324,6 +2361,11 @@ dialog::backdrop {
   .page-titles {
     flex: 1 1 200px;
   }
+  /* A toggle beside the page action: one full row, toggle left and action right. */
+  .page-actions:has(.check-inline) {
+    flex: 1 1 100%;
+    justify-content: space-between;
+  }
 
   .card {
     padding: 16px;
@@ -2373,7 +2415,7 @@ dialog::backdrop {
     max-width: 100vw;
     max-height: 92dvh;
     margin: auto 0 0;
-    border-radius: 18px 18px 0 0;
+    border-radius: 16px 16px 0 0;
     border-bottom: 0;
   }
   .modal-foot {
@@ -2382,8 +2424,12 @@ dialog::backdrop {
   .modal-foot > * {
     flex: 1;
   }
-  .check label {
-    min-height: 44px;
+  .segmented label {
+    padding: 0 4px;
+  }
+  .grid-2.stack {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
   }
   .quick-row {
     grid-template-columns: minmax(0, 1fr);
@@ -2436,7 +2482,7 @@ dialog::backdrop {
     padding: 14px 16px;
   }
   .card-head.pad {
-    padding: 10px 12px 10px 16px;
+    padding: 10px 16px;
   }
   .gate-card {
     padding: 28px 20px 24px;
@@ -2481,6 +2527,16 @@ dialog::backdrop {
   }
 }
 @media (forced-colors: active) {
+  /* Selected states are drawn with fills, which forced colors remove. */
+  input[type='checkbox'] {
+    appearance: auto;
+    -webkit-appearance: auto;
+  }
+  .segmented input:checked + label {
+    background: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
   .meter-bar .s1,
   .meter-bar .s2 {
     fill: Highlight;
@@ -2515,13 +2571,7 @@ dialog::backdrop {
   font-variant-numeric: tabular-nums;
 }
 .daily-table {
-  margin-top: 10px;
-}
-.daily-table summary {
-  cursor: pointer;
-  color: var(--accent-text);
-  font-size: 13px;
-  width: max-content;
+  margin-bottom: -8px;
 }
 .daily-table .table-wrap {
   margin-top: 8px;
@@ -2716,7 +2766,7 @@ dialog::backdrop {
   grid-template-columns: 10px minmax(0, 1.5fr) minmax(60px, 1fr) 76px;
   align-items: center;
   gap: 2px 12px;
-  padding: 11px 16px;
+  padding: 11px 20px;
   min-width: 0;
 }
 summary.tree-row {
@@ -2796,7 +2846,7 @@ summary.tree-row:focus-visible {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 0 16px 10px 34px;
+  padding: 0 20px 10px 42px;
   color: var(--muted);
 }
 .tree-note .ic {
@@ -2809,7 +2859,7 @@ summary.tree-row:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 4px 12px;
-  padding: 0 16px 12px 34px;
+  padding: 0 20px 12px 42px;
 }
 .tree-item.locked .tree-row {
   padding-bottom: 4px;
@@ -2882,7 +2932,7 @@ summary.tree-row:focus-visible {
   display: none;
 }
 .rw-head {
-  padding: 0 16px 10px;
+  padding: 0 20px 10px;
 }
 .shape-body .rw-head {
   padding: 10px 20px 0;
@@ -2901,6 +2951,7 @@ summary.tree-row:focus-visible {
   .tree-row {
     grid-template-columns: 10px minmax(0, 1fr) auto;
     gap: 4px 10px;
+    padding-inline: 16px;
   }
   .tree-row > .fresh-dot {
     grid-column: 1;
@@ -2928,6 +2979,7 @@ summary.tree-row:focus-visible {
   .tree-note,
   .tree-foot {
     padding-left: 36px;
+    padding-right: 16px;
   }
   .trend-text,
   .rw-text {
@@ -2962,12 +3014,8 @@ summary.tree-row:focus-visible {
   }
 }
 
-/* iOS Safari zooms the page when a field under 16px is focused. Phones and any touch device
-   (iPads are wider than 760px) get 16px on every field, including the smaller ones set above. */
+/* The fields that are smaller than --field-font on desktop also need 16px on touch (iOS zoom). */
 @media (max-width: 760px), (pointer: coarse) {
-  input,
-  select,
-  textarea,
   select.compact,
   .copy-field input,
   .prompt-fallback {
