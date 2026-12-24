@@ -3,6 +3,7 @@ import type { DiscoverCaller } from './discover-index.ts';
 import { guidanceChangelog, guidanceReminder, guidanceVersion } from './guidance.ts';
 import { touchTables, type Activity } from './usage.ts';
 import { readTables } from './sql-guard.ts';
+import { assertNoSecrets } from './secret-guard.ts';
 import { propose, type proposalInput } from './proposals.ts';
 import {
   check,
@@ -279,6 +280,7 @@ export async function context(
   async function files(input: FileAction) {
     if (input.action === 'request_upload') {
       const c = select(input.circle, true);
+      assertNoSecrets(input.filename);
       await lockActiveCircle(q, c.id);
       const id = crypto.randomUUID();
       const { filename, mime_type, size_bytes } = input;
@@ -363,6 +365,8 @@ export async function context(
       expected_head: input.expected_head,
       agent_label: agentLabel(input.agent_label ?? (input.register ? labelHeader : undefined)),
     };
+    // Registration copies the stored filename into the row title and commit message.
+    if (input.register) assertNoSecrets(input.register, f.filename, controls.agent_label);
     if (f.status === 'ready' && input.register) {
       // A retry after a failed registration (for example a head conflict): the bytes are already verified, so only register.
       const again = await probeRegister(c, { id, filename: f.filename, mime_type: f.mime_type }, input.register, controls);
@@ -578,6 +582,7 @@ export async function context(
     async commit(input: z.infer<typeof commit>) {
       const c = select(input.circle, true);
       const label = agentLabel(input.agent_label ?? labelHeader);
+      assertNoSecrets(input.message, input.sql, input.params, label);
       const written = await write(q, c, p, input, label);
       const done = await committed(c, written);
       return { ...provenance(c, actor), ...done };
