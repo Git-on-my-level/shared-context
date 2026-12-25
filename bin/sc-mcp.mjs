@@ -453,22 +453,24 @@ async function verifyToken(url, token, { fetchImpl = fetch } = {}) {
     if (data === null || typeof data !== 'object' || Array.isArray(data)) {
       return { ok: false, status: response.status, code: 'invalid_response', error: 'invalid_response' };
     }
-    // Require BOTH an `Array.isArray(circles)` AND a non-empty identity from either `token.id` or
-    // `user.id`. A `{"circles":[]}` or `{"token":{}}` body is not from the hub and must never
-    // report valid. Reject it as invalid_response before any metadata lands.
+    // Accept the hub's bearer `/api/me` shape (`{ user, token: { id, ... } }`, where `circles` is
+    // omitted or an array) or the session shape (`{ user: { id }, circles: [...] }`). Bodies like
+    // `{"circles":[]}` or `{"token":{}}` have no valid identity and must reject as invalid_response.
     const hasCirclesArray = Array.isArray(data.circles);
     const tokenObject = data.token !== null && typeof data.token === 'object' && !Array.isArray(data.token) ? data.token : null;
     const userObject = data.user !== null && typeof data.user === 'object' && !Array.isArray(data.user) ? data.user : null;
     const hasValidTokenId = tokenObject && typeof tokenObject.id === 'string' && tokenObject.id.trim().length > 0;
     const hasValidUserId = userObject && typeof userObject.id === 'string' && userObject.id.trim().length > 0;
-    if (!hasCirclesArray || !(hasValidTokenId || hasValidUserId)) {
+    const validBearerMe = hasValidTokenId && (data.circles === undefined || hasCirclesArray);
+    const validSessionMe = hasValidUserId && hasCirclesArray;
+    if (!(validBearerMe || validSessionMe)) {
       return { ok: false, status: response.status, code: 'invalid_response', error: 'invalid_response' };
     }
     // Every string pulled from the parsed `/api/me` body is redacted. A compromised hub that echoes
     // the bearer token inside `label`, `workspace_id` or anywhere else must not land it in the
     // status report that the caller then prints or saves to disk.
     const tokenInfo = tokenObject;
-    const circleCount = data.circles.length;
+    const circleCount = hasCirclesArray ? data.circles.length : null;
     return {
       ok: true,
       status: response.status,

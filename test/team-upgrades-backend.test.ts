@@ -550,7 +550,7 @@ test('sc-mcp doctor discovers the default `<config-dir>/token` file', async () =
   chmodSync(defaultTok, 0o600);
   const hub = await mockHub((req) => {
     if (req.headers.authorization === 'Bearer default-token-bytes')
-      return { status: 200, body: JSON.stringify({ user: { id: 'u' }, token: { label: 'home' }, circles: [] }) };
+      return { status: 200, body: JSON.stringify({ user: { id: 'u' }, token: { id: 'tok-1', label: 'home', scopes: ['read', 'write'], allowed_circle_ids: [] } }) };
     return { status: 401, body: '{}' };
   });
   try {
