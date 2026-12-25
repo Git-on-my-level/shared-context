@@ -603,3 +603,153 @@ test('Cross-table search shows a friendly empty state and the truncated banner',
   await new Promise((r) => setTimeout(r, 0));
   assert.ok(search.node.text().includes('More are available'), 'truncated hint shown');
 });
+
+/* ---------- Ambiguous-slug regression: all 4 circle-scoped endpoints use circle.id ---------- */
+
+test('circle.id disambiguates export/ddl/restore/search when two workspaces share a slug', async () => {
+  const uuid = '11111111-2222-3333-4444-555555555555';
+  const slug = 'family';
+  const circle = { id: uuid, slug, name: 'Family' };
+
+  // 1) Export uses /api/circles/<id>/export, not the slug.
+  const fetchCalls: string[] = [];
+  const exportDeps = commonDeps({
+    state: { ws: { slug: 'acme' } },
+    fetch: async (url: string) => {
+      fetchCalls.push(url);
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (name: string) => (name.toLowerCase() === 'content-disposition' ? 'attachment; filename="acme-family.json"' : null) },
+        blob: async () => ({ size: 1 }),
+      };
+    },
+    document: {
+      body: {
+        append: (node: El) => { if (node instanceof El) node.isRoot = true; },
+      },
+      createElement: () => new El('a'),
+    },
+    URL: { createObjectURL: () => 'blob:1', revokeObjectURL: () => {} },
+    setTimeout: (fn: () => void) => { fn(); return 0; },
+  });
+  const exportSrc = pick('parseAttachmentFilename') + '\n' + pick('exportJsonButton');
+  const buildExport = new Function(...Object.keys(exportDeps), exportSrc + '\nreturn exportJsonButton;')(...Object.values(exportDeps));
+  const exportErr: El = (exportDeps.h as any)('div', { class: 'export-error', hidden: true });
+  const exportBtn: El = buildExport(circle as any, { errorSlot: exportErr });
+  await exportBtn.click();
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0], '/api/circles/' + uuid + '/export', 'export uses circle.id, not slug');
+  assert.ok(!fetchCalls[0].includes('/circles/' + slug + '/'), 'export path never contains the bare slug');
+
+  // 2) Schema & trash load uses circles/<id>/ddl.
+  // 3) Restore POST uses circles/<id>/trash/<trashId>/restore.
+  const apiCalls: { path: string; method: string }[] = [];
+  let resolveRestore: ((v: unknown) => void) | null = null;
+  const api = async (path: string, method = 'GET') => {
+    apiCalls.push({ path, method });
+    if (method === 'POST') return new Promise((r) => { resolveRestore = r; });
+    return sampleDdl;
+  };
+  const built = buildSchemaTrash({ api });
+  const { panel } = built.schemaTrashPanel(circle, { canWrite: true });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(apiCalls[0], { path: 'circles/' + uuid + '/ddl', method: 'GET' }, 'ddl load uses circle.id');
+  const restores = panel.querySelectorAll('.restore-btn');
+  assert.ok(restores.length > 0);
+  const click = restores[0].click();
+  assert.equal(apiCalls[1].path, 'circles/' + uuid + '/trash/t1/restore', 'trash restore uses circle.id');
+  assert.equal(apiCalls[1].method, 'POST');
+  resolveRestore!({ ok: true });
+  await click;
+
+  // 4) Cross-table search uses circles/<id>/search?q=...
+  const searchPaths: string[] = [];
+  const searchApi = async (path: string) => { searchPaths.push(path); return { circle: slug, query: 'a', matches: [], truncated: false }; };
+  const names = ['crossTableSearch', 'renderSearchResults'];
+  const sb = evalFns<{ crossTableSearch: Function }>(names, { api: searchApi });
+  const search = sb.crossTableSearch(circle, { viewer: { open: () => {} } });
+  search.inputEl.value = 'alice';
+  await search.run();
+  assert.equal(searchPaths.length, 1);
+  assert.equal(searchPaths[0], 'circles/' + uuid + '/search?q=alice&limit=25', 'cross-table search uses circle.id');
+  assert.ok(!searchPaths[0].includes('/circles/' + slug + '/'), 'search path never contains the bare slug');
+
+  // Confirm that none of the four paths above fell back to the slug when both id and slug exist.
+  for (const call of apiCalls) assert.ok(!call.path.startsWith('circles/' + slug + '/'), call.path);
+});
+
+test('circle-scoped endpoints fall back to circle.slug when circle.id is absent', async () => {
+  // Legacy circle objects that only expose slug still work.
+  const circle = { slug: 'family', name: 'Family' };
+  const apiCalls: string[] = [];
+  const api = async (path: string) => { apiCalls.push(path); return sampleDdl; };
+  const built = buildSchemaTrash({ api });
+  built.schemaTrashPanel(circle, { canWrite: false });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(apiCalls[0], 'circles/family/ddl', 'falls back to slug when id missing');
+});
+
+/* ---------- Clear/cancel while a search is in flight re-enables Submit ---------- */
+
+test('Clear while a search is in flight immediately re-enables Submit and stays enabled', async () => {
+  const deferred: DeferredSearch[] = [];
+  const api = (path: string) => new Promise((resolve, reject) => { deferred.push({ resolve, reject, path }); });
+  const names = ['crossTableSearch', 'renderSearchResults'];
+  const built = evalFns<{ crossTableSearch: Function }>(names, { api });
+  const search = built.crossTableSearch({ id: 'uuid-1', slug: 'family', name: 'Family' }, { viewer: { open: () => {} } });
+
+  // Start a search — Submit goes busy.
+  search.inputEl.value = 'alice';
+  const first = search.run();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(deferred.length, 1, 'one request in flight');
+  assert.equal(search.submit.disabled, true, 'Submit disabled during flight');
+  assert.equal(search.submit.ariaBusy, 'true', 'aria-busy set during flight');
+
+  // Clear while the request is pending (Node). Submit must come back immediately.
+  const clearBtn = search.node.querySelector('.cross-search-clear')!;
+  clearBtn.click();
+  assert.equal(search.submit.disabled, false, 'Submit immediately re-enabled after Clear');
+  assert.equal(search.submit.ariaBusy, '', 'aria-busy cleared after Clear');
+
+  // Now the stale request resolves — because the finally runs on a stale seq, it must not
+  // re-disable Submit, re-set aria-busy or render a result list.
+  deferred[0].resolve({ circle: 'family', query: 'alice', matches: [{ table: 'people', matched_column: 'name', snippet: 's', row: {} }], truncated: false });
+  await first;
+  assert.equal(search.submit.disabled, false, 'stale resolve did not re-disable Submit');
+  assert.equal(search.submit.ariaBusy, '', 'stale resolve did not re-set aria-busy');
+  assert.equal(search.node.querySelector('.cross-search-list'), null, 'stale resolve did not render a result list');
+
+  // A fresh search submits cleanly.
+  search.inputEl.value = 'bob';
+  const second = search.run();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(deferred.length, 2, 'fresh search kicked off');
+  assert.equal(search.submit.disabled, true, 'fresh search disables Submit again');
+  deferred[1].resolve({ circle: 'family', query: 'bob', matches: [{ table: 'people', matched_column: 'name', snippet: 'bob', row: {} }], truncated: false });
+  await second;
+  assert.equal(search.submit.disabled, false, 'Submit re-enabled after fresh search settles');
+  assert.ok(search.node.querySelector('.cross-search-list'), 'fresh search rendered results');
+});
+
+test('cancel() while a search is in flight also re-enables Submit', async () => {
+  const deferred: DeferredSearch[] = [];
+  const api = (path: string) => new Promise((resolve, reject) => { deferred.push({ resolve, reject, path }); });
+  const names = ['crossTableSearch', 'renderSearchResults'];
+  const built = evalFns<{ crossTableSearch: Function }>(names, { api });
+  const search = built.crossTableSearch({ id: 'uuid-1', slug: 'family', name: 'Family' }, { viewer: { open: () => {} } });
+
+  search.inputEl.value = 'alice';
+  const run = search.run();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(search.submit.disabled, true, 'disabled while in flight');
+
+  search.cancel();
+  assert.equal(search.submit.disabled, false, 'cancel() re-enables Submit immediately');
+  assert.equal(search.submit.ariaBusy, '', 'cancel() clears aria-busy');
+
+  deferred[0].resolve({ circle: 'family', query: 'alice', matches: [], truncated: false });
+  await run;
+  assert.equal(search.submit.disabled, false, 'stays enabled after stale resolve');
+});

@@ -154,6 +154,15 @@ async function leave(q: Query) {
   await q('RESET ROLE');
   await q('SET LOCAL search_path = public');
 }
+// Return the role, search_path and statement_timeout the transaction started with. The read()
+// helper is called multiple times per transaction (cross-table search, bulk export), so a leaked
+// restricted role and schema-only search_path from the previous call would break the next query
+// on real PostgreSQL. Resetting timeout too keeps every call free to pick its own bound.
+async function resetSession(q: Query) {
+  await q('RESET ROLE');
+  await q('RESET search_path');
+  await q('RESET statement_timeout');
+}
 const readTimeout = "SET LOCAL statement_timeout = '2000ms'";
 
 export async function read(
@@ -164,6 +173,7 @@ export async function read(
   sql: string,
   params: unknown[] = [],
   maxCellBytes?: number,
+  { timeoutMs, byteBudget }: { timeoutMs?: number; byteBudget?: number } = {},
 ) {
   const first = selected[0];
   const mirror = multi || first.shared_executor;
@@ -175,15 +185,24 @@ export async function read(
       aliases.set(alias, quote('r_' + c.schema_name));
     }
   const statement = guardQuery(sql, aliases);
-  if (multi) await checkAmbiguousTables(q, selected, statement);
-  await q(readTimeout);
-  await checkLegacyViews(q, selected.map(c => c.schema_name), readTables(sql).map(ref => ref.table));
-  if (mirror)
-    await q("SELECT set_config('app.read_ids',$1,true)", [selected.map((c) => c.id).join(',')]);
-  await identify(q, p);
-  await enter(q, mirror ? shared : first.role_name, (mirror ? 'r_' : '') + first.schema_name, !mirror);
-  const { bytes: _, row_count, ...result } = await boundRows(q, statement, params, { cellBytes: maxCellBytes });
-  return { ...result, ...(result.truncated ? { matched_at_least: row_count } : {}) };
+  try {
+    if (multi) await checkAmbiguousTables(q, selected, statement);
+    const timeout = timeoutMs !== undefined && timeoutMs > 0
+      ? `SET LOCAL statement_timeout = '${Math.max(1, Math.floor(timeoutMs))}ms'`
+      : readTimeout;
+    await q(timeout);
+    await checkLegacyViews(q, selected.map(c => c.schema_name), readTables(sql).map(ref => ref.table));
+    if (mirror)
+      await q("SELECT set_config('app.read_ids',$1,true)", [selected.map((c) => c.id).join(',')]);
+    await identify(q, p);
+    await enter(q, mirror ? shared : first.role_name, (mirror ? 'r_' : '') + first.schema_name, !mirror);
+    const { bytes: _, row_count, ...result } = await boundRows(q, statement, params,
+      { cellBytes: maxCellBytes, ...(byteBudget !== undefined ? { bytes: byteBudget } : {}) });
+    return { ...result, ...(result.truncated ? { matched_at_least: row_count } : {}) };
+  } finally {
+    // Release role and schema search_path so a later read() in the same transaction starts clean.
+    await resetSession(q).catch(() => {});
+  }
 }
 
 async function checkAmbiguousTables(q: Query, circles: Circle[], statement: string) {
@@ -954,8 +973,13 @@ export async function restoreTrashItem(
   const label = item.kind === 'table'
     ? 'table ' + item.original_table
     : 'column ' + item.current_table + '.' + item.original_column;
+  const message = 'Restore ' + label;
+  // A legacy trash item can carry a credential-shaped table or column name that would otherwise
+  // re-enter _commits via the restore message or the touched-tables metadata. Scan the restore
+  // commit identifiers and message before any insertCommit write.
+  assertNoSecrets(message, item.original_table, item.current_table, item.original_column);
   const commitId = await insertCommit(q, c.id, p, {
-    message: 'Restore ' + label,
+    message,
     sqlText: '-- restore trash ' + trashId,
     tablesTouched: [item.kind === 'table' ? item.original_table : item.current_table],
   });

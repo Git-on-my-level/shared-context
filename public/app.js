@@ -364,7 +364,7 @@ function exportJsonButton(circle, { errorSlot, fetchImpl = fetch, createObjectUr
     }
     let objectUrl = null;
     try {
-      const response = await fetchImpl('/api/circles/' + enc(circle.slug) + '/export', {
+      const response = await fetchImpl('/api/circles/' + enc(circle.id || circle.slug) + '/export', {
         credentials: 'same-origin',
         headers: { Accept: 'application/json' },
       });
@@ -407,7 +407,7 @@ function schemaTrashPanel(circle, { canWrite, archived = false, onReloaded, api:
   async function load(preloadedPromise) {
     body.setAttribute('aria-busy', 'true');
     try {
-      const data = await (preloadedPromise || apiFn('circles/' + enc(circle.slug) + '/ddl'));
+      const data = await (preloadedPromise || apiFn('circles/' + enc(circle.id || circle.slug) + '/ddl'));
       renderSchemaTrash(body, data, circle, { canWrite, archived, reload: () => load(null), onReloaded, api: apiFn });
     } catch (e) {
       body.replaceChildren(h('p', { class: 'muted pad-block' }, (e?.message || 'Could not load schema & trash.') + ' ', btn('Try again', () => load(null), 'link')));
@@ -468,7 +468,7 @@ function trashRow(item, circle, { canWrite, archived, reload, onReloaded, api: a
       errSlot.hidden = true;
       errSlot.replaceChildren();
       try {
-        await apiFn('circles/' + enc(circle.slug) + '/trash/' + enc(item.id) + '/restore', 'POST', {});
+        await apiFn('circles/' + enc(circle.id || circle.slug) + '/trash/' + enc(item.id) + '/restore', 'POST', {});
         toast(name + ' restored');
         onReloaded?.();
         await reload();
@@ -527,7 +527,7 @@ function crossTableSearch(circle, { viewer, api: apiFn = api } = {}) {
     submit.disabled = true;
     submit.setAttribute('aria-busy', 'true');
     try {
-      const data = await apiFn('circles/' + enc(circle.slug) + '/search?q=' + enc(q) + '&limit=25');
+      const data = await apiFn('circles/' + enc(circle.id || circle.slug) + '/search?q=' + enc(q) + '&limit=25');
       if (mine !== seq) return;
       renderSearchResults(results, data, { viewer });
     } catch (e) {
@@ -550,12 +550,19 @@ function crossTableSearch(circle, { viewer, api: apiFn = api } = {}) {
   inputEl.addEventListener('input', () => {
     clear.hidden = !inputEl.value;
   });
+  // Reset the Submit state too: any in-flight run's `finally` short-circuits on seq mismatch,
+  // so clearing while a request is pending would otherwise leave Submit stuck disabled.
+  const resetSubmit = () => {
+    submit.disabled = false;
+    submit.removeAttribute('aria-busy');
+  };
   clear.onclick = () => {
     inputEl.value = '';
     ++seq;
     clear.hidden = true;
     results.hidden = true;
     results.replaceChildren();
+    resetSubmit();
     inputEl.focus();
   };
   const cancel = () => {
@@ -564,6 +571,7 @@ function crossTableSearch(circle, { viewer, api: apiFn = api } = {}) {
     results.replaceChildren();
     inputEl.value = '';
     clear.hidden = true;
+    resetSubmit();
   };
   return { node, cancel, inputEl, submit, results, run };
 }

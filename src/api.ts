@@ -1,6 +1,8 @@
 import type { Hono } from 'hono';
 import { agentBearer, authorizeGrant, bearer, hasSessionCookie, human, issue, type Bindings, type Ctx } from './auth.ts';
+import { clipText, jsonBytes, largestFit, LIST_BYTES } from './bounds.ts';
 import { context, discoverCircles, historyDiff, listFiles, visible, type Hub } from './context.ts';
+import { firstKeyword, splitStatementTexts } from './sql-guard.ts';
 import {
   changes, multiChanges, createWebhook, deleteWebhook, formatWebhook, getWebhook, listWebhooks, queueCommitWebhooks,
   scheduleWebhooks,
@@ -19,7 +21,7 @@ import { createProjection, boundProjections, formatProjection, revokeProjection,
 import { seedSql, templateList, templateName, templates } from './templates.ts';
 import { z } from 'zod';
 import {
-  commit, discover, changesInput, validChangesSelection, circleInput, circleKey, resolveCircle, lockActiveCircle, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
+  commit, discover, changesInput, validChangesSelection, circleInput, circleKey, reaches, resolveCircle, lockActiveCircle, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
   fileList, query, scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
@@ -340,6 +342,96 @@ function exportHeaders(c: Ctx, info: { workspace_slug: string; slug: string; hea
   c.header('X-Content-Type-Options', 'nosniff');
 }
 
+const DDL_STATEMENT_LIMIT = 400;
+const DDL_STATEMENTS_PER_COMMIT = 20;
+const DDL_KEYWORDS = new Set(['create', 'alter', 'drop', 'comment']);
+
+type DdlFeedCommit = {
+  id: string; head: number | string; message: string; author: string;
+  created_at: string | Date; sql_text: string; schema_changes: Record<string, unknown> | null;
+};
+type DdlFeedTrashRow = {
+  id: string; kind: string; original_table: string; current_table: string;
+  original_column: string | null; commit_id: string; created_at: string | Date; expires_at: string | Date;
+};
+type DdlFeedInfo = { slug: string; workspace_slug: string; allow_agent_ddl: boolean };
+
+// Pick the DDL-looking statements from one commit's sql_text, preserving each statement's source
+// text (one-lined and clipped). A trash restore marker (`-- restore trash <uuid>`) is treated as
+// one virtual statement so the feed shows it alongside real DDL.
+function ddlStatementsOf(sqlText: string): string[] {
+  if (!sqlText) return [];
+  if (/^\s*-- restore trash /i.test(sqlText)) {
+    const line = sqlText.replace(/[\s\r\n]+/g, ' ').trim();
+    return line ? [line] : [];
+  }
+  let pieces: string[];
+  try { pieces = splitStatementTexts(sqlText); }
+  catch { pieces = [sqlText]; }
+  const out: string[] = [];
+  for (const piece of pieces) {
+    const keyword = firstKeyword(piece);
+    if (!DDL_KEYWORDS.has(keyword)) continue;
+    const flattened = piece.replace(/[\s\r\n]+/g, ' ').trim();
+    if (flattened) out.push(flattened);
+  }
+  return out;
+}
+
+function buildDdlFeed(info: DdlFeedInfo, commits: DdlFeedCommit[], trash: DdlFeedTrashRow[]) {
+  // Keep every statement string clipped to a bounded size so one 1 MiB DDL blob cannot flood the
+  // response. Final envelope is bounded below with largestFit.
+  const allCommits = commits
+    .map((row) => {
+      const statements = ddlStatementsOf(row.sql_text)
+        .slice(0, DDL_STATEMENTS_PER_COMMIT)
+        .map((s) => clipText(s, DDL_STATEMENT_LIMIT) + (s.length > DDL_STATEMENT_LIMIT ? '…' : ''));
+      if (!statements.length) return null;
+      return {
+        id: row.id,
+        head: Number(row.head),
+        message: row.message,
+        author: row.author,
+        created_at: new Date(row.created_at).toISOString(),
+        statements,
+      };
+    })
+    .filter((r): r is NonNullable<typeof r> => r !== null);
+  const allTrash = trash.map((row) => ({
+    id: row.id,
+    kind: row.kind,
+    original_table: row.original_table,
+    current_table: row.current_table,
+    original_column: row.original_column,
+    commit_id: row.commit_id,
+    created_at: new Date(row.created_at).toISOString(),
+    expires_at: new Date(row.expires_at).toISOString(),
+  }));
+  const envelope = {
+    circle: info.slug,
+    workspace_slug: info.workspace_slug,
+    allow_agent_ddl: !!info.allow_agent_ddl,
+  };
+  // Keep the whole DDL feed response under LIST_BYTES (32 KiB). Trim commits first (newest kept),
+  // then trash. truncated is true whenever either list was clipped.
+  const fits = (nCommits: number, nTrash: number) =>
+    jsonBytes({
+      ...envelope,
+      ddl_commits: allCommits.slice(0, nCommits),
+      trash: allTrash.slice(0, nTrash),
+      truncated: nCommits < allCommits.length || nTrash < allTrash.length,
+    }) <= LIST_BYTES;
+  const nCommits = largestFit(allCommits.length, (n) => fits(n, allTrash.length));
+  const nTrash = largestFit(allTrash.length, (n) => fits(nCommits, n));
+  const truncated = nCommits < allCommits.length || nTrash < allTrash.length;
+  return {
+    ...envelope,
+    ddl_commits: allCommits.slice(0, nCommits),
+    trash: allTrash.slice(0, nTrash),
+    truncated,
+  };
+}
+
 function circleTeamRoutes(app: Hono<Bindings>) {
   // Human-only view of recent schema-change commits and all restorable trash items in one call,
   // so the web UI can show a single "schema activity" feed that pairs each drop with its restore button.
@@ -349,27 +441,24 @@ function circleTeamRoutes(app: Hono<Bindings>) {
       `SELECT c.slug,c.allow_agent_ddl,c.schema_name,w.slug AS workspace_slug FROM circles c
         JOIN workspaces w ON w.id=c.workspace_id WHERE c.id=$1`, [row.id],
     );
+    // Fetch the raw sql_text and classify each statement in TypeScript, not with a `;\n` regexp
+    // that would misclassify a semicolon inside a quoted literal. A commit lands on the feed when
+    // any of its statements is DDL (CREATE/ALTER/DROP/COMMENT), or it is a trash restore marker.
     const commits = await db.query<{
       id: string; head: number | string; message: string; author: string;
-      created_at: string | Date; statements: string[];
+      created_at: string | Date; sql_text: string; schema_changes: Record<string, unknown> | null;
     }>(
+      // Pre-select a superset of commits that MIGHT contain DDL. The TypeScript splitter below
+      // classifies each statement in the batch independently; commits without a real DDL
+      // statement are dropped by ddlStatementsOf().
       `SELECT id,seq AS head,message,
          coalesce(author_agent_label,author_email) AS author,
-         created_at,
-         ARRAY(
-           SELECT regexp_replace(stmt,E'[\\s\\r\\n]+',' ','g')
-           FROM regexp_split_to_table(sql_text,E';\\n') AS stmt
-           WHERE btrim(stmt)<>'' AND (
-             btrim(lower(stmt)) LIKE 'create %' OR btrim(lower(stmt)) LIKE 'alter %' OR
-             btrim(lower(stmt)) LIKE 'drop %'   OR btrim(lower(stmt)) LIKE 'comment %' OR
-             btrim(lower(stmt)) LIKE '-- restore trash %'
-           )
-         ) AS statements
+         created_at,sql_text,schema_changes
        FROM commits
        WHERE circle_id=$1 AND (
          (schema_changes IS NOT NULL AND (jsonb_array_length(coalesce(schema_changes->'operations','[]'::jsonb))>0
            OR (schema_changes->>'other_ddl')::boolean))
-         OR sql_text ~* '^[[:space:]]*(create|alter|drop|comment)[[:space:]]'
+         OR sql_text ~* '(^|;)[[:space:]]*(create|alter|drop|comment)[[:space:]]'
          OR sql_text LIKE '-- restore trash %'
        )
        ORDER BY seq DESC LIMIT 50`,
@@ -385,29 +474,7 @@ function circleTeamRoutes(app: Hono<Bindings>) {
          AND restored_at IS NULL AND purged_at IS NULL AND expires_at>now()
        ORDER BY dropped_at DESC,id`, [row.id],
     );
-    return {
-      circle: info.slug,
-      workspace_slug: info.workspace_slug,
-      allow_agent_ddl: !!info.allow_agent_ddl,
-      ddl_commits: commits.map((row) => ({
-        id: row.id,
-        head: Number(row.head),
-        message: row.message,
-        author: row.author,
-        created_at: new Date(row.created_at).toISOString(),
-        statements: (row.statements ?? []).slice(0, 20).map((s) => s.length > 400 ? s.slice(0, 400) + '…' : s),
-      })),
-      trash: trash.map((row) => ({
-        id: row.id,
-        kind: row.kind,
-        original_table: row.original_table,
-        current_table: row.current_table,
-        original_column: row.original_column,
-        commit_id: row.commit_id,
-        created_at: new Date(row.created_at).toISOString(),
-        expires_at: new Date(row.expires_at).toISOString(),
-      })),
-    };
+    return buildDdlFeed(info, commits, trash);
   }, 200, true));
 
   app.post('/api/circles/:slug/trash/:trashId/restore', route(async (c, db, p, outbox) => {
@@ -433,11 +500,27 @@ function circleTeamRoutes(app: Hono<Bindings>) {
     const member = found((await db.memberships(p, true)).find((m) => m.id === row.id));
     const tables = await visibleTables(db, row.schema_name);
     const pattern = '%' + escapeLike(q) + '%';
-    const matches: { table: string; matched_column: string; snippet: string; row: Record<string, unknown> }[] = [];
+    type Match = { table: string; matched_column: string; snippet: string; row: Record<string, unknown> };
+    const matches: Match[] = [];
     const previewBudget = 300;
+    const envelope = (truncatedFlag: boolean) => ({
+      circle: row.slug,
+      query: q,
+      matches,
+      truncated: truncatedFlag,
+    });
+    // One shared wall-clock budget across all tables and one shared byte budget for the final
+    // response. Per-table reads re-use whatever is left of either budget; neither resets per table.
+    const totalBudgetMs = 2500;
+    const deadline = Date.now() + totalBudgetMs;
     let truncated = false;
+    // Wrap each per-table read in a SAVEPOINT. A broken view or missing column raises the
+    // transaction to an aborted state in real Postgres; the ROLLBACK TO SAVEPOINT lets the next
+    // table run without restarting the whole request.
     for (const table of tables) {
       if (matches.length >= limit) { truncated = true; break; }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) { truncated = true; break; }
       const textColumns = table.columns.filter((col) =>
         /^(text$|text\b|character|varchar|character varying|citext|uuid$|name$|json|jsonb)/i.test(col.type));
       if (!textColumns.length) continue;
@@ -446,11 +529,15 @@ function circleTeamRoutes(app: Hono<Bindings>) {
       const matchExpr = textColumns
         .map((col) => '"' + col.name.replaceAll('"', '""') + "\"::text ILIKE $1 ESCAPE '\\'")
         .join(' OR ');
+      await db.query('SAVEPOINT sc_search_table');
+      let released = false;
       try {
         const result = await read(db.query, p, [member], false,
           `SELECT * FROM ${quotedTable} WHERE ${matchExpr} LIMIT ${remaining + 1}`,
-          [pattern],
+          [pattern], undefined, { timeoutMs: remainingMs },
         );
+        await db.query('RELEASE SAVEPOINT sc_search_table');
+        released = true;
         for (const r of result.rows.slice(0, remaining)) {
           if (matches.length >= limit) { truncated = true; break; }
           const rowData = r as Record<string, unknown>;
@@ -467,17 +554,33 @@ function circleTeamRoutes(app: Hono<Bindings>) {
           const start = Math.max(0, needle - 40);
           const snippetRaw = rawText.slice(start, start + previewBudget);
           const snippet = (start > 0 ? '…' : '') + snippetRaw + (start + previewBudget < rawText.length ? '…' : '');
-          matches.push({ table: table.name, matched_column: hitColumn.name, snippet, row: rowData });
+          const candidate: Match = { table: table.name, matched_column: hitColumn.name, snippet, row: rowData };
+          // Enforce the shared 32 KiB envelope across the whole response (snippets, row data,
+          // metadata, everything). Stop the moment adding this match would push past it.
+          matches.push(candidate);
+          if (jsonBytes(envelope(true)) > LIST_BYTES) {
+            matches.pop();
+            truncated = true;
+            break;
+          }
         }
         if (result.rows.length > remaining || result.truncated) truncated = true;
       } catch (error) {
-        // A corrupt view or missing column should not take down the whole search.
-        if (error instanceof Error && 'code' in error && typeof error.code === 'string' &&
-            /^(?:42|2B)/.test(error.code)) continue;
+        // A statement_timeout, a corrupt view, or a missing column aborts the transaction in real
+        // Postgres. Roll back the savepoint so the remaining tables can run.
+        if (!released) {
+          await db.query('ROLLBACK TO SAVEPOINT sc_search_table').catch(() => {});
+          await db.query('RELEASE SAVEPOINT sc_search_table').catch(() => {});
+        }
+        const code = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : '';
+        // 42 = undefined/syntax; 2B = dependency; 57014 = query_canceled (statement_timeout).
+        if (/^(?:42|2B)/.test(code) || code === '57014') { truncated = true; continue; }
         throw error;
       }
+      if (truncated) break;
+      if (Date.now() >= deadline) { truncated = true; break; }
     }
-    return { circle: row.slug, query: q, matches, truncated };
+    return envelope(truncated);
   }, 200, true));
 
   const exportInfoSql =
@@ -494,9 +597,16 @@ function circleTeamRoutes(app: Hono<Bindings>) {
       let member;
       let info;
       if (useToken) {
-        const memberships = await db.memberships(p, true);
-        const circle = resolveCircle(memberships, slugKey, { agent: p.agent!, memberships });
+        // Enforce the token's read scope BEFORE resolving a circle, so a write-only token can
+        // never export any circle — not its own, not a sibling.
         check(p.agent!.scopes.includes('read'), 403, 'Read scope required');
+        const memberships = await db.memberships(p, true);
+        // Only the circles the token actually reaches are candidates. A cross-circle or
+        // cross-workspace handle matched to a membership outside that set falls through
+        // resolveCircle's scope diagnostic to a 403 token_not_scoped (same-workspace) or a 404
+        // (cross-workspace), matching every other agent route.
+        const reachable = memberships.filter((m) => reaches(p.agent!, m));
+        const circle = resolveCircle(reachable, slugKey, { agent: p.agent!, memberships });
         c.var.usage.workspace_id = circle.workspace_id;
         c.var.usage.circle_id = circle.id;
         member = circle;
@@ -532,7 +642,14 @@ export function api(app: Hono<Bindings>) {
     })),
     route(async (c, db, p) => {
       const { sql, params, max_cell_bytes } = circleQuery.parse(await c.req.json());
-      return { ...await read(db.query, p, [await readableCircle(c, db, p)], false, sql, params, max_cell_bytes), untrusted_content: true };
+      // The whole serialized response must fit inside LIST_BYTES (32 KiB). Allow for the keys the
+      // route adds on top of read()'s own rows/row_count/truncated/truncated_by/returned so two
+      // large cells totaling just under 32 KiB cannot push the final JSON over the envelope.
+      const envelopeOverhead = jsonBytes({ untrusted_content: true,
+        rows: [], row_count: 0, truncated: true, truncated_by: 'bytes', returned: 0, matched_at_least: 0 });
+      const byteBudget = Math.max(2, LIST_BYTES - envelopeOverhead);
+      return { ...await read(db.query, p, [await readableCircle(c, db, p)], false, sql, params, max_cell_bytes,
+        { byteBudget }), untrusted_content: true };
     }, 200, true),
   ));
   // Rows are for circle members only. Workspace admins outside the circle get 403, as on the other data routes.

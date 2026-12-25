@@ -378,8 +378,40 @@ function inspectHarnessConfigs({ home = homedir() } = {}) {
   return out;
 }
 
-// Verify one token against a hub origin via /api/me. Never echoes the token value in any message.
+// A well-formed token has no CR, LF or other control characters: those would smuggle header
+// boundaries into the Authorization header. Reject them before any fetch call.
+function isTokenWellFormed(token) {
+  if (typeof token !== 'string' || token.length === 0 || token.length > 4096) return false;
+  // Control-char scan: U+0000..U+001F and U+007F are all invalid inside an HTTP header value.
+  for (let i = 0; i < token.length; i++) {
+    const code = token.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  return true;
+}
+
+// Strip any leaked token text or Bearer/sc_ prefix from a diagnostic string. Replaces every match
+// with a fixed marker instead of the original bytes, and keeps the message short.
+function redactForMessage(text, ...secrets) {
+  let out = typeof text === 'string' ? text : String(text ?? '');
+  for (const secret of secrets) {
+    if (typeof secret !== 'string' || !secret) continue;
+    const quoted = secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    out = out.replace(new RegExp(quoted, 'g'), '[redacted]');
+  }
+  // Also catch the forms that frequently appear in error text even when the raw secret is not here.
+  out = out.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]');
+  out = out.replace(/\bscb?_[\w-]+/g, '[redacted]');
+  return out.slice(0, 160);
+}
+
+// Verify one token against a hub origin via /api/me. Never echoes the token value in any message,
+// and never passes a malformed token string to fetch (which would raise an Error quoting the raw
+// bytes in its message).
 async function verifyToken(url, token, { fetchImpl = fetch } = {}) {
+  if (!isTokenWellFormed(token)) {
+    return { ok: false, status: null, code: 'invalid_token_format', error: 'invalid_token_format' };
+  }
   const origin = new URL(url);
   origin.pathname = origin.pathname.replace(/\/mcp\/?$/, '') + '/api/me';
   origin.search = '';
@@ -392,16 +424,36 @@ async function verifyToken(url, token, { fetchImpl = fetch } = {}) {
       headers: { Authorization: 'Bearer ' + token, Accept: 'application/json', 'User-Agent': 'sc-mcp/' + VERSION },
       signal: controller.signal,
     });
-    const text = await response.text().catch(() => '');
+    let text = '';
+    try { text = await response.text(); }
+    catch (readError) {
+      return { ok: false, status: response.status, code: 'network_error',
+        error: redactForMessage(readError?.cause?.code || readError?.message || 'network_error', token) };
+    }
     if (!response.ok) {
       let code;
       try { code = JSON.parse(text).code; } catch {}
       return { ok: false, status: response.status, code: typeof code === 'string' ? code : null };
     }
-    let data = null;
-    try { data = JSON.parse(text); } catch {}
-    const tokenInfo = data?.token ?? null;
-    const circleCount = Array.isArray(data?.circles) ? data.circles.length : null;
+    // The server always returns an application/json body with a `user` object. Reject anything
+    // that is not a JSON object (truncated, HTML redirect, "OK", empty 200 from an intercepting
+    // proxy) so a doctor never reports a bogus 200 as valid.
+    let data;
+    try { data = JSON.parse(text); }
+    catch { return { ok: false, status: response.status, code: 'invalid_response', error: 'invalid_response' }; }
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+      return { ok: false, status: response.status, code: 'invalid_response', error: 'invalid_response' };
+    }
+    // Require one of the expected top-level fields. `user` is on every real /api/me response; a
+    // response that lacks `user` and `token` and `circles` is not from the hub.
+    const hasUser = data.user !== null && typeof data.user === 'object' && !Array.isArray(data.user);
+    const hasToken = data.token !== null && typeof data.token === 'object' && !Array.isArray(data.token);
+    const hasCircles = Array.isArray(data.circles);
+    if (!hasUser && !hasToken && !hasCircles) {
+      return { ok: false, status: response.status, code: 'invalid_response', error: 'invalid_response' };
+    }
+    const tokenInfo = hasToken ? data.token : null;
+    const circleCount = hasCircles ? data.circles.length : null;
     return {
       ok: true,
       status: response.status,
@@ -412,7 +464,8 @@ async function verifyToken(url, token, { fetchImpl = fetch } = {}) {
       accessible_circles: circleCount,
     };
   } catch (error) {
-    return { ok: false, status: null, code: null, error: error?.cause?.code || error?.message || String(error) };
+    return { ok: false, status: null, code: 'network_error',
+      error: redactForMessage(error?.cause?.code || error?.message || 'network_error', token) };
   } finally {
     clearTimeout(timeout);
   }
@@ -427,16 +480,40 @@ async function runStatus(args, { home = homedir(), env = process.env, fetchImpl 
       if (name.endsWith('.token')) files.push(join(dir, name));
     }
   } catch {}
+  // Also discover the default `<config-dir>/token` file (if present), matching sc-mcp's own
+  // default token lookup. Without this, a status run would never notice that the default token
+  // file is missing permissions or is otherwise broken.
+  const defaultTokenPath = join(dir, 'token');
+  try {
+    const stat = statSync(defaultTokenPath);
+    if (stat.isFile() && !files.includes(defaultTokenPath)) files.push(defaultTokenPath);
+  } catch {
+    // Not present or not readable at stat time: treat the next readFileSync as the source of truth.
+  }
   files.sort();
   const workspaces = [];
   for (const path of files) {
-    let token = null;
-    try { token = readFileSync(path, 'utf8').trim(); }
-    catch { workspaces.push({ handle: handleFromFile(path.split('/').pop()), path, readable: false, valid: false, reason: 'unreadable' }); continue; }
-    const permissions = describePermissions(path);
     const handle = handleFromFile(path.split('/').pop());
+    let token = null;
+    let readError = null;
+    try { token = readFileSync(path, 'utf8').trim(); }
+    catch (error) { readError = error; }
+    if (readError) {
+      // An unreadable token file is reported as an error, and the status exits non-zero.
+      workspaces.push({ handle, path, readable: false, valid: false, reason: 'unreadable',
+        error: redactForMessage(readError?.cause?.code || readError?.message || 'unreadable', token) });
+      continue;
+    }
+    const permissions = describePermissions(path);
     if (!token) {
       workspaces.push({ handle, path, readable: true, valid: false, permissions, reason: 'empty' });
+      continue;
+    }
+    if (!isTokenWellFormed(token)) {
+      // A multi-line or control-character token file is reported as invalid before any fetch so
+      // the raw bytes never land in an error message or in an HTTP header.
+      workspaces.push({ handle, path, readable: true, valid: false, permissions,
+        reason: 'invalid_token_format', hub_code: 'invalid_token_format' });
       continue;
     }
     if (args.offline) {
@@ -449,13 +526,14 @@ async function runStatus(args, { home = homedir(), env = process.env, fetchImpl 
       token_workspace_id: verified.token_workspace_id ?? null,
       allowed_circles: verified.allowed_circles ?? null,
       accessible_circles: verified.accessible_circles ?? null,
-      error: verified.error ?? null });
+      error: verified.error ? redactForMessage(verified.error, token) : null });
   }
   const harnesses = inspectHarnessConfigs({ home });
   const unsafe = workspaces.some((w) => w.permissions && !w.permissions.safe);
+  const anyUnreadable = workspaces.some((w) => w.readable === false);
   const anyValid = workspaces.some((w) => args.offline ? w.readable : w.valid === true);
   const invalid = workspaces.some((w) => w.valid === false && w.readable);
-  const ok = workspaces.length > 0 && !unsafe && !invalid && anyValid;
+  const ok = workspaces.length > 0 && !unsafe && !invalid && !anyUnreadable && anyValid;
   const report = {
     version: VERSION,
     url,
@@ -466,6 +544,7 @@ async function runStatus(args, { home = homedir(), env = process.env, fetchImpl 
       total_tokens: workspaces.length,
       valid_tokens: workspaces.filter((w) => w.valid === true).length,
       invalid_tokens: workspaces.filter((w) => w.valid === false).length,
+      unreadable_tokens: workspaces.filter((w) => w.readable === false).length,
       unsafe_permissions: workspaces.filter((w) => w.permissions && !w.permissions.safe).length,
       enrolled_harnesses: harnesses.filter((h) => h.present).length,
       offline: !!args.offline,
