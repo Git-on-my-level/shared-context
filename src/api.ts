@@ -298,7 +298,7 @@ type ExportResult = {
   head: number;
   allow_agent_ddl: boolean;
   truncated: boolean;
-  tables: Record<string, { columns: string[]; rows: Record<string, unknown>[]; truncated: boolean }>;
+  tables: Record<string, { columns: string[]; rows: Record<string, unknown>[]; truncated: boolean; error?: string }>;
 };
 async function buildExport(
   db: Store, p: Principal, info: { id: string; slug: string; workspace_slug: string; schema_name: string; allow_agent_ddl: boolean; head: number | string },
@@ -310,14 +310,36 @@ async function buildExport(
   const out: ExportResult['tables'] = {};
   let used = 0;
   let overallTruncated = false;
+  // Wrap each per-table read in a SAVEPOINT. A broken view, a missing column, or a statement_timeout
+  // during the read raises the transaction to an aborted state on real PostgreSQL. Rolling back to
+  // the savepoint lets the remaining tables continue to export; the failing table lands with
+  // `{ rows: [], truncated: true, error: 'read_failed' }` and the top-level truncated flag is set.
   for (const table of tables) {
     if (used >= totalBudget) { overallTruncated = true; break; }
-    const result = await read(db.query, p, [member], false,
-      `SELECT * FROM ${'"' + table.name.replaceAll('"', '""') + '"'} LIMIT ${limitPerTable + 1}`);
-    const rows = result.rows.slice(0, limitPerTable) as Record<string, unknown>[];
-    const tableTruncated = result.rows.length > limitPerTable || result.truncated;
-    if (tableTruncated) overallTruncated = true;
-    const entry = { columns: table.columns.map((col) => col.name), rows, truncated: tableTruncated };
+    const columns = table.columns.map((col) => col.name);
+    let entry: { columns: string[]; rows: Record<string, unknown>[]; truncated: boolean; error?: string };
+    await db.query('SAVEPOINT sc_export_table');
+    let released = false;
+    try {
+      const result = await read(db.query, p, [member], false,
+        `SELECT * FROM ${'"' + table.name.replaceAll('"', '""') + '"'} LIMIT ${limitPerTable + 1}`);
+      await db.query('RELEASE SAVEPOINT sc_export_table');
+      released = true;
+      const rows = result.rows.slice(0, limitPerTable) as Record<string, unknown>[];
+      const tableTruncated = result.rows.length > limitPerTable || result.truncated;
+      if (tableTruncated) overallTruncated = true;
+      entry = { columns, rows, truncated: tableTruncated };
+    } catch (error) {
+      if (!released) {
+        await db.query('ROLLBACK TO SAVEPOINT sc_export_table').catch(() => {});
+        await db.query('RELEASE SAVEPOINT sc_export_table').catch(() => {});
+      }
+      const code = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : '';
+      // 42 = undefined/syntax; 2B = dependency; 22 = data exception (bad cast); 57014 = statement_timeout.
+      if (!/^(?:42|2B|22)/.test(code) && code !== '57014') throw error;
+      overallTruncated = true;
+      entry = { columns, rows: [], truncated: true, error: 'read_failed' };
+    }
     used += Buffer.byteLength(JSON.stringify(entry));
     out[table.name] = entry;
     if (used >= totalBudget) { overallTruncated = true; break; }
@@ -358,27 +380,36 @@ type DdlFeedInfo = { slug: string; workspace_slug: string; allow_agent_ddl: bool
 
 // Pick the DDL-looking statements from one commit's sql_text, preserving each statement's source
 // text (one-lined and clipped). A trash restore marker (`-- restore trash <uuid>`) is treated as
-// one virtual statement so the feed shows it alongside real DDL.
+// one virtual statement so the feed shows it alongside real DDL, but ONLY when the sql_text
+// contains no other real statements: a leading `-- restore trash x` comment must NEVER let a DML
+// batch like `-- restore trash x\nINSERT INTO ...` publish unsplit DML as DDL.
 function ddlStatementsOf(sqlText: string): string[] {
   if (!sqlText) return [];
-  if (/^\s*-- restore trash /i.test(sqlText)) {
-    const line = sqlText.replace(/[\s\r\n]+/g, ' ').trim();
-    return line ? [line] : [];
-  }
   let pieces: string[];
   try { pieces = splitStatementTexts(sqlText); }
   catch { pieces = [sqlText]; }
   const out: string[] = [];
+  let hasRealStatement = false;
   for (const piece of pieces) {
     const keyword = firstKeyword(piece);
+    // Comment-only or whitespace-only pieces don't count as real statements.
+    if (!keyword) continue;
+    hasRealStatement = true;
     if (!DDL_KEYWORDS.has(keyword)) continue;
     const flattened = piece.replace(/[\s\r\n]+/g, ' ').trim();
     if (flattened) out.push(flattened);
   }
+  // The restore-trash marker is a synthetic DDL label ONLY when the sql_text has no other real
+  // statement — the commit carries just the `-- restore trash <uuid>` comment, and the actual
+  // restore work is executed through the engine's structured restore path, not as sql_text.
+  if (out.length === 0 && !hasRealStatement && /^\s*-- restore trash /i.test(sqlText)) {
+    const line = sqlText.replace(/[\s\r\n]+/g, ' ').trim();
+    if (line) out.push(line);
+  }
   return out;
 }
 
-function buildDdlFeed(info: DdlFeedInfo, commits: DdlFeedCommit[], trash: DdlFeedTrashRow[]) {
+function buildDdlFeed(info: DdlFeedInfo, commits: DdlFeedCommit[], trash: DdlFeedTrashRow[], trashOverflow = false) {
   // Keep every statement string clipped to a bounded size so one 1 MiB DDL blob cannot flood the
   // response. Final envelope is bounded below with largestFit.
   const allCommits = commits
@@ -413,17 +444,18 @@ function buildDdlFeed(info: DdlFeedInfo, commits: DdlFeedCommit[], trash: DdlFee
     allow_agent_ddl: !!info.allow_agent_ddl,
   };
   // Keep the whole DDL feed response under LIST_BYTES (32 KiB). Trim commits first (newest kept),
-  // then trash. truncated is true whenever either list was clipped.
+  // then trash. truncated is true whenever either list was clipped, OR the SQL caller already
+  // trimmed its trash fetch (trashOverflow) because there were more than 100 rows under the window.
   const fits = (nCommits: number, nTrash: number) =>
     jsonBytes({
       ...envelope,
       ddl_commits: allCommits.slice(0, nCommits),
       trash: allTrash.slice(0, nTrash),
-      truncated: nCommits < allCommits.length || nTrash < allTrash.length,
+      truncated: nCommits < allCommits.length || nTrash < allTrash.length || trashOverflow,
     }) <= LIST_BYTES;
   const nCommits = largestFit(allCommits.length, (n) => fits(n, allTrash.length));
   const nTrash = largestFit(allTrash.length, (n) => fits(nCommits, n));
-  const truncated = nCommits < allCommits.length || nTrash < allTrash.length;
+  const truncated = nCommits < allCommits.length || nTrash < allTrash.length || trashOverflow;
   return {
     ...envelope,
     ddl_commits: allCommits.slice(0, nCommits),
@@ -464,7 +496,11 @@ function circleTeamRoutes(app: Hono<Bindings>) {
        ORDER BY seq DESC LIMIT 50`,
       [row.id],
     );
-    const trash = await db.query<{
+    // Bound the trash fetch at 101 so Postgres never materializes a very large trash list: the
+    // circle can accumulate thousands of trash rows over the 30-day retention window, and the
+    // list is clipped again below to fit LIST_BYTES anyway. 101 is one more than the window, so we
+    // can detect the overflow and set truncated = true.
+    const trashRaw = await db.query<{
       id: string; kind: string; original_table: string; current_table: string;
       original_column: string | null; commit_id: string; created_at: string | Date; expires_at: string | Date;
     }>(
@@ -472,9 +508,11 @@ function circleTeamRoutes(app: Hono<Bindings>) {
          dropped_at AS created_at,expires_at
        FROM circle_trash WHERE circle_id=$1
          AND restored_at IS NULL AND purged_at IS NULL AND expires_at>now()
-       ORDER BY dropped_at DESC,id`, [row.id],
+       ORDER BY dropped_at DESC,id LIMIT 101`, [row.id],
     );
-    return buildDdlFeed(info, commits, trash);
+    const trashOverflow = trashRaw.length > 100;
+    const trash = trashOverflow ? trashRaw.slice(0, 100) : trashRaw;
+    return buildDdlFeed(info, commits, trash, trashOverflow);
   }, 200, true));
 
   app.post('/api/circles/:slug/trash/:trashId/restore', route(async (c, db, p, outbox) => {
@@ -513,14 +551,20 @@ function circleTeamRoutes(app: Hono<Bindings>) {
     // response. Per-table reads re-use whatever is left of either budget; neither resets per table.
     const totalBudgetMs = 2500;
     const deadline = Date.now() + totalBudgetMs;
+    // `truncated` flags the response as incomplete (recoverable per-table error, over-budget cell,
+    // envelope-cap hit, limit reached, wall-clock expired). `stopScanning` separately decides
+    // whether to stop scanning subsequent tables: a recoverable per-table error (missing column,
+    // broken view, over-budget cell) should set truncated=true but keep scanning the rest, while
+    // the byte-budget cap, the limit, and the wall clock stop the scan outright.
     let truncated = false;
+    let stopScanning = false;
     // Wrap each per-table read in a SAVEPOINT. A broken view or missing column raises the
     // transaction to an aborted state in real Postgres; the ROLLBACK TO SAVEPOINT lets the next
     // table run without restarting the whole request.
     for (const table of tables) {
-      if (matches.length >= limit) { truncated = true; break; }
+      if (matches.length >= limit) { truncated = true; stopScanning = true; break; }
       const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) { truncated = true; break; }
+      if (remainingMs <= 0) { truncated = true; stopScanning = true; break; }
       const textColumns = table.columns.filter((col) =>
         /^(text$|text\b|character|varchar|character varying|citext|uuid$|name$|json|jsonb)/i.test(col.type));
       if (!textColumns.length) continue;
@@ -534,12 +578,12 @@ function circleTeamRoutes(app: Hono<Bindings>) {
       try {
         const result = await read(db.query, p, [member], false,
           `SELECT * FROM ${quotedTable} WHERE ${matchExpr} LIMIT ${remaining + 1}`,
-          [pattern], undefined, { timeoutMs: remainingMs },
+          [pattern], undefined, { deadlineMs: deadline },
         );
         await db.query('RELEASE SAVEPOINT sc_search_table');
         released = true;
         for (const r of result.rows.slice(0, remaining)) {
-          if (matches.length >= limit) { truncated = true; break; }
+          if (matches.length >= limit) { truncated = true; stopScanning = true; break; }
           const rowData = r as Record<string, unknown>;
           const hitColumn = textColumns.find((col) => {
             const value = rowData[col.name];
@@ -556,11 +600,15 @@ function circleTeamRoutes(app: Hono<Bindings>) {
           const snippet = (start > 0 ? '…' : '') + snippetRaw + (start + previewBudget < rawText.length ? '…' : '');
           const candidate: Match = { table: table.name, matched_column: hitColumn.name, snippet, row: rowData };
           // Enforce the shared 32 KiB envelope across the whole response (snippets, row data,
-          // metadata, everything). Stop the moment adding this match would push past it.
+          // metadata, everything). Measure against both envelope(false) and envelope(true) because
+          // `"false"` serializes to one byte more than `"true"`; the response must fit regardless of
+          // which boolean the final truncated flag carries.
           matches.push(candidate);
-          if (jsonBytes(envelope(true)) > LIST_BYTES) {
+          const envelopeBytes = Math.max(jsonBytes(envelope(false)), jsonBytes(envelope(true)));
+          if (envelopeBytes > LIST_BYTES) {
             matches.pop();
             truncated = true;
+            stopScanning = true;
             break;
           }
         }
@@ -573,12 +621,16 @@ function circleTeamRoutes(app: Hono<Bindings>) {
           await db.query('RELEASE SAVEPOINT sc_search_table').catch(() => {});
         }
         const code = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : '';
-        // 42 = undefined/syntax; 2B = dependency; 57014 = query_canceled (statement_timeout).
-        if (/^(?:42|2B)/.test(code) || code === '57014') { truncated = true; continue; }
+        // 42 = undefined/syntax; 2B = dependency; 22 = data exception (bad cast). These are recoverable
+        // per-table failures; mark the response as truncated and keep scanning subsequent tables.
+        if (/^(?:42|2B|22)/.test(code)) { truncated = true; continue; }
+        // 57014 = query_canceled (statement_timeout). The wall-clock is shared across all tables;
+        // if one table ran out the shared budget, the rest cannot do better. Stop scanning.
+        if (code === '57014') { truncated = true; stopScanning = true; break; }
         throw error;
       }
-      if (truncated) break;
-      if (Date.now() >= deadline) { truncated = true; break; }
+      if (stopScanning) break;
+      if (Date.now() >= deadline) { truncated = true; stopScanning = true; break; }
     }
     return envelope(truncated);
   }, 200, true));

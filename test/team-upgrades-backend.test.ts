@@ -439,9 +439,10 @@ test('export rejects a bearer token asking for any circle outside its scope', { 
   }
 });
 
-// Finding #2: multi-table reads (cross-table search, multi-table export) must survive a per-table
-// failure and reset role + search_path between reads so the second table's query sees the right
-// schema. Exercise both /search and /export end-to-end on real PGlite with a problematic table.
+// Finding #9: multi-table reads (cross-table search, multi-table export) must survive a per-table
+// failure during the read itself (not just a missing-table shortcut) on real PGlite. A broken view
+// whose rows raise a scan-time error must roll back only its own SAVEPOINT, leaving the enclosing
+// transaction intact so the remaining tables keep reporting matches and rows.
 test('cross-table search and export tolerate a broken per-table read on real PGlite', { timeout: 60_000 }, async () => {
   const { pg, database } = await openPglite();
   try {
@@ -459,27 +460,48 @@ test('cross-table search and export tolerate a broken per-table read on real PGl
     await f.call(token.token, 'commit', { circle: 'family',
       sql: "INSERT INTO notes VALUES (1,'first needle note'); INSERT INTO memos VALUES (1,'second needle memo')",
       message: 'seed' });
-    // Full cross-table search: both matches must come back.
-    const first = await owner('/circles/family/search?q=needle&limit=50');
-    const tables = new Set<string>(first.matches.map((m: { table: string }) => m.table));
-    assert.ok(tables.has('notes'), 'search returns the notes row');
-    assert.ok(tables.has('memos'), 'search returns the memos row after a fresh read()');
-    // And export carries rows from both tables in one response.
+    // Baseline: both tables are visible to /search and /export, no failures.
+    const baseline = await owner('/circles/family/search?q=needle&limit=50');
+    const baselineTables = new Set<string>(baseline.matches.map((m: { table: string }) => m.table));
+    assert.ok(baselineTables.has('notes'), 'baseline: search returns the notes row');
+    assert.ok(baselineTables.has('memos'), 'baseline: search returns the memos row');
     const exported = await f.request('/api/circles/family/export', { headers: { authorization: 'Bearer ' + token.token } });
     assert.equal(exported.status, 200);
     const body = await exported.json() as { tables: Record<string, { rows: unknown[] }> };
     assert.equal(body.tables.notes.rows.length, 1);
     assert.equal(body.tables.memos.rows.length, 1);
-    // Drop a table from under a running search in a new transaction: the first table's lookup
-    // fails (42P01 undefined_table) but the overall request still returns the other table's hit
-    // instead of aborting the whole transaction. We emulate the per-table failure by searching for
-    // a value in a table we then DROP: a cached schema view expects the column that is now gone.
+    // Build a broken view: text body gets cast to int in a side column. Any SELECT * FROM broken_v
+    // forces body::int evaluation during row materialization, which raises 22P02
+    // (invalid_text_representation) at scan time — a real per-table failure DURING the read
+    // itself (after schema discovery), not a missing-table shortcut.
     await f.call(token.token, 'commit', { circle: 'family',
-      sql: 'DROP TABLE notes', message: 'drop' });
-    const second = await owner('/circles/family/search?q=needle&limit=50');
-    const remaining = new Set<string>(second.matches.map((m: { table: string }) => m.table));
-    assert.ok(remaining.has('memos'), 'search still works after one table disappears');
-    assert.ok(!remaining.has('notes'));
+      sql: 'CREATE VIEW broken_v AS SELECT id, body, body::int AS bad_cast FROM notes', message: 'broken view' });
+    // /search: broken_v scan fails during read; SAVEPOINT recovers and the other tables still match.
+    const afterSearch = await owner('/circles/family/search?q=needle&limit=50');
+    const remainingTables = new Set<string>(afterSearch.matches.map((m: { table: string }) => m.table));
+    assert.ok(remainingTables.has('notes'), 'notes still matches after a sibling view failed');
+    assert.ok(remainingTables.has('memos'), 'memos still matches after a sibling view failed');
+    assert.equal(afterSearch.truncated, true,
+      'response is flagged truncated because broken_v failed during its per-table read');
+    // /export: broken_v comes back with error:"read_failed" and empty rows; notes and memos export fully.
+    const afterExport = await f.request('/api/circles/family/export', { headers: { authorization: 'Bearer ' + token.token } });
+    assert.equal(afterExport.status, 200);
+    const afterBody = await afterExport.json() as {
+      truncated: boolean;
+      tables: Record<string, { rows: unknown[]; truncated: boolean; error?: string }>;
+    };
+    assert.equal(afterBody.tables.notes.rows.length, 1,
+      'notes rows still export after broken_v failed');
+    assert.equal(afterBody.tables.memos.rows.length, 1,
+      'memos rows still export after broken_v failed');
+    assert.ok(afterBody.tables.broken_v, 'broken_v is listed in the export even after its read failed');
+    assert.equal(afterBody.tables.broken_v.rows.length, 0, 'broken_v rows are empty');
+    assert.equal(afterBody.tables.broken_v.truncated, true,
+      'broken_v entry is flagged truncated');
+    assert.equal(afterBody.tables.broken_v.error, 'read_failed',
+      'broken_v carries error:"read_failed" so clients know it was a per-table SAVEPOINT recovery');
+    assert.equal(afterBody.truncated, true,
+      'top-level export truncated flag set because one per-table read failed');
   } finally {
     await pg.close();
   }
@@ -727,6 +749,252 @@ test('restoring a trash item rejects a credential-shaped identifier', { timeout:
     const log = await f.call(token.token, 'history', { circle: 'family', action: 'log', limit: 5 });
     assert.ok(!log.commits.some((c: { message: string }) => /Restore /.test(c.message)),
       'no restore commit landed in _commits');
+  } finally {
+    await pg.close();
+  }
+});
+
+// Finding #1 regression: a hostile hub may echo the bearer token in its /api/me 401 `code`/`error`
+// AND in its 200 `label`. Both must be redacted through redactForMessage(str, token) before they
+// land in the JSON report or terminal output.
+test('sc-mcp doctor redacts bearer tokens echoed back in HTTP 401 code AND HTTP 200 label', async () => {
+  if (platform() === 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'sc-status-echo-'));
+  const bad = join(dir, 'bad.token');
+  const good = join(dir, 'good.token');
+  const badSecret = 'secret-bad-bearer-value';
+  const goodSecret = 'secret-good-bearer-value';
+  writeFileSync(bad, badSecret);
+  writeFileSync(good, goodSecret);
+  chmodSync(bad, 0o600); chmodSync(good, 0o600);
+  const hub = await mockHub((req) => {
+    // Hostile hub: echo the bearer token inside every string it returns.
+    if (req.headers.authorization === 'Bearer ' + badSecret)
+      return { status: 401, body: JSON.stringify({ code: 'rejected ' + badSecret, error: 'token ' + badSecret + ' expired' }) };
+    if (req.headers.authorization === 'Bearer ' + goodSecret)
+      return { status: 200, body: JSON.stringify({
+        user: { id: 'u' + goodSecret },
+        token: { id: 'tok', label: 'labelled ' + goodSecret, workspace_id: 'ws ' + goodSecret },
+        circles: [{ id: 'c1' }],
+      }) };
+    return { status: 500, body: '{}' };
+  });
+  try {
+    const run = await runScript(['doctor', '--json', '--url', hub.url, '--config-dir', dir]);
+    // Neither the "bad" token nor the "good" token should appear anywhere in the output.
+    assert.ok(!run.stdout.includes(badSecret), 'HTTP 401 code must not leak bearer token into stdout');
+    assert.ok(!run.stderr.includes(badSecret), 'HTTP 401 code must not leak bearer token into stderr');
+    assert.ok(!run.stdout.includes(goodSecret), 'HTTP 200 label must not leak bearer token into stdout');
+    assert.ok(!run.stderr.includes(goodSecret), 'HTTP 200 label must not leak bearer token into stderr');
+    const report = JSON.parse(run.stdout);
+    const byHandle = Object.fromEntries(report.workspaces.map((w: { handle: string }) => [w.handle, w]));
+    // Redacted strings are a stable marker, not the raw secret.
+    if (typeof byHandle.bad.hub_code === 'string')
+      assert.ok(byHandle.bad.hub_code.includes('[redacted]') || !byHandle.bad.hub_code.includes(badSecret),
+        'bad hub_code must be redacted: ' + byHandle.bad.hub_code);
+    assert.equal(byHandle.good.valid, true, 'good token is still reported as valid');
+    assert.ok(typeof byHandle.good.token_label === 'string' &&
+      byHandle.good.token_label.includes('[redacted]'),
+      'good token_label must be redacted: ' + byHandle.good.token_label);
+  } finally {
+    await hub.close();
+  }
+});
+
+// Finding #2 regression: /api/me must require BOTH Array.isArray(circles) AND a non-empty identity
+// (token.id or user.id). `{"circles":[]}` and `{"token":{}}` are both bogus and must reject as
+// invalid_response.
+test('sc-mcp doctor rejects /api/me bodies with no identity or no circles array', async () => {
+  if (platform() === 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'sc-status-validate-'));
+  const circlesOnly = join(dir, 'circlesonly.token');
+  const tokenOnly = join(dir, 'tokenonly.token');
+  const emptyId = join(dir, 'emptyid.token');
+  const ok = join(dir, 'okid.token');
+  writeFileSync(circlesOnly, 'circles-only-bytes');
+  writeFileSync(tokenOnly, 'token-only-bytes');
+  writeFileSync(emptyId, 'empty-id-bytes');
+  writeFileSync(ok, 'valid-bytes');
+  chmodSync(circlesOnly, 0o600); chmodSync(tokenOnly, 0o600);
+  chmodSync(emptyId, 0o600); chmodSync(ok, 0o600);
+  const hub = await mockHub((req) => {
+    if (req.headers.authorization === 'Bearer circles-only-bytes')
+      return { status: 200, body: JSON.stringify({ circles: [] }) };
+    if (req.headers.authorization === 'Bearer token-only-bytes')
+      return { status: 200, body: JSON.stringify({ token: {} }) };
+    if (req.headers.authorization === 'Bearer empty-id-bytes')
+      return { status: 200, body: JSON.stringify({ circles: [], token: { id: '   ' } }) };
+    if (req.headers.authorization === 'Bearer valid-bytes')
+      return { status: 200, body: JSON.stringify({ circles: [{ id: 'c1' }], token: { id: 'tok-id' } }) };
+    return { status: 500, body: '{}' };
+  });
+  try {
+    const run = await runScript(['doctor', '--json', '--url', hub.url, '--config-dir', dir]);
+    const report = JSON.parse(run.stdout);
+    const byHandle = Object.fromEntries(report.workspaces.map((w: { handle: string }) => [w.handle, w]));
+    assert.equal(byHandle.circlesonly.valid, false, '{"circles":[]} is not a valid /api/me body (no identity)');
+    assert.equal(byHandle.circlesonly.hub_code, 'invalid_response');
+    assert.equal(byHandle.tokenonly.valid, false, '{"token":{}} is not a valid /api/me body (no circles array, no identity)');
+    assert.equal(byHandle.tokenonly.hub_code, 'invalid_response');
+    assert.equal(byHandle.emptyid.valid, false, '{"token":{"id":"   "}} is not a valid identity (whitespace only)');
+    assert.equal(byHandle.emptyid.hub_code, 'invalid_response');
+    assert.equal(byHandle.okid.valid, true, 'circles array + non-empty token.id is accepted');
+    assert.equal(run.code, 1, 'any invalid workspace forces a non-zero exit');
+  } finally {
+    await hub.close();
+  }
+});
+
+// Finding #4 regression: the search response must stay <= LIST_BYTES (32768 bytes) exactly,
+// regardless of whether the final `truncated` flag serializes as `true` or `false` (the strings
+// differ by 1 byte). Construct a scenario where many wide matches push the envelope right up to
+// the ceiling.
+test('search envelope is bounded to exactly <= 32768 bytes regardless of truncated flag value', { timeout: 60_000 }, async () => {
+  const { pg, database } = await openPglite();
+  try {
+    await seed(database, origin);
+    const f = appFixture(database);
+    f.env.ALLOWED_EMAILS = 'owner@dev.local';
+    const owner = f.api(await f.login('owner@dev.local'));
+    const { circle: family } = await owner('/circles/family');
+    const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
+    await f.call(token.token, 'commit', { circle: 'family',
+      sql: 'CREATE TABLE notes (id int PRIMARY KEY, body text)', message: 'schema' });
+    // Many wide rows so the envelope gets right up against the 32 KiB ceiling. If the bounds check
+    // used envelope(true) only, a transition from false→true on the last match would push the
+    // serialized response one byte past 32768 (since `"false"` is one byte longer than `"true"`).
+    await f.call(token.token, 'commit', { circle: 'family',
+      sql: "INSERT INTO notes SELECT n, 'needle match ' || repeat('q', 500) FROM generate_series(1, 400) AS n",
+      message: 'bulk' });
+    // Many parameterizations: each exercise a different boundary. The search `limit` schema caps
+    // at 50; the byte budget itself will clip well below that long before we reach it.
+    for (const limit of [1, 5, 10, 25, 50]) {
+      const result = await owner('/circles/family/search?q=needle&limit=' + limit);
+      const serialized = Buffer.byteLength(JSON.stringify(result));
+      assert.ok(serialized <= 32768,
+        'serialized bytes must stay <= 32768 (got ' + serialized + ' at limit=' + limit + ')');
+      // Also simulate the "what if truncated flipped" bound: flip truncated to the other boolean
+      // and re-measure, proving the envelope would still fit no matter which value it carries.
+      const flipped = { ...result, truncated: !result.truncated };
+      const flippedSerialized = Buffer.byteLength(JSON.stringify(flipped));
+      assert.ok(flippedSerialized <= 32768,
+        'envelope must fit <= 32768 even if truncated flipped (got ' + flippedSerialized + ' at limit=' + limit + ')');
+    }
+  } finally {
+    await pg.close();
+  }
+});
+
+// Finding #7 regression: a commit whose sql_text has `-- restore trash <uuid>` as a prefix must
+// NEVER smuggle unsplit DML into the /ddl feed as a "DDL statement". The real DDL splitter must
+// run and only real DDL statements may appear.
+test('/ddl never publishes DML as DDL even when prefixed with "-- restore trash"', { timeout: 60_000 }, async () => {
+  const { pg, database } = await openPglite();
+  try {
+    await seed(database, origin);
+    const f = appFixture(database);
+    f.env.ALLOWED_EMAILS = 'owner@dev.local';
+    const owner = f.api(await f.login('owner@dev.local'));
+    const { circle: family } = await owner('/circles/family');
+    const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
+    // Seed a plain CREATE TABLE so there's a commit to rewrite.
+    await f.call(token.token, 'commit', { circle: 'family',
+      sql: 'CREATE TABLE items (id int PRIMARY KEY, secret_val text)', message: 'make items' });
+    // Rewrite the stored sql_text so it begins with `-- restore trash <uuid>\n` and then carries an
+    // INSERT that would leak sensitive content if the old short-circuit shipped it as DDL. This
+    // models a legacy or hostile commit row that pre-dates the splitter guard.
+    const smuggled = "-- restore trash 00000000-0000-0000-0000-00000000dead\n" +
+      "INSERT INTO items VALUES (1, 'SMUGGLED_PAYLOAD_XYZ')";
+    await pg.query(
+      "UPDATE commits SET sql_text=$1 WHERE id=(SELECT id FROM commits WHERE message='make items' ORDER BY seq DESC LIMIT 1)",
+      [smuggled],
+    );
+    const feed = await owner('/circles/family/ddl');
+    const makeItems = feed.ddl_commits.find((c: { message: string }) => c.message === 'make items');
+    if (makeItems) {
+      for (const s of makeItems.statements as string[]) {
+        assert.ok(!/INSERT /i.test(s), 'INSERT statements must never appear in the DDL statements list');
+        assert.ok(!/SMUGGLED_PAYLOAD_XYZ/.test(s),
+          'smuggled DML payload must not appear in the DDL feed, got: ' + s);
+      }
+    }
+    // Also check the raw response text — the smuggled payload must not land anywhere in the JSON.
+    const raw = JSON.stringify(feed);
+    assert.ok(!/SMUGGLED_PAYLOAD_XYZ/.test(raw),
+      'smuggled payload must not land anywhere in the DDL feed JSON');
+  } finally {
+    await pg.close();
+  }
+});
+
+// Finding #7 regression: a commit whose sql_text is JUST the `-- restore trash <uuid>` marker
+// (no INSERT, no other SQL) still appears on the feed as a synthetic DDL label.
+test('/ddl keeps the legacy "-- restore trash" synthetic label when nothing else is in sql_text', { timeout: 60_000 }, async () => {
+  const { pg, database } = await openPglite();
+  try {
+    await seed(database, origin);
+    const f = appFixture(database);
+    f.env.ALLOWED_EMAILS = 'owner@dev.local';
+    const owner = f.api(await f.login('owner@dev.local'));
+    const { circle: family } = await owner('/circles/family');
+    const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
+    // Create, insert, drop, then restore the trash. The restore commit's sql_text is just the
+    // marker comment and its real work lives in the engine's structured restore path.
+    await f.call(token.token, 'commit', { circle: 'family',
+      sql: 'CREATE TABLE things (id int PRIMARY KEY, label text)', message: 'make things' });
+    await f.call(token.token, 'commit', { circle: 'family',
+      sql: "INSERT INTO things VALUES (1, 'a')", message: 'seed' });
+    await f.call(token.token, 'commit', { circle: 'family',
+      sql: 'DROP TABLE things', message: 'drop things' });
+    const before = await owner('/circles/family/ddl');
+    const [trash] = before.trash;
+    await owner('/circles/family/trash/' + trash.id + '/restore', 'POST', {});
+    const feed = await owner('/circles/family/ddl');
+    const restore = feed.ddl_commits.find((c: { message: string }) => /^Restore /.test(c.message));
+    assert.ok(restore, 'restore commit lands on /ddl feed');
+    assert.ok((restore.statements as string[]).some((s) => /^-- restore trash /i.test(s)),
+      'the synthetic restore marker is still exposed as a DDL label when no other statements are present');
+  } finally {
+    await pg.close();
+  }
+});
+
+// Finding #8 regression: /ddl must apply LIMIT 101 to the circle_trash fetch, slice to 100 and set
+// truncated=true when there are more than 100 trash rows under the 30-day window.
+test('/ddl caps the trash list at 100 even when the circle has more under the window', { timeout: 60_000 }, async () => {
+  const { pg, database } = await openPglite();
+  try {
+    await seed(database, origin);
+    const f = appFixture(database);
+    f.env.ALLOWED_EMAILS = 'owner@dev.local';
+    const owner = f.api(await f.login('owner@dev.local'));
+    const { circle: family } = await owner('/circles/family');
+    const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
+    // Seed one real drop so we have a valid commit id to reference (circle_trash.commit_id has a
+    // foreign key to commits).
+    await f.call(token.token, 'commit', { circle: 'family',
+      sql: 'CREATE TABLE things (id int PRIMARY KEY, label text)', message: 'make things' });
+    await f.call(token.token, 'commit', { circle: 'family',
+      sql: 'DROP TABLE things', message: 'drop things' });
+    const [{ id: commitId }] = (await pg.query<{ id: string }>(
+      "SELECT id FROM commits WHERE message='drop things' ORDER BY seq DESC LIMIT 1")).rows;
+    const [{ id: circleId }] = (await pg.query<{ id: string }>(
+      "SELECT id FROM circles WHERE slug='family'")).rows;
+    // Direct-insert 105 synthetic active trash rows; each one needs a unique id and name but can
+    // share commit_id. Keep timestamps distinct so ORDER BY dropped_at DESC is deterministic.
+    for (let i = 0; i < 105; i++) {
+      await pg.query(
+        `INSERT INTO circle_trash(id,circle_id,kind,original_table,current_table,trash_name,commit_id,dropped_at,expires_at)
+         VALUES (gen_random_uuid(),$1,'table','syn_' || $2::text,'syn_' || $2::text,'__sc_trash_syn_' || $2::text,$3,
+           now() - ($2::int || ' seconds')::interval, now() + interval '30 days')`,
+        [circleId, i, commitId],
+      );
+    }
+    const feed = await owner('/circles/family/ddl');
+    assert.ok(feed.trash.length <= 100,
+      'trash list is capped at 100 even though 100+ rows are under the window (got ' + feed.trash.length + ')');
+    assert.equal(feed.truncated, true,
+      'response flagged truncated when the raw circle_trash fetch overflowed 100 rows');
   } finally {
     await pg.close();
   }

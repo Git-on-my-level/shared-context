@@ -173,7 +173,7 @@ export async function read(
   sql: string,
   params: unknown[] = [],
   maxCellBytes?: number,
-  { timeoutMs, byteBudget }: { timeoutMs?: number; byteBudget?: number } = {},
+  { deadlineMs, byteBudget }: { deadlineMs?: number; byteBudget?: number } = {},
 ) {
   const first = selected[0];
   const mirror = multi || first.shared_executor;
@@ -185,19 +185,35 @@ export async function read(
       aliases.set(alias, quote('r_' + c.schema_name));
     }
   const statement = guardQuery(sql, aliases);
+  // A shared wall-clock deadline (epoch ms) means EVERY subsequent SQL statement in this read()
+  // runs with statement_timeout set to the remaining budget, not the original full budget. Without
+  // this, Postgres would let each statement — checkAmbiguousTables, checkLegacyViews, the metadata
+  // set_config calls, enter(), and the final SELECT — spend the full budget independently, so a
+  // slow view-check followed by a slow SELECT could spend the budget multiple times.
+  const tick = deadlineMs !== undefined
+    ? async <T>(call: () => Promise<T>): Promise<T> => {
+        const remaining = deadlineMs - Date.now();
+        if (remaining <= 0) {
+          // Emulate Postgres' statement_timeout cancel so the per-table search catch (which keys on
+          // code === '57014') treats a client-side deadline hit exactly like a server-side one.
+          const err = new Error('read: deadline exceeded') as Error & { code: string };
+          err.code = '57014';
+          throw err;
+        }
+        await q(`SET LOCAL statement_timeout = '${Math.max(1, Math.floor(remaining))}ms'`);
+        return await call();
+      }
+    : async <T>(call: () => Promise<T>): Promise<T> => await call();
   try {
-    if (multi) await checkAmbiguousTables(q, selected, statement);
-    const timeout = timeoutMs !== undefined && timeoutMs > 0
-      ? `SET LOCAL statement_timeout = '${Math.max(1, Math.floor(timeoutMs))}ms'`
-      : readTimeout;
-    await q(timeout);
-    await checkLegacyViews(q, selected.map(c => c.schema_name), readTables(sql).map(ref => ref.table));
+    if (multi) await tick(() => checkAmbiguousTables(q, selected, statement));
+    if (deadlineMs === undefined) await q(readTimeout);
+    await tick(() => checkLegacyViews(q, selected.map(c => c.schema_name), readTables(sql).map(ref => ref.table)));
     if (mirror)
-      await q("SELECT set_config('app.read_ids',$1,true)", [selected.map((c) => c.id).join(',')]);
-    await identify(q, p);
-    await enter(q, mirror ? shared : first.role_name, (mirror ? 'r_' : '') + first.schema_name, !mirror);
-    const { bytes: _, row_count, ...result } = await boundRows(q, statement, params,
-      { cellBytes: maxCellBytes, ...(byteBudget !== undefined ? { bytes: byteBudget } : {}) });
+      await tick(() => q("SELECT set_config('app.read_ids',$1,true)", [selected.map((c) => c.id).join(',')]));
+    await tick(() => identify(q, p));
+    await tick(() => enter(q, mirror ? shared : first.role_name, (mirror ? 'r_' : '') + first.schema_name, !mirror));
+    const { bytes: _, row_count, ...result } = await tick(() => boundRows(q, statement, params,
+      { cellBytes: maxCellBytes, ...(byteBudget !== undefined ? { bytes: byteBudget } : {}) }));
     return { ...result, ...(result.truncated ? { matched_at_least: row_count } : {}) };
   } finally {
     // Release role and schema search_path so a later read() in the same transaction starts clean.

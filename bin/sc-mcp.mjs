@@ -431,9 +431,18 @@ async function verifyToken(url, token, { fetchImpl = fetch } = {}) {
         error: redactForMessage(readError?.cause?.code || readError?.message || 'network_error', token) };
     }
     if (!response.ok) {
-      let code;
-      try { code = JSON.parse(text).code; } catch {}
-      return { ok: false, status: response.status, code: typeof code === 'string' ? code : null };
+      // A hostile hub may echo the bearer token inside the JSON error body (`code` or `error`).
+      // Redact every string pulled from the parsed body before it can land in stored state or logs.
+      let code = null;
+      let bodyError = null;
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          if (typeof parsed.code === 'string') code = redactForMessage(parsed.code, token);
+          if (typeof parsed.error === 'string') bodyError = redactForMessage(parsed.error, token);
+        }
+      } catch {}
+      return { ok: false, status: response.status, code, ...(bodyError ? { error: bodyError } : {}) };
     }
     // The server always returns an application/json body with a `user` object. Reject anything
     // that is not a JSON object (truncated, HTML redirect, "OK", empty 200 from an intercepting
@@ -444,22 +453,28 @@ async function verifyToken(url, token, { fetchImpl = fetch } = {}) {
     if (data === null || typeof data !== 'object' || Array.isArray(data)) {
       return { ok: false, status: response.status, code: 'invalid_response', error: 'invalid_response' };
     }
-    // Require one of the expected top-level fields. `user` is on every real /api/me response; a
-    // response that lacks `user` and `token` and `circles` is not from the hub.
-    const hasUser = data.user !== null && typeof data.user === 'object' && !Array.isArray(data.user);
-    const hasToken = data.token !== null && typeof data.token === 'object' && !Array.isArray(data.token);
-    const hasCircles = Array.isArray(data.circles);
-    if (!hasUser && !hasToken && !hasCircles) {
+    // Require BOTH an `Array.isArray(circles)` AND a non-empty identity from either `token.id` or
+    // `user.id`. A `{"circles":[]}` or `{"token":{}}` body is not from the hub and must never
+    // report valid. Reject it as invalid_response before any metadata lands.
+    const hasCirclesArray = Array.isArray(data.circles);
+    const tokenObject = data.token !== null && typeof data.token === 'object' && !Array.isArray(data.token) ? data.token : null;
+    const userObject = data.user !== null && typeof data.user === 'object' && !Array.isArray(data.user) ? data.user : null;
+    const hasValidTokenId = tokenObject && typeof tokenObject.id === 'string' && tokenObject.id.trim().length > 0;
+    const hasValidUserId = userObject && typeof userObject.id === 'string' && userObject.id.trim().length > 0;
+    if (!hasCirclesArray || !(hasValidTokenId || hasValidUserId)) {
       return { ok: false, status: response.status, code: 'invalid_response', error: 'invalid_response' };
     }
-    const tokenInfo = hasToken ? data.token : null;
-    const circleCount = hasCircles ? data.circles.length : null;
+    // Every string pulled from the parsed `/api/me` body is redacted. A compromised hub that echoes
+    // the bearer token inside `label`, `workspace_id` or anywhere else must not land it in the
+    // status report that the caller then prints or saves to disk.
+    const tokenInfo = tokenObject;
+    const circleCount = data.circles.length;
     return {
       ok: true,
       status: response.status,
-      token_label: typeof tokenInfo?.label === 'string' ? tokenInfo.label : null,
+      token_label: typeof tokenInfo?.label === 'string' ? redactForMessage(tokenInfo.label, token) : null,
       token_scopes: Array.isArray(tokenInfo?.scopes) ? tokenInfo.scopes : null,
-      token_workspace_id: typeof tokenInfo?.workspace_id === 'string' ? tokenInfo.workspace_id : null,
+      token_workspace_id: typeof tokenInfo?.workspace_id === 'string' ? redactForMessage(tokenInfo.workspace_id, token) : null,
       allowed_circles: Array.isArray(tokenInfo?.allowed_circle_ids) ? tokenInfo.allowed_circle_ids.length : null,
       accessible_circles: circleCount,
     };

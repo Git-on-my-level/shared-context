@@ -1334,7 +1334,7 @@ async function viewCircle(seq, r) {
       renderPanel();
     };
     actions.push(ddlToggle);
-    api('circles/' + enc(c.slug) + '/ddl')
+    api('circles/' + enc(c.id || c.slug) + '/ddl')
       .then((data) => {
         if (!ddlBadge?.isConnected) return;
         const n = Array.isArray(data?.trash) ? data.trash.length : 0;
