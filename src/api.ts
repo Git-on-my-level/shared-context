@@ -11,7 +11,7 @@ import { lockMembership, offboard, offboardCircle, revokePendingInvites } from '
 import { createWorkspace, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
 import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
 import { withViewRepair } from './schema-refactor.ts';
-import { CommitPreview, read } from './engine.ts';
+import { CommitPreview, read, restoreTrashItem } from './engine.ts';
 import { browse } from './browse.ts';
 import { provisionCircle } from './circles.ts';
 import { decideProposal, listProposals, proposalInput, propose } from './proposals.ts';
@@ -262,6 +262,259 @@ async function readableCircle(c: Ctx, db: Store, p: Principal) {
   return row;
 }
 
+const searchQuery = z.object({
+  q: z.string().trim().min(1).max(200),
+  limit: z.coerce.number().int().min(1).max(50).default(25),
+});
+// User-controlled strings land in a LIKE expression, so escape the pattern wildcards before binding.
+function escapeLike(value: string) {
+  return value.replace(/[\\%_]/g, (char) => '\\' + char);
+}
+// A safe filename component for Content-Disposition, kept to characters browsers accept without quoting.
+function sanitizeForFilename(value: string) {
+  return value.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64) || 'circle';
+}
+async function visibleTables(db: Store, schema: string) {
+  return db.query<{ name: string; columns: { name: string; type: string }[] }>(
+    `SELECT t.relname AS name,
+       json_agg(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod)) ORDER BY a.attnum) AS columns
+     FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
+     JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
+       AND left(lower(a.attname),11)<>'__sc_trash_'
+     WHERE n.nspname=$1 AND t.relkind IN ('r','v')
+       AND left(lower(t.relname),11)<>'__sc_trash_' AND t.relname<>'_commits'
+     GROUP BY t.oid,t.relname ORDER BY t.relname`,
+    [schema],
+  );
+}
+
+type ExportResult = {
+  format: 'shared-context-export/v1';
+  exported_at: string;
+  workspace: string;
+  circle: string;
+  head: number;
+  allow_agent_ddl: boolean;
+  truncated: boolean;
+  tables: Record<string, { columns: string[]; rows: Record<string, unknown>[]; truncated: boolean }>;
+};
+async function buildExport(
+  db: Store, p: Principal, info: { id: string; slug: string; workspace_slug: string; schema_name: string; allow_agent_ddl: boolean; head: number | string },
+  member: Parameters<typeof read>[2][0],
+): Promise<ExportResult> {
+  const tables = await visibleTables(db, info.schema_name);
+  const limitPerTable = 1000;
+  const totalBudget = 4 * 1024 * 1024;
+  const out: ExportResult['tables'] = {};
+  let used = 0;
+  let overallTruncated = false;
+  for (const table of tables) {
+    if (used >= totalBudget) { overallTruncated = true; break; }
+    const result = await read(db.query, p, [member], false,
+      `SELECT * FROM ${'"' + table.name.replaceAll('"', '""') + '"'} LIMIT ${limitPerTable + 1}`);
+    const rows = result.rows.slice(0, limitPerTable) as Record<string, unknown>[];
+    const tableTruncated = result.rows.length > limitPerTable || result.truncated;
+    if (tableTruncated) overallTruncated = true;
+    const entry = { columns: table.columns.map((col) => col.name), rows, truncated: tableTruncated };
+    used += Buffer.byteLength(JSON.stringify(entry));
+    out[table.name] = entry;
+    if (used >= totalBudget) { overallTruncated = true; break; }
+  }
+  return {
+    format: 'shared-context-export/v1',
+    exported_at: new Date().toISOString(),
+    workspace: info.workspace_slug,
+    circle: info.slug,
+    head: Number(info.head),
+    allow_agent_ddl: !!info.allow_agent_ddl,
+    truncated: overallTruncated,
+    tables: out,
+  };
+}
+function exportHeaders(c: Ctx, info: { workspace_slug: string; slug: string; head: number | string }) {
+  c.header('Content-Type', 'application/json; charset=utf-8');
+  c.header('Content-Disposition',
+    'attachment; filename="' + sanitizeForFilename(info.workspace_slug) + '-' +
+    sanitizeForFilename(info.slug) + '-head-' + Number(info.head) + '.json"');
+  c.header('Cache-Control', 'no-store');
+  c.header('X-Content-Type-Options', 'nosniff');
+}
+
+function circleTeamRoutes(app: Hono<Bindings>) {
+  // Human-only view of recent schema-change commits and all restorable trash items in one call,
+  // so the web UI can show a single "schema activity" feed that pairs each drop with its restore button.
+  app.get('/api/circles/:slug/ddl', route(async (c, db, p) => {
+    const row = reader(await circleAccess(c, db, p));
+    const [info] = await db.query<{ slug: string; workspace_slug: string; schema_name: string; allow_agent_ddl: boolean }>(
+      `SELECT c.slug,c.allow_agent_ddl,c.schema_name,w.slug AS workspace_slug FROM circles c
+        JOIN workspaces w ON w.id=c.workspace_id WHERE c.id=$1`, [row.id],
+    );
+    const commits = await db.query<{
+      id: string; head: number | string; message: string; author: string;
+      created_at: string | Date; statements: string[];
+    }>(
+      `SELECT id,seq AS head,message,
+         coalesce(author_agent_label,author_email) AS author,
+         created_at,
+         ARRAY(
+           SELECT regexp_replace(stmt,E'[\\s\\r\\n]+',' ','g')
+           FROM regexp_split_to_table(sql_text,E';\\n') AS stmt
+           WHERE btrim(stmt)<>'' AND (
+             btrim(lower(stmt)) LIKE 'create %' OR btrim(lower(stmt)) LIKE 'alter %' OR
+             btrim(lower(stmt)) LIKE 'drop %'   OR btrim(lower(stmt)) LIKE 'comment %' OR
+             btrim(lower(stmt)) LIKE '-- restore trash %'
+           )
+         ) AS statements
+       FROM commits
+       WHERE circle_id=$1 AND (
+         (schema_changes IS NOT NULL AND (jsonb_array_length(coalesce(schema_changes->'operations','[]'::jsonb))>0
+           OR (schema_changes->>'other_ddl')::boolean))
+         OR sql_text ~* '^[[:space:]]*(create|alter|drop|comment)[[:space:]]'
+         OR sql_text LIKE '-- restore trash %'
+       )
+       ORDER BY seq DESC LIMIT 50`,
+      [row.id],
+    );
+    const trash = await db.query<{
+      id: string; kind: string; original_table: string; current_table: string;
+      original_column: string | null; commit_id: string; created_at: string | Date; expires_at: string | Date;
+    }>(
+      `SELECT id,kind,original_table,current_table,original_column,commit_id,
+         dropped_at AS created_at,expires_at
+       FROM circle_trash WHERE circle_id=$1
+         AND restored_at IS NULL AND purged_at IS NULL AND expires_at>now()
+       ORDER BY dropped_at DESC,id`, [row.id],
+    );
+    return {
+      circle: info.slug,
+      workspace_slug: info.workspace_slug,
+      allow_agent_ddl: !!info.allow_agent_ddl,
+      ddl_commits: commits.map((row) => ({
+        id: row.id,
+        head: Number(row.head),
+        message: row.message,
+        author: row.author,
+        created_at: new Date(row.created_at).toISOString(),
+        statements: (row.statements ?? []).slice(0, 20).map((s) => s.length > 400 ? s.slice(0, 400) + '…' : s),
+      })),
+      trash: trash.map((row) => ({
+        id: row.id,
+        kind: row.kind,
+        original_table: row.original_table,
+        current_table: row.current_table,
+        original_column: row.original_column,
+        commit_id: row.commit_id,
+        created_at: new Date(row.created_at).toISOString(),
+        expires_at: new Date(row.expires_at).toISOString(),
+      })),
+    };
+  }, 200, true));
+
+  app.post('/api/circles/:slug/trash/:trashId/restore', route(async (c, db, p, outbox) => {
+    const row = await circleAccess(c, db, p);
+    check(row.role === 'owner' || row.role === 'editor', 403, 'Write access to this circle required');
+    await lockActiveCircle(db.query, row.id);
+    const trashId = id.parse(c.req.param('trashId'));
+    const member = found((await db.memberships(p, true)).find((m) => m.id === row.id));
+    const { commit, restored } = await restoreTrashItem(db.query, member, p, trashId);
+    await queueCommitWebhooks(db.query, outbox, [
+      { circle_id: row.id, commit_id: commit.commit_id, token_id: null, user_id: p.user.id },
+    ], !!c.var.eventTransport);
+    c.var.usage.commits = 1;
+    return { ok: true, restored, commit_id: commit.commit_id, head: commit.head };
+  }));
+
+  // Bounded cross-table ILIKE search. Only the first visible match per row is returned; wildcard
+  // characters in q are escaped before binding, and each table runs its own bounded read under the
+  // caller's read-only role, so the 32 KiB response envelope is enforced the same way as query.
+  app.get('/api/circles/:slug/search', route(async (c, db, p) => {
+    const row = reader(await circleAccess(c, db, p));
+    const { q, limit } = searchQuery.parse({ q: c.req.query('q'), limit: c.req.query('limit') });
+    const member = found((await db.memberships(p, true)).find((m) => m.id === row.id));
+    const tables = await visibleTables(db, row.schema_name);
+    const pattern = '%' + escapeLike(q) + '%';
+    const matches: { table: string; matched_column: string; snippet: string; row: Record<string, unknown> }[] = [];
+    const previewBudget = 300;
+    let truncated = false;
+    for (const table of tables) {
+      if (matches.length >= limit) { truncated = true; break; }
+      const textColumns = table.columns.filter((col) =>
+        /^(text$|text\b|character|varchar|character varying|citext|uuid$|name$|json|jsonb)/i.test(col.type));
+      if (!textColumns.length) continue;
+      const remaining = Math.min(limit - matches.length, 50);
+      const quotedTable = '"' + table.name.replaceAll('"', '""') + '"';
+      const matchExpr = textColumns
+        .map((col) => '"' + col.name.replaceAll('"', '""') + "\"::text ILIKE $1 ESCAPE '\\'")
+        .join(' OR ');
+      try {
+        const result = await read(db.query, p, [member], false,
+          `SELECT * FROM ${quotedTable} WHERE ${matchExpr} LIMIT ${remaining + 1}`,
+          [pattern],
+        );
+        for (const r of result.rows.slice(0, remaining)) {
+          if (matches.length >= limit) { truncated = true; break; }
+          const rowData = r as Record<string, unknown>;
+          const hitColumn = textColumns.find((col) => {
+            const value = rowData[col.name];
+            if (value === null || value === undefined) return false;
+            const text = typeof value === 'string' ? value : JSON.stringify(value);
+            return text.toLowerCase().includes(q.toLowerCase());
+          }) ?? textColumns[0];
+          const rawValue = rowData[hitColumn.name];
+          const rawText = typeof rawValue === 'string' ? rawValue :
+            rawValue === null || rawValue === undefined ? '' : JSON.stringify(rawValue);
+          const needle = rawText.toLowerCase().indexOf(q.toLowerCase());
+          const start = Math.max(0, needle - 40);
+          const snippetRaw = rawText.slice(start, start + previewBudget);
+          const snippet = (start > 0 ? '…' : '') + snippetRaw + (start + previewBudget < rawText.length ? '…' : '');
+          matches.push({ table: table.name, matched_column: hitColumn.name, snippet, row: rowData });
+        }
+        if (result.rows.length > remaining || result.truncated) truncated = true;
+      } catch (error) {
+        // A corrupt view or missing column should not take down the whole search.
+        if (error instanceof Error && 'code' in error && typeof error.code === 'string' &&
+            /^(?:42|2B)/.test(error.code)) continue;
+        throw error;
+      }
+    }
+    return { circle: row.slug, query: q, matches, truncated };
+  }, 200, true));
+
+  const exportInfoSql =
+    `SELECT c.id,c.slug,c.allow_agent_ddl,c.schema_name,w.slug AS workspace_slug,
+       coalesce((SELECT seq FROM commits WHERE id=c.head_commit_id),0) AS head
+     FROM circles c JOIN workspaces w ON w.id=c.workspace_id WHERE c.id=$1`;
+  // Bulk, read-only snapshot of visible user tables with a strict size budget and sanitized
+  // filename. Available to any agent token or human with circle read access.
+  app.get('/api/circles/:slug/export', async (c) => {
+    const slugKey = circleKey.parse(c.req.param('slug'));
+    const useToken = /^Bearer /i.test(c.req.header('authorization') ?? '');
+    const { payload, info, principal } = await withViewRepair(c.var.db, async (db) => {
+      const p = useToken ? await bearer(c, db) : await human(c, db);
+      let member;
+      let info;
+      if (useToken) {
+        const memberships = await db.memberships(p, true);
+        const circle = resolveCircle(memberships, slugKey, { agent: p.agent!, memberships });
+        check(p.agent!.scopes.includes('read'), 403, 'Read scope required');
+        c.var.usage.workspace_id = circle.workspace_id;
+        c.var.usage.circle_id = circle.id;
+        member = circle;
+        [info] = await db.query<{ id: string; slug: string; workspace_slug: string; schema_name: string; allow_agent_ddl: boolean; head: number | string }>(exportInfoSql, [circle.id]);
+      } else {
+        const row = reader(await circleAccess(c, db, p, slugKey));
+        member = found((await db.memberships(p, true)).find((m) => m.id === row.id));
+        [info] = await db.query<{ id: string; slug: string; workspace_slug: string; schema_name: string; allow_agent_ddl: boolean; head: number | string }>(exportInfoSql, [row.id]);
+      }
+      const payload = await buildExport(db, p, info, member);
+      return { payload, info, principal: p };
+    }, true);
+    scheduleUsage(c, principal);
+    exportHeaders(c, info);
+    return c.json(payload);
+  });
+}
+
 export function api(app: Hono<Bindings>) {
   circleWebhookRoutes(app);
   app.get('/api/circles/:slug/files', either(
@@ -278,8 +531,8 @@ export function api(app: Hono<Bindings>) {
       ...circleQuery.parse(await c.req.json()), circle: circleKey.parse(c.req.param('slug')),
     })),
     route(async (c, db, p) => {
-      const { sql, params } = circleQuery.parse(await c.req.json());
-      return { ...await read(db.query, p, [await readableCircle(c, db, p)], false, sql, params), untrusted_content: true };
+      const { sql, params, max_cell_bytes } = circleQuery.parse(await c.req.json());
+      return { ...await read(db.query, p, [await readableCircle(c, db, p)], false, sql, params, max_cell_bytes), untrusted_content: true };
     }, 200, true),
   ));
   // Rows are for circle members only. Workspace admins outside the circle get 403, as on the other data routes.
@@ -291,6 +544,7 @@ export function api(app: Hono<Bindings>) {
   app.post('/api/circles/:slug/commit', viaToken(async (hub, c) => hub.commit({
     ...circleCommit.parse(await c.req.json()), circle: circleKey.parse(c.req.param('slug')),
   })));
+  circleTeamRoutes(app);
   app.post('/api/proposals', route(async (c, db, p) => propose(db, p, proposalInput.parse(await c.req.json()), c.var.usage)));
   app.get(scope + '/proposals', scoped(async (c, db, p, w) => {
     const { limit, offset } = adminPage.parse({ limit: c.req.query('limit') ?? 50, offset: c.req.query('offset') });

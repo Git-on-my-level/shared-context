@@ -156,6 +156,7 @@ export const query = z.strictObject({
   circles: z.array(circleKey).min(1).max(100).optional(),
   sql,
   params: sqlParams,
+  max_cell_bytes: z.int().min(256).max(28672).optional(),
 });
 const expectedHead = z.union([
   z.int().min(0),

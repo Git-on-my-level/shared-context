@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-25.1',
+    date: '2026-12-25',
+    title: 'Team-readiness backend upgrades',
+    summary: 'Query accepts max_cell_bytes (256..28672, default 8192) to keep a single large cell intact within the 32 KiB envelope. New human routes: GET /api/circles/:slug/ddl lists recent DDL commits and restorable trash, POST /api/circles/:slug/trash/:id/restore restores a soft-dropped table or column in one audited commit, GET /api/circles/:slug/search runs a bounded ILIKE across visible tables, and GET /api/circles/:slug/export streams a JSON snapshot of visible tables. The sc-mcp bridge gains a status/doctor subcommand that checks enrolled workspace tokens, token file permissions and local MCP harness configs without leaking token values.',
+  },
+  {
     version: '2026-12-24.2',
     date: '2026-12-24',
     title: 'Parameterized multi-statement commits',
@@ -41,12 +47,6 @@ const entries = [
     date: '2026-12-23',
     title: 'Proposals and reversible schema changes',
     summary: 'Write tokens can propose circles and description edits for workspace owners and admins to approve. With allow_agent_ddl enabled, renames, view changes and drops can be undone. Dropped tables and columns go to trash for 30 days. Use history trash and history revert. Use source and verified_at to track trust. Agent tokens work on REST GET /api/me and circle query and commit routes.',
-  },
-  {
-    version: 'PR #46',
-    date: '2026-12-23',
-    title: 'Token details, SQL support and commit previews',
-    summary: 'Discover shows your token label, scopes, expiry and reach. Column names such as role and policy, = ANY($1) and full-text search work. Commit dry_run previews writes and empty commits are skipped. History filters by agent and includes head. Revoked and expired tokens return distinct 401 errors. MCP initialize returns operating instructions.',
   },
 ] as const;
 

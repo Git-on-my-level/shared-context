@@ -626,7 +626,7 @@ export async function context(
       check(!input.circle || !input.circles, 400, 'Use circle or circles');
       const selected = input.circles?.map((k) => select(k)) ?? [select(input.circle)];
       const tags = selected.map((c) => provenance(c));
-      const result = await read(q, p, selected, !!input.circles, input.sql, input.params);
+      const result = await read(q, p, selected, !!input.circles, input.sql, input.params, input.max_cell_bytes);
       track(() => {
         // Unqualified names resolve in the first circle; slug_with_underscores.table in a listed one.
         const bySlug = new Map(selected.map((c) => [c.slug.replaceAll('-', '_'), c]));
