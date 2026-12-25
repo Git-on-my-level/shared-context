@@ -473,7 +473,9 @@ async function verifyToken(url, token, { fetchImpl = fetch } = {}) {
       ok: true,
       status: response.status,
       token_label: typeof tokenInfo?.label === 'string' ? redactForMessage(tokenInfo.label, token) : null,
-      token_scopes: Array.isArray(tokenInfo?.scopes) ? tokenInfo.scopes : null,
+      token_scopes: Array.isArray(tokenInfo?.scopes)
+        ? tokenInfo.scopes.filter((s) => typeof s === 'string').map((s) => redactForMessage(s, token))
+        : null,
       token_workspace_id: typeof tokenInfo?.workspace_id === 'string' ? redactForMessage(tokenInfo.workspace_id, token) : null,
       allowed_circles: Array.isArray(tokenInfo?.allowed_circle_ids) ? tokenInfo.allowed_circle_ids.length : null,
       accessible_circles: circleCount,

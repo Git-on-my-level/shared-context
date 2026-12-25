@@ -201,6 +201,11 @@ export async function read(
           throw err;
         }
         await q(`SET LOCAL statement_timeout = '${Math.max(1, Math.floor(remaining))}ms'`);
+        if (deadlineMs - Date.now() <= 0) {
+          const err = new Error('read: deadline exceeded') as Error & { code: string };
+          err.code = '57014';
+          throw err;
+        }
         return await call();
       }
     : async <T>(call: () => Promise<T>): Promise<T> => await call();
