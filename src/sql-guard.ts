@@ -408,6 +408,97 @@ export function hasSchemaStatements(sql: string) {
   }
 }
 
+// Split a SQL batch into the source text of each statement, respecting string literals, dollar
+// quoting and comments. Used by the DDL feed to inspect each statement independently, instead of
+// a naive regexp on `;\n` that misclassifies `';'` inside a literal. Legacy or malformed entries
+// fall back to one block for the whole input.
+export function splitStatementTexts(sql: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i];
+    if (ch === "'") {
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") { i += 2; continue; }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === '"') {
+          if (sql[i + 1] === '"') { i += 2; continue; }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '-' && sql[i + 1] === '-') {
+      i += 2;
+      while (i < sql.length && sql[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && sql[i + 1] === '*') {
+      i += 2;
+      while (i < sql.length && !(sql[i] === '*' && sql[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    if (ch === '$') {
+      dollarQuote.lastIndex = i;
+      const open = dollarQuote.exec(sql)?.[0];
+      if (open) {
+        const body = i + open.length;
+        const close = sql.indexOf(open, body);
+        if (close === -1) { i = sql.length; continue; }
+        i = close + open.length;
+        continue;
+      }
+    }
+    if (ch === ';') {
+      const piece = sql.slice(start, i);
+      if (piece.trim()) out.push(piece);
+      start = i + 1;
+    }
+    i++;
+  }
+  const tail = sql.slice(start);
+  if (tail.trim()) out.push(tail);
+  return out;
+}
+
+// First non-comment, non-whitespace keyword, lowercased. Empty if none (comment-only or blank).
+export function firstKeyword(statement: string): string {
+  let i = 0;
+  while (i < statement.length) {
+    const ch = statement[i];
+    if (/\s/.test(ch)) { i++; continue; }
+    if (ch === '-' && statement[i + 1] === '-') {
+      i += 2;
+      while (i < statement.length && statement[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && statement[i + 1] === '*') {
+      i += 2;
+      while (i < statement.length && !(statement[i] === '*' && statement[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    const match = /^[A-Za-z_][A-Za-z_0-9]*/.exec(statement.slice(i));
+    return match ? match[0].toLowerCase() : '';
+  }
+  return '';
+}
+
 export function hasSelectWildcard(sql: string) {
   return split(sql).some((parts) => {
     const selectLists = new Set<number>();

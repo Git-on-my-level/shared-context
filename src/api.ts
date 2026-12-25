@@ -1,6 +1,8 @@
 import type { Hono } from 'hono';
 import { agentBearer, authorizeGrant, bearer, hasSessionCookie, human, issue, type Bindings, type Ctx } from './auth.ts';
+import { clipText, jsonBytes, largestFit, LIST_BYTES } from './bounds.ts';
 import { context, discoverCircles, historyDiff, listFiles, visible, type Hub } from './context.ts';
+import { firstKeyword, splitStatementTexts } from './sql-guard.ts';
 import {
   changes, multiChanges, createWebhook, deleteWebhook, formatWebhook, getWebhook, listWebhooks, queueCommitWebhooks,
   scheduleWebhooks,
@@ -11,7 +13,7 @@ import { lockMembership, offboard, offboardCircle, revokePendingInvites } from '
 import { createWorkspace, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
 import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
 import { withViewRepair } from './schema-refactor.ts';
-import { CommitPreview, read } from './engine.ts';
+import { CommitPreview, read, restoreTrashItem } from './engine.ts';
 import { browse } from './browse.ts';
 import { provisionCircle } from './circles.ts';
 import { decideProposal, listProposals, proposalInput, propose } from './proposals.ts';
@@ -19,7 +21,7 @@ import { createProjection, boundProjections, formatProjection, revokeProjection,
 import { seedSql, templateList, templateName, templates } from './templates.ts';
 import { z } from 'zod';
 import {
-  commit, discover, changesInput, validChangesSelection, circleInput, circleKey, resolveCircle, lockActiveCircle, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
+  commit, discover, changesInput, validChangesSelection, circleInput, circleKey, reaches, resolveCircle, lockActiveCircle, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
   fileList, query, scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
@@ -262,6 +264,419 @@ async function readableCircle(c: Ctx, db: Store, p: Principal) {
   return row;
 }
 
+const searchQuery = z.object({
+  q: z.string().trim().min(1).max(200),
+  limit: z.coerce.number().int().min(1).max(50).default(25),
+});
+// User-controlled strings land in a LIKE expression, so escape the pattern wildcards before binding.
+function escapeLike(value: string) {
+  return value.replace(/[\\%_]/g, (char) => '\\' + char);
+}
+// A safe filename component for Content-Disposition, kept to characters browsers accept without quoting.
+function sanitizeForFilename(value: string) {
+  return value.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64) || 'circle';
+}
+async function visibleTables(db: Store, schema: string) {
+  return db.query<{ name: string; columns: { name: string; type: string }[] }>(
+    `SELECT t.relname AS name,
+       json_agg(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod)) ORDER BY a.attnum) AS columns
+     FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
+     JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
+       AND left(lower(a.attname),11)<>'__sc_trash_'
+     WHERE n.nspname=$1 AND t.relkind IN ('r','v')
+       AND left(lower(t.relname),11)<>'__sc_trash_' AND t.relname<>'_commits'
+     GROUP BY t.oid,t.relname ORDER BY t.relname`,
+    [schema],
+  );
+}
+
+type ExportResult = {
+  format: 'shared-context-export/v1';
+  exported_at: string;
+  workspace: string;
+  circle: string;
+  head: number;
+  allow_agent_ddl: boolean;
+  truncated: boolean;
+  tables: Record<string, { columns: string[]; rows: Record<string, unknown>[]; truncated: boolean; error?: string }>;
+};
+async function buildExport(
+  db: Store, p: Principal, info: { id: string; slug: string; workspace_slug: string; schema_name: string; allow_agent_ddl: boolean; head: number | string },
+  member: Parameters<typeof read>[2][0],
+): Promise<ExportResult> {
+  const tables = await visibleTables(db, info.schema_name);
+  const limitPerTable = 1000;
+  const totalBudget = 4 * 1024 * 1024;
+  const out: ExportResult['tables'] = {};
+  let used = 0;
+  let overallTruncated = false;
+  // Wrap each per-table read in a SAVEPOINT. A broken view, a missing column, or a statement_timeout
+  // during the read raises the transaction to an aborted state on real PostgreSQL. Rolling back to
+  // the savepoint lets the remaining tables continue to export; the failing table lands with
+  // `{ rows: [], truncated: true, error: 'read_failed' }` and the top-level truncated flag is set.
+  for (const table of tables) {
+    if (used >= totalBudget) { overallTruncated = true; break; }
+    const columns = table.columns.map((col) => col.name);
+    let entry: { columns: string[]; rows: Record<string, unknown>[]; truncated: boolean; error?: string };
+    await db.query('SAVEPOINT sc_export_table');
+    let released = false;
+    try {
+      const result = await read(db.query, p, [member], false,
+        `SELECT * FROM ${'"' + table.name.replaceAll('"', '""') + '"'} LIMIT ${limitPerTable + 1}`);
+      await db.query('RELEASE SAVEPOINT sc_export_table');
+      released = true;
+      const rows = result.rows.slice(0, limitPerTable) as Record<string, unknown>[];
+      const tableTruncated = result.rows.length > limitPerTable || result.truncated;
+      if (tableTruncated) overallTruncated = true;
+      entry = { columns, rows, truncated: tableTruncated };
+    } catch (error) {
+      if (!released) {
+        await db.query('ROLLBACK TO SAVEPOINT sc_export_table').catch(() => {});
+        await db.query('RELEASE SAVEPOINT sc_export_table').catch(() => {});
+      }
+      const code = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : '';
+      // 42 = undefined/syntax; 2B = dependency; 22 = data exception (bad cast); 57014 = statement_timeout.
+      if (!/^(?:42|2B|22)/.test(code) && code !== '57014') throw error;
+      overallTruncated = true;
+      entry = { columns, rows: [], truncated: true, error: 'read_failed' };
+    }
+    used += Buffer.byteLength(JSON.stringify(entry));
+    out[table.name] = entry;
+    if (used >= totalBudget) { overallTruncated = true; break; }
+  }
+  return {
+    format: 'shared-context-export/v1',
+    exported_at: new Date().toISOString(),
+    workspace: info.workspace_slug,
+    circle: info.slug,
+    head: Number(info.head),
+    allow_agent_ddl: !!info.allow_agent_ddl,
+    truncated: overallTruncated,
+    tables: out,
+  };
+}
+function exportHeaders(c: Ctx, info: { workspace_slug: string; slug: string; head: number | string }) {
+  c.header('Content-Type', 'application/json; charset=utf-8');
+  c.header('Content-Disposition',
+    'attachment; filename="' + sanitizeForFilename(info.workspace_slug) + '-' +
+    sanitizeForFilename(info.slug) + '-head-' + Number(info.head) + '.json"');
+  c.header('Cache-Control', 'no-store');
+  c.header('X-Content-Type-Options', 'nosniff');
+}
+
+const DDL_STATEMENT_LIMIT = 400;
+const DDL_STATEMENTS_PER_COMMIT = 20;
+const DDL_KEYWORDS = new Set(['create', 'alter', 'drop', 'comment']);
+
+type DdlFeedCommit = {
+  id: string; head: number | string; message: string; author: string;
+  created_at: string | Date; sql_text: string; schema_changes: Record<string, unknown> | null;
+};
+type DdlFeedTrashRow = {
+  id: string; kind: string; original_table: string; current_table: string;
+  original_column: string | null; commit_id: string; created_at: string | Date; expires_at: string | Date;
+};
+type DdlFeedInfo = { slug: string; workspace_slug: string; allow_agent_ddl: boolean };
+
+// Pick the DDL-looking statements from one commit's sql_text, preserving each statement's source
+// text (one-lined and clipped). A trash restore marker (`-- restore trash <uuid>`) is treated as
+// one virtual statement so the feed shows it alongside real DDL, but ONLY when the sql_text
+// contains no other real statements: a leading `-- restore trash x` comment must NEVER let a DML
+// batch like `-- restore trash x\nINSERT INTO ...` publish unsplit DML as DDL.
+function ddlStatementsOf(sqlText: string): string[] {
+  if (!sqlText) return [];
+  let pieces: string[];
+  try { pieces = splitStatementTexts(sqlText); }
+  catch { pieces = [sqlText]; }
+  const out: string[] = [];
+  let hasRealStatement = false;
+  for (const piece of pieces) {
+    const keyword = firstKeyword(piece);
+    // Comment-only or whitespace-only pieces don't count as real statements.
+    if (!keyword) continue;
+    hasRealStatement = true;
+    if (!DDL_KEYWORDS.has(keyword)) continue;
+    const flattened = piece.replace(/[\s\r\n]+/g, ' ').trim();
+    if (flattened) out.push(flattened);
+  }
+  // The restore-trash marker is a synthetic DDL label ONLY when the sql_text has no other real
+  // statement — the commit carries just the `-- restore trash <uuid>` comment, and the actual
+  // restore work is executed through the engine's structured restore path, not as sql_text.
+  if (out.length === 0 && !hasRealStatement && /^\s*-- restore trash /i.test(sqlText)) {
+    const line = sqlText.replace(/[\s\r\n]+/g, ' ').trim();
+    if (line) out.push(line);
+  }
+  return out;
+}
+
+function buildDdlFeed(info: DdlFeedInfo, commits: DdlFeedCommit[], trash: DdlFeedTrashRow[], trashOverflow = false) {
+  // Keep every statement string clipped to a bounded size so one 1 MiB DDL blob cannot flood the
+  // response. Final envelope is bounded below with largestFit.
+  const allCommits = commits
+    .map((row) => {
+      const statements = ddlStatementsOf(row.sql_text)
+        .slice(0, DDL_STATEMENTS_PER_COMMIT)
+        .map((s) => clipText(s, DDL_STATEMENT_LIMIT) + (s.length > DDL_STATEMENT_LIMIT ? '…' : ''));
+      if (!statements.length) return null;
+      return {
+        id: row.id,
+        head: Number(row.head),
+        message: row.message,
+        author: row.author,
+        created_at: new Date(row.created_at).toISOString(),
+        statements,
+      };
+    })
+    .filter((r): r is NonNullable<typeof r> => r !== null);
+  const allTrash = trash.map((row) => ({
+    id: row.id,
+    kind: row.kind,
+    original_table: row.original_table,
+    current_table: row.current_table,
+    original_column: row.original_column,
+    commit_id: row.commit_id,
+    created_at: new Date(row.created_at).toISOString(),
+    expires_at: new Date(row.expires_at).toISOString(),
+  }));
+  const envelope = {
+    circle: info.slug,
+    workspace_slug: info.workspace_slug,
+    allow_agent_ddl: !!info.allow_agent_ddl,
+  };
+  // Keep the whole DDL feed response under LIST_BYTES (32 KiB). Trim commits first (newest kept),
+  // then trash. truncated is true whenever either list was clipped, OR the SQL caller already
+  // trimmed its trash fetch (trashOverflow) because there were more than 100 rows under the window.
+  const fits = (nCommits: number, nTrash: number) =>
+    jsonBytes({
+      ...envelope,
+      ddl_commits: allCommits.slice(0, nCommits),
+      trash: allTrash.slice(0, nTrash),
+      truncated: nCommits < allCommits.length || nTrash < allTrash.length || trashOverflow,
+    }) <= LIST_BYTES;
+  const nCommits = largestFit(allCommits.length, (n) => fits(n, allTrash.length));
+  const nTrash = largestFit(allTrash.length, (n) => fits(nCommits, n));
+  const truncated = nCommits < allCommits.length || nTrash < allTrash.length || trashOverflow;
+  return {
+    ...envelope,
+    ddl_commits: allCommits.slice(0, nCommits),
+    trash: allTrash.slice(0, nTrash),
+    truncated,
+  };
+}
+
+function circleTeamRoutes(app: Hono<Bindings>) {
+  // Human-only view of recent schema-change commits and all restorable trash items in one call,
+  // so the web UI can show a single "schema activity" feed that pairs each drop with its restore button.
+  app.get('/api/circles/:slug/ddl', route(async (c, db, p) => {
+    const row = reader(await circleAccess(c, db, p));
+    const [info] = await db.query<{ slug: string; workspace_slug: string; schema_name: string; allow_agent_ddl: boolean }>(
+      `SELECT c.slug,c.allow_agent_ddl,c.schema_name,w.slug AS workspace_slug FROM circles c
+        JOIN workspaces w ON w.id=c.workspace_id WHERE c.id=$1`, [row.id],
+    );
+    // Fetch the raw sql_text and classify each statement in TypeScript, not with a `;\n` regexp
+    // that would misclassify a semicolon inside a quoted literal. A commit lands on the feed when
+    // any of its statements is DDL (CREATE/ALTER/DROP/COMMENT), or it is a trash restore marker.
+    const commits = await db.query<{
+      id: string; head: number | string; message: string; author: string;
+      created_at: string | Date; sql_text: string; schema_changes: Record<string, unknown> | null;
+    }>(
+      // Pre-select a superset of commits that MIGHT contain DDL. The TypeScript splitter below
+      // classifies each statement in the batch independently; commits without a real DDL
+      // statement are dropped by ddlStatementsOf().
+      `SELECT id,seq AS head,message,
+         coalesce(author_agent_label,author_email) AS author,
+         created_at,sql_text,schema_changes
+       FROM commits
+       WHERE circle_id=$1 AND (
+         (schema_changes IS NOT NULL AND (jsonb_array_length(coalesce(schema_changes->'operations','[]'::jsonb))>0
+           OR (schema_changes->>'other_ddl')::boolean))
+         OR sql_text ~* '(^|;)[[:space:]]*(create|alter|drop|comment)[[:space:]]'
+         OR sql_text LIKE '-- restore trash %'
+       )
+       ORDER BY seq DESC LIMIT 50`,
+      [row.id],
+    );
+    // Bound the trash fetch at 101 so Postgres never materializes a very large trash list: the
+    // circle can accumulate thousands of trash rows over the 30-day retention window, and the
+    // list is clipped again below to fit LIST_BYTES anyway. 101 is one more than the window, so we
+    // can detect the overflow and set truncated = true.
+    const trashRaw = await db.query<{
+      id: string; kind: string; original_table: string; current_table: string;
+      original_column: string | null; commit_id: string; created_at: string | Date; expires_at: string | Date;
+    }>(
+      `SELECT id,kind,original_table,current_table,original_column,commit_id,
+         dropped_at AS created_at,expires_at
+       FROM circle_trash WHERE circle_id=$1
+         AND restored_at IS NULL AND purged_at IS NULL AND expires_at>now()
+       ORDER BY dropped_at DESC,id LIMIT 101`, [row.id],
+    );
+    const trashOverflow = trashRaw.length > 100;
+    const trash = trashOverflow ? trashRaw.slice(0, 100) : trashRaw;
+    return buildDdlFeed(info, commits, trash, trashOverflow);
+  }, 200, true));
+
+  app.post('/api/circles/:slug/trash/:trashId/restore', route(async (c, db, p, outbox) => {
+    const row = await circleAccess(c, db, p);
+    check(row.role === 'owner' || row.role === 'editor', 403, 'Write access to this circle required');
+    await lockActiveCircle(db.query, row.id);
+    const trashId = id.parse(c.req.param('trashId'));
+    const member = found((await db.memberships(p, true)).find((m) => m.id === row.id));
+    const { commit, restored } = await restoreTrashItem(db.query, member, p, trashId);
+    await queueCommitWebhooks(db.query, outbox, [
+      { circle_id: row.id, commit_id: commit.commit_id, token_id: null, user_id: p.user.id },
+    ], !!c.var.eventTransport);
+    c.var.usage.commits = 1;
+    return { ok: true, restored, commit_id: commit.commit_id, head: commit.head };
+  }));
+
+  // Bounded cross-table ILIKE search. Only the first visible match per row is returned; wildcard
+  // characters in q are escaped before binding, and each table runs its own bounded read under the
+  // caller's read-only role, so the 32 KiB response envelope is enforced the same way as query.
+  app.get('/api/circles/:slug/search', route(async (c, db, p) => {
+    const row = reader(await circleAccess(c, db, p));
+    const { q, limit } = searchQuery.parse({ q: c.req.query('q'), limit: c.req.query('limit') });
+    const member = found((await db.memberships(p, true)).find((m) => m.id === row.id));
+    const tables = await visibleTables(db, row.schema_name);
+    const pattern = '%' + escapeLike(q) + '%';
+    type Match = { table: string; matched_column: string; snippet: string; row: Record<string, unknown> };
+    const matches: Match[] = [];
+    const previewBudget = 300;
+    const envelope = (truncatedFlag: boolean) => ({
+      circle: row.slug,
+      query: q,
+      matches,
+      truncated: truncatedFlag,
+    });
+    // One shared wall-clock budget across all tables and one shared byte budget for the final
+    // response. Per-table reads re-use whatever is left of either budget; neither resets per table.
+    const totalBudgetMs = 2500;
+    const deadline = Date.now() + totalBudgetMs;
+    // `truncated` flags the response as incomplete (recoverable per-table error, over-budget cell,
+    // envelope-cap hit, limit reached, wall-clock expired). `stopScanning` separately decides
+    // whether to stop scanning subsequent tables: a recoverable per-table error (missing column,
+    // broken view, over-budget cell) should set truncated=true but keep scanning the rest, while
+    // the byte-budget cap, the limit, and the wall clock stop the scan outright.
+    let truncated = false;
+    let stopScanning = false;
+    // Wrap each per-table read in a SAVEPOINT. A broken view or missing column raises the
+    // transaction to an aborted state in real Postgres; the ROLLBACK TO SAVEPOINT lets the next
+    // table run without restarting the whole request.
+    for (const table of tables) {
+      if (matches.length >= limit) { truncated = true; stopScanning = true; break; }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) { truncated = true; stopScanning = true; break; }
+      const textColumns = table.columns.filter((col) =>
+        /^(text$|text\b|character|varchar|character varying|citext|uuid$|name$|json|jsonb)/i.test(col.type));
+      if (!textColumns.length) continue;
+      const remaining = Math.min(limit - matches.length, 50);
+      const quotedTable = '"' + table.name.replaceAll('"', '""') + '"';
+      const matchExpr = textColumns
+        .map((col) => '"' + col.name.replaceAll('"', '""') + "\"::text ILIKE $1 ESCAPE '\\'")
+        .join(' OR ');
+      await db.query('SAVEPOINT sc_search_table');
+      let released = false;
+      try {
+        const result = await read(db.query, p, [member], false,
+          `SELECT * FROM ${quotedTable} WHERE ${matchExpr} LIMIT ${remaining + 1}`,
+          [pattern], undefined, { deadlineMs: deadline },
+        );
+        await db.query('RELEASE SAVEPOINT sc_search_table');
+        released = true;
+        for (const r of result.rows.slice(0, remaining)) {
+          if (matches.length >= limit) { truncated = true; stopScanning = true; break; }
+          const rowData = r as Record<string, unknown>;
+          const hitColumn = textColumns.find((col) => {
+            const value = rowData[col.name];
+            if (value === null || value === undefined) return false;
+            const text = typeof value === 'string' ? value : JSON.stringify(value);
+            return text.toLowerCase().includes(q.toLowerCase());
+          }) ?? textColumns[0];
+          const rawValue = rowData[hitColumn.name];
+          const rawText = typeof rawValue === 'string' ? rawValue :
+            rawValue === null || rawValue === undefined ? '' : JSON.stringify(rawValue);
+          const needle = rawText.toLowerCase().indexOf(q.toLowerCase());
+          const start = Math.max(0, needle - 40);
+          const snippetRaw = rawText.slice(start, start + previewBudget);
+          const snippet = (start > 0 ? '…' : '') + snippetRaw + (start + previewBudget < rawText.length ? '…' : '');
+          const candidate: Match = { table: table.name, matched_column: hitColumn.name, snippet, row: rowData };
+          // Enforce the shared 32 KiB envelope across the whole response (snippets, row data,
+          // metadata, everything). Measure against both envelope(false) and envelope(true) because
+          // `"false"` serializes to one byte more than `"true"`; the response must fit regardless of
+          // which boolean the final truncated flag carries.
+          matches.push(candidate);
+          const envelopeBytes = Math.max(jsonBytes(envelope(false)), jsonBytes(envelope(true)));
+          if (envelopeBytes > LIST_BYTES) {
+            matches.pop();
+            truncated = true;
+            stopScanning = true;
+            break;
+          }
+        }
+        if (result.rows.length > remaining || result.truncated) truncated = true;
+      } catch (error) {
+        // A statement_timeout, a corrupt view, or a missing column aborts the transaction in real
+        // Postgres. Roll back the savepoint so the remaining tables can run.
+        if (!released) {
+          await db.query('ROLLBACK TO SAVEPOINT sc_search_table').catch(() => {});
+          await db.query('RELEASE SAVEPOINT sc_search_table').catch(() => {});
+        }
+        const code = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : '';
+        // 42 = undefined/syntax; 2B = dependency; 22 = data exception (bad cast). These are recoverable
+        // per-table failures; mark the response as truncated and keep scanning subsequent tables.
+        if (/^(?:42|2B|22)/.test(code)) { truncated = true; continue; }
+        // 57014 = query_canceled (statement_timeout). The wall-clock is shared across all tables;
+        // if one table ran out the shared budget, the rest cannot do better. Stop scanning.
+        if (code === '57014') { truncated = true; stopScanning = true; break; }
+        throw error;
+      }
+      if (stopScanning) break;
+      if (Date.now() >= deadline) { truncated = true; stopScanning = true; break; }
+    }
+    return envelope(truncated);
+  }, 200, true));
+
+  const exportInfoSql =
+    `SELECT c.id,c.slug,c.allow_agent_ddl,c.schema_name,w.slug AS workspace_slug,
+       coalesce((SELECT seq FROM commits WHERE id=c.head_commit_id),0) AS head
+     FROM circles c JOIN workspaces w ON w.id=c.workspace_id WHERE c.id=$1`;
+  // Bulk, read-only snapshot of visible user tables with a strict size budget and sanitized
+  // filename. Available to any agent token or human with circle read access.
+  app.get('/api/circles/:slug/export', async (c) => {
+    const slugKey = circleKey.parse(c.req.param('slug'));
+    const useToken = /^Bearer /i.test(c.req.header('authorization') ?? '');
+    const { payload, info, principal } = await withViewRepair(c.var.db, async (db) => {
+      const p = useToken ? await bearer(c, db) : await human(c, db);
+      let member;
+      let info;
+      if (useToken) {
+        // Enforce the token's read scope BEFORE resolving a circle, so a write-only token can
+        // never export any circle — not its own, not a sibling.
+        check(p.agent!.scopes.includes('read'), 403, 'Read scope required');
+        const memberships = await db.memberships(p, true);
+        // Only the circles the token actually reaches are candidates. A cross-circle or
+        // cross-workspace handle matched to a membership outside that set falls through
+        // resolveCircle's scope diagnostic to a 403 token_not_scoped (same-workspace) or a 404
+        // (cross-workspace), matching every other agent route.
+        const reachable = memberships.filter((m) => reaches(p.agent!, m));
+        const circle = resolveCircle(reachable, slugKey, { agent: p.agent!, memberships });
+        c.var.usage.workspace_id = circle.workspace_id;
+        c.var.usage.circle_id = circle.id;
+        member = circle;
+        [info] = await db.query<{ id: string; slug: string; workspace_slug: string; schema_name: string; allow_agent_ddl: boolean; head: number | string }>(exportInfoSql, [circle.id]);
+      } else {
+        const row = reader(await circleAccess(c, db, p, slugKey));
+        member = found((await db.memberships(p, true)).find((m) => m.id === row.id));
+        [info] = await db.query<{ id: string; slug: string; workspace_slug: string; schema_name: string; allow_agent_ddl: boolean; head: number | string }>(exportInfoSql, [row.id]);
+      }
+      const payload = await buildExport(db, p, info, member);
+      return { payload, info, principal: p };
+    }, true);
+    scheduleUsage(c, principal);
+    exportHeaders(c, info);
+    return c.json(payload);
+  });
+}
+
 export function api(app: Hono<Bindings>) {
   circleWebhookRoutes(app);
   app.get('/api/circles/:slug/files', either(
@@ -278,8 +693,15 @@ export function api(app: Hono<Bindings>) {
       ...circleQuery.parse(await c.req.json()), circle: circleKey.parse(c.req.param('slug')),
     })),
     route(async (c, db, p) => {
-      const { sql, params } = circleQuery.parse(await c.req.json());
-      return { ...await read(db.query, p, [await readableCircle(c, db, p)], false, sql, params), untrusted_content: true };
+      const { sql, params, max_cell_bytes } = circleQuery.parse(await c.req.json());
+      // The whole serialized response must fit inside LIST_BYTES (32 KiB). Allow for the keys the
+      // route adds on top of read()'s own rows/row_count/truncated/truncated_by/returned so two
+      // large cells totaling just under 32 KiB cannot push the final JSON over the envelope.
+      const envelopeOverhead = jsonBytes({ untrusted_content: true,
+        rows: [], row_count: 0, truncated: true, truncated_by: 'bytes', returned: 0, matched_at_least: 0 });
+      const byteBudget = Math.max(2, LIST_BYTES - envelopeOverhead);
+      return { ...await read(db.query, p, [await readableCircle(c, db, p)], false, sql, params, max_cell_bytes,
+        { byteBudget }), untrusted_content: true };
     }, 200, true),
   ));
   // Rows are for circle members only. Workspace admins outside the circle get 403, as on the other data routes.
@@ -291,6 +713,7 @@ export function api(app: Hono<Bindings>) {
   app.post('/api/circles/:slug/commit', viaToken(async (hub, c) => hub.commit({
     ...circleCommit.parse(await c.req.json()), circle: circleKey.parse(c.req.param('slug')),
   })));
+  circleTeamRoutes(app);
   app.post('/api/proposals', route(async (c, db, p) => propose(db, p, proposalInput.parse(await c.req.json()), c.var.usage)));
   app.get(scope + '/proposals', scoped(async (c, db, p, w) => {
     const { limit, offset } = adminPage.parse({ limit: c.req.query('limit') ?? 50, offset: c.req.query('offset') });

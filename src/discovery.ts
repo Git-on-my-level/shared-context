@@ -26,6 +26,7 @@ export const agentRestRoutes = [
   ['GET', '/api/circles/:slug/changes', 'Circle readers'],
   ['GET', '/api/circles/:slug/history/:commitId', 'Circle readers'],
   ['GET', '/api/circles/:slug/files', 'Circle readers'],
+  ['GET', '/api/circles/:slug/export', 'Circle readers'],
   ['GET', '/api/circles/:slug/webhooks', 'Circle readers and signed-in workspace admins'],
   ['POST', '/api/circles/:slug/webhooks', 'Circle readers'],
   ['DELETE', '/api/circles/:slug/webhooks/:webhookId', 'Creating token, owner or workspace admin with a write-scoped token and circle access, or signed-in creator, owner or workspace admin'],

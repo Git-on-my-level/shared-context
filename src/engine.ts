@@ -3,6 +3,7 @@ import {
   check,
   found,
   id as uuid,
+  lockActiveCircle,
   requireActiveCircle,
   Problem,
   type Circle,
@@ -153,6 +154,15 @@ async function leave(q: Query) {
   await q('RESET ROLE');
   await q('SET LOCAL search_path = public');
 }
+// Return the role, search_path and statement_timeout the transaction started with. The read()
+// helper is called multiple times per transaction (cross-table search, bulk export), so a leaked
+// restricted role and schema-only search_path from the previous call would break the next query
+// on real PostgreSQL. Resetting timeout too keeps every call free to pick its own bound.
+async function resetSession(q: Query) {
+  await q('RESET ROLE');
+  await q('RESET search_path');
+  await q('RESET statement_timeout');
+}
 const readTimeout = "SET LOCAL statement_timeout = '2000ms'";
 
 export async function read(
@@ -162,6 +172,8 @@ export async function read(
   multi: boolean,
   sql: string,
   params: unknown[] = [],
+  maxCellBytes?: number,
+  { deadlineMs, byteBudget }: { deadlineMs?: number; byteBudget?: number } = {},
 ) {
   const first = selected[0];
   const mirror = multi || first.shared_executor;
@@ -173,15 +185,45 @@ export async function read(
       aliases.set(alias, quote('r_' + c.schema_name));
     }
   const statement = guardQuery(sql, aliases);
-  if (multi) await checkAmbiguousTables(q, selected, statement);
-  await q(readTimeout);
-  await checkLegacyViews(q, selected.map(c => c.schema_name), readTables(sql).map(ref => ref.table));
-  if (mirror)
-    await q("SELECT set_config('app.read_ids',$1,true)", [selected.map((c) => c.id).join(',')]);
-  await identify(q, p);
-  await enter(q, mirror ? shared : first.role_name, (mirror ? 'r_' : '') + first.schema_name, !mirror);
-  const { bytes: _, row_count, ...result } = await boundRows(q, statement, params);
-  return { ...result, ...(result.truncated ? { matched_at_least: row_count } : {}) };
+  // A shared wall-clock deadline (epoch ms) means EVERY subsequent SQL statement in this read()
+  // runs with statement_timeout set to the remaining budget, not the original full budget. Without
+  // this, Postgres would let each statement — checkAmbiguousTables, checkLegacyViews, the metadata
+  // set_config calls, enter(), and the final SELECT — spend the full budget independently, so a
+  // slow view-check followed by a slow SELECT could spend the budget multiple times.
+  const tick = deadlineMs !== undefined
+    ? async <T>(call: () => Promise<T>): Promise<T> => {
+        const remaining = deadlineMs - Date.now();
+        if (remaining <= 0) {
+          // Emulate Postgres' statement_timeout cancel so the per-table search catch (which keys on
+          // code === '57014') treats a client-side deadline hit exactly like a server-side one.
+          const err = new Error('read: deadline exceeded') as Error & { code: string };
+          err.code = '57014';
+          throw err;
+        }
+        await q(`SET LOCAL statement_timeout = '${Math.max(1, Math.floor(remaining))}ms'`);
+        if (deadlineMs - Date.now() <= 0) {
+          const err = new Error('read: deadline exceeded') as Error & { code: string };
+          err.code = '57014';
+          throw err;
+        }
+        return await call();
+      }
+    : async <T>(call: () => Promise<T>): Promise<T> => await call();
+  try {
+    if (multi) await tick(() => checkAmbiguousTables(q, selected, statement));
+    if (deadlineMs === undefined) await q(readTimeout);
+    await tick(() => checkLegacyViews(q, selected.map(c => c.schema_name), readTables(sql).map(ref => ref.table)));
+    if (mirror)
+      await tick(() => q("SELECT set_config('app.read_ids',$1,true)", [selected.map((c) => c.id).join(',')]));
+    await tick(() => identify(q, p));
+    await tick(() => enter(q, mirror ? shared : first.role_name, (mirror ? 'r_' : '') + first.schema_name, !mirror));
+    const { bytes: _, row_count, ...result } = await tick(() => boundRows(q, statement, params,
+      { cellBytes: maxCellBytes, ...(byteBudget !== undefined ? { bytes: byteBudget } : {}) }));
+    return { ...result, ...(result.truncated ? { matched_at_least: row_count } : {}) };
+  } finally {
+    // Release role and schema search_path so a later read() in the same transaction starts clean.
+    await resetSession(q).catch(() => {});
+  }
 }
 
 async function checkAmbiguousTables(q: Query, circles: Circle[], statement: string) {
@@ -461,14 +503,14 @@ const marker = (bytes: number) => ({ $truncated_bytes: bytes });
 const isMarker = (value: unknown) =>
   typeof value === 'object' && value !== null && '$truncated_bytes' in value;
 
-function boundedColumn(value: string) {
+function boundedColumn(value: string, cellBytes = COLUMN_BYTES) {
   const size = `octet_length(${value}::text)`;
-  return `CASE WHEN ${size} > ${COLUMN_BYTES}
+  return `CASE WHEN ${size} > ${cellBytes}
     THEN json_build_object('$truncated_bytes', ${size}) ELSE ${value} END`;
 }
 
-function boundedObject(source: string, visibleOnly = false) {
-  return `coalesce((SELECT json_object_agg(key, ${boundedColumn('value')} ORDER BY position)
+function boundedObject(source: string, visibleOnly = false, cellBytes = COLUMN_BYTES) {
+  return `coalesce((SELECT json_object_agg(key, ${boundedColumn('value', cellBytes)} ORDER BY position)
     FROM json_each(${source}) WITH ORDINALITY AS col(key, value, position)${visibleOnly ? " WHERE left(lower(key),11)<>'__sc_trash_'" : ''}), '{}'::json)`;
 }
 
@@ -507,7 +549,8 @@ async function boundRows(
   q: Query,
   sql: string,
   params: unknown[] | undefined,
-  { rows: rowBudget = RETURNING_ROWS, bytes: byteBudget = RETURNING_BYTES, returning = false } = {},
+  { rows: rowBudget = RETURNING_ROWS, bytes: byteBudget = RETURNING_BYTES, returning = false, cellBytes }:
+    { rows?: number; bytes?: number; returning?: boolean; cellBytes?: number } = {},
 ) {
   // A data-modifying WITH always runs to completion. Count it separately from the bounded sample.
   const prefix = returning ? `WITH sc_returning AS (${sql}) ` : '';
@@ -518,7 +561,7 @@ async function boundRows(
       sum(octet_length(payload)) OVER (ORDER BY seq ROWS UNBOUNDED PRECEDING) <= ${byteBudget})
       THEN payload END AS payload${total}
     FROM (
-      SELECT row_number() OVER () AS seq, ${boundedObject('row_to_json(r.*)')}::text AS payload
+      SELECT row_number() OVER () AS seq, ${boundedObject('row_to_json(r.*)', false, cellBytes)}::text AS payload
       FROM (SELECT * FROM ${source} AS sampled LIMIT ${Math.max(1, rowBudget) + 1}) AS r
     ) AS bounded ORDER BY seq`,
     params,
@@ -926,6 +969,84 @@ export async function recordMetaCommit(q: Query, circleId: string, p: Principal,
   ))[0]);
   const id = await insertCommit(q, circleId, p, meta);
   return advanceHead(q, circleId, id, head_commit_id);
+}
+
+type RestoredItem = { id: string; kind: 'table' | 'column'; original_table: string; original_column: string | null };
+// Restore one circle_trash item as a dedicated audited commit, reusing applyRefactor's checks and
+// serialization so it behaves exactly like a history revert of the original drop.
+export async function restoreTrashItem(
+  q: Query, c: Circle, p: Principal, trashId: string,
+): Promise<{ commit: Written; restored: RestoredItem }> {
+  const initial = await gate(q, c, p, undefined, undefined, false);
+  check(initial.role === 'owner' || initial.role === 'editor', 403, 'Write access required');
+  await lockSchema(q, c.id);
+  await lockActiveCircle(q, c.id);
+  await gate(q, c, p, undefined, undefined, false);
+  const [item] = await q<{ id: string; kind: 'table' | 'column'; original_table: string; current_table: string;
+    original_column: string | null; expired: boolean; restored_at: string | null; purged_at: string | null }>(
+    `SELECT id,kind,original_table,current_table,original_column,
+       expires_at<=now() AS expired,restored_at,purged_at
+     FROM circle_trash WHERE circle_id=$1 AND id=$2 FOR UPDATE`,
+    [c.id, trashId],
+  );
+  check(item, 404, 'Trash item not found');
+  check(!item.restored_at && !item.purged_at && !item.expired, 409, 'This trash item is no longer restorable');
+  const label = item.kind === 'table'
+    ? 'table ' + item.original_table
+    : 'column ' + item.current_table + '.' + item.original_column;
+  const message = 'Restore ' + label;
+  // A legacy trash item can carry a credential-shaped table or column name that would otherwise
+  // re-enter _commits via the restore message or the touched-tables metadata. Scan the restore
+  // commit identifiers and message before any insertCommit write.
+  assertNoSecrets(message, item.original_table, item.current_table, item.original_column);
+  const commitId = await insertCommit(q, c.id, p, {
+    message,
+    sqlText: '-- restore trash ' + trashId,
+    tablesTouched: [item.kind === 'table' ? item.original_table : item.current_table],
+  });
+  await q(
+    "SELECT set_config('app.circle_id',$1,true),set_config('app.commit_id',$2,true),set_config('app.commit_change_count','0',true)",
+    [c.id, commitId],
+  );
+  await identify(q, p);
+  await q("SET LOCAL statement_timeout = '5000ms'");
+  const schema = quote(c.schema_name);
+  if (c.shared_executor) await q(`GRANT USAGE,CREATE ON SCHEMA ${schema} TO ${shared}`);
+  let active: 'raw' | 'visible' | undefined;
+  const executeAs = async (mode: typeof active) => {
+    if (mode === active) return;
+    if (active) await leave(q);
+    if (mode) await enter(q, c.shared_executor ? shared : c.role_name, c.schema_name, mode === 'visible');
+    active = mode;
+  };
+  const change = await applyRefactor(q, c, async (sql: string) => {
+    await executeAs('raw');
+    await q(sql);
+    await executeAs(undefined);
+  }, commitId, item.kind === 'table' ? item.original_table : item.current_table,
+    { kind: 'restore_trash', id: trashId }, false);
+  check(change, 409, 'Trash item could not be restored');
+  await executeAs(undefined);
+  const [{ row_changes_count }] = await q<{ row_changes_count: number }>(
+    'SELECT row_changes_count FROM commits WHERE id=$1', [commitId],
+  );
+  const schemaChanges: SchemaMetadata = {
+    operations: [{ ...change, at: Number(row_changes_count) }],
+    other_ddl: false,
+  };
+  await q('SELECT public.sc_instrument($1)', [c.id]);
+  await q('UPDATE commits SET schema_changes=$1::jsonb WHERE id=$2', [JSON.stringify(schemaChanges), commitId]);
+  if (c.shared_executor) await q(`REVOKE ALL ON SCHEMA ${schema} FROM ${shared}`);
+  await q('SELECT id FROM circles WHERE id=$1 FOR NO KEY UPDATE', [c.id]);
+  const final = await gate(q, c, p, undefined, undefined, false);
+  const out = await advanceHead(q, c.id, commitId, final.head_commit_id);
+  return {
+    commit: out,
+    restored: {
+      id: item.id, kind: item.kind,
+      original_table: item.original_table, original_column: item.original_column,
+    },
+  };
 }
 
 function revertConflict(table: string, pk: string) {

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // sc-mcp: stdio bridge for a Shared Context MCP server (Streamable HTTP).
 // Zero dependencies. Needs Node 18+ (built-in fetch). Source: GET /sc-mcp.mjs on your hub.
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { homedir, hostname } from 'node:os';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { homedir, hostname, platform } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -22,6 +22,8 @@ const HELP = [
   'sc-mcp ' + VERSION + ' - stdio bridge for a Shared Context MCP server',
   '',
   'Usage: sc-mcp [--workspace <handle>] [--token-file <path>] [--url <url>]',
+  '       sc-mcp status [--json] [--offline] [--url <url>] [--config-dir <dir>]',
+  '       sc-mcp doctor   (alias for status)',
   '',
   'Speaks newline-delimited JSON-RPC on stdin/stdout and forwards it to the hub over',
   'Streamable HTTP. Point any stdio MCP client at it, e.g. { "command": "sc-mcp" }.',
@@ -30,6 +32,9 @@ const HELP = [
   '  --url <url>          Hub MCP URL or origin (env SHARED_CONTEXT_URL; default ' + DEFAULT_URL + ')',
   '  --token-file <path>  File holding the token (env SHARED_CONTEXT_TOKEN_FILE)',
   '  --workspace <handle> Use ~/.config/shared-context/<handle>.token (env SHARED_CONTEXT_WORKSPACE)',
+  '  --json               (status only) print the report as JSON',
+  '  --offline            (status only) skip the hub round trip; just inspect local files',
+  '  --config-dir <dir>   (status only) read tokens from this directory instead of ~/.config/shared-context',
   '  --help, --version',
   '',
   'Flags always beat environment variables. Token lookup order:',
@@ -46,11 +51,18 @@ const HELP = [
 /** Parse argv (without node and script). Throws on unknown flags or missing values. */
 function parseArgs(argv) {
   const out = {};
-  const names = { '--url': 'url', '--token-file': 'tokenFile', '--workspace': 'workspace' };
+  // The first positional argument, if present, picks a subcommand.
+  if (argv[0] === 'status' || argv[0] === 'doctor') {
+    out.command = 'status';
+    argv = argv.slice(1);
+  }
+  const names = { '--url': 'url', '--token-file': 'tokenFile', '--workspace': 'workspace', '--config-dir': 'configDir' };
+  const bools = { '--json': 'json', '--offline': 'offline' };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') out.help = true;
     else if (arg === '--version' || arg === '-v') out.version = true;
+    else if (arg in bools) out[bools[arg]] = true;
     else {
       const eq = arg.indexOf('=');
       const flag = eq > 0 ? arg.slice(0, eq) : arg;
@@ -298,6 +310,292 @@ function createBridge({ url, source, write, log, fetchImpl = fetch }) {
   return { handle, idle: async () => { while (inflight.size) await Promise.allSettled([...inflight]); } };
 }
 
+// The directory sc-mcp searches for *.token files, honouring --config-dir and the standard home.
+function tokensDirectory({ configDir, home = homedir() }) {
+  return configDir
+    ? (configDir.startsWith('~/') ? join(home, configDir.slice(2)) : configDir)
+    : join(home, '.config', 'shared-context');
+}
+
+// Report file-mode permissions for a token file. Group- or world-readable tokens are reported.
+function describePermissions(path) {
+  if (platform() === 'win32') return { mode: null, world_readable: false, group_readable: false, safe: true };
+  try {
+    const mode = statSync(path).mode & 0o777;
+    const worldReadable = (mode & 0o004) !== 0;
+    const groupReadable = (mode & 0o040) !== 0;
+    return { mode, world_readable: worldReadable, group_readable: groupReadable, safe: !worldReadable && !groupReadable };
+  } catch {
+    return { mode: null, world_readable: false, group_readable: false, safe: false };
+  }
+}
+
+// Workspace handle from a token file name: strips the .token extension.
+function handleFromFile(name) {
+  return name === 'token' ? '' : name.replace(/\.token$/, '');
+}
+
+// Inspect the local MCP harness configs, read-only. Reports presence of a shared-context* entry.
+function inspectHarnessConfigs({ home = homedir() } = {}) {
+  const out = [];
+  // Claude Code reads ~/.claude.json and ~/.claude-*/.claude.json; a plain file suffices.
+  const claudePaths = [join(home, '.claude.json')];
+  try {
+    for (const name of readdirSync(home)) {
+      if (/^\.claude-/.test(name)) claudePaths.push(join(home, name, '.claude.json'));
+    }
+  } catch {}
+  for (const path of claudePaths) {
+    if (!existsSync(path)) continue;
+    let parsed;
+    try { parsed = JSON.parse(readFileSync(path, 'utf8')); }
+    catch { out.push({ harness: 'claude-code', path, present: false, error: 'invalid JSON' }); continue; }
+    const serversAt = (node) => node && typeof node === 'object'
+      ? (node.mcpServers && typeof node.mcpServers === 'object' ? Object.keys(node.mcpServers) : [])
+      : [];
+    const projects = parsed && typeof parsed === 'object' && parsed.projects && typeof parsed.projects === 'object'
+      ? Object.values(parsed.projects) : [];
+    const all = [...serversAt(parsed), ...projects.flatMap(serversAt)];
+    const names = all.filter((name) => /^(shared[-_ ]?context|sc-mcp)/i.test(name));
+    out.push({ harness: 'claude-code', path, present: names.length > 0, servers: names });
+  }
+  const codex = join(home, '.codex', 'config.toml');
+  if (existsSync(codex)) {
+    let text = '';
+    try { text = readFileSync(codex, 'utf8'); } catch {}
+    const names = [...text.matchAll(/\[\s*mcp_servers\.([\w-]+)\s*\]/g)].map((m) => m[1])
+      .filter((name) => /^(shared[-_ ]?context|sc-mcp)/i.test(name));
+    out.push({ harness: 'codex', path: codex, present: names.length > 0, servers: names });
+  }
+  const gemini = join(home, '.gemini', 'settings.json');
+  if (existsSync(gemini)) {
+    let parsed;
+    try { parsed = JSON.parse(readFileSync(gemini, 'utf8')); } catch { parsed = null; }
+    const servers = parsed && typeof parsed === 'object' && parsed.mcpServers && typeof parsed.mcpServers === 'object'
+      ? Object.keys(parsed.mcpServers).filter((name) => /^(shared[-_ ]?context|sc-mcp)/i.test(name)) : [];
+    out.push({ harness: 'gemini', path: gemini, present: servers.length > 0, servers });
+  }
+  return out;
+}
+
+// A well-formed token has no CR, LF or other control characters: those would smuggle header
+// boundaries into the Authorization header. Reject them before any fetch call.
+function isTokenWellFormed(token) {
+  if (typeof token !== 'string' || token.length === 0 || token.length > 4096) return false;
+  // Control-char scan: U+0000..U+001F and U+007F are all invalid inside an HTTP header value.
+  for (let i = 0; i < token.length; i++) {
+    const code = token.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  return true;
+}
+
+// Strip any leaked token text or Bearer/sc_ prefix from a diagnostic string. Replaces every match
+// with a fixed marker instead of the original bytes, and keeps the message short.
+function redactForMessage(text, ...secrets) {
+  let out = typeof text === 'string' ? text : String(text ?? '');
+  for (const secret of secrets) {
+    if (typeof secret !== 'string' || !secret) continue;
+    const quoted = secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    out = out.replace(new RegExp(quoted, 'g'), '[redacted]');
+  }
+  // Also catch the forms that frequently appear in error text even when the raw secret is not here.
+  out = out.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]');
+  out = out.replace(/\bscb?_[\w-]+/g, '[redacted]');
+  return out.slice(0, 160);
+}
+
+// Verify one token against a hub origin via /api/me. Never echoes the token value in any message,
+// and never passes a malformed token string to fetch (which would raise an Error quoting the raw
+// bytes in its message).
+async function verifyToken(url, token, { fetchImpl = fetch } = {}) {
+  if (!isTokenWellFormed(token)) {
+    return { ok: false, status: null, code: 'invalid_token_format', error: 'invalid_token_format' };
+  }
+  const origin = new URL(url);
+  origin.pathname = origin.pathname.replace(/\/mcp\/?$/, '') + '/api/me';
+  origin.search = '';
+  origin.hash = '';
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetchImpl(origin.toString(), {
+      method: 'GET',
+      headers: { Authorization: 'Bearer ' + token, Accept: 'application/json', 'User-Agent': 'sc-mcp/' + VERSION },
+      signal: controller.signal,
+    });
+    let text = '';
+    try { text = await response.text(); }
+    catch (readError) {
+      return { ok: false, status: response.status, code: 'network_error',
+        error: redactForMessage(readError?.cause?.code || readError?.message || 'network_error', token) };
+    }
+    if (!response.ok) {
+      // A hostile hub may echo the bearer token inside the JSON error body (`code` or `error`).
+      // Redact every string pulled from the parsed body before it can land in stored state or logs.
+      let code = null;
+      let bodyError = null;
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          if (typeof parsed.code === 'string') code = redactForMessage(parsed.code, token);
+          if (typeof parsed.error === 'string') bodyError = redactForMessage(parsed.error, token);
+        }
+      } catch {}
+      return { ok: false, status: response.status, code, ...(bodyError ? { error: bodyError } : {}) };
+    }
+    // The server always returns an application/json body with a `user` object. Reject anything
+    // that is not a JSON object (truncated, HTML redirect, "OK", empty 200 from an intercepting
+    // proxy) so a doctor never reports a bogus 200 as valid.
+    let data;
+    try { data = JSON.parse(text); }
+    catch { return { ok: false, status: response.status, code: 'invalid_response', error: 'invalid_response' }; }
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+      return { ok: false, status: response.status, code: 'invalid_response', error: 'invalid_response' };
+    }
+    // Require BOTH an `Array.isArray(circles)` AND a non-empty identity from either `token.id` or
+    // `user.id`. A `{"circles":[]}` or `{"token":{}}` body is not from the hub and must never
+    // report valid. Reject it as invalid_response before any metadata lands.
+    const hasCirclesArray = Array.isArray(data.circles);
+    const tokenObject = data.token !== null && typeof data.token === 'object' && !Array.isArray(data.token) ? data.token : null;
+    const userObject = data.user !== null && typeof data.user === 'object' && !Array.isArray(data.user) ? data.user : null;
+    const hasValidTokenId = tokenObject && typeof tokenObject.id === 'string' && tokenObject.id.trim().length > 0;
+    const hasValidUserId = userObject && typeof userObject.id === 'string' && userObject.id.trim().length > 0;
+    if (!hasCirclesArray || !(hasValidTokenId || hasValidUserId)) {
+      return { ok: false, status: response.status, code: 'invalid_response', error: 'invalid_response' };
+    }
+    // Every string pulled from the parsed `/api/me` body is redacted. A compromised hub that echoes
+    // the bearer token inside `label`, `workspace_id` or anywhere else must not land it in the
+    // status report that the caller then prints or saves to disk.
+    const tokenInfo = tokenObject;
+    const circleCount = data.circles.length;
+    return {
+      ok: true,
+      status: response.status,
+      token_label: typeof tokenInfo?.label === 'string' ? redactForMessage(tokenInfo.label, token) : null,
+      token_scopes: Array.isArray(tokenInfo?.scopes)
+        ? tokenInfo.scopes.filter((s) => typeof s === 'string').map((s) => redactForMessage(s, token))
+        : null,
+      token_workspace_id: typeof tokenInfo?.workspace_id === 'string' ? redactForMessage(tokenInfo.workspace_id, token) : null,
+      allowed_circles: Array.isArray(tokenInfo?.allowed_circle_ids) ? tokenInfo.allowed_circle_ids.length : null,
+      accessible_circles: circleCount,
+    };
+  } catch (error) {
+    return { ok: false, status: null, code: 'network_error',
+      error: redactForMessage(error?.cause?.code || error?.message || 'network_error', token) };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function runStatus(args, { home = homedir(), env = process.env, fetchImpl = fetch, stdout, stderr } = {}) {
+  const url = args.url ?? normalizeUrl(env.SHARED_CONTEXT_URL || DEFAULT_URL);
+  const dir = tokensDirectory({ configDir: args.configDir, home });
+  const files = [];
+  try {
+    for (const name of readdirSync(dir)) {
+      if (name.endsWith('.token')) files.push(join(dir, name));
+    }
+  } catch {}
+  // Also discover the default `<config-dir>/token` file (if present), matching sc-mcp's own
+  // default token lookup. Without this, a status run would never notice that the default token
+  // file is missing permissions or is otherwise broken.
+  const defaultTokenPath = join(dir, 'token');
+  try {
+    const stat = statSync(defaultTokenPath);
+    if (stat.isFile() && !files.includes(defaultTokenPath)) files.push(defaultTokenPath);
+  } catch {
+    // Not present or not readable at stat time: treat the next readFileSync as the source of truth.
+  }
+  files.sort();
+  const workspaces = [];
+  for (const path of files) {
+    const handle = handleFromFile(path.split('/').pop());
+    let token = null;
+    let readError = null;
+    try { token = readFileSync(path, 'utf8').trim(); }
+    catch (error) { readError = error; }
+    if (readError) {
+      // An unreadable token file is reported as an error, and the status exits non-zero.
+      workspaces.push({ handle, path, readable: false, valid: false, reason: 'unreadable',
+        error: redactForMessage(readError?.cause?.code || readError?.message || 'unreadable', token) });
+      continue;
+    }
+    const permissions = describePermissions(path);
+    if (!token) {
+      workspaces.push({ handle, path, readable: true, valid: false, permissions, reason: 'empty' });
+      continue;
+    }
+    if (!isTokenWellFormed(token)) {
+      // A multi-line or control-character token file is reported as invalid before any fetch so
+      // the raw bytes never land in an error message or in an HTTP header.
+      workspaces.push({ handle, path, readable: true, valid: false, permissions,
+        reason: 'invalid_token_format', hub_code: 'invalid_token_format' });
+      continue;
+    }
+    if (args.offline) {
+      workspaces.push({ handle, path, readable: true, valid: null, permissions, reason: 'offline' });
+      continue;
+    }
+    const verified = await verifyToken(url, token, { fetchImpl });
+    workspaces.push({ handle, path, readable: true, permissions, valid: verified.ok, hub_status: verified.status, hub_code: verified.code ?? null,
+      token_label: verified.token_label ?? null, token_scopes: verified.token_scopes ?? null,
+      token_workspace_id: verified.token_workspace_id ?? null,
+      allowed_circles: verified.allowed_circles ?? null,
+      accessible_circles: verified.accessible_circles ?? null,
+      error: verified.error ? redactForMessage(verified.error, token) : null });
+  }
+  const harnesses = inspectHarnessConfigs({ home });
+  const unsafe = workspaces.some((w) => w.permissions && !w.permissions.safe);
+  const anyUnreadable = workspaces.some((w) => w.readable === false);
+  const anyValid = workspaces.some((w) => args.offline ? w.readable : w.valid === true);
+  const invalid = workspaces.some((w) => w.valid === false && w.readable);
+  const ok = workspaces.length > 0 && !unsafe && !invalid && !anyUnreadable && anyValid;
+  const report = {
+    version: VERSION,
+    url,
+    tokens_dir: dir,
+    workspaces,
+    harnesses,
+    summary: {
+      total_tokens: workspaces.length,
+      valid_tokens: workspaces.filter((w) => w.valid === true).length,
+      invalid_tokens: workspaces.filter((w) => w.valid === false).length,
+      unreadable_tokens: workspaces.filter((w) => w.readable === false).length,
+      unsafe_permissions: workspaces.filter((w) => w.permissions && !w.permissions.safe).length,
+      enrolled_harnesses: harnesses.filter((h) => h.present).length,
+      offline: !!args.offline,
+    },
+    ok,
+  };
+  if (args.json) {
+    stdout.write(JSON.stringify(report, null, 2) + '\n');
+  } else {
+    stdout.write('sc-mcp ' + VERSION + ' status\n');
+    stdout.write('Hub: ' + url + (args.offline ? ' (offline; hub not contacted)' : '') + '\n');
+    stdout.write('Tokens dir: ' + dir + '\n');
+    if (!workspaces.length) stdout.write('No token files found under ' + dir + '\n');
+    for (const w of workspaces) {
+      const label = w.handle || '(default)';
+      const perm = w.permissions && w.permissions.mode !== null
+        ? ' mode=' + w.permissions.mode.toString(8).padStart(3, '0') + (w.permissions.safe ? '' : ' UNSAFE')
+        : '';
+      const state = w.valid === true ? 'valid' : w.valid === null ? 'offline' : 'invalid' + (w.reason ? ' (' + w.reason + ')' : '');
+      stdout.write('- ' + label + ' [' + state + ']' + perm +
+        (w.token_label ? ' label="' + w.token_label + '"' : '') +
+        (w.accessible_circles !== null && w.accessible_circles !== undefined ? ' circles=' + w.accessible_circles : '') +
+        (w.hub_code ? ' code=' + w.hub_code : '') + '\n');
+    }
+    stdout.write('Harness configs:\n');
+    for (const h of harnesses) {
+      stdout.write('- ' + h.harness + ' ' + h.path + ' ' + (h.present ? 'enrolled (' + h.servers.join(', ') + ')' : 'no shared-context entry') + '\n');
+    }
+    stdout.write(ok ? 'OK\n' : 'Problems found\n');
+  }
+  stderr && stderr.write('sc-mcp: status ' + (ok ? 'ok' : 'problems') + '\n');
+  return ok ? 0 : 1;
+}
+
 async function main() {
   let args;
   try {
@@ -309,6 +607,11 @@ async function main() {
   }
   if (args.help) return void process.stdout.write(HELP);
   if (args.version) return void process.stdout.write(VERSION + '\n');
+  if (args.command === 'status') {
+    const code = await runStatus(args, { stdout: process.stdout, stderr: process.stderr });
+    process.exitCode = code;
+    return;
+  }
   const log = (text) => process.stderr.write('sc-mcp: ' + text + '\n');
   let url, source;
   try {

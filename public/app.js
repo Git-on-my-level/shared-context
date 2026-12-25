@@ -281,6 +281,332 @@ function copyButton(label, getValue, { primary = false, cls = '', announce = 'Co
   return [b, live];
 }
 
+/* ---------- shareable links, export, cross-table search, schema & trash ---------- */
+
+// A compact "Copy link" button that copies location.href. On a clipboard-blocked environment the
+// caller's fallbackSlot is filled with a selectable copy field; the live region announces either
+// outcome to assistive tech. Matches the existing secondary-sm button style.
+function copyLinkButton({ cls = '', label = 'Copy link', fallbackSlot } = {}) {
+  const live = h('span', { class: 'sr-only', role: 'status', 'aria-live': 'polite' });
+  const b = h(
+    'button',
+    { type: 'button', class: ['secondary', 'sm', 'copy-link-btn', cls].filter(Boolean).join(' ') },
+    icon('link'),
+    h('span', null, label),
+    live,
+  );
+  let timer;
+  b.onclick = async () => {
+    const value = location.href;
+    const ok = await copyText(value);
+    clearTimeout(timer);
+    if (!ok) {
+      if (fallbackSlot) {
+        fallbackSlot.replaceChildren(copyField(value, 'Shareable link'));
+        fallbackSlot.hidden = false;
+        const input = fallbackSlot.querySelector('input');
+        if (input) {
+          input.focus();
+          if (matchMedia('(pointer: fine)').matches) input.select();
+        }
+      }
+      live.textContent = 'Press Ctrl+C or ⌘C to copy the link';
+      return;
+    }
+    if (fallbackSlot) {
+      fallbackSlot.hidden = true;
+      fallbackSlot.replaceChildren();
+    }
+    b.replaceChildren(icon('check'), h('span', null, 'Copied'), live);
+    b.classList.add('copied');
+    live.textContent = 'Link copied to clipboard';
+    timer = setTimeout(() => {
+      b.replaceChildren(icon('link'), h('span', null, label), live);
+      b.classList.remove('copied');
+      live.textContent = '';
+    }, 2200);
+  };
+  return b;
+}
+// Strip filename from a Content-Disposition response header. Accepts filename*= (RFC 5987) and
+// the plain filename= form; returns null when neither is present.
+function parseAttachmentFilename(disposition) {
+  if (!disposition) return null;
+  const starred = /filename\*=(?:UTF-8'')?([^;]+)/i.exec(disposition);
+  if (starred) {
+    const raw = starred[1].trim().replace(/^"|"$/g, '');
+    try { return decodeURIComponent(raw); } catch { return raw; }
+  }
+  const simple = /filename="?([^";]+)"?/i.exec(disposition);
+  return simple ? simple[1].trim() : null;
+}
+// Download the current circle as a JSON attachment. Uses the authenticated fetch so redirects to
+// sign-in do not navigate the app away: on an error the message goes to the caller's errorSlot or
+// a toast, and the button re-enables.
+function exportJsonButton(circle, { errorSlot, fetchImpl = fetch, createObjectUrl, revokeObjectUrl } = {}) {
+  const live = h('span', { class: 'sr-only', role: 'status', 'aria-live': 'polite' });
+  const b = h(
+    'button',
+    { type: 'button', class: 'secondary sm export-json-btn' },
+    icon('share'),
+    h('span', null, 'Export JSON'),
+    live,
+  );
+  const make = createObjectUrl || ((blob) => URL.createObjectURL(blob));
+  const revoke = revokeObjectUrl || ((url) => URL.revokeObjectURL(url));
+  b.onclick = async () => {
+    if (b.disabled) return;
+    b.disabled = true;
+    b.setAttribute('aria-busy', 'true');
+    if (errorSlot) {
+      errorSlot.hidden = true;
+      errorSlot.replaceChildren();
+    }
+    let objectUrl = null;
+    try {
+      const response = await fetchImpl('/api/circles/' + enc(circle.id || circle.slug) + '/export', {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+      if (!response.ok) throw new ApiError(response.status, 'Export failed (' + response.status + ')');
+      const disposition = response.headers?.get?.('content-disposition') || '';
+      const filename = parseAttachmentFilename(disposition) || ((state.ws?.slug || 'workspace') + '-' + circle.slug + '.json');
+      const blob = await response.blob();
+      objectUrl = make(blob);
+      const anchor = h('a', { href: objectUrl, download: filename, rel: 'noopener' });
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      live.textContent = 'Downloaded ' + filename;
+    } catch (e) {
+      const message = e?.message || 'Could not export this circle';
+      if (errorSlot) {
+        errorSlot.replaceChildren(icon('alert'), h('span', null, message));
+        errorSlot.hidden = false;
+      } else {
+        toast(message, 'error');
+      }
+      live.textContent = message;
+    } finally {
+      b.disabled = false;
+      b.removeAttribute('aria-busy');
+      if (objectUrl) setTimeout(() => revoke(objectUrl), 0);
+    }
+  };
+  return b;
+}
+// Schema & trash panel for a circle: lists restorable trash items (table/column drops kept for
+// 30 days) and recent DDL commits. The 1-click Restore button appears only for owners/editors on
+// an unarchived circle; a successful restore refreshes the panel and notifies the parent view.
+function schemaTrashPanel(circle, { canWrite, archived = false, onReloaded, api: apiFn = api, preloaded = null } = {}) {
+  const body = h('div', { class: 'schema-trash-body' }, skeleton(3, 'flat'));
+  const panel = h('section', { class: 'card flush schema-trash' },
+    cardHead('Schema & trash', { pad: true, sub: 'Recent schema changes and items you can restore within 30 days.' }),
+    body,
+  );
+  async function load(preloadedPromise) {
+    body.setAttribute('aria-busy', 'true');
+    try {
+      const data = await (preloadedPromise || apiFn('circles/' + enc(circle.id || circle.slug) + '/ddl'));
+      renderSchemaTrash(body, data, circle, { canWrite, archived, reload: () => load(null), onReloaded, api: apiFn });
+    } catch (e) {
+      body.replaceChildren(h('p', { class: 'muted pad-block' }, (e?.message || 'Could not load schema & trash.') + ' ', btn('Try again', () => load(null), 'link')));
+    } finally {
+      body.removeAttribute('aria-busy');
+    }
+  }
+  load(preloaded);
+  return { panel, reload: () => load(null) };
+}
+function renderSchemaTrash(body, data, circle, { canWrite, archived, reload, onReloaded, api: apiFn }) {
+  const trash = Array.isArray(data?.trash) ? data.trash : [];
+  const commits = Array.isArray(data?.ddl_commits) ? data.ddl_commits : [];
+  const trashHeading = h('h3', { class: 'schema-trash-heading' }, h('span', null, 'Restorable'));
+  if (trash.length) trashHeading.append(' ', h('span', { class: 'count' }, nf.format(trash.length)));
+  const trashSection = h('section', { class: 'schema-trash-section' }, trashHeading);
+  if (!trash.length) {
+    trashSection.append(h('p', { class: 'muted' }, 'Nothing to restore. Dropped tables and columns appear here for 30 days.'));
+  } else {
+    const list = h('ul', { class: 'rows' });
+    for (const item of trash) list.append(trashRow(item, circle, { canWrite, archived, reload, onReloaded, api: apiFn }));
+    trashSection.append(list);
+  }
+  const ddlHeading = h('h3', { class: 'schema-trash-heading' }, h('span', null, 'Recent schema changes'));
+  if (commits.length) ddlHeading.append(' ', h('span', { class: 'count' }, nf.format(commits.length)));
+  const ddlSection = h('section', { class: 'schema-trash-section' }, ddlHeading);
+  if (!commits.length) {
+    ddlSection.append(h('p', { class: 'muted' }, 'No schema changes yet.'));
+  } else {
+    const list = h('ul', { class: 'rows schema-trash-ddl' });
+    for (const commit of commits) list.append(ddlCommitRow(commit));
+    ddlSection.append(list);
+  }
+  body.replaceChildren(trashSection, ddlSection);
+}
+function trashRow(item, circle, { canWrite, archived, reload, onReloaded, api: apiFn }) {
+  const name = item.kind === 'column'
+    ? item.original_table + '.' + item.original_column
+    : item.original_table;
+  const errSlot = h('div', { class: 'trash-error form-error', role: 'alert', hidden: true });
+  const row = h('li', { class: 'row trash-row stack' },
+    h('div', { class: 'who-text' },
+      h('span', { class: 'who-line' },
+        pill(item.kind === 'column' ? 'Column' : 'Table', 'outline'),
+        h('span', { class: 'mono truncate', title: name }, name),
+      ),
+      h('small', null, (item.created_at ? 'Deleted ' + date(item.created_at) : 'Deleted') + ' · expires ' + relFuture(item.expires_at)),
+      errSlot,
+    ),
+  );
+  if (canWrite && !archived) {
+    const restore = btn('Restore', null, 'secondary sm restore-btn');
+    restore.setAttribute('aria-label', 'Restore ' + (item.kind === 'column' ? 'column ' : 'table ') + name);
+    restore.onclick = async () => {
+      if (restore.disabled) return;
+      restore.disabled = true;
+      restore.setAttribute('aria-busy', 'true');
+      errSlot.hidden = true;
+      errSlot.replaceChildren();
+      try {
+        await apiFn('circles/' + enc(circle.id || circle.slug) + '/trash/' + enc(item.id) + '/restore', 'POST', {});
+        toast(name + ' restored');
+        onReloaded?.();
+        await reload();
+      } catch (e) {
+        errSlot.replaceChildren(icon('alert'), h('span', null, e?.message || 'Could not restore'));
+        errSlot.hidden = false;
+        restore.disabled = false;
+        restore.removeAttribute('aria-busy');
+      }
+    };
+    row.append(h('div', { class: 'row-actions' }, restore));
+  }
+  return row;
+}
+function ddlCommitRow(commit) {
+  const statements = Array.isArray(commit.statements) ? commit.statements : [];
+  const summary = statements.slice(0, 3).join(' · ');
+  return h('li', { class: 'row ddl-row stack' },
+    h('div', { class: 'who-text' },
+      h('span', { class: 'who-line' },
+        h('span', { class: 'mono', title: 'Head #' + commit.head }, '#' + commit.head),
+        h('span', { class: 'truncate', title: commit.message || '' }, commit.message || ''),
+      ),
+      h('small', null, 'By ' + (commit.author || 'unknown') + ' · ' + relTime(commit.created_at)),
+      summary ? h('small', { class: 'mono truncate schema-trash-statements', title: statements.join('\n') }, summary) : null,
+    ),
+  );
+}
+// Cross-table search bar inside a circle. Submits on Enter and on the Search button, guards
+// stale replies with a sequence counter, and clicking a result opens that table in the shared
+// relation viewer (and updates the deep-link hash through the viewer's onOpen hook).
+function crossTableSearch(circle, { viewer, api: apiFn = api } = {}) {
+  const inputEl = h('input', { type: 'search', name: 'q', placeholder: 'Search rows across every table', 'aria-label': 'Search rows across every table in ' + circle.name, class: 'search cross-search-input' });
+  const submit = h('button', { type: 'button', class: 'cross-search-submit' }, icon('search'), h('span', null, 'Search'));
+  const clear = h('button', { type: 'button', class: 'icon-button sm cross-search-clear', 'aria-label': 'Clear search', hidden: true }, icon('x'));
+  const toolbar = h('div', { class: 'toolbar cross-search-bar' },
+    h('div', { class: 'search-wrap cross-search-wrap' }, icon('search'), inputEl),
+    submit,
+    clear,
+  );
+  const results = h('div', { class: 'cross-search-results', hidden: true });
+  const node = h('section', { class: 'card flush cross-search' }, toolbar, results);
+  let seq = 0;
+  async function run() {
+    const q = inputEl.value.trim();
+    clear.hidden = !q;
+    if (!q) {
+      ++seq;
+      results.hidden = true;
+      results.replaceChildren();
+      return;
+    }
+    const mine = ++seq;
+    results.hidden = false;
+    results.replaceChildren(h('p', { class: 'muted pad-block' }, 'Searching…'));
+    submit.disabled = true;
+    submit.setAttribute('aria-busy', 'true');
+    try {
+      const data = await apiFn('circles/' + enc(circle.id || circle.slug) + '/search?q=' + enc(q) + '&limit=25');
+      if (mine !== seq) return;
+      renderSearchResults(results, data, { viewer });
+    } catch (e) {
+      if (mine !== seq) return;
+      results.replaceChildren(h('div', { class: 'form-error', role: 'alert' }, icon('alert'), h('span', null, e?.message || 'Search failed')));
+    } finally {
+      if (mine === seq) {
+        submit.disabled = false;
+        submit.removeAttribute('aria-busy');
+      }
+    }
+  }
+  submit.onclick = run;
+  inputEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      run();
+    }
+  });
+  inputEl.addEventListener('input', () => {
+    clear.hidden = !inputEl.value;
+  });
+  // Reset the Submit state too: any in-flight run's `finally` short-circuits on seq mismatch,
+  // so clearing while a request is pending would otherwise leave Submit stuck disabled.
+  const resetSubmit = () => {
+    submit.disabled = false;
+    submit.removeAttribute('aria-busy');
+  };
+  clear.onclick = () => {
+    inputEl.value = '';
+    ++seq;
+    clear.hidden = true;
+    results.hidden = true;
+    results.replaceChildren();
+    resetSubmit();
+    inputEl.focus();
+  };
+  const cancel = () => {
+    ++seq;
+    results.hidden = true;
+    results.replaceChildren();
+    inputEl.value = '';
+    clear.hidden = true;
+    resetSubmit();
+  };
+  return { node, cancel, inputEl, submit, results, run };
+}
+function renderSearchResults(results, data, { viewer } = {}) {
+  const matches = Array.isArray(data?.matches) ? data.matches : [];
+  const query = data?.query || '';
+  if (!matches.length) {
+    results.replaceChildren(h('p', { class: 'muted pad-block cross-search-empty' }, 'No matches for “' + query + '”.'));
+    return;
+  }
+  const list = h('ul', { class: 'rows cross-search-list' });
+  for (const m of matches) {
+    const openBtn = h(
+      'button',
+      { type: 'button', class: 'link cross-search-open', dataset: { table: m.table || '' } },
+      h('span', { class: 'mono', title: m.table || '' }, m.table || ''),
+    );
+    openBtn.onclick = () => {
+      if (viewer && viewer.open && m.table) viewer.open(m.table);
+    };
+    list.append(
+      h('li', { class: 'row cross-search-row' },
+        h('div', { class: 'who-text' },
+          h('span', { class: 'who-line' }, openBtn, h('span', { class: 'mono truncate', title: m.matched_column || '' }, m.matched_column || '')),
+          h('small', { class: 'truncate-2 cross-search-snippet' }, m.snippet || ''),
+        ),
+      ),
+    );
+  }
+  const summary = data?.truncated
+    ? 'Showing first ' + nf.format(matches.length) + ' matches. More are available — refine the query.'
+    : nf.format(matches.length) + (matches.length === 1 ? ' match' : ' matches');
+  results.replaceChildren(h('p', { class: 'muted cross-search-head' }, summary), list);
+}
+
 /* ---------- modal ---------- */
 
 const dialog = $('#modal');
@@ -417,8 +743,26 @@ const SLUG_PATTERN = '[a-z][a-z0-9]*(?:-[a-z0-9]+)*';
 /* ---------- routing ---------- */
 
 function parseHash() {
-  const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
-  return { ws: parts[0] || null, view: parts[1] || 'circles', sub: parts[2] || null };
+  const raw = location.hash.replace(/^#\/?/, '');
+  const qIndex = raw.indexOf('?');
+  const path = qIndex >= 0 ? raw.slice(0, qIndex) : raw;
+  const query = qIndex >= 0 ? raw.slice(qIndex + 1) : '';
+  const parts = path.split('/').filter(Boolean).map(decodeURIComponent);
+  return { ws: parts[0] || null, view: parts[1] || 'circles', sub: parts[2] || null, params: new URLSearchParams(query) };
+}
+// Rewrite the query-string portion of the hash in place without triggering hashchange or
+// re-routing. Keys set to null, undefined or '' are removed; every other value is URL-encoded.
+function updateHashParams(patch) {
+  const r = parseHash();
+  for (const [k, v] of Object.entries(patch)) {
+    if (v == null || v === '') r.params.delete(k);
+    else r.params.set(k, String(v));
+  }
+  const pathPart = '#/' + enc(r.ws || '') + '/' + r.view + (r.sub ? '/' + enc(r.sub) : '');
+  const queryPart = r.params.toString();
+  const target = pathPart + (queryPart ? '?' + queryPart : '');
+  if (location.hash === target) return;
+  history.replaceState(null, '', target);
 }
 function href(view, sub) {
   return '#/' + enc(state.ws?.slug || '') + '/' + view + (sub ? '/' + enc(sub) : '');
@@ -935,15 +1279,79 @@ async function viewCircle(seq, r) {
   if (!entry) return mount(seq, back, emptyState('circles', 'Circle not found', 'It may have moved or you no longer have access.', h('a', { class: 'button secondary', href: href('circles') }, 'All circles')));
   const { circle: c } = await api('circles/' + enc(entry.id));
   const manage = c.role === 'owner' || isAdmin();
-  const actions = manage && !c.archived_at ? [h('button', { type: 'button', class: 'secondary', onclick: () => editCircle(c) }, icon('edit'), 'Settings')] : [];
+  const canWrite = c.role === 'owner' || c.role === 'editor';
+  const archived = !!c.archived_at;
+  const copyLinkFallback = h('div', { class: 'copy-fallback header-copy-fallback', hidden: true });
+  const exportErrSlot = h('div', { class: 'export-error form-error', role: 'alert', hidden: true });
+  const panelSlot = h('div', { class: 'schema-trash-slot' });
+  const searchSlot = h('div', { class: 'cross-search-slot' });
+  const viewer = c.role
+    ? relationViewer(c, {
+        onOpen: (name) => updateHashParams({ t: name }),
+        onClose: () => updateHashParams({ t: null }),
+      })
+    : null;
+  const actions = [];
+  if (c.role) actions.push(copyLinkButton({ cls: 'header-copy', fallbackSlot: copyLinkFallback }));
+  if (c.role) actions.push(exportJsonButton(c, { errorSlot: exportErrSlot }));
+  if (manage && !archived) actions.push(h('button', { type: 'button', class: 'secondary', onclick: () => editCircle(c) }, icon('edit'), 'Settings'));
+  let panelOpen = c.role && r.params?.get('panel') === 'ddl';
+  let ddlToggle = null;
+  let ddlBadge = null;
+  const renderPanel = () => {
+    if (!c.role) return;
+    if (panelOpen) {
+      const stp = schemaTrashPanel(c, {
+        canWrite,
+        archived,
+        onReloaded: async () => {
+          await refreshMe();
+          state.wsCirclesFor = null;
+          await fetchWsCircles(true).catch(() => {});
+        },
+      });
+      panelSlot.replaceChildren(stp.panel);
+    } else {
+      panelSlot.replaceChildren();
+    }
+    if (ddlToggle) {
+      ddlToggle.setAttribute('aria-pressed', String(panelOpen));
+      ddlToggle.classList.toggle('on', panelOpen);
+    }
+  };
+  if (c.role) {
+    ddlBadge = h('span', { class: 'count schema-trash-badge', hidden: true });
+    ddlToggle = h(
+      'button',
+      { type: 'button', class: 'secondary schema-trash-toggle', 'aria-pressed': String(panelOpen) },
+      icon('lock'),
+      h('span', null, 'Schema & Trash'),
+      ddlBadge,
+    );
+    ddlToggle.onclick = () => {
+      panelOpen = !panelOpen;
+      updateHashParams({ panel: panelOpen ? 'ddl' : null });
+      renderPanel();
+    };
+    actions.push(ddlToggle);
+    api('circles/' + enc(c.id || c.slug) + '/ddl')
+      .then((data) => {
+        if (!ddlBadge?.isConnected) return;
+        const n = Array.isArray(data?.trash) ? data.trash.length : 0;
+        if (!n) return;
+        ddlBadge.hidden = false;
+        ddlBadge.textContent = nf.format(n);
+      })
+      .catch(() => {});
+  }
   if (manage) {
-    const label = c.archived_at ? 'Unarchive circle' : 'Archive circle';
+    const label = archived ? 'Unarchive circle' : 'Archive circle';
     actions.push(btn(label, () => openModal({
       title: label,
-      body: [h('p', null, c.archived_at ? 'Restore writes and show this circle in default listings.' : 'Keep this circle readable and pause writes.')],
+      body: [h('p', null, archived ? 'Restore writes and show this circle in default listings.' : 'Keep this circle readable and pause writes.')],
       footer: footer('Cancel', label),
       onSubmit: async () => {
-        await api('circles/' + enc(c.id) + (c.archived_at ? '/unarchive' : '/archive'), 'POST');
+        await api('circles/' + enc(c.id) + (archived ? '/unarchive' : '/archive'), 'POST');
         await refreshMe();
         modalBusy = false;
         closeModal();
@@ -965,6 +1373,7 @@ async function viewCircle(seq, r) {
         : h('p', { class: 'page-desc muted' }, 'No purpose yet.'),
   );
   const body = h('div', { class: 'circle-detail' });
+  if (c.role) body.append(copyLinkFallback, exportErrSlot, panelSlot, searchSlot);
   if (!c.role) {
     body.append(
       h(
@@ -972,7 +1381,7 @@ async function viewCircle(seq, r) {
         { class: 'banner' },
         icon('lock'),
         h('div', null, h('strong', null, 'You manage this circle as a workspace admin.'), h('span', null, ' Join it to see its data and connect agents.')),
-        c.archived_at ? null : btn('Join circle', async (e) => {
+        archived ? null : btn('Join circle', async (e) => {
           e.currentTarget.disabled = true;
           try {
             await api('circles/' + enc(c.id) + '/members', 'POST', { email: state.user.email, role: 'owner' });
@@ -987,7 +1396,12 @@ async function viewCircle(seq, r) {
       ),
     );
   }
-  if (c.role) body.append(circleShapeCard(c));
+  if (c.role) {
+    const search = crossTableSearch(c, { viewer });
+    searchSlot.replaceChildren(search.node);
+    renderPanel();
+    body.append(circleShapeCard(c, viewer, { openOnLoad: r.params?.get('t') || null }));
+  }
   const projectionsSlot = h('div', { class: 'projections-slot' });
   body.append(projectionsSlot);
   loadCircleProjections(c, projectionsSlot, seq);
@@ -2088,28 +2502,38 @@ function cellView(value) {
   const text = typeof value === 'object' ? JSON.stringify(value) : String(value);
   return h('span', { class: 'cell-value truncate' + (typeof value === 'string' ? '' : ' mono'), title: text }, text);
 }
-function relationViewer(circle) {
+function relationViewer(circle, { onOpen, onClose } = {}) {
   const slot = h('div', { class: 'viewer-slot' });
   let run = 0;
+  let openName = null;
   const mark = (name) => {
-    for (const b of slot.parentNode.querySelectorAll('.row-open')) b.setAttribute('aria-expanded', String(b.dataset.relation === name));
+    const parent = slot.parentNode;
+    if (!parent) return;
+    for (const b of parent.querySelectorAll('.row-open')) b.setAttribute('aria-expanded', String(b.dataset.relation === name));
   };
   function close(name) {
     run++;
+    const was = name || openName;
+    openName = null;
     mark(null);
     slot.replaceChildren();
-    [...slot.parentNode.querySelectorAll('.row-open')].find((b) => b.dataset.relation === name)?.focus();
+    const parent = slot.parentNode;
+    if (parent) [...parent.querySelectorAll('.row-open')].find((b) => b.dataset.relation === was)?.focus();
+    onClose?.(was);
   }
   function open(name) {
+    if (!name) return;
+    openName = name;
     const kind = h('span', { class: 'viewer-kind' });
     const body = h('div', { class: 'viewer-body' }, skeleton(3, 'flat'));
     const range = h('span', { class: 'muted small', role: 'status' });
     const previous = btn('Previous', null, 'secondary sm', { disabled: true });
     const next = btn('Next', null, 'secondary sm', { disabled: true });
+    const viewerCopy = copyLinkButton({ cls: 'viewer-copy' });
     const panel = h(
       'section',
       { class: 'viewer', tabindex: '-1', 'aria-label': 'Rows in ' + name },
-      h('div', { class: 'viewer-head' }, h('h3', { class: 'mono truncate', title: name }, name), kind, h('small', null, 'Read-only · stored data is untrusted'), h('button', { type: 'button', class: 'icon-button sm', 'aria-label': 'Close ' + name, onclick: () => close(name) }, icon('x'))),
+      h('div', { class: 'viewer-head' }, h('h3', { class: 'mono truncate', title: name }, name), kind, h('small', null, 'Read-only · stored data is untrusted'), viewerCopy, h('button', { type: 'button', class: 'icon-button sm', 'aria-label': 'Close ' + name, onclick: () => close(name) }, icon('x'))),
       body,
       h('div', { class: 'viewer-foot' }, range, previous, next),
     );
@@ -2143,16 +2567,18 @@ function relationViewer(circle) {
     mark(name);
     panel.focus({ preventScroll: true });
     load([0]).then(() => panel.isConnected && panel.scrollIntoView({ block: 'nearest' }));
+    onOpen?.(name);
   }
-  return { slot, open };
+  return { slot, open, close, current: () => openName };
 }
 /* Circle drill-down: the same abstract shapes for one circle. */
 function stat(label, value, tone = '') {
   return h('div', { class: 'stat ' + tone }, h('dt', null, label), h('dd', null, value));
 }
-function circleShapeCard(c) {
+function circleShapeCard(c, viewer, { openOnLoad } = {}) {
   const status = h('span', { class: 'card-status' });
   const card = h('section', { class: 'card flush shape-card' }, cardHead('Tables & files', { pad: true, actions: [status] }), skeleton(3, 'flat'));
+  const sharedViewer = viewer || relationViewer(c);
   api('circles/' + enc(c.id) + '/summary')
     .then(({ circle: s, pulse }) => {
       if (!card.isConnected) return;
@@ -2167,8 +2593,8 @@ function circleShapeCard(c) {
         stat('Commits this week', num(s.commits_7d)),
         stat('Overdue for review', num(overdue), overdue ? 'warn' : ''),
       );
-      const viewer = relationViewer(c);
-      card.querySelector('.skeleton').replaceWith(h('div', { class: 'shape-body' }, stats, s.activity ? h('div', { class: 'rw-head' }, rwLegend(s.activity)) : null, circleChildren(s, viewer.open), viewer.slot, h('h3', { class: 'section-label' }, 'Recent commits'), pulseList(pulse, false)));
+      card.querySelector('.skeleton').replaceWith(h('div', { class: 'shape-body' }, stats, s.activity ? h('div', { class: 'rw-head' }, rwLegend(s.activity)) : null, circleChildren(s, sharedViewer.open), sharedViewer.slot, h('h3', { class: 'section-label' }, 'Recent commits'), pulseList(pulse, false)));
+      if (openOnLoad && sharedViewer.current?.() !== openOnLoad) sharedViewer.open(openOnLoad);
     })
     .catch((e) => card.isConnected && card.querySelector('.skeleton')?.replaceWith(h('p', { class: 'muted pad-block' }, e.message)));
   return card;
