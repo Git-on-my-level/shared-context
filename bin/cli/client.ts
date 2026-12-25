@@ -1,0 +1,139 @@
+// MCP client for the ctx CLI, on top of the token and transport code in ../sc-mcp.mjs.
+import { createSender, readEvents, VERSION } from '../sc-mcp.mjs';
+
+type Json = Record<string, unknown>;
+export type TokenSource = { value?: string; file?: string; source: string };
+
+/** The hub answered with an error: an HTTP status, a JSON-RPC error or a failed tool result. */
+export class McpError extends Error {
+  readonly details: { status?: number; code?: string; sqlstate?: string; reason?: string; rpc?: number; head?: number; retryable?: boolean };
+
+  constructor(message: string, details: McpError['details'] = {}) {
+    super(message);
+    this.details = details;
+  }
+}
+
+/** No usable answer arrived. */
+export class TransportError extends Error {
+  readonly timeout: boolean;
+  /** True when the request cannot have reached the hub. */
+  readonly unsent: boolean;
+
+  constructor(message: string, { timeout = false, unsent = false } = {}) {
+    super(message);
+    this.timeout = timeout;
+    this.unsent = unsent;
+  }
+}
+
+export type Transport = {
+  call<T>(name: string, args: Json): Promise<T>;
+  fetch: typeof fetch;
+};
+
+const readActions = new Set(['list', 'log', 'diff', 'blame', 'trash', 'get_download_url']);
+const readTools = new Set(['discover', 'query', 'changes']);
+/** Whether a call can change hub state. Unknown tools count as writes. */
+export const isWrite = (tool: string, args: Json) =>
+  !readTools.has(tool) && !(tool === 'commit' && args.dry_run === true) && !readActions.has(String(args.action));
+
+const unsentCodes = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
+
+function transportError(error: unknown, url: string, timeoutMs: number) {
+  if (error instanceof McpError || error instanceof TransportError) return error;
+  const { name, message, cause } = error as Error & { cause?: { code?: string; message?: string } };
+  if (name === 'TimeoutError' || name === 'AbortError')
+    return new TransportError('No answer from ' + url + ' within ' + timeoutMs / 1000 + 's', { timeout: true });
+  return new TransportError('Could not reach ' + url + ': ' + (cause?.code || cause?.message || message),
+    { unsent: unsentCodes.has(cause?.code ?? '') });
+}
+
+export function createClient({ url, source, fetchImpl = fetch, timeoutMs = 60_000 }: {
+  url: string; source: TokenSource; fetchImpl?: typeof fetch; timeoutMs?: number;
+}) {
+  const sender = createSender({ url, source, fetchImpl, client: 'ctx' });
+  let id = 0;
+  let protocol = '2025-11-25';
+  // Set once a write was applied, or once its outcome is unknown.
+  let wrote = false;
+
+  async function rpc(method: string, params?: Json, notification = false) {
+    const requestId = notification ? undefined : ++id;
+    try {
+      const response: Response = await sender.send(JSON.stringify({ jsonrpc: '2.0', id: requestId, method, params }), {
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { 'MCP-Protocol-Version': protocol },
+      });
+      if (!response.ok) {
+        const body = parse(await response.text().catch(() => ''));
+        const text = typeof body?.error === 'string' ? body.error : body?.error?.message;
+        throw new McpError('Hub returned HTTP ' + response.status + (typeof text === 'string' ? ': ' + text : ''), {
+          status: response.status, ...(typeof body?.code === 'string' ? { code: body.code } : {}),
+        });
+      }
+      if (notification) return void await response.body?.cancel();
+      const reply = await answer(response, requestId!);
+      if (reply.error) throw new McpError(String(reply.error.message), { rpc: reply.error.code });
+      return reply.result;
+    } catch (error) {
+      throw transportError(error, url, timeoutMs);
+    }
+  }
+
+  let initialized: Promise<void> | undefined;
+  async function initialize() {
+    const reply = await rpc('initialize', {
+      protocolVersion: protocol, capabilities: {}, clientInfo: { name: 'ctx', version: VERSION },
+    });
+    if (typeof reply?.protocolVersion !== 'string') throw new TransportError(url + ' did not answer as an MCP server');
+    protocol = reply.protocolVersion;
+    await rpc('notifications/initialized', undefined, true);
+  }
+
+  return {
+    fetch: fetchImpl,
+    get token() { return sender.token; },
+    get wrote() { return wrote; },
+    async call<T>(name: string, args: Json) {
+      await (initialized ??= initialize());
+      const write = isWrite(name, args);
+      let reply;
+      try {
+        reply = await rpc('tools/call', { name, arguments: args });
+      } catch (error) {
+        const unknown = error instanceof TransportError ? !error.unsent
+          : (error as McpError).details.status! >= 500 || (error as McpError).details.rpc === -32603;
+        wrote ||= write && unknown;
+        throw error;
+      }
+      const text = reply?.content?.[0]?.text;
+      const value = reply?.structuredContent ?? parse(text) ?? text;
+      if (reply?.isError) throw new McpError(value?.error ?? 'MCP tool failed', value);
+      wrote ||= write;
+      if (value === undefined) throw Error('Missing result from MCP tool ' + name);
+      return value as T;
+    },
+  };
+}
+export type Client = ReturnType<typeof createClient>;
+
+function parse(text: unknown) {
+  try {
+    return JSON.parse(String(text)) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function answer(response: Response, id: number) {
+  const bad = () => { throw new TransportError('The hub sent a reply that is not JSON'); };
+  if (response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')) {
+    for await (const message of readEvents(response.body, bad)) if (message?.id === id) return message;
+    throw new TransportError('The hub closed the event stream without a reply');
+  }
+  const message = parse(await response.text()) ?? bad();
+  if (message.id !== id) throw new TransportError('The hub’s reply ID did not match the request');
+  return message;
+}

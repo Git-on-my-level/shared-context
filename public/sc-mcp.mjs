@@ -1,13 +1,26 @@
 #!/usr/bin/env node
 // sc-mcp: stdio bridge for a Shared Context MCP server (Streamable HTTP).
 // Zero dependencies. Needs Node 18+ (built-in fetch). Source: GET /sc-mcp.mjs on your hub.
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+// The ctx CLI (bin/cli) imports the token, URL and transport code below, so both resolve credentials alike.
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, hostname, platform } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.0.0';
-const DEFAULT_URL = 'https://ctx.scalingforever.com/mcp';
+// Stamped from package.json by `npm run build:cli`.
+export const VERSION = '1.1.0';
+export const DEFAULT_URL = 'https://ctx.scalingforever.com/mcp';
+
+/** First 12 hex digits of this file's SHA-256, so two downloads that differ never look alike. */
+export function buildId() {
+  try {
+    return createHash('sha256').update(readFileSync(fileURLToPath(import.meta.url))).digest('hex').slice(0, 12);
+  } catch {
+    return 'unknown';
+  }
+}
 
 // A short, header-safe machine name (env SHARED_CONTEXT_HOST overrides), or '' when unknown.
 function machineName() {
@@ -18,12 +31,13 @@ function machineName() {
   return name.split('.')[0].replace(/[^\x20-\x7e]/g, '').trim().slice(0, 60);
 }
 
-const HELP = [
-  'sc-mcp ' + VERSION + ' - stdio bridge for a Shared Context MCP server',
+const help = () => [
+  'sc-mcp ' + VERSION + ' (build ' + buildId() + ') - stdio bridge for a Shared Context MCP server',
   '',
   'Usage: sc-mcp [--workspace <handle>] [--token-file <path>] [--url <url>]',
   '       sc-mcp status [--json] [--offline] [--url <url>] [--config-dir <dir>]',
   '       sc-mcp doctor   (alias for status)',
+  '       For data commands (discover, query, commit, history, sync) use the ctx CLI.',
   '',
   'Speaks newline-delimited JSON-RPC on stdin/stdout and forwards it to the hub over',
   'Streamable HTTP. Point any stdio MCP client at it, e.g. { "command": "sc-mcp" }.',
@@ -76,7 +90,7 @@ function parseArgs(argv) {
 }
 
 /** Accept an origin or a full /mcp URL; always return the /mcp endpoint. */
-function normalizeUrl(input) {
+export function normalizeUrl(input) {
   let url;
   try {
     url = new URL(String(input).trim());
@@ -93,7 +107,7 @@ function normalizeUrl(input) {
 }
 
 /** Where the token comes from: a file (re-readable) or a fixed value. Never reads the network. */
-function resolveToken(args, env, home = homedir()) {
+export function resolveToken(args, env, home = homedir()) {
   const file = (p, source) => ({ file: p.startsWith('~/') ? join(home, p.slice(2)) : p, source });
   const workspace = (handle, source) => {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(handle) || handle.includes('..'))
@@ -112,7 +126,7 @@ function resolveToken(args, env, home = homedir()) {
 }
 
 /** Why a token file gave no token, so a missing file, an empty file and a --workspace/default mix-up read differently. */
-function whyNoToken(source) {
+export function whyNoToken(source) {
   const file = source.file;
   if (!existsSync(file)) {
     const fallback = source.handle && join(source.home, '.config', 'shared-context', 'token');
@@ -130,7 +144,7 @@ function whyNoToken(source) {
   return file + ' is empty. Ask your human for a setup prompt, or pass --token-file.';
 }
 
-function readTokenFile(path) {
+export function readTokenFile(path) {
   try {
     const token = readFileSync(path, 'utf8').trim();
     return token || null;
@@ -146,11 +160,10 @@ const BridgeError = class extends Error {
   }
 };
 
-function createBridge({ url, source, write, log, fetchImpl = fetch }) {
+/** POST JSON-RPC bodies to the hub with the token and session headers. A 401 re-reads a token file once. */
+export function createSender({ url, source, fetchImpl = fetch, client = 'sc-mcp' }) {
   let token = source.value ?? null;
   let sessionId = null;
-  let gate = Promise.resolve();
-  const inflight = new Set();
 
   const loadToken = () => {
     if (source.file) token = readTokenFile(source.file);
@@ -165,34 +178,76 @@ function createBridge({ url, source, write, log, fetchImpl = fetch }) {
 
   const machine = machineName();
 
-  const post = (body) =>
+  const post = (body, { headers, ...init } = {}) =>
     fetchImpl(url, {
+      ...init,
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
         Authorization: 'Bearer ' + token,
-        'User-Agent': 'sc-mcp/' + VERSION,
+        'User-Agent': client + '/' + VERSION,
         // Lets the human's Agents list show which machine holds this token (display only).
         ...(machine ? { 'X-Agent-Host': machine } : {}),
         ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
+        ...headers,
       },
       body,
     });
 
-  async function send(body) {
+  async function send(body, init) {
     if (!token) loadToken();
-    let response = await post(body);
+    let response = await post(body, init);
     if (response.status === 401 && source.file) {
       const before = token;
       token = readTokenFile(source.file);
       if (token && token !== before) {
         await response.body?.cancel().catch(() => {});
-        response = await post(body);
+        response = await post(body, init);
       } else token = before;
     }
+    sessionId = response.headers.get('mcp-session-id') || sessionId;
+    if (response.status === 404) sessionId = null;
     return response;
   }
+
+  return { send, loadToken, get token() { return token; } };
+}
+
+/** Yield each JSON payload of an SSE body. Stopping early cancels the stream. */
+export async function* readEvents(body, onBadEvent) {
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const parse = (block) => {
+    const data = block
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).replace(/^ /, ''))
+      .join('\n');
+    if (!data.trim()) return [];
+    try {
+      return [JSON.parse(data)];
+    } catch {
+      onBadEvent();
+      return [];
+    }
+  };
+  for await (const chunk of body) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let m;
+    while ((m = /\r?\n\r?\n/.exec(buffer))) {
+      const block = buffer.slice(0, m.index);
+      buffer = buffer.slice(m.index + m[0].length);
+      yield* parse(block);
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) yield* parse(buffer);
+}
+
+function createBridge({ url, sender, write, log }) {
+  let gate = Promise.resolve();
+  const inflight = new Set();
 
   const idsOf = (message) =>
     (Array.isArray(message) ? message : [message])
@@ -211,38 +266,8 @@ function createBridge({ url, source, write, log, fetchImpl = fetch }) {
     }
   };
 
-  async function readEvents(body, answered) {
-    const decoder = new TextDecoder();
-    let buffer = '';
-    const flush = (block) => {
-      const data = block
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith('data:'))
-        .map((line) => line.slice(5).replace(/^ /, ''))
-        .join('\n');
-      if (!data.trim()) return;
-      try {
-        emit(JSON.parse(data), answered);
-      } catch {
-        log('ignored a non-JSON event from the server');
-      }
-    };
-    for await (const chunk of body) {
-      buffer += decoder.decode(chunk, { stream: true });
-      let m;
-      while ((m = /\r?\n\r?\n/.exec(buffer))) {
-        flush(buffer.slice(0, m.index));
-        buffer = buffer.slice(m.index + m[0].length);
-      }
-    }
-    buffer += decoder.decode();
-    if (buffer.trim()) flush(buffer);
-  }
-
   async function forward(message, ids) {
-    const response = await send(JSON.stringify(message));
-    const sid = response.headers.get('mcp-session-id');
-    if (sid) sessionId = sid;
+    const response = await sender.send(JSON.stringify(message));
     if (response.status === 202 || response.status === 204) {
       await response.body?.cancel().catch(() => {});
       return;
@@ -250,7 +275,6 @@ function createBridge({ url, source, write, log, fetchImpl = fetch }) {
     const type = (response.headers.get('content-type') || '').toLowerCase();
     if (!response.ok) {
       const text = (await response.text().catch(() => '')).slice(0, 500);
-      if (response.status === 404 && sessionId) sessionId = null;
       let payload = null;
       try {
         payload = JSON.parse(text);
@@ -264,8 +288,10 @@ function createBridge({ url, source, write, log, fetchImpl = fetch }) {
       return fail(ids, -32000, 'Hub returned HTTP ' + response.status + detail + hint);
     }
     const answered = new Set();
-    if (type.includes('text/event-stream')) await readEvents(response.body, answered);
-    else {
+    if (type.includes('text/event-stream')) {
+      for await (const payload of readEvents(response.body, () => log('ignored a non-JSON event from the server')))
+        emit(payload, answered);
+    } else {
       const text = await response.text();
       if (text.trim()) emit(JSON.parse(text), answered);
     }
@@ -318,7 +344,7 @@ function tokensDirectory({ configDir, home = homedir() }) {
 }
 
 // Report file-mode permissions for a token file. Group- or world-readable tokens are reported.
-function describePermissions(path) {
+export function describePermissions(path) {
   if (platform() === 'win32') return { mode: null, world_readable: false, group_readable: false, safe: true };
   try {
     const mode = statSync(path).mode & 0o777;
@@ -380,7 +406,7 @@ function inspectHarnessConfigs({ home = homedir() } = {}) {
 
 // A well-formed token has no CR, LF or other control characters: those would smuggle header
 // boundaries into the Authorization header. Reject them before any fetch call.
-function isTokenWellFormed(token) {
+export function isTokenWellFormed(token) {
   if (typeof token !== 'string' || token.length === 0 || token.length > 4096) return false;
   // Control-char scan: U+0000..U+001F and U+007F are all invalid inside an HTTP header value.
   for (let i = 0; i < token.length; i++) {
@@ -392,7 +418,7 @@ function isTokenWellFormed(token) {
 
 // Strip any leaked token text or Bearer/sc_ prefix from a diagnostic string. Replaces every match
 // with a fixed marker instead of the original bytes, and keeps the message short.
-function redactForMessage(text, ...secrets) {
+export function redactForMessage(text, ...secrets) {
   let out = typeof text === 'string' ? text : String(text ?? '');
   for (const secret of secrets) {
     if (typeof secret !== 'string' || !secret) continue;
@@ -408,7 +434,7 @@ function redactForMessage(text, ...secrets) {
 // Verify one token against a hub origin via /api/me. Never echoes the token value in any message,
 // and never passes a malformed token string to fetch (which would raise an Error quoting the raw
 // bytes in its message).
-async function verifyToken(url, token, { fetchImpl = fetch } = {}) {
+export async function verifyToken(url, token, { fetchImpl = fetch, client = 'sc-mcp' } = {}) {
   if (!isTokenWellFormed(token)) {
     return { ok: false, status: null, code: 'invalid_token_format', error: 'invalid_token_format' };
   }
@@ -421,7 +447,7 @@ async function verifyToken(url, token, { fetchImpl = fetch } = {}) {
   try {
     const response = await fetchImpl(origin.toString(), {
       method: 'GET',
-      headers: { Authorization: 'Bearer ' + token, Accept: 'application/json', 'User-Agent': 'sc-mcp/' + VERSION },
+      headers: { Authorization: 'Bearer ' + token, Accept: 'application/json', 'User-Agent': client + '/' + VERSION },
       signal: controller.signal,
     });
     let text = '';
@@ -509,6 +535,12 @@ async function runStatus(args, { home = homedir(), env = process.env, fetchImpl 
   } catch {
     // Not present or not readable at stat time: treat the next readFileSync as the source of truth.
   }
+  // A token file chosen explicitly must exist: another workspace's valid token never stands in for it.
+  const wanted = args.tokenFile || args.workspace
+    ? resolveToken(args, env, home).file : null;
+  const selected = wanted && !args.tokenFile && args.configDir ? join(dir, args.workspace + '.token') : wanted;
+  if (selected && !files.includes(selected)) files.push(selected);
+  const missing = !!selected && !existsSync(selected);
   files.sort();
   const workspaces = [];
   for (const path of files) {
@@ -517,6 +549,10 @@ async function runStatus(args, { home = homedir(), env = process.env, fetchImpl 
     let readError = null;
     try { token = readFileSync(path, 'utf8').trim(); }
     catch (error) { readError = error; }
+    if (readError?.code === 'ENOENT') {
+      workspaces.push({ handle, path, readable: false, valid: false, reason: 'missing' });
+      continue;
+    }
     if (readError) {
       // An unreadable token file is reported as an error, and the status exits non-zero.
       workspaces.push({ handle, path, readable: false, valid: false, reason: 'unreadable',
@@ -555,6 +591,7 @@ async function runStatus(args, { home = homedir(), env = process.env, fetchImpl 
   const ok = workspaces.length > 0 && !unsafe && !invalid && !anyUnreadable && anyValid;
   const report = {
     version: VERSION,
+    build: buildId(),
     url,
     tokens_dir: dir,
     workspaces,
@@ -595,7 +632,7 @@ async function runStatus(args, { home = homedir(), env = process.env, fetchImpl 
     stdout.write(ok ? 'OK\n' : 'Problems found\n');
   }
   stderr && stderr.write('sc-mcp: status ' + (ok ? 'ok' : 'problems') + '\n');
-  return ok ? 0 : 1;
+  return ok ? 0 : missing ? 3 : 1;
 }
 
 async function main() {
@@ -603,15 +640,19 @@ async function main() {
   try {
     args = parseArgs(process.argv.slice(2));
   } catch (error) {
-    process.stderr.write('sc-mcp: ' + error.message + '\n\n' + HELP);
+    process.stderr.write('sc-mcp: ' + error.message + '\n\n' + help());
     process.exitCode = 2;
     return;
   }
-  if (args.help) return void process.stdout.write(HELP);
+  if (args.help) return void process.stdout.write(help());
   if (args.version) return void process.stdout.write(VERSION + '\n');
   if (args.command === 'status') {
-    const code = await runStatus(args, { stdout: process.stdout, stderr: process.stderr });
-    process.exitCode = code;
+    try {
+      process.exitCode = await runStatus(args, { stdout: process.stdout, stderr: process.stderr });
+    } catch (error) {
+      process.stderr.write('sc-mcp: ' + error.message + '\n');
+      process.exitCode = 2;
+    }
     return;
   }
   const log = (text) => process.stderr.write('sc-mcp: ' + text + '\n');
@@ -624,10 +665,37 @@ async function main() {
     process.exitCode = 2;
     return;
   }
-  log('Token source: ' + source.source);
-  const bridge = createBridge({ url, source, log, write: (m) => process.stdout.write(JSON.stringify(m) + '\n') });
-  for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) void bridge.handle(line);
-  await bridge.idle();
+  process.exitCode = await runBridge({ url, source, log });
 }
 
-await main();
+/** Serve stdio until stdin closes. Returns 3 when there was no token and no request to report that to. */
+export async function runBridge({ url, source, log }) {
+  log('Token source: ' + source.source);
+  const sender = createSender({ url, source });
+  const bridge = createBridge({ url, sender, log, write: (m) => process.stdout.write(JSON.stringify(m) + '\n') });
+  let received = false;
+  for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+    received ||= !!line.trim();
+    void bridge.handle(line);
+  }
+  await bridge.idle();
+  if (received) return 0;
+  try {
+    sender.loadToken();
+    return 0;
+  } catch (error) {
+    log(error.message);
+    return 3;
+  }
+}
+
+function isEntry() {
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return true;
+  }
+}
+
+// The build defines CTX_BUNDLE, where this file is a library inside ctx.mjs.
+if (typeof CTX_BUNDLE === 'undefined' && isEntry()) await main();

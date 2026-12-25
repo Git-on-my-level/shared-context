@@ -96,14 +96,33 @@ An unambiguous lookup of a circle outside the token’s grant returns 403 `token
 
 ### Stdio clients: `sc-mcp`
 
-Clients that only launch a local command can use the zero-dependency bridge (Node 18+). The hub serves it at `/sc-mcp.mjs`; the source is `bin/sc-mcp.mjs` and `public/sc-mcp.mjs` is a copy kept in sync by `npm run sync:sc-mcp` (a test fails if they differ).
+Clients that only launch a local command can use the zero-dependency bridge (Node 18+). The hub serves it at `/sc-mcp.mjs`; the source is `bin/sc-mcp.mjs` and `public/sc-mcp.mjs` is a copy kept in sync by `npm run build:cli` (a test fails if they differ).
 
 ```sh
-mkdir -p ~/.local/bin && curl -fsSL https://<hub>/sc-mcp.mjs -o ~/.local/bin/sc-mcp && chmod +x ~/.local/bin/sc-mcp
+mkdir -p ~/.local/bin && curl -fsSL https://<hub>/sc-mcp.mjs -o ~/.local/bin/sc-mcp.mjs && chmod +x ~/.local/bin/sc-mcp.mjs && ln -sf sc-mcp.mjs ~/.local/bin/sc-mcp
 sc-mcp --url https://<hub>/mcp --workspace <handle>   # reads ~/.config/shared-context/<handle>.token
 ```
 
 The bridge checks explicit CLI flags first: `--token-file`, then `--workspace` (`~/.config/shared-context/<handle>.token`, failing if missing). Next it checks `SHARED_CONTEXT_TOKEN_FILE`, nonblank `SHARED_CONTEXT_TOKEN`, then `SHARED_CONTEXT_WORKSPACE`. With none set, it uses `~/.config/shared-context/token` (a blank `SHARED_CONTEXT_TOKEN` with no explicit flag reports an error). The URL comes from `--url`, then `SHARED_CONTEXT_URL`. A 401 re-reads the selected token file once, so rotated tokens need no restart. Startup logs the credential source name to stderr, and stdout carries JSON-RPC.
+
+### Shell agents: `ctx`
+
+`ctx` is a zero-dependency CLI (Node 18+) that finds tokens and the hub URL exactly like `sc-mcp`. The hub serves it at `/ctx.mjs` and `/ctx`.
+
+```sh
+mkdir -p ~/.local/bin && curl -fsSL https://<hub>/ctx.mjs -o ~/.local/bin/ctx.mjs && chmod +x ~/.local/bin/ctx.mjs && ln -sf ctx.mjs ~/.local/bin/ctx
+ctx doctor --workspace <handle>
+ctx discover research
+ctx query research "SELECT id, title FROM notes ORDER BY id" --limit 50
+ctx commit research --file change.sql --expected-head 12 --key import-1
+ctx call webhooks --json-body '{"action":"list","circle":"research"}'
+```
+
+Results are compact JSON on stdout. An error is one JSON line on stderr: `{"code","message","retryable","write_sent","next"}`. `write_sent` is true when a write was applied or its outcome is unknown. Exit codes are 0 ok, 1 failed, 2 usage, 3 not found or no token, 4 conflict, 5 auth, 6 transport and 8 timeout.
+
+`--key` stores an idempotency key at the end of the commit message. A repeat finds that commit in `_commits` and returns `replayed: true` without comparing the SQL, so use a new key for each change.
+
+The source is `bin/cli/`, which shares its token and transport code with `bin/sc-mcp.mjs`. `npm run build:cli` bundles it into `public/ctx.mjs` and stamps the version from `package.json` (a test fails if the bundle is stale). `bin/ctx` links to the bundle. `ctx version` also prints a build ID, the start of the file’s SHA-256.
 
 ### Agent discovery files
 
@@ -111,15 +130,15 @@ Three public, no-auth documents help any agent pointed at the hub understand it 
 
 ## Migrate a Markdown vault
 
-The standalone CLI in `bin/sc-md-sync.ts` runs on Node 22.13+. Preview inventories the vault locally and reports unresolved, ambiguous, unreadable, and out-of-scope links. Add `--circle` and `--namespace` to compare against an existing import.
+`ctx sync` moves a vault to or from a circle. Preview inventories the vault locally and reports unresolved, ambiguous, unreadable, and out-of-scope links. Add `--circle` and `--namespace` to compare against an existing import.
 
 ```sh
-node --experimental-strip-types --disable-warning=ExperimentalWarning bin/sc-md-sync.ts preview --root ./vault
-node --experimental-strip-types --disable-warning=ExperimentalWarning bin/sc-md-sync.ts import --root ./vault --circle research --namespace my-vault
-node --experimental-strip-types --disable-warning=ExperimentalWarning bin/sc-md-sync.ts export --output ./restored-vault --circle research --namespace my-vault
+ctx sync preview --root ./vault
+ctx sync import --root ./vault --circle research --namespace my-vault
+ctx sync export --out ./restored-vault --circle research --namespace my-vault
 ```
 
-For remote operations, provide `SHARED_CONTEXT_TOKEN` in the environment and set `SHARED_CONTEXT_URL` or pass `--url`. Use a circle with write access, agent DDL enabled for the first import, and the built-in `files` table for attachments. Reuse the same namespace when rerunning an import or exporting it. Export restores the original note and attachment bytes to a new or empty directory and verifies their SHA-256 hashes. Each command reports results as JSON.
+Tokens and the hub URL resolve as for every `ctx` command. Use a circle with write access, agent DDL enabled for the first import, and the built-in `files` table for attachments. Reuse the same namespace when rerunning an import or exporting it. Export restores the original note and attachment bytes to a new or empty directory and verifies their SHA-256 hashes. Each command reports counts and problem links as JSON, and `--all` lists every file. `bin/sc-md-sync.ts` is deprecated and forwards to `ctx sync`.
 
 ## New circles and the overview
 

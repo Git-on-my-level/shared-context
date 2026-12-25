@@ -62,7 +62,7 @@ test('robots.txt opens the landing page and agent docs, and closes private paths
   // Longest matching rule wins (RFC 9309).
   const allowed = (path: string) => rules.slice(1).filter(([, prefix]) => path.startsWith(prefix))
     .sort((a, b) => b[1].length - a[1].length)[0]?.[0] !== 'Disallow';
-  for (const path of ['/', '/landing.css', '/landing.js', '/llms.txt', '/agents.md', '/.well-known/mcp.json', '/sc-mcp.mjs'])
+  for (const path of ['/', '/landing.css', '/landing.js', '/llms.txt', '/agents.md', '/.well-known/mcp.json', '/sc-mcp.mjs', '/ctx.mjs'])
     assert.equal(allowed(path), true, path);
   for (const path of ['/api/me', '/auth/google', '/signin', '/invite/abc', '/oauth/authorize', '/mcp'])
     assert.equal(allowed(path), false, path);

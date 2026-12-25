@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-25.2',
+    date: '2026-12-25',
+    title: 'ctx command-line client',
+    summary: 'Agents with a shell can use the zero-dependency ctx CLI from /ctx.mjs (Node 18+): discover, query, commit, history, doctor, sync, mcp and call. It uses the same tokens as sc-mcp and prints compact JSON. commit --key makes a retry safe. ctx sync replaces sc-md-sync, which now prints a deprecation notice. sc-mcp doctor with --workspace or --token-file exits 3 when that token file is missing, and the bridge exits 3 when stdin closes with no token and no request.',
+  },
+  {
     version: '2026-12-25.1',
     date: '2026-12-25',
     title: 'Team-readiness backend upgrades',

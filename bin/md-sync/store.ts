@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import { McpError, type Transport } from './mcp.ts';
+import { McpError, type Transport } from '../cli/client.ts';
 import { sha256, type Edge, type VaultFile } from './vault.ts';
 
 export type Note = { note_id: string; source_path: string; sha256: string; size_bytes: number };
@@ -100,7 +100,7 @@ export class Store {
       this.head = commit_id;
     } catch (error) {
       if (error instanceof McpError && error.details.code === 'head_conflict') {
-        throw Error('The circle changed during migration. Rerun the command to resume against the new head.');
+        throw new McpError('The circle changed during migration. Rerun the command to resume against the new head.', error.details);
       }
       throw error;
     }

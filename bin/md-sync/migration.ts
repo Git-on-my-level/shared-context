@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { type Transport } from './mcp.ts';
+import { type Transport } from '../cli/client.ts';
 import { Store, type Attachment, type IndexedEdge, type Note } from './store.ts';
 import { MAX_ATTACHMENT_BYTES, safeRelative, scanVault, sha256, type Edge, type Vault, type VaultFile } from './vault.ts';
 

@@ -1,0 +1,457 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { createServer, type ServerResponse } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { startDevServer } from '../dev/server.ts';
+import { bundleCtx, stampScMcp } from '../scripts/build-cli.mjs';
+import { issue } from '../src/auth.ts';
+import { tokenInput } from '../src/model.ts';
+import { origin, setup } from './fixture.ts';
+import { test } from './runner.ts';
+
+const root = join(import.meta.dirname, '..');
+const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+const ctxBin = join(root, 'bin', 'ctx');
+const bridgeBin = join(root, 'bin', 'sc-mcp.mjs');
+const commandNames = ['discover', 'query', 'commit', 'history', 'doctor', 'sync', 'mcp', 'call', 'version'];
+
+function newHome(tokens: Record<string, string> = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'ctx-home-'));
+  const dir = join(home, '.config', 'shared-context');
+  mkdirSync(dir, { recursive: true });
+  for (const [name, token] of Object.entries(tokens)) writeFileSync(join(dir, name), token, { mode: 0o600 });
+  return { home, dir };
+}
+
+type RunOptions = { env?: Record<string, string>; stdin?: string; home?: string; script?: string };
+async function run(args: string[], { env = {}, stdin = '', home = newHome().home, script = ctxBin }: RunOptions = {}) {
+  const child = spawn(process.execPath, [script, ...args], {
+    env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home, ...env }, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (d) => (stdout += d));
+  child.stderr.on('data', (d) => (stderr += d));
+  child.stdin.on('error', () => {});
+  child.stdin.end(stdin);
+  const code = await new Promise<number | null>((ok) => child.on('close', ok));
+  return { code, stdout, stderr };
+}
+type Run = Awaited<ReturnType<typeof run>>;
+
+/** Assert the error contract and return the parsed line. */
+function failed(result: Run, exit: number, code?: string) {
+  assert.equal(result.code, exit, result.stdout + result.stderr);
+  assert.equal(result.stdout, '');
+  assert.ok(Buffer.byteLength(result.stderr) <= 300, result.stderr);
+  assert.equal(result.stderr.indexOf('\n'), result.stderr.length - 1, 'one line');
+  const error = JSON.parse(result.stderr);
+  assert.deepEqual(Object.keys(error), ['code', 'message', 'retryable', 'write_sent', 'next']);
+  assert.match(error.next, /^ctx /);
+  if (code) assert.equal(error.code, code);
+  return error as { code: string; message: string; retryable: boolean; write_sent: boolean; next: string };
+}
+function ok(result: Run) {
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.equal(result.stdout.indexOf('\n'), result.stdout.length - 1, 'one compact line');
+  return JSON.parse(result.stdout);
+}
+
+type Reply = { result?: unknown; error?: { code: number; message: string } } | ((res: ServerResponse) => void);
+/** A Streamable HTTP MCP hub. `tool` answers tools/call. */
+async function mockHub(tool: (name: string, args: any) => Reply, { sse = false, auth }: { sse?: boolean; auth?: (token: string) => boolean } = {}) {
+  const calls: { name: string; args: any }[] = [];
+  const methods: string[] = [];
+  const headers: Record<string, unknown>[] = [];
+  const server = createServer(async (req, res) => {
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    headers.push(req.headers);
+    const json = (status: number, body: unknown, extra = {}) =>
+      void res.writeHead(status, { 'content-type': 'application/json', ...extra }).end(JSON.stringify(body));
+    if (auth && !auth(String(req.headers.authorization).slice(7)))
+      return json(401, { error: 'Invalid token ' + req.headers.authorization, code: 'token_revoked' });
+    if (req.url === '/api/me') return json(200, { user: { id: 'u' }, token: { id: 't', label: 'Bot', scopes: ['read'] } });
+    assert.equal(req.url, '/mcp');
+    const { id, method, params } = JSON.parse(text);
+    methods.push(method);
+    if (method === 'initialize') return json(200, { jsonrpc: '2.0', id, result: { protocolVersion: '2025-06-18' } }, { 'mcp-session-id': 's1' });
+    if (method === 'notifications/initialized') return void res.writeHead(202).end();
+    calls.push({ name: params.name, args: params.arguments });
+    const reply = tool(params.name, params.arguments);
+    if (typeof reply === 'function') return reply(res);
+    if (!sse) return json(200, { jsonrpc: '2.0', id, ...reply });
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"jsonrpc":"2.0","method":"notifications/message","params":{}}\n\n');
+    // The stream stays open: the client must stop at its own reply.
+    res.write('event: message\ndata: ' + JSON.stringify({ jsonrpc: '2.0', id, ...reply }) + '\n\n');
+  });
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  const url = 'http://127.0.0.1:' + (server.address() as { port: number }).port;
+  const { home, dir } = newHome({ 'team.token': 'team-token\n' });
+  return {
+    url, calls, methods, headers, home, dir,
+    run: (args: string[], options: RunOptions = {}) =>
+      run([...args], { home, ...options, env: { SHARED_CONTEXT_URL: url, SHARED_CONTEXT_WORKSPACE: 'team', ...options.env } }),
+    close: () => new Promise<void>((done) => { server.close(() => done()); server.closeAllConnections(); }),
+  };
+}
+const value = (structuredContent: unknown, isError = false): Reply => ({ result: { content: [{ type: 'text', text: 'see structuredContent' }], structuredContent, isError } });
+
+test('build outputs are current, self-contained and stamped from package.json', { timeout: 30_000 }, async () => {
+  const served = readFileSync(join(root, 'public', 'ctx.mjs'), 'utf8');
+  assert.ok(served === await bundleCtx(), 'run: npm run build:cli');
+  assert.ok(readFileSync(bridgeBin, 'utf8') === stampScMcp(), 'run: npm run build:cli');
+  assert.equal(realpathSync(ctxBin), join(root, 'public', 'ctx.mjs'));
+  assert.deepEqual(pkg.bin, { ctx: './bin/ctx', 'sc-mcp': './bin/sc-mcp.mjs', 'sc-md-sync': './bin/sc-md-sync.ts' });
+  const imports = [...served.matchAll(/^import .*from "([^"]+)"/gm)].map((m) => m[1]);
+  assert.ok(imports.length);
+  for (const name of imports) assert.match(name, /^node:/);
+
+  const f = await setup();
+  for (const path of ['/ctx', '/ctx.mjs']) {
+    const response = await f.request(path);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), 'text/javascript; charset=utf-8');
+    assert.ok(await response.text() === served);
+  }
+  assert.ok((await (await f.request('/agents.md')).text()).includes(origin + '/ctx.mjs'));
+
+  const version = ok(await run(['version']));
+  assert.equal(version.version, pkg.version);
+  assert.match(version.build, /^[0-9a-f]{12}$/);
+  assert.deepEqual(ok(await run(['--version'])), version);
+  assert.equal((await run(['--version'], { script: bridgeBin })).stdout, pkg.version + '\n');
+  // An edited download reports another build under the same version.
+  const copy = join(newHome().home, 'ctx.mjs');
+  writeFileSync(copy, served + '\n// edited\n');
+  assert.notEqual(ok(await run(['version'], { script: copy })).build, version.build);
+});
+
+test('help is small plain text on stdout with exit 0 and never contacts the hub', { timeout: 30_000 }, async () => {
+  const hub = await mockHub(() => value({}));
+  try {
+    const help = await hub.run(['--help']);
+    assert.match(help.stdout, /^ctx - /);
+    for (const name of commandNames) assert.match(help.stdout, new RegExp('^  ' + name + ' ', 'm'));
+    await Promise.all([[], ['-h'], ['help']].map(async (args) => assert.deepEqual(await hub.run(args), help)));
+    assert.deepEqual([help.code, help.stderr], [0, '']);
+    assert.ok(Buffer.byteLength(help.stdout) <= 2048);
+    await Promise.all(commandNames.map(async (name) => {
+      const leaf = await hub.run([name, '--help']);
+      assert.deepEqual([leaf.code, leaf.stderr], [0, ''], name);
+      assert.ok(leaf.stdout.startsWith('ctx ' + name + ' - '), leaf.stdout);
+      assert.ok(Buffer.byteLength(leaf.stdout) <= 1536, name);
+      assert.deepEqual(await hub.run(['help', name]), leaf);
+      assert.deepEqual(await hub.run(['-h', name]), leaf);
+      // A bare command that can write prints its help.
+      if (['commit', 'sync', 'call'].includes(name)) assert.deepEqual(await hub.run([name]), leaf);
+    }));
+    const complete = await hub.run(['commit', 'c', '--sql', 'DELETE FROM t', '--expected-head', '1', '--help']);
+    assert.match(complete.stdout, /^ctx commit - /);
+    assert.deepEqual(ok(await hub.run(['help', '--all', '--json'])).commands.map((c: { name: string }) => c.name), commandNames);
+    assert.equal(hub.headers.length, 0);
+  } finally {
+    await hub.close();
+  }
+});
+
+test('unknown or malformed input exits 2 before any request', { timeout: 30_000 }, async () => {
+  const hub = await mockHub(() => value({}));
+  const write = ['commit', 'c', '--expected-head', '1'];
+  try {
+    await Promise.all(([
+      [['bogus'], /bogus/], [['help', 'bogus'], /bogus/], [['constructor'], /constructor/], [['--bogus'], /--bogus/],
+      [['query', 'c', 'SELECT 1', '--bogus'], /--bogus/], [['query'], /<circle>/], [['query', 'c'], /<sql>/],
+      [['query', 'c', 'SELECT 1', 'extra'], /extra/], [['query', 'c', 'SELECT 1', '--limit', '0'], /--limit/],
+      [['query', 'c', 'SELECT 1', '--limit=x'], /--limit/], [['history'], /<circle>/], [['history', 'c', '--all'], /--all/],
+      [['query', 'c', 'SELECT 1', '--json', '--text'], /--json or --text/], [['discover', '--output', 'yaml'], /yaml/],
+      [['--json'], /command/], [['doctor', '--json=1'], /--json/],
+      [['commit', 'c', '--sql', 'x'], /--expected-head/], [[...write], /SQL once/], [[...write, '--sql', 'x', '-'], /SQL once/],
+      [[...write, 'DELETE'], /DELETE/], [[...write, '--sql', ' '], /empty/], [['commit', 'c', '--sql', 'x', '--expected-head', 'abc'], /abc/],
+      [[...write, '--sql', 'x', '--key', 'a b'], /--key/], [[...write, '--sql', 'x', '--text'], /--text/],
+      // A forgotten value must not swallow --dry-run and turn a preview into a write.
+      [[...write, '--sql', 'x', '--message', '--dry-run'], /--message/],
+      [['sync', 'bogus'], /bogus/], [['sync', 'import', '--root', '.'], /--circle/], [['sync', 'export', '--root', '.'], /--out/],
+      [['call', 'files'], /--json-body/], [['call', 'files', '--json-body', '[1]'], /JSON object/],
+      [['discover', '--workspace', '../x'], /\.\.\/x/], [['discover', '--url', 'file:///x'], /file:/],
+    ] as [string[], RegExp][]).map(async ([args, message]) => assert.match(failed(await hub.run(args), 2, 'usage').message, message, args.join(' '))));
+    assert.equal(hub.headers.length, 0);
+  } finally {
+    await hub.close();
+  }
+});
+
+test('token lookup matches sc-mcp, and a missing or malformed token fails before any request', { timeout: 30_000 }, async () => {
+  const hub = await mockHub(() => value({ rows: [] }));
+  const { home, dir } = newHome({ token: 'default-token', 'team.token': 'team-token', 'env.token': 'env-ws-token', 'empty.token': '\n', 'two.token': 'a\nb' });
+  const file = join(dir, 'team.token');
+  try {
+    const auth = async (args: string[], env: Record<string, string>) => {
+      hub.headers.length = 0;
+      ok(await run(['query', 'c', 'SELECT 1', '--url', hub.url, ...args], { home, env }));
+      return String(hub.headers[0].authorization);
+    };
+    const all = { SHARED_CONTEXT_TOKEN_FILE: join(dir, 'token'), SHARED_CONTEXT_TOKEN: 'env-token', SHARED_CONTEXT_WORKSPACE: 'env' };
+    assert.equal(await auth(['--token-file', file, '--workspace', 'env'], all), 'Bearer team-token');
+    assert.equal(await auth(['--workspace', 'team'], all), 'Bearer team-token');
+    assert.equal(await auth([], all), 'Bearer default-token');
+    assert.equal(await auth([], { ...all, SHARED_CONTEXT_TOKEN_FILE: '' }), 'Bearer env-token');
+    assert.equal(await auth([], { SHARED_CONTEXT_WORKSPACE: 'env' }), 'Bearer env-ws-token');
+    assert.equal(await auth([], {}), 'Bearer default-token');
+    assert.equal(hub.headers[1]['mcp-session-id'], 's1');
+    assert.match(String(hub.headers[0]['user-agent']), new RegExp('^ctx/' + pkg.version));
+
+    hub.headers.length = 0;
+    for (const args of [['query', 'c', 'SELECT 1'], ['doctor'], ['sync', 'import', '--root', '.', '--circle', 'c', '--namespace', 'n']]) {
+      // The ambient token belongs to another workspace and must not stand in.
+      const error = failed(await run([...args, '--url', hub.url, '--workspace', 'absent'], { home, env: { SHARED_CONTEXT_TOKEN: 'other' } }), 3, 'missing_token');
+      assert.match(error.message, /absent\.token/);
+      assert.equal(error.next, 'ctx doctor --workspace empty', 'names a workspace that has a token file');
+    }
+    failed(await run(['doctor', '--workspace', 'empty'], { home }), 3, 'missing_token');
+    failed(await run(['doctor', '--workspace', 'two'], { home }), 5, 'invalid_token_format');
+    failed(await run(['doctor'], { home, env: { SHARED_CONTEXT_TOKEN: ' ' } }), 3, 'missing_token');
+    assert.equal(hub.headers.length, 0);
+  } finally {
+    await hub.close();
+  }
+});
+
+test('a rotated token file is re-read on 401, and a rejected token exits 5 without leaking', { timeout: 30_000 }, async () => {
+  let valid = 'team-token';
+  const hub = await mockHub(() => value({ rows: [{ ok: 1 }] }), {
+    auth: (token) => {
+      if (valid === 'rotated-token') writeFileSync(join(hub.dir, 'team.token'), valid);
+      return token === valid;
+    },
+  });
+  try {
+    valid = 'rotated-token';
+    assert.deepEqual(ok(await hub.run(['query', 'c', 'SELECT 1'])), { rows: [{ ok: 1 }] });
+    assert.deepEqual(hub.headers.slice(0, 2).map((h) => h.authorization), ['Bearer team-token', 'Bearer rotated-token']);
+    valid = 'another-token';
+    for (const args of [['query', 'c', 'SELECT 1'], ['doctor']]) {
+      const result = await hub.run(args);
+      assert.equal(failed(result, 5, 'token_revoked').retryable, false);
+      assert.ok(!result.stderr.includes('rotated-token'));
+    }
+  } finally {
+    await hub.close();
+  }
+});
+
+test('query accepts flags anywhere, bounds rows and keeps null cells', { timeout: 30_000 }, async () => {
+  const rows = Array.from({ length: 30 }, (_, id) => ({ id, note: null }));
+  const hub = await mockHub((_name, args) => value({
+    circle: { slug: 'c' }, untrusted_content: true, truncated: false,
+    rows: args.sql === 'wide' ? rows.map(({ id }) => ({ id, text: 'x'.repeat(900) })) : args.sql === 'tab' ? [{ a: 'x\ty\nz', b: { c: 1 } }] : rows,
+  }), { sse: true });
+  try {
+    const result = await hub.run(['query', 'c', 'SELECT 1']);
+    const page = ok(result);
+    assert.deepEqual(page, { rows: rows.slice(0, 20), truncated: true, truncated_by: 'limit', returned: 20, matched_at_least: 30 });
+    for (const args of [['--json', 'query', 'c', 'SELECT 1'], ['query', '--output', 'json', 'c', 'SELECT 1'], ['query', 'c', '--output=json', '--', 'SELECT 1']])
+      assert.equal((await hub.run(args)).stdout, result.stdout);
+    assert.equal(ok(await hub.run(['query', '--limit', '3', 'c', 'SELECT 1'])).rows.length, 3);
+    assert.deepEqual(ok(await hub.run(['query', 'c', 'SELECT 1', '--all'])), { rows });
+    const wide = await hub.run(['query', 'c', 'wide']);
+    assert.ok(Buffer.byteLength(wide.stdout) <= 4096);
+    assert.equal(ok(wide).truncated, true);
+    assert.equal(ok(await hub.run(['query', 'c', '-'], { stdin: 'wide' })).truncated, true);
+    const tab = await hub.run(['--text', 'query', 'c', 'tab']);
+    assert.equal(tab.stdout, 'a\tb\nx\\ty\\nz\t{"c":1}\n');
+    assert.match((await hub.run(['query', 'c', 'SELECT 1', '--output', 'text'])).stdout, /\n# truncated: true\n/);
+    assert.deepEqual(hub.methods.slice(0, 3), ['initialize', 'notifications/initialized', 'tools/call']);
+  } finally {
+    await hub.close();
+  }
+});
+
+test('commit sends SQL from a file, a flag or stdin, and --key replays instead of writing twice', { timeout: 30_000 }, async () => {
+  let prior: unknown[] = [];
+  const hub = await mockHub((name) => name === 'query' ? value({ rows: prior }) : value({ circle: {}, source_actor: 'x', untrusted_content: true, head: 8, commit_id: 'abc', truncated: false, returning: [] }));
+  const file = join(hub.home, 'change.sql');
+  writeFileSync(file, 'UPDATE t SET a=1');
+  try {
+    const base = ['commit', 'c', '--expected-head', '7'];
+    assert.deepEqual(ok(await hub.run([...base, '--file', file])), { head: 8, commit_id: 'abc' });
+    ok(await hub.run([...base, '--dry-run', '--sql=UPDATE t SET a=2', '-m', 'Why']));
+    ok(await hub.run([...base, '-'], { stdin: 'UPDATE t SET a=3' }));
+    ok(await hub.run([...base, '--file', '-', '--key', 'k1'], { stdin: 'UPDATE t SET a=4' }));
+    assert.deepEqual(hub.calls.filter((c) => c.name === 'commit').map((c) => c.args), [
+      { circle: 'c', sql: 'UPDATE t SET a=1', message: 'ctx commit: change.sql', expected_head: 7 },
+      { circle: 'c', sql: 'UPDATE t SET a=2', message: 'Why', expected_head: 7, dry_run: true },
+      { circle: 'c', sql: 'UPDATE t SET a=3', message: 'ctx commit: UPDATE t SET a=3', expected_head: 7 },
+      { circle: 'c', sql: 'UPDATE t SET a=4', message: 'ctx commit: UPDATE t SET a=4 [key:k1]', expected_head: 7 },
+    ]);
+    prior = [{ id: 'abc', created_at: '2026-01-01' }];
+    hub.calls.length = 0;
+    assert.deepEqual(ok(await hub.run([...base, '--file', file, '--key', 'k1'])), { replayed: true, commit_id: 'abc', committed_at: '2026-01-01' });
+    assert.deepEqual(hub.calls.map((c) => c.name), ['query']);
+    failed(await hub.run([...base, '--file', file + '.missing']), 3, 'not_found');
+  } finally {
+    await hub.close();
+  }
+});
+
+test('hub errors map to exit codes, and write_sent is true only when a write may have landed', { timeout: 30_000 }, async () => {
+  let reply: Reply = value({});
+  const hub = await mockHub(() => reply);
+  const read = ['query', 'c', 'SELECT 1'];
+  const write = ['commit', 'c', '--expected-head', '7', '--sql', 'UPDATE t SET a=1'];
+  const tool = (status: number, details = {}) => value({ error: 'No: ' + 'é'.repeat(400), status, ...details }, true);
+  try {
+    for (const [answer, exit, code, retryable] of [
+      [tool(400, { code: 'invalid_sql' }), 1, 'invalid_sql', false],
+      [tool(403, { code: 'token_not_scoped' }), 5, 'token_not_scoped', false],
+      [tool(404), 3, 'not_found', false],
+      [tool(409, { code: 'head_conflict', head: 9 }), 4, 'head_conflict', false],
+      [tool(409, { code: 'lock_conflict', retryable: true }), 4, 'lock_conflict', true],
+      [{ error: { code: -32602, message: 'Invalid arguments: x' } }, 2, 'usage', false],
+    ] as [Reply, number, string, boolean][]) {
+      reply = answer;
+      const error = failed(await hub.run(write), exit, code);
+      assert.deepEqual([error.retryable, error.write_sent], [retryable, false], code);
+    }
+    reply = value({ error: 'Head changed.', status: 409, code: 'head_conflict', head: 9 }, true);
+    const stale = failed(await hub.run([...write, '--workspace', 'team']), 4);
+    assert.match(stale.message, /Current head: 9/);
+    assert.equal(stale.next, 'ctx history c --workspace team');
+
+    reply = (res) => void res.writeHead(500).end('oops');
+    assert.deepEqual([failed(await hub.run(read), 6)].map((e) => [e.retryable, e.write_sent]), [[true, false]]);
+    assert.deepEqual([failed(await hub.run(write), 6)].map((e) => [e.retryable, e.write_sent]), [[false, true]]);
+    reply = (res) => void res.destroy();
+    assert.deepEqual([failed(await hub.run(read), 6, 'transport')].map((e) => [e.retryable, e.write_sent]), [[true, false]]);
+    assert.deepEqual([failed(await hub.run(write), 6, 'outcome_unknown')].map((e) => [e.retryable, e.write_sent]), [[false, true]]);
+    reply = () => {};
+    const [slowRead, slowWrite, slowPreview] = await Promise.all([read, write, [...write, '--dry-run']].map((args) => hub.run([...args, '--timeout', '1'])));
+    assert.deepEqual([failed(slowRead, 8, 'timeout')].map((e) => [e.retryable, e.write_sent]), [[true, false]]);
+    assert.deepEqual([failed(slowWrite, 8, 'outcome_unknown')].map((e) => [e.retryable, e.write_sent]), [[false, true]]);
+    assert.equal(failed(slowPreview, 8, 'timeout').write_sent, false);
+  } finally {
+    await hub.close();
+  }
+  const refused = failed(await hub.run(write), 6, 'transport');
+  assert.deepEqual([refused.retryable, refused.write_sent], [true, false]);
+  failed(await hub.run(['doctor']), 6, 'transport');
+});
+
+test('call reaches any tool and needs --yes for destructive actions', { timeout: 30_000 }, async () => {
+  const hub = await mockHub((name) => name === 'bogus' ? { error: { code: -32602, message: 'Unknown tool' } } : value({ hooks: [], raw: null }));
+  try {
+    assert.deepEqual(ok(await hub.run(['call', 'webhooks', '--json-body', '{"action":"list"}'])), { hooks: [], raw: null });
+    ok(await hub.run(['call', '--json-body', '-', 'changes'], { stdin: '{"circle":"c"}' }));
+    assert.deepEqual(hub.calls, [{ name: 'webhooks', args: { action: 'list' } }, { name: 'changes', args: { circle: 'c' } }]);
+    const remove = ['call', 'webhooks', '--json-body', '{"action":"delete","webhook_id":"w"}'];
+    failed(await hub.run(remove), 4, 'confirmation_required');
+    assert.equal(hub.calls.length, 2);
+    ok(await hub.run([...remove, '--yes']));
+    assert.equal(hub.calls.length, 3);
+    assert.match(failed(await hub.run(['call', 'bogus', '--json-body', '{}']), 2).message, /bogus/);
+  } finally {
+    await hub.close();
+  }
+});
+
+test('doctor reports a healthy setup and flags a token file others can read', { timeout: 30_000 }, async () => {
+  const hub = await mockHub(() => value({}));
+  try {
+    const report = ok(await hub.run(['doctor']));
+    assert.equal(report.ok, true);
+    assert.equal(report.label, 'Bot');
+    assert.equal(report.token_source, 'SHARED_CONTEXT_WORKSPACE');
+    assert.equal(report.version, pkg.version);
+    assert.ok(!JSON.stringify(report).includes('team-token'));
+    if (process.platform === 'win32') return;
+    chmodSync(join(hub.dir, 'team.token'), 0o644);
+    failed(await hub.run(['doctor']), 4, 'unsafe_permissions');
+  } finally {
+    await hub.close();
+  }
+});
+
+test('ctx mcp and sc-mcp behave alike, and a bridge that never had a token exits 3', { timeout: 30_000 }, async () => {
+  const hub = await mockHub(() => value({ rows: [] }));
+  const lines = [{ id: 1, method: 'initialize', params: {} }, { id: 2, method: 'tools/call', params: { name: 'query', arguments: {} } }]
+    .map((m) => JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n').join('');
+  try {
+    const [cli, bridge] = await Promise.all([
+      hub.run(['mcp', '--workspace', 'team'], { stdin: lines }),
+      hub.run(['--workspace', 'team'], { stdin: lines, script: bridgeBin }),
+    ]);
+    assert.equal(cli.code, 0);
+    assert.equal(cli.stdout, bridge.stdout);
+    assert.equal(cli.stdout.trim().split('\n').length, 2);
+    assert.equal(cli.stderr.replace('ctx mcp: ', 'sc-mcp: '), bridge.stderr);
+    for (const [args, script] of [[['mcp'], ctxBin], [[], bridgeBin]] as const) {
+      const absent = await hub.run([...args, '--workspace', 'absent'], { script });
+      assert.deepEqual([absent.code, absent.stdout], [3, '']);
+      assert.match(absent.stderr, /No token file at .*absent\.token/);
+      // A client that asked something still gets its answer as JSON-RPC, with exit 0 as before.
+      const asked = await hub.run([...args, '--workspace', 'absent'], { script, stdin: lines });
+      assert.equal(asked.code, 0);
+      assert.equal(JSON.parse(asked.stdout.split('\n')[0]).error.code, -32001);
+      assert.equal((await hub.run([...args], { script })).code, 0, 'an idle client with a token is fine');
+    }
+    // Other valid tokens do not hide the missing one that was asked for.
+    const doctor = await hub.run(['doctor', '--json', '--workspace', 'absent'], { script: bridgeBin });
+    assert.equal(doctor.code, 3);
+    assert.equal(JSON.parse(doctor.stdout).workspaces.find((w: { handle: string }) => w.handle === 'absent').reason, 'missing');
+  } finally {
+    await hub.close();
+  }
+});
+
+test('ctx works against the real hub: discover, commit, replay, query, history and sync', { timeout: 60_000 }, async () => {
+  const dev = await startDevServer({ port: 0, quiet: true });
+  try {
+    const { token } = await dev.database.transaction(async (db) => {
+      const [circle] = await db.query<{ id: string; created_by: string }>("UPDATE circles SET allow_agent_ddl=true WHERE slug='family' RETURNING id, created_by");
+      return issue(db, { user: (await db.user(circle.created_by))! }, tokenInput.parse({ label: 'CLI', scopes: ['read', 'write'], allowed_circle_ids: [circle.id] }));
+    });
+    const { home } = newHome({ 'dev.token': token });
+    const ctx = (args: string[], stdin?: string) => run([...args, '--workspace', 'dev'], { home, stdin, env: { SHARED_CONTEXT_URL: dev.origin } });
+    assert.deepEqual(ok(await ctx(['doctor'])).scopes, ['read', 'write']);
+    const listed = ok(await ctx(['discover']));
+    assert.deepEqual(listed.circles.map((c: { circle: string; head: number }) => [c.circle, c.head]), [['dev/family', 0]]);
+    const create = ['commit', 'family', '--sql', 'CREATE TABLE notes (id int PRIMARY KEY, title text)', '--expected-head', '0', '--key', 'create-notes'];
+    assert.equal(ok(await ctx([...create, '--dry-run'])).would_commit, true);
+    const created = ok(await ctx(create));
+    assert.equal(created.head, 1);
+    const replay = ok(await ctx(create));
+    assert.deepEqual([replay.replayed, replay.commit_id], [true, created.commit_id]);
+    assert.equal(ok(await ctx(['commit', 'family', '-', '--expected-head', '1'], "INSERT INTO notes VALUES (1, 'a'), (2, NULL)")).head, 2);
+    failed(await ctx(['commit', 'family', '--sql', 'DELETE FROM notes', '--expected-head', '1']), 4, 'head_conflict');
+    const circle = ok(await ctx(['discover', 'family']));
+    assert.deepEqual(circle.tables.find((t: { name: string }) => t.name === 'notes'), { name: 'notes', rows: 2, columns: ['id* integer', 'title text'] });
+    const first = ok(await ctx(['discover', 'family', '--limit', '1']));
+    assert.equal(first.next_cursor, 1);
+    assert.deepEqual([...first.tables, ...ok(await ctx(['discover', 'family', '--cursor', '1'])).tables], circle.tables);
+    assert.deepEqual(ok(await ctx(['query', 'family', 'SELECT * FROM notes ORDER BY id'])), { rows: [{ id: 1, title: 'a' }, { id: 2, title: null }] });
+    failed(await ctx(['query', 'family', 'SELECT * FROM nope']), 1, 'invalid_sql');
+    failed(await ctx(['query', 'nope', 'SELECT 1']), 3);
+    const log = ok(await ctx(['history', 'family', '--limit', '1']));
+    assert.deepEqual([log.commits[0].head, log.truncated], [2, true]);
+    failed(await ctx(['call', 'bogus', '--json-body', '{}']), 2);
+
+    const vault = join(home, 'vault');
+    mkdirSync(vault);
+    writeFileSync(join(vault, 'a.md'), '[[b]] [[missing]]');
+    writeFileSync(join(vault, 'b.md'), 'text');
+    const scope = ['--circle', 'family', '--namespace', 'v'];
+    assert.deepEqual(ok(await ctx(['sync', 'import', '--root', vault, ...scope])).changes, { add: 2 });
+    const again = ok(await ctx(['sync', 'preview', '--root', vault, ...scope]));
+    assert.deepEqual(again.changes, { unchanged: 2 });
+    assert.deepEqual(again.link_problems, [{ source_path: 'a.md', raw: '[[missing]]', state: 'unresolved' }]);
+    const out = join(home, 'out');
+    assert.equal(ok(await ctx(['sync', 'export', '--output', out, ...scope])).files, 2);
+    assert.equal(readFileSync(join(out, 'a.md'), 'utf8'), '[[b]] [[missing]]');
+  } finally {
+    await dev.close();
+  }
+});

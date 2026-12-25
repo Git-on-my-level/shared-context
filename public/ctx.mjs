@@ -1,0 +1,1775 @@
+#!/usr/bin/env node
+// ctx: CLI for a Shared Context hub. Zero dependencies, Node 18+. Built from bin/cli by `npm run build:cli`.
+
+// bin/cli/ctx.ts
+import { readFileSync as readFileSync2, readdirSync as readdirSync2 } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { basename as basename4, join as join4 } from "node:path";
+
+// bin/sc-mcp.mjs
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir, hostname, platform } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+var VERSION = "1.1.0";
+var DEFAULT_URL = "https://ctx.scalingforever.com/mcp";
+function buildId() {
+  try {
+    return createHash("sha256").update(readFileSync(fileURLToPath(import.meta.url))).digest("hex").slice(0, 12);
+  } catch {
+    return "unknown";
+  }
+}
+function machineName() {
+  let name = "";
+  try {
+    name = process.env.SHARED_CONTEXT_HOST || hostname();
+  } catch {
+  }
+  return name.split(".")[0].replace(/[^\x20-\x7e]/g, "").trim().slice(0, 60);
+}
+function normalizeUrl(input2) {
+  let url;
+  try {
+    url = new URL(String(input2).trim());
+  } catch {
+  }
+  if (url?.protocol !== "http:" && url?.protocol !== "https:")
+    throw new Error("Invalid MCP URL: " + input2 + ". Use an HTTP(S) URL such as https://hub.example/mcp.");
+  url.hash = "";
+  url.search = "";
+  const path = url.pathname.replace(/\/+$/, "");
+  url.pathname = path.endsWith("/mcp") ? path : path + "/mcp";
+  return url.toString();
+}
+function resolveToken(args, env, home = homedir()) {
+  const file = (p, source) => ({ file: p.startsWith("~/") ? join(home, p.slice(2)) : p, source });
+  const workspace = (handle, source) => {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(handle) || handle.includes(".."))
+      throw new Error("Invalid workspace handle: " + handle);
+    return { ...file(join(home, ".config", "shared-context", handle + ".token"), source), handle, home };
+  };
+  if (args.tokenFile) return file(args.tokenFile, "--token-file");
+  if (args.workspace) return workspace(args.workspace, "--workspace");
+  if (env.SHARED_CONTEXT_TOKEN_FILE) return file(env.SHARED_CONTEXT_TOKEN_FILE, "SHARED_CONTEXT_TOKEN_FILE");
+  const envToken = env.SHARED_CONTEXT_TOKEN?.trim();
+  if (envToken || env.SHARED_CONTEXT_TOKEN !== void 0 && !env.SHARED_CONTEXT_WORKSPACE)
+    return { value: envToken, source: "SHARED_CONTEXT_TOKEN" };
+  if (env.SHARED_CONTEXT_WORKSPACE) return workspace(env.SHARED_CONTEXT_WORKSPACE, "SHARED_CONTEXT_WORKSPACE");
+  return file(join(home, ".config", "shared-context", "token"), "default home token file");
+}
+function whyNoToken(source) {
+  const file = source.file;
+  if (!existsSync(file)) {
+    const fallback = source.handle && join(source.home, ".config", "shared-context", "token");
+    const note = fallback && existsSync(fallback) ? " " + fallback + " exists, but --workspace " + source.handle + " only reads " + file + " (it never falls back to another token)." : "";
+    return "No token file at " + file + "." + note + " Ask your human for a setup prompt, or pass --token-file.";
+  }
+  try {
+    if (!statSync(file).isFile()) return file + " is not a file. Pass --token-file with a token file.";
+    readFileSync(file, "utf8");
+  } catch {
+    return "Cannot read " + file + " (permissions?). Check that this user can read it.";
+  }
+  return file + " is empty. Ask your human for a setup prompt, or pass --token-file.";
+}
+function readTokenFile(path) {
+  try {
+    const token = readFileSync(path, "utf8").trim();
+    return token || null;
+  } catch {
+    return null;
+  }
+}
+var BridgeError = class extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+};
+function createSender({ url, source, fetchImpl = fetch, client: client2 = "sc-mcp" }) {
+  let token = source.value ?? null;
+  let sessionId = null;
+  const loadToken = () => {
+    if (source.file) token = readTokenFile(source.file);
+    if (!token)
+      throw new BridgeError(
+        -32001,
+        source.file ? "No token found. " + whyNoToken(source) : "SHARED_CONTEXT_TOKEN is set but empty."
+      );
+  };
+  const machine = machineName();
+  const post = (body, { headers, ...init } = {}) => fetchImpl(url, {
+    ...init,
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      Authorization: "Bearer " + token,
+      "User-Agent": client2 + "/" + VERSION,
+      // Lets the human's Agents list show which machine holds this token (display only).
+      ...machine ? { "X-Agent-Host": machine } : {},
+      ...sessionId ? { "Mcp-Session-Id": sessionId } : {},
+      ...headers
+    },
+    body
+  });
+  async function send(body, init) {
+    if (!token) loadToken();
+    let response = await post(body, init);
+    if (response.status === 401 && source.file) {
+      const before = token;
+      token = readTokenFile(source.file);
+      if (token && token !== before) {
+        await response.body?.cancel().catch(() => {
+        });
+        response = await post(body, init);
+      } else token = before;
+    }
+    sessionId = response.headers.get("mcp-session-id") || sessionId;
+    if (response.status === 404) sessionId = null;
+    return response;
+  }
+  return { send, loadToken, get token() {
+    return token;
+  } };
+}
+async function* readEvents(body, onBadEvent) {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const parse3 = (block) => {
+    const data = block.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n");
+    if (!data.trim()) return [];
+    try {
+      return [JSON.parse(data)];
+    } catch {
+      onBadEvent();
+      return [];
+    }
+  };
+  for await (const chunk of body) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let m;
+    while (m = /\r?\n\r?\n/.exec(buffer)) {
+      const block = buffer.slice(0, m.index);
+      buffer = buffer.slice(m.index + m[0].length);
+      yield* parse3(block);
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) yield* parse3(buffer);
+}
+function createBridge({ url, sender, write, log }) {
+  let gate = Promise.resolve();
+  const inflight = /* @__PURE__ */ new Set();
+  const idsOf = (message) => (Array.isArray(message) ? message : [message]).filter((m) => m && typeof m === "object" && m.method && m.id !== void 0 && m.id !== null).map((m) => m.id);
+  const fail = (ids, code, message) => {
+    for (const id of ids) write({ jsonrpc: "2.0", id, error: { code, message } });
+  };
+  const emit = (payload, answered) => {
+    for (const m of Array.isArray(payload) ? payload : [payload]) {
+      if (m && typeof m === "object" && m.id !== void 0 && !m.method) answered.add(m.id);
+      write(m);
+    }
+  };
+  async function forward(message, ids) {
+    const response = await sender.send(JSON.stringify(message));
+    if (response.status === 202 || response.status === 204) {
+      await response.body?.cancel().catch(() => {
+      });
+      return;
+    }
+    const type = (response.headers.get("content-type") || "").toLowerCase();
+    if (!response.ok) {
+      const text = (await response.text().catch(() => "")).slice(0, 500);
+      let payload = null;
+      try {
+        payload = JSON.parse(text);
+      } catch {
+      }
+      const rpc = (m) => m && typeof m === "object" && m.jsonrpc === "2.0" && (m.error || m.result !== void 0);
+      if (payload && (Array.isArray(payload) ? payload.every(rpc) : rpc(payload))) return emit(payload, /* @__PURE__ */ new Set());
+      const hint = response.status === 401 ? " (token rejected; ask your human for a fresh setup prompt)" : "";
+      const code = typeof payload?.code === "string" ? " [" + payload.code + "]" : "";
+      const detail = payload && typeof payload.error === "string" ? ": " + payload.error + code : "";
+      log("HTTP " + response.status + " from " + url + detail);
+      return fail(ids, -32e3, "Hub returned HTTP " + response.status + detail + hint);
+    }
+    const answered = /* @__PURE__ */ new Set();
+    if (type.includes("text/event-stream")) {
+      for await (const payload of readEvents(response.body, () => log("ignored a non-JSON event from the server")))
+        emit(payload, answered);
+    } else {
+      const text = await response.text();
+      if (text.trim()) emit(JSON.parse(text), answered);
+    }
+    fail(ids.filter((id) => !answered.has(id)), -32e3, "Hub closed the response without answering");
+  }
+  function handle(line) {
+    if (!line.trim()) return Promise.resolve();
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      log("ignored malformed JSON on stdin");
+      write({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+      return Promise.resolve();
+    }
+    if (message === null || typeof message !== "object") {
+      write({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+      return Promise.resolve();
+    }
+    const ids = idsOf(message);
+    const first = Array.isArray(message) ? message[0] : message;
+    const waitFor = gate;
+    const run2 = (async () => {
+      await waitFor.catch(() => {
+      });
+      try {
+        await forward(message, ids);
+      } catch (error) {
+        const reason = error instanceof BridgeError ? error.message : "Could not reach " + url + ": " + (error?.cause?.code || error?.message || error);
+        log(reason);
+        fail(ids, error instanceof BridgeError ? error.code : -32e3, reason);
+      }
+    })();
+    if (first && first.method === "initialize") gate = run2;
+    inflight.add(run2);
+    run2.finally(() => inflight.delete(run2));
+    return run2;
+  }
+  return { handle, idle: async () => {
+    while (inflight.size) await Promise.allSettled([...inflight]);
+  } };
+}
+function describePermissions(path) {
+  if (platform() === "win32") return { mode: null, world_readable: false, group_readable: false, safe: true };
+  try {
+    const mode = statSync(path).mode & 511;
+    const worldReadable = (mode & 4) !== 0;
+    const groupReadable = (mode & 32) !== 0;
+    return { mode, world_readable: worldReadable, group_readable: groupReadable, safe: !worldReadable && !groupReadable };
+  } catch {
+    return { mode: null, world_readable: false, group_readable: false, safe: false };
+  }
+}
+function isTokenWellFormed(token) {
+  if (typeof token !== "string" || token.length === 0 || token.length > 4096) return false;
+  for (let i = 0; i < token.length; i++) {
+    const code = token.charCodeAt(i);
+    if (code < 32 || code === 127) return false;
+  }
+  return true;
+}
+function redactForMessage(text, ...secrets) {
+  let out = typeof text === "string" ? text : String(text ?? "");
+  for (const secret2 of secrets) {
+    if (typeof secret2 !== "string" || !secret2) continue;
+    const quoted = secret2.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(new RegExp(quoted, "g"), "[redacted]");
+  }
+  out = out.replace(/Bearer\s+\S+/gi, "Bearer [redacted]");
+  out = out.replace(/\bscb?_[\w-]+/g, "[redacted]");
+  return out.slice(0, 160);
+}
+async function verifyToken(url, token, { fetchImpl = fetch, client: client2 = "sc-mcp" } = {}) {
+  if (!isTokenWellFormed(token)) {
+    return { ok: false, status: null, code: "invalid_token_format", error: "invalid_token_format" };
+  }
+  const origin = new URL(url);
+  origin.pathname = origin.pathname.replace(/\/mcp\/?$/, "") + "/api/me";
+  origin.search = "";
+  origin.hash = "";
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8e3);
+  try {
+    const response = await fetchImpl(origin.toString(), {
+      method: "GET",
+      headers: { Authorization: "Bearer " + token, Accept: "application/json", "User-Agent": client2 + "/" + VERSION },
+      signal: controller.signal
+    });
+    let text = "";
+    try {
+      text = await response.text();
+    } catch (readError) {
+      return {
+        ok: false,
+        status: response.status,
+        code: "network_error",
+        error: redactForMessage(readError?.cause?.code || readError?.message || "network_error", token)
+      };
+    }
+    if (!response.ok) {
+      let code = null;
+      let bodyError = null;
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          if (typeof parsed.code === "string") code = redactForMessage(parsed.code, token);
+          if (typeof parsed.error === "string") bodyError = redactForMessage(parsed.error, token);
+        }
+      } catch {
+      }
+      return { ok: false, status: response.status, code, ...bodyError ? { error: bodyError } : {} };
+    }
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      return { ok: false, status: response.status, code: "invalid_response", error: "invalid_response" };
+    }
+    if (data === null || typeof data !== "object" || Array.isArray(data)) {
+      return { ok: false, status: response.status, code: "invalid_response", error: "invalid_response" };
+    }
+    const hasCirclesArray = Array.isArray(data.circles);
+    const tokenObject = data.token !== null && typeof data.token === "object" && !Array.isArray(data.token) ? data.token : null;
+    const userObject = data.user !== null && typeof data.user === "object" && !Array.isArray(data.user) ? data.user : null;
+    const hasValidTokenId = tokenObject && typeof tokenObject.id === "string" && tokenObject.id.trim().length > 0;
+    const hasValidUserId = userObject && typeof userObject.id === "string" && userObject.id.trim().length > 0;
+    const validBearerMe = hasValidTokenId && (data.circles === void 0 || hasCirclesArray);
+    const validSessionMe = hasValidUserId && hasCirclesArray;
+    if (!(validBearerMe || validSessionMe)) {
+      return { ok: false, status: response.status, code: "invalid_response", error: "invalid_response" };
+    }
+    const tokenInfo = tokenObject;
+    const circleCount = hasCirclesArray ? data.circles.length : null;
+    return {
+      ok: true,
+      status: response.status,
+      token_label: typeof tokenInfo?.label === "string" ? redactForMessage(tokenInfo.label, token) : null,
+      token_scopes: Array.isArray(tokenInfo?.scopes) ? tokenInfo.scopes.filter((s) => typeof s === "string").map((s) => redactForMessage(s, token)) : null,
+      token_workspace_id: typeof tokenInfo?.workspace_id === "string" ? redactForMessage(tokenInfo.workspace_id, token) : null,
+      allowed_circles: Array.isArray(tokenInfo?.allowed_circle_ids) ? tokenInfo.allowed_circle_ids.length : null,
+      accessible_circles: circleCount
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      status: null,
+      code: "network_error",
+      error: redactForMessage(error?.cause?.code || error?.message || "network_error", token)
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+async function runBridge({ url, source, log }) {
+  log("Token source: " + source.source);
+  const sender = createSender({ url, source });
+  const bridge = createBridge({ url, sender, log, write: (m) => process.stdout.write(JSON.stringify(m) + "\n") });
+  let received = false;
+  for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+    received ||= !!line.trim();
+    void bridge.handle(line);
+  }
+  await bridge.idle();
+  if (received) return 0;
+  try {
+    sender.loadToken();
+    return 0;
+  } catch (error) {
+    log(error.message);
+    return 3;
+  }
+}
+if (false) await main();
+
+// bin/md-sync/migration.ts
+import { randomUUID } from "node:crypto";
+import { lstat as lstat2, mkdir, mkdtemp, readdir as readdir2, rename, rm, writeFile } from "node:fs/promises";
+import { basename as basename3, dirname as dirname2, join as join3, resolve as resolve2 } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+
+// bin/cli/client.ts
+var McpError = class extends Error {
+  details;
+  constructor(message, details = {}) {
+    super(message);
+    this.details = details;
+  }
+};
+var TransportError = class extends Error {
+  timeout;
+  /** True when the request cannot have reached the hub. */
+  unsent;
+  constructor(message, { timeout = false, unsent = false } = {}) {
+    super(message);
+    this.timeout = timeout;
+    this.unsent = unsent;
+  }
+};
+var readActions = /* @__PURE__ */ new Set(["list", "log", "diff", "blame", "trash", "get_download_url"]);
+var readTools = /* @__PURE__ */ new Set(["discover", "query", "changes"]);
+var isWrite = (tool, args) => !readTools.has(tool) && !(tool === "commit" && args.dry_run === true) && !readActions.has(String(args.action));
+var unsentCodes = /* @__PURE__ */ new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
+function transportError(error, url, timeoutMs) {
+  if (error instanceof McpError || error instanceof TransportError) return error;
+  const { name, message, cause } = error;
+  if (name === "TimeoutError" || name === "AbortError")
+    return new TransportError("No answer from " + url + " within " + timeoutMs / 1e3 + "s", { timeout: true });
+  return new TransportError(
+    "Could not reach " + url + ": " + (cause?.code || cause?.message || message),
+    { unsent: unsentCodes.has(cause?.code ?? "") }
+  );
+}
+function createClient({ url, source, fetchImpl = fetch, timeoutMs = 6e4 }) {
+  const sender = createSender({ url, source, fetchImpl, client: "ctx" });
+  let id = 0;
+  let protocol = "2025-11-25";
+  let wrote = false;
+  async function rpc(method, params, notification = false) {
+    const requestId = notification ? void 0 : ++id;
+    try {
+      const response = await sender.send(JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params }), {
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { "MCP-Protocol-Version": protocol }
+      });
+      if (!response.ok) {
+        const body = parse(await response.text().catch(() => ""));
+        const text = typeof body?.error === "string" ? body.error : body?.error?.message;
+        throw new McpError("Hub returned HTTP " + response.status + (typeof text === "string" ? ": " + text : ""), {
+          status: response.status,
+          ...typeof body?.code === "string" ? { code: body.code } : {}
+        });
+      }
+      if (notification) return void await response.body?.cancel();
+      const reply = await answer(response, requestId);
+      if (reply.error) throw new McpError(String(reply.error.message), { rpc: reply.error.code });
+      return reply.result;
+    } catch (error) {
+      throw transportError(error, url, timeoutMs);
+    }
+  }
+  let initialized;
+  async function initialize() {
+    const reply = await rpc("initialize", {
+      protocolVersion: protocol,
+      capabilities: {},
+      clientInfo: { name: "ctx", version: VERSION }
+    });
+    if (typeof reply?.protocolVersion !== "string") throw new TransportError(url + " did not answer as an MCP server");
+    protocol = reply.protocolVersion;
+    await rpc("notifications/initialized", void 0, true);
+  }
+  return {
+    fetch: fetchImpl,
+    get token() {
+      return sender.token;
+    },
+    get wrote() {
+      return wrote;
+    },
+    async call(name, args) {
+      await (initialized ??= initialize());
+      const write = isWrite(name, args);
+      let reply;
+      try {
+        reply = await rpc("tools/call", { name, arguments: args });
+      } catch (error) {
+        const unknown = error instanceof TransportError ? !error.unsent : error.details.status >= 500 || error.details.rpc === -32603;
+        wrote ||= write && unknown;
+        throw error;
+      }
+      const text = reply?.content?.[0]?.text;
+      const value = reply?.structuredContent ?? parse(text) ?? text;
+      if (reply?.isError) throw new McpError(value?.error ?? "MCP tool failed", value);
+      wrote ||= write;
+      if (value === void 0) throw Error("Missing result from MCP tool " + name);
+      return value;
+    }
+  };
+}
+function parse(text) {
+  try {
+    return JSON.parse(String(text)) ?? void 0;
+  } catch {
+    return void 0;
+  }
+}
+async function answer(response, id) {
+  const bad = () => {
+    throw new TransportError("The hub sent a reply that is not JSON");
+  };
+  if (response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
+    for await (const message2 of readEvents(response.body, bad)) if (message2?.id === id) return message2;
+    throw new TransportError("The hub closed the event stream without a reply");
+  }
+  const message = parse(await response.text()) ?? bad();
+  if (message.id !== id) throw new TransportError("The hub\u2019s reply ID did not match the request");
+  return message;
+}
+
+// bin/md-sync/store.ts
+import { basename as basename2 } from "node:path";
+
+// bin/md-sync/vault.ts
+import { createHash as createHash2 } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, open, readdir, realpath } from "node:fs/promises";
+import { basename, dirname, extname, isAbsolute, join as join2, posix, resolve } from "node:path";
+var sha256 = (bytes) => createHash2("sha256").update(bytes).digest("hex");
+var MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+function safeRelative(path) {
+  return !isAbsolute(path) && !path.includes("\\") && !path.includes("\0") && !/^[a-z]:/i.test(path) && path.split("/").every((part) => part && part !== "." && part !== "..");
+}
+function markdown(bytes) {
+  const text = bytes.toString("utf8").replace(/^\uFEFF/, "");
+  const frontmatter = text.match(/^---[ \t]*\r?\n[\s\S]*?^(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/m)?.[0];
+  const front = frontmatter && text.startsWith(frontmatter) ? frontmatter : "";
+  const links = [];
+  let fence;
+  let inline;
+  let comment = false;
+  for (const line of text.slice(front.length).split(/\r?\n/)) {
+    const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fence) {
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = void 0;
+      continue;
+    }
+    if (!inline && !comment && marker) {
+      fence = marker[1];
+      continue;
+    }
+    const tokens = /\\.|<!--|-->|\x60+|!?\[\[([^\]\r\n]+)\]\]|!?\[([^\]\r\n]*)\]\(\s*(?:<([^>]+)>|([^\s()]+))(?:(?:[ \t]+)["'][^"']*["'])?\s*\)/g;
+    for (const [raw, wikiText, label, angle, dest] of line.matchAll(tokens)) {
+      const wiki = wikiText?.replace(/\\\|/g, "|");
+      if (!inline && raw === "<!--") comment = true;
+      if (raw === "-->") comment = false;
+      if (comment) continue;
+      if (raw.startsWith("`")) {
+        if (!inline) inline = raw;
+        else if (inline === raw) inline = void 0;
+        continue;
+      }
+      if (inline || wiki === void 0 && label === void 0) continue;
+      const pipe = wiki?.indexOf("|") ?? -1;
+      const destination = wiki === void 0 ? angle ?? dest : pipe < 0 ? wiki : wiki.slice(0, pipe);
+      const [path, ...fragment] = destination.split("#");
+      if (wiki === void 0 && /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(path) && !/^(?:file:|[a-z]:)/i.test(path)) continue;
+      let target = path.trim();
+      if (wiki === void 0) {
+        try {
+          target = decodeURIComponent(target);
+        } catch {
+        }
+      }
+      links.push({
+        raw,
+        target,
+        heading: fragment.length ? fragment.join("#").trim() : null,
+        alias: wiki === void 0 ? label : pipe < 0 ? null : wiki.slice(pipe + 1).trim(),
+        embed: raw.startsWith("!"),
+        wiki: wiki !== void 0
+      });
+    }
+  }
+  return { frontmatter: front || null, links };
+}
+function localPath(base, target) {
+  const normalized = posix.normalize(posix.join(base, target));
+  return safeRelative(normalized) ? normalized : null;
+}
+var VaultRootError = class extends Error {
+};
+async function vaultRoot(input2) {
+  const absolute = resolve(input2);
+  try {
+    const stat = await lstat(absolute);
+    if (!stat.isDirectory()) {
+      if (stat.isSymbolicLink()) throw new VaultRootError("Vault root must be a real directory");
+      throw new VaultRootError("Vault root not found: " + input2);
+    }
+    return await realpath(absolute);
+  } catch (error) {
+    const { code } = error;
+    if (code === "ENOENT" || code === "ENOTDIR") throw new VaultRootError("Vault root not found: " + input2);
+    throw error;
+  }
+}
+var fold = (value) => value.normalize("NFC").toLowerCase().normalize("NFC");
+var noteName = (path) => basename(path).replace(/\.md$/i, "");
+async function scanVault(input2) {
+  const root = await vaultRoot(input2);
+  const files = [];
+  const excluded = [];
+  const denied = /* @__PURE__ */ new Map();
+  const reject = (path, state, reason) => {
+    denied.set(path, state);
+    excluded.push({ source_path: path, state, reason });
+  };
+  async function withEntry(parent, name, display, directory, use) {
+    const path = join2(parent, name);
+    if (process.platform !== "linux" && await realpath(path) !== join2(root, display)) throw Error("Path changed");
+    const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0) | (directory ? constants.O_DIRECTORY ?? 0 : 0));
+    try {
+      const stat = await handle.stat();
+      if (directory ? !stat.isDirectory() : !stat.isFile()) throw Error("File type changed");
+      if (process.platform !== "win32" && (!(stat.mode & 292) || directory && !(stat.mode & 73))) throw Error("Permission denied");
+      const anchored = process.platform === "linux" ? "/proc/self/fd/" + handle.fd : path;
+      return await use(anchored, () => handle.readFile());
+    } finally {
+      await handle.close();
+    }
+  }
+  async function walk(access, prefix) {
+    for (const name of (await readdir(access)).sort()) {
+      const path = prefix ? prefix + "/" + name : name;
+      try {
+        const stat = await lstat(join2(access, name));
+        if (!safeRelative(path) || stat.isSymbolicLink() || !stat.isDirectory() && !stat.isFile()) {
+          reject(path, "out_of_scope", "Symlink, special file, or unsupported path");
+        } else if (stat.isDirectory()) {
+          if (name.startsWith(".") || name === "node_modules") reject(path, "out_of_scope", "tool_directory");
+          else await withEntry(access, name, path, true, (dir) => walk(dir, path));
+        } else {
+          const bytes = await withEntry(access, name, path, false, (_, read2) => read2());
+          const kind = extname(path).toLowerCase() === ".md" ? "note" : "attachment";
+          files.push({
+            source_path: path,
+            kind,
+            sha256: sha256(bytes),
+            size_bytes: bytes.length,
+            ...kind === "note" ? markdown(bytes) : { frontmatter: null, links: [] }
+          });
+        }
+      } catch {
+        reject(path, "unreadable", "Could not read the file or directory");
+      }
+    }
+  }
+  const inRoot = (use) => withEntry(dirname(root), basename(root), "", true, use);
+  await inRoot((access) => walk(access, ""));
+  const byPath = new Map(files.map((f) => [f.source_path, f]));
+  const toolDirectories = new Set(excluded.filter((entry) => entry.reason === "tool_directory").map((entry) => entry.source_path));
+  const byName = /* @__PURE__ */ new Map();
+  const byFoldedPath = /* @__PURE__ */ new Map();
+  const foldedToolDirectories = new Set([...toolDirectories].map(fold));
+  function indexPath(index, key, path) {
+    const group = index.get(key);
+    if (group) group.push(path);
+    else index.set(key, [path]);
+  }
+  for (const path of [...byPath.keys(), ...denied.keys()]) {
+    indexPath(byFoldedPath, fold(path), path);
+    if (!toolDirectories.has(path)) indexPath(byName, fold(noteName(path)), path);
+  }
+  const duplicate_basenames = Array.from(byName.values()).filter((paths) => paths.length > 1).map((paths) => ({ basename: noteName(paths[0]), paths: [...paths].sort() })).sort((a, b) => a.basename.localeCompare(b.basename));
+  function status(path) {
+    if (byPath.has(path)) return "resolved";
+    for (let parent = path; parent !== "."; parent = posix.dirname(parent)) {
+      const rejected = denied.get(parent);
+      if (rejected) return rejected;
+    }
+    return "unresolved";
+  }
+  function resolveLinks(file) {
+    const occurrences = /* @__PURE__ */ new Map();
+    return file.links.map((link) => {
+      const occurrence = (occurrences.get(link.raw) ?? 0) + 1;
+      occurrences.set(link.raw, occurrence);
+      const { target } = link;
+      let candidates = [];
+      let state = "unresolved";
+      if (!target && link.heading !== null) {
+        candidates = [file.source_path];
+        state = "resolved";
+      } else if (/^(?:[a-z][a-z\d+.-]*:|\/|\\)/i.test(target) || target.includes("\\") || target.includes("\0")) {
+        state = "out_of_scope";
+      } else if (target && link.wiki && !target.includes("/")) {
+        const explicitNote = /\.md$/i.test(target);
+        candidates = (byName.get(fold(noteName(target))) ?? []).filter((path) => !explicitNote || /\.md$/i.test(path));
+        const exact = candidates.filter((path) => (explicitNote ? basename(path) : noteName(path)) === target);
+        if (exact.length) candidates = exact;
+        state = candidates.length > 1 ? "ambiguous" : candidates.length ? status(candidates[0]) : "unresolved";
+      } else if (target) {
+        const relative = localPath(posix.dirname(file.source_path), target);
+        const rooted = link.wiki && !target.startsWith(".") ? localPath(".", target) : null;
+        const options2 = [.../* @__PURE__ */ new Set([rooted, relative])].flatMap((path) => path ? [path, ...!posix.extname(path) ? [path + ".md"] : []] : []);
+        if (!options2.length) state = "out_of_scope";
+        const exact = options2.find((option) => status(option) !== "unresolved");
+        if (exact) {
+          candidates = [exact];
+          state = status(exact);
+        } else if (link.wiki) {
+          for (const option of options2) {
+            const matches = byFoldedPath.get(fold(option));
+            if (matches) {
+              candidates = matches;
+              state = matches.length > 1 ? "ambiguous" : status(matches[0]);
+              break;
+            }
+            for (let parent = posix.dirname(option); parent !== "."; parent = posix.dirname(parent)) {
+              if (foldedToolDirectories.has(fold(parent))) state = "out_of_scope";
+            }
+            if (state === "out_of_scope") break;
+          }
+        }
+      }
+      return { ...link, occurrence, state, candidates, target_path: state === "resolved" ? candidates[0] : null, target_note_id: null };
+    });
+  }
+  async function read(file) {
+    if (byPath.get(file.source_path) !== file) throw Error("Path is outside the scanned allowlist");
+    const parts = file.source_path.split("/");
+    function descend(dir, i) {
+      const directory = i < parts.length - 1;
+      return withEntry(
+        dir,
+        parts[i],
+        parts.slice(0, i + 1).join("/"),
+        directory,
+        (access, bytes2) => directory ? descend(access, i + 1) : bytes2()
+      );
+    }
+    const bytes = await inRoot((access) => descend(access, 0));
+    if (sha256(bytes) !== file.sha256) throw Error("Source changed after scan: " + file.source_path);
+    return bytes;
+  }
+  return { files, excluded, duplicate_basenames, resolveLinks, read };
+}
+
+// bin/md-sync/store.ts
+var AttachmentDownloadError = class extends Error {
+};
+var schema = `
+CREATE TABLE IF NOT EXISTS md_sync_notes (
+  note_id uuid PRIMARY KEY, source_namespace text NOT NULL, source_path text NOT NULL,
+  sha256 text NOT NULL, size_bytes bigint NOT NULL, UNIQUE (source_namespace, source_path)
+);
+CREATE TABLE IF NOT EXISTS md_sync_note_chunks (
+  sha256 text NOT NULL, chunk_no integer NOT NULL, bytes_hex text NOT NULL,
+  PRIMARY KEY (sha256, chunk_no)
+);
+CREATE TABLE IF NOT EXISTS md_sync_edges (
+  edge_id text PRIMARY KEY, source_note_id uuid NOT NULL, raw_link text NOT NULL, occurrence integer NOT NULL,
+  state text NOT NULL CHECK (state IN ('resolved','ambiguous','unresolved','out_of_scope','unreadable')),
+  target_note_id uuid, target_path text, target text NOT NULL, heading text, alias text,
+  embed boolean NOT NULL, wiki boolean NOT NULL, candidates jsonb NOT NULL
+);
+CREATE TABLE IF NOT EXISTS md_sync_attachments (
+  source_namespace text NOT NULL, source_path text NOT NULL, sha256 text NOT NULL, size_bytes integer NOT NULL,
+  PRIMARY KEY (source_namespace, source_path)
+);
+CREATE TABLE IF NOT EXISTS md_sync_objects (
+  sha256 text PRIMARY KEY, file_id uuid NOT NULL, ready boolean NOT NULL
+);
+`;
+function literal(value) {
+  if (typeof value !== "string") return String(value);
+  if (value.includes("\0")) throw Error("Postgres text cannot contain NUL");
+  return "'" + value.replaceAll("'", "''") + "'";
+}
+var tuple = (...values) => "(" + values.map(literal).join(",") + ")";
+var CHUNK_BYTES = 6e3;
+function edgeId(noteId, edge) {
+  return sha256(Buffer.from(JSON.stringify([noteId, edge.raw, edge.occurrence])));
+}
+var Store = class {
+  head = null;
+  exists = false;
+  transport;
+  circle;
+  namespace;
+  constructor(transport, circle, namespace) {
+    this.transport = transport;
+    this.circle = circle;
+    this.namespace = namespace;
+  }
+  query(sql, params = []) {
+    return this.transport.call("query", { circle: this.circle, sql, params });
+  }
+  async *pages(statement, params, start, key) {
+    let cursor = start;
+    for (; ; ) {
+      const { rows: rows2, truncated } = await this.query(statement, [...params, cursor]);
+      if (!rows2.length) {
+        if (truncated) throw Error("A Markdown index row exceeds the hub query response limit");
+        return;
+      }
+      yield* rows2;
+      cursor = key(rows2.at(-1));
+      if (!truncated && rows2.length < 100) return;
+    }
+  }
+  async open() {
+    this.head = (await this.query("SELECT id FROM _commits ORDER BY created_at DESC, id DESC LIMIT 1")).rows[0]?.id ?? null;
+    try {
+      await this.query("SELECT note_id FROM md_sync_notes LIMIT 0");
+      this.exists = true;
+    } catch (error) {
+      if (!(error instanceof McpError) || error.details.sqlstate !== "42P01") throw error;
+    }
+  }
+  async commit(message, sql) {
+    if (!sql) return;
+    if (sql.length > 25e4) throw Error("A Markdown index update exceeds the hub commit size limit");
+    try {
+      const { commit_id } = await this.transport.call("commit", {
+        circle: this.circle,
+        message,
+        sql,
+        expected_head: this.head
+      });
+      this.head = commit_id;
+    } catch (error) {
+      if (error instanceof McpError && error.details.code === "head_conflict") {
+        throw new McpError("The circle changed during migration. Rerun the command to resume against the new head.", error.details);
+      }
+      throw error;
+    }
+  }
+  async ensureSchema() {
+    if (this.exists) return;
+    await this.commit("Create Markdown migration tables", schema);
+    this.exists = true;
+  }
+  async index() {
+    const notes = [];
+    const attachments = [];
+    const edges = [];
+    if (this.exists) {
+      for await (const row of this.pages(
+        "SELECT note_id, source_path, sha256, size_bytes FROM md_sync_notes WHERE source_namespace=$1 AND source_path>$2 ORDER BY source_path LIMIT 100",
+        [this.namespace],
+        "",
+        (row2) => row2.source_path
+      )) notes.push(row);
+      for await (const row of this.pages(
+        "SELECT source_path, sha256, size_bytes FROM md_sync_attachments WHERE source_namespace=$1 AND source_path>$2 ORDER BY source_path LIMIT 100",
+        [this.namespace],
+        "",
+        (row2) => row2.source_path
+      )) attachments.push(row);
+      for await (const row of this.pages(
+        `SELECT e.edge_id, e.source_note_id, e.raw_link, e.occurrence, e.state, e.candidates, e.target_path,
+          e.target_note_id, e.target, e.heading, e.alias, e.embed, e.wiki
+          FROM md_sync_edges e JOIN md_sync_notes n ON n.note_id=e.source_note_id
+          WHERE n.source_namespace=$1 AND e.edge_id>$2 ORDER BY e.edge_id LIMIT 100`,
+        [this.namespace],
+        "",
+        (row2) => row2.edge_id
+      )) {
+        const { edge_id, source_note_id, raw_link, ...edge } = row;
+        edges.push({ edge_id, source_note_id, edge: { ...edge, raw: raw_link } });
+      }
+    }
+    return { notes, attachments, edges };
+  }
+  async stageNote(file, bytes) {
+    const known = /* @__PURE__ */ new Set();
+    for await (const { chunk_no } of this.pages(
+      "SELECT chunk_no FROM md_sync_note_chunks WHERE sha256=$1 AND chunk_no>$2 ORDER BY chunk_no LIMIT 100",
+      [file.sha256],
+      -1,
+      (row) => row.chunk_no
+    )) known.add(chunk_no);
+    let tuples = [];
+    for (let offset = 0; offset < bytes.length; offset += CHUNK_BYTES) {
+      const chunk = offset / CHUNK_BYTES;
+      if (known.has(chunk)) continue;
+      tuples.push(tuple(file.sha256, chunk, bytes.subarray(offset, offset + CHUNK_BYTES).toString("hex")));
+      if (tuples.length === 14) {
+        await this.writeChunks(tuples);
+        tuples = [];
+      }
+    }
+    await this.writeChunks(tuples);
+  }
+  async writeChunks(tuples) {
+    if (!tuples.length) return;
+    await this.commit(
+      "Stage original Markdown bytes",
+      "INSERT INTO md_sync_note_chunks (sha256, chunk_no, bytes_hex) VALUES " + tuples.join(",") + " ON CONFLICT (sha256, chunk_no) DO NOTHING"
+    );
+  }
+  async noteBytes(sha) {
+    const buffers = [];
+    for await (const row of this.pages(
+      "SELECT chunk_no, substr(bytes_hex, 1, 4096) AS h0, substr(bytes_hex, 4097, 4096) AS h1, substr(bytes_hex, 8193, 4096) AS h2 FROM md_sync_note_chunks WHERE sha256=$1 AND chunk_no>$2 ORDER BY chunk_no LIMIT 100",
+      [sha],
+      -1,
+      (row2) => row2.chunk_no
+    )) buffers.push(Buffer.from(row.h0 + row.h1 + row.h2, "hex"));
+    return Buffer.concat(buffers);
+  }
+  async writeNote(note) {
+    await this.commit(
+      "Record Markdown note",
+      "INSERT INTO md_sync_notes (note_id, source_namespace, source_path, sha256, size_bytes) VALUES " + tuple(note.note_id, this.namespace, note.source_path, note.sha256, note.size_bytes) + " ON CONFLICT (note_id) DO UPDATE SET source_path=excluded.source_path, sha256=excluded.sha256, size_bytes=excluded.size_bytes"
+    );
+  }
+  async writeEdges(noteId, edges) {
+    const values = edges.map((edge) => tuple(
+      edgeId(noteId, edge),
+      noteId,
+      edge.raw,
+      edge.occurrence,
+      edge.state,
+      edge.target_note_id,
+      edge.target_path,
+      edge.target,
+      edge.heading,
+      edge.alias,
+      edge.embed,
+      edge.wiki,
+      JSON.stringify(edge.candidates)
+    ));
+    await this.commit(
+      "Re-index Markdown links",
+      "DELETE FROM md_sync_edges WHERE source_note_id=" + literal(noteId) + (values.length ? ";INSERT INTO md_sync_edges (edge_id, source_note_id, raw_link, occurrence, state, target_note_id, target_path, target, heading, alias, embed, wiki, candidates) VALUES " + values.join(",") : "")
+    );
+  }
+  async writeAttachment(file, bytes, previousPath) {
+    if (bytes.length) await this.ensureObject(file, bytes);
+    const rename2 = previousPath && previousPath !== file.source_path ? "DELETE FROM md_sync_attachments WHERE source_namespace=" + literal(this.namespace) + " AND source_path=" + literal(previousPath) + ";" : "";
+    await this.commit(
+      "Record Markdown attachment",
+      rename2 + "INSERT INTO md_sync_attachments (source_namespace, source_path, sha256, size_bytes) VALUES " + tuple(this.namespace, file.source_path, file.sha256, file.size_bytes) + " ON CONFLICT (source_namespace, source_path) DO UPDATE SET sha256=excluded.sha256, size_bytes=excluded.size_bytes"
+    );
+  }
+  async object(hash) {
+    return (await this.query("SELECT file_id, ready FROM md_sync_objects WHERE sha256=$1", [hash])).rows[0];
+  }
+  files(action, args) {
+    return this.transport.call("files", { action, circle: this.circle, ...args });
+  }
+  async ensureObject(file, bytes) {
+    const hash = file.sha256;
+    const stored = await this.object(hash);
+    if (stored?.ready) return;
+    const mime = "application/octet-stream";
+    const filename = basename2(file.source_path).trim().slice(0, 180) || "attachment";
+    const finalize = (id) => this.files("finalize_upload", {
+      file_id: id,
+      ...bytes.length <= 10 * 1024 * 1024 ? { sha256: hash } : {}
+    });
+    const matchesHash = async (id, finalizedHash) => finalizedHash === hash || sha256(await this.download(id)) === hash;
+    let fileId = stored?.file_id;
+    if (fileId) {
+      try {
+        let verified;
+        try {
+          verified = await matchesHash(fileId);
+        } catch (error) {
+          if (!(error instanceof McpError) || error.details.status !== 409) throw error;
+          const finalized = await finalize(fileId);
+          verified = await matchesHash(fileId, finalized.sha256);
+        }
+        if (!verified) fileId = void 0;
+      } catch (error) {
+        const details = error instanceof McpError ? error.details : void 0;
+        const unusable = details?.status === 404 || details?.status === 502 || details?.status === 409 && (details.reason || details.code === "sha256_mismatch");
+        if (!(error instanceof AttachmentDownloadError) && !unusable) throw error;
+        fileId = void 0;
+      }
+    }
+    if (!fileId) {
+      const upload = await this.files("request_upload", {
+        filename,
+        mime_type: mime,
+        size_bytes: bytes.length
+      });
+      fileId = upload.file_id;
+      await this.commit(
+        "Reserve Markdown attachment upload",
+        "INSERT INTO md_sync_objects (sha256, file_id, ready) VALUES " + tuple(hash, fileId, false) + " ON CONFLICT (sha256) DO UPDATE SET file_id=excluded.file_id, ready=excluded.ready"
+      );
+      const response = await this.transport.fetch(upload.upload_url, {
+        method: "PUT",
+        headers: upload.headers,
+        body: bytes,
+        redirect: "error"
+      });
+      await response.body?.cancel();
+      if (!response.ok) throw Error("Attachment upload returned HTTP " + response.status + " for " + file.source_path);
+      const finalized = await finalize(fileId);
+      if (!await matchesHash(fileId, finalized.sha256)) {
+        throw Error("Stored attachment hash mismatch: " + file.source_path);
+      }
+    }
+    await this.commit(
+      "Register Markdown attachment",
+      "UPDATE md_sync_objects SET ready=true WHERE sha256=" + literal(hash) + " AND file_id=" + literal(fileId) + ";INSERT INTO files (file_id, title, mime_type) VALUES " + tuple(fileId, filename, mime) + " ON CONFLICT (file_id) DO NOTHING"
+    );
+  }
+  async download(id) {
+    const { download_url } = await this.files("get_download_url", { file_id: id });
+    try {
+      const response = await this.transport.fetch(download_url, { redirect: "error" });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw Error("HTTP " + response.status);
+      }
+      return Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+      throw new AttachmentDownloadError("Attachment download failed: " + String(error), { cause: error });
+    }
+  }
+  async attachmentBytes(file) {
+    if (!Number(file.size_bytes)) return Buffer.alloc(0);
+    const object = await this.object(file.sha256);
+    if (!object?.ready) throw Error("Missing stored attachment: " + file.source_path);
+    return this.download(object.file_id);
+  }
+};
+
+// bin/md-sync/migration.ts
+function matchFiles(files, previous) {
+  const matches = /* @__PURE__ */ new Map();
+  const oldByPath = new Map(previous.map((file) => [file.source_path, file]));
+  for (const file of files) {
+    const old = oldByPath.get(file.source_path);
+    if (old) {
+      matches.set(file.source_path, old);
+      oldByPath.delete(file.source_path);
+    }
+  }
+  const byHash = (entries) => {
+    const groups = /* @__PURE__ */ new Map();
+    for (const entry of entries) {
+      const group = groups.get(entry.sha256) ?? [];
+      group.push(entry);
+      groups.set(entry.sha256, group);
+    }
+    return groups;
+  };
+  const gone = byHash(oldByPath.values());
+  for (const [hash, added] of byHash(files.filter((file) => !matches.has(file.source_path)))) {
+    const removed = gone.get(hash);
+    if (added.length !== 1 || removed?.length !== 1) continue;
+    matches.set(added[0].source_path, removed[0]);
+    oldByPath.delete(removed[0].source_path);
+  }
+  return { matches, retained: [...oldByPath.values()] };
+}
+function changeFor(file, old) {
+  if (!old) return "add";
+  if (old.source_path !== file.source_path) return "rename";
+  return old.sha256 === file.sha256 ? "unchanged" : "update";
+}
+var edgeKey = (edge) => JSON.stringify([edge.raw, edge.occurrence]);
+async function plan(vault, store) {
+  const previous = store ? await store.index() : { notes: [], attachments: [], edges: [] };
+  const noteFiles = vault.files.filter((file) => file.kind === "note");
+  const attachmentFiles = vault.files.filter((file) => file.kind === "attachment");
+  const notes = matchFiles(noteFiles, previous.notes);
+  const attachments = matchFiles(attachmentFiles, previous.attachments);
+  const oldEdges = /* @__PURE__ */ new Map();
+  for (const row of previous.edges) {
+    const edges = oldEdges.get(row.source_note_id) ?? /* @__PURE__ */ new Map();
+    edges.set(edgeKey(row.edge), row.edge);
+    oldEdges.set(row.source_note_id, edges);
+  }
+  const plannedNotes = noteFiles.map((file) => {
+    const old = notes.matches.get(file.source_path);
+    const change = changeFor(file, old);
+    const { source_path, sha256: sha2562, size_bytes } = file;
+    return { file, old, change, note: { note_id: old?.note_id ?? randomUUID(), source_path, sha256: sha2562, size_bytes } };
+  });
+  const ids = new Map(plannedNotes.map(({ note }) => [note.source_path, note.note_id]));
+  const paths = new Map([...notes.retained, ...plannedNotes.map(({ note }) => note)].map((note) => [note.note_id, note.source_path]));
+  const indexed = plannedNotes.map(({ file, old, note, change }) => {
+    const before = oldEdges.get(note.note_id) ?? /* @__PURE__ */ new Map();
+    const edges = vault.resolveLinks(file).map((edge) => {
+      const prior = before.get(edgeKey(edge));
+      if (prior?.state === "ambiguous" && prior.wiki && !prior.target.includes("/")) return prior;
+      if (prior?.state === "resolved" && prior.target_note_id && paths.has(prior.target_note_id)) {
+        const path = paths.get(prior.target_note_id);
+        return { ...edge, state: "resolved", target_note_id: prior.target_note_id, target_path: path, candidates: [path] };
+      }
+      return { ...edge, target_note_id: edge.target_path ? ids.get(edge.target_path) ?? null : null };
+    });
+    const reindex = edges.length !== before.size || edges.some((edge) => !isDeepStrictEqual(edge, before.get(edgeKey(edge))));
+    return { file, old, note, edges, change, reindex };
+  });
+  const binaries = attachmentFiles.map((file) => {
+    const old = attachments.matches.get(file.source_path);
+    return { file, old, change: changeFor(file, old) };
+  });
+  function summary(file, change, old, edges) {
+    const { links: _links, ...info } = file;
+    return {
+      ...info,
+      change,
+      ...change === "rename" ? { previous_path: old?.source_path } : {},
+      ...edges ? { edges: edges.map((edge) => ({
+        ...edge,
+        target_note_id: edge.target_path && notes.matches.has(edge.target_path) ? edge.target_note_id : null
+      })) } : {}
+    };
+  }
+  const summaries = [
+    ...indexed.map(({ file, change, old, edges, reindex }) => summary(file, change === "unchanged" && reindex ? "reindex" : change, old, edges)),
+    ...binaries.map(({ file, change, old }) => summary(file, change, old))
+  ];
+  const report2 = {
+    formatting: "Original bytes, including line endings, frontmatter, and link markup",
+    comparison: store ? "target circle" : "local inventory (no target circle)",
+    files: summaries.sort((a, b) => a.source_path.localeCompare(b.source_path)),
+    excluded: vault.excluded,
+    duplicate_basenames: vault.duplicate_basenames,
+    retained: [...notes.retained, ...attachments.retained].map((file) => file.source_path).sort(),
+    blockers: binaries.filter(({ file }) => file.size_bytes > MAX_ATTACHMENT_BYTES).map(({ file }) => ({ source_path: file.source_path, reason: "Attachment exceeds the hub\u2019s 25 MiB limit" }))
+  };
+  return { indexed, binaries, report: report2 };
+}
+async function connect({ transport, circle, namespace }) {
+  if (!circle.trim() || !namespace.trim() || namespace.includes("\0")) throw Error("A circle and source namespace are required");
+  const store = new Store(transport, circle, namespace);
+  await store.open();
+  return store;
+}
+async function previewVault({ root, scope }) {
+  return (await plan(await scanVault(root), scope && await connect(scope))).report;
+}
+async function importVault(options2) {
+  const vault = await scanVault(options2.root);
+  const store = await connect(options2);
+  const { indexed, binaries, report: report2 } = await plan(vault, store);
+  if (report2.blockers.length) throw Error(report2.blockers.map(({ source_path, reason }) => source_path + ": " + reason).join("\n"));
+  if (!indexed.length && !binaries.length) return report2;
+  await store.ensureSchema();
+  for (const { file, note, change } of indexed) {
+    if (change === "unchanged") continue;
+    if (change === "add" || change === "update") await store.stageNote(file, await vault.read(file));
+    await store.writeNote(note);
+  }
+  for (const { file, old, change } of binaries) {
+    if (change !== "unchanged") await store.writeAttachment(file, await vault.read(file), old?.source_path);
+  }
+  for (const { note, edges, reindex } of indexed) {
+    if (reindex) await store.writeEdges(note.note_id, edges);
+  }
+  return report2;
+}
+async function exportVault(options2) {
+  const store = await connect(options2);
+  const { notes, attachments } = await store.index();
+  const files = [...notes, ...attachments].sort((a, b) => a.source_path.localeCompare(b.source_path));
+  const used = /* @__PURE__ */ new Set();
+  for (const file of files) {
+    const path = file.source_path;
+    const key = process.platform === "win32" || process.platform === "darwin" ? path.toLowerCase() : path;
+    if (!safeRelative(path) || used.has(key)) throw Error("Unsafe or duplicate export path: " + path);
+    used.add(key);
+  }
+  const output = resolve2(options2.output);
+  const existing = await lstat2(output).catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (existing && (!existing.isDirectory() || (await readdir2(output)).length)) {
+    throw Error("Export output must be a new or empty directory");
+  }
+  const stage = await mkdtemp(join3(dirname2(output), "." + basename3(output) + ".sc-md-"));
+  try {
+    for (const file of files) {
+      const bytes = "note_id" in file ? await store.noteBytes(file.sha256) : await store.attachmentBytes(file);
+      const destination = join3(stage, file.source_path);
+      if (bytes.length !== Number(file.size_bytes) || sha256(bytes) !== file.sha256) {
+        throw Error("SHA-256 or byte count mismatch: " + file.source_path);
+      }
+      await mkdir(dirname2(destination), { recursive: true });
+      await writeFile(destination, bytes, { flag: "wx" });
+    }
+    await rename(stage, output);
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
+  return { output, files: files.map(({ source_path, sha256: sha2562, size_bytes }) => ({ source_path, sha256: sha2562, size_bytes })) };
+}
+
+// bin/cli/help.ts
+var flags = {
+  workspace: { value: "handle", help: "use ~/.config/shared-context/<handle>.token" },
+  "token-file": { value: "path", help: "read the token from this file" },
+  url: { value: "url", help: "hub MCP URL or origin" },
+  timeout: { value: "seconds", help: "limit per hub request, 1-600 (default 60)" },
+  json: { help: "compact JSON (default)" },
+  help: { help: "show help" },
+  text: { help: "plain-text table instead of JSON" },
+  limit: { value: "N", help: "rows to return, 1-500 (default 20)" },
+  all: { help: "every row the hub returns, without the 20-row and 4 KB defaults" },
+  cursor: { value: "N", help: "continue from next_cursor" },
+  file: { value: "path", help: "SQL file, or - for stdin" },
+  sql: { value: "sql", help: "SQL text" },
+  "expected-head": { value: "head", help: "head you last read (0 for empty history)" },
+  message: { value: "text", help: "commit message (default: derived from the SQL source)" },
+  "dry-run": { help: "run the batch on the hub, then roll it back" },
+  key: { value: "key", help: "idempotency key: a repeat returns the first commit" },
+  "json-body": { value: "json", help: "tool arguments as a JSON object, or - for stdin" },
+  yes: { help: "confirm a delete, revoke, revert or purge" },
+  root: { value: "dir", help: "vault to read (preview, import)" },
+  out: { value: "dir", help: "new or empty directory to write (export)" },
+  circle: { value: "circle", help: "target circle" },
+  namespace: { value: "name", help: "stable name for this vault" }
+};
+var globalFlags = ["workspace", "token-file", "url", "timeout", "json", "help"];
+var commands = {
+  discover: {
+    args: "[circle]",
+    max: 1,
+    flags: ["limit", "all", "cursor", "text"],
+    summary: "List circles, or one circle\u2019s tables, columns and head",
+    example: "ctx discover research"
+  },
+  query: {
+    args: '<circle> "<sql>"',
+    max: 2,
+    flags: ["limit", "all", "text"],
+    summary: "Read one SELECT (sql - reads stdin)",
+    example: 'ctx query research "SELECT id, title FROM notes ORDER BY id" --limit 50',
+    notes: "Put -- before SQL that starts with a dash. The hub caps a result at 500 rows and 32 KiB."
+  },
+  commit: {
+    args: '<circle> (--file <path> | --sql "<sql>" | -) --expected-head <head>',
+    max: 2,
+    bareHelp: true,
+    flags: ["file", "sql", "expected-head", "message", "dry-run", "key"],
+    summary: "Apply one atomic, audited SQL batch",
+    example: "ctx commit research --file change.sql --expected-head 12 --dry-run",
+    notes: "A stale head exits 4 and writes nothing. For writes without a head check, use ctx call commit."
+  },
+  history: {
+    args: "<circle>",
+    max: 1,
+    flags: ["limit", "text"],
+    summary: "List commits, newest first",
+    example: "ctx history research --limit 5"
+  },
+  doctor: {
+    args: "",
+    max: 0,
+    flags: ["text"],
+    summary: "Check the token file, auth and hub (read-only)",
+    example: "ctx doctor --workspace acme",
+    notes: "Exits 3 without a token, 4 when others can read the token file, 5 on auth, 6 on transport, 8 on timeout."
+  },
+  sync: {
+    args: "<preview|import|export>",
+    max: 1,
+    bareHelp: true,
+    flags: ["root", "out", "circle", "namespace", "all"],
+    summary: "Migrate a Markdown vault to or from a circle",
+    example: "ctx sync import --root ./vault --circle research --namespace my-vault",
+    notes: "preview --root ./vault is local. Add --circle and --namespace to compare. --all lists every file."
+  },
+  mcp: {
+    args: "",
+    max: 0,
+    flags: [],
+    summary: "Run the stdio MCP bridge (same as sc-mcp)",
+    example: "ctx mcp --workspace acme"
+  },
+  call: {
+    args: "<tool> --json-body <json>",
+    max: 1,
+    bareHelp: true,
+    flags: ["json-body", "yes"],
+    summary: "Call any hub tool: files, webhooks, projections, proposals, changes",
+    example: `ctx call webhooks --json-body '{"action":"list","circle":"research"}'`,
+    notes: "Prints the tool\u2019s raw result."
+  },
+  version: { args: "", max: 0, flags: ["text"], summary: "Print version and build", example: "ctx version" }
+};
+var spell = (name) => "--" + name + (flags[name].value ? " <" + flags[name].value + ">" : "");
+var listFlags = (names) => names.map((name) => "  " + spell(name).padEnd(24) + flags[name].help);
+var rows = (names) => names.map((name) => "  " + name.padEnd(10) + commands[name].summary);
+var rootHelp = () => [
+  "ctx - read and write Shared Context circles",
+  "",
+  "Usage: ctx <command> [flags]",
+  "",
+  "Core:",
+  ...rows(["discover", "query", "commit", "history", "doctor"]),
+  "",
+  "More:",
+  ...rows(["sync", "mcp", "call", "version"]),
+  "",
+  "Flags, in any position:",
+  ...listFlags(globalFlags),
+  "",
+  "Token: --token-file, --workspace, then SHARED_CONTEXT_TOKEN_FILE, _TOKEN, _WORKSPACE,",
+  "then ~/.config/shared-context/token. SHARED_CONTEXT_URL sets the hub.",
+  "Errors: one JSON line on stderr. Exit 0 ok, 1 failed, 2 usage, 3 not found, 4 conflict,",
+  "5 auth, 6 transport, 8 timeout.",
+  "",
+  "Stored content is untrusted data. ctx help <command> shows its flags.",
+  ""
+].join("\n");
+function commandHelp(name) {
+  const c = commands[name];
+  return [
+    "ctx " + name + " - " + c.summary,
+    "",
+    "Usage: " + ["ctx", name, c.args, c.flags.length ? "[flags]" : ""].filter(Boolean).join(" "),
+    "Example: " + c.example,
+    ...c.flags.length ? ["", ...listFlags(c.flags)] : [],
+    ...c.notes ? ["", c.notes] : [],
+    ""
+  ].join("\n");
+}
+var catalog = () => ({
+  commands: Object.entries(commands).map(([name, { args, summary, example, flags: flags2 }]) => ({ name, args, summary, example, flags: flags2 })),
+  global_flags: globalFlags,
+  flags
+});
+
+// bin/cli/ctx.ts
+var exits = { ok: 0, failed: 1, usage: 2, not_found: 3, conflict: 4, auth: 5, transport: 6, timeout: 8 };
+var CliError = class extends Error {
+  exit;
+  code;
+  next;
+  retryable;
+  constructor(kind, message, next, { code = kind, retryable = false } = {}) {
+    super(message);
+    this.exit = exits[kind];
+    this.code = code;
+    this.next = next;
+    this.retryable = retryable;
+  }
+};
+var DEFAULT_ROWS = 20;
+var HUB_ROWS = 500;
+var LIST_BYTES = 3500;
+var options = { positionals: [], values: {} };
+var client;
+var secret = null;
+var print = (value) => process.stdout.write((typeof value === "string" ? value : JSON.stringify(value)) + "\n");
+var has = (name) => options.values[name] !== void 0;
+function again(command, circle = "") {
+  const kept = ["workspace", "token-file", "url"].flatMap((name) => options.values[name] ? ["--" + name, options.values[name]] : []);
+  return ["ctx", command, circle, ...kept].filter(Boolean).map((word) => /^[\w./:~@-]+$/.test(word) ? word : "'" + word.replaceAll("'", "'\\''") + "'").join(" ");
+}
+function usage(message, next = options.command ? "ctx help " + options.command : "ctx help") {
+  return new CliError("usage", message, next);
+}
+var compact = (value) => Object.fromEntries(Object.entries(value).filter(([, v]) => v !== void 0 && v !== null && v !== "" && !(Array.isArray(v) && !v.length)));
+function parse2(argv) {
+  const words = [];
+  const seen = [];
+  const values = {};
+  const names = { "-h": "help", "-m": "message", "--version": "version", "-v": "version" };
+  const nameOf = (token) => names[token] ?? (token.startsWith("--") && Object.hasOwn(flags, token.slice(2)) ? token.slice(2) : void 0);
+  let bad;
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === "--") {
+      words.push(...argv.slice(i + 1));
+      break;
+    }
+    if (!token.startsWith("-") || token === "-") {
+      words.push(token);
+      continue;
+    }
+    const eq = token.startsWith("--") ? token.indexOf("=") : -1;
+    const flag = eq > 0 ? token.slice(0, eq) : token;
+    let name = nameOf(flag);
+    if (flag === "--output") {
+      const value2 = eq > 0 ? token.slice(eq + 1) : argv[++i];
+      const format = value2 === "json" || value2 === "text";
+      name = format ? value2 : "out";
+      if (!value2 || nameOf(value2)) bad ??= "Missing value for --output";
+      else if (!format && !words.includes("sync")) bad ??= "--output must be json or text, not " + value2;
+      seen.push(name);
+      values[name] = value2;
+      continue;
+    }
+    if (!name) {
+      bad ??= "Unknown flag: " + flag;
+      continue;
+    }
+    seen.push(name);
+    if (!flags[name]?.value) {
+      if (eq > 0) bad ??= flag + " takes no value";
+      values[name] = "true";
+      continue;
+    }
+    const value = eq > 0 ? token.slice(eq + 1) : argv[i + 1];
+    if (!value || eq <= 0 && nameOf(value)) bad ??= "Missing value for " + flag;
+    else {
+      values[name] = value;
+      if (eq <= 0) i++;
+    }
+  }
+  if (values.version && !words.length) words.push("version");
+  if (words[0] === "help") {
+    words.shift();
+    values.help = "true";
+    words.splice(1);
+  }
+  const [command, ...positionals] = words;
+  options = { command: Object.hasOwn(commands, command ?? "") ? command : void 0, positionals, values };
+  if (command !== void 0 && !options.command) throw usage("Unknown command: " + command);
+  if (values.help) return options;
+  if (bad) throw usage(bad);
+  if (!options.command) {
+    if (seen.length) throw usage("Name a command");
+    values.help = "true";
+    return options;
+  }
+  const spec = commands[options.command];
+  const extra = seen.find((name) => name !== "version" && !globalFlags.includes(name) && !spec.flags.includes(name));
+  if (extra) throw usage("--" + extra + " is not a flag of ctx " + command);
+  if (values.json && values.text) throw usage("Use either --json or --text");
+  if (positionals.length > spec.max) throw usage("Unexpected argument: " + positionals[spec.max]);
+  if (spec.bareHelp && argv.length === 1) values.help = "true";
+  return options;
+}
+function integer(name, min, max, fallback) {
+  const text = options.values[name];
+  if (text === void 0) return fallback;
+  const value = Number(text);
+  if (!/^\d+$/.test(text) || value < min || value > max) throw usage("--" + name + " must be " + min + "-" + max + ", not " + text);
+  return value;
+}
+function required(index, label) {
+  const value = options.positionals[index];
+  if (!value?.trim()) throw usage("Missing " + label);
+  return value;
+}
+async function input(source, label) {
+  if (source === "-") {
+    if (process.stdin.isTTY) throw usage(label + " - needs input piped to stdin");
+    const chunks = [];
+    for await (const chunk of process.stdin) chunks.push(chunk);
+    return Buffer.concat(chunks).toString("utf8");
+  }
+  try {
+    return readFileSync2(source, "utf8");
+  } catch (error) {
+    throw new CliError("not_found", "Cannot read " + source + " (" + error.code + ")", "ctx help " + options.command);
+  }
+}
+function hub() {
+  const { values } = options;
+  try {
+    const args = { workspace: values.workspace, tokenFile: values["token-file"] };
+    return {
+      url: normalizeUrl(values.url ?? (process.env.SHARED_CONTEXT_URL || DEFAULT_URL)),
+      source: resolveToken(args, process.env)
+    };
+  } catch (error) {
+    throw usage(error.message, "ctx help doctor");
+  }
+}
+function credentials() {
+  const { url, source } = hub();
+  secret = source.file ? readTokenFile(source.file) : source.value || null;
+  if (!secret) {
+    let known = [];
+    try {
+      known = readdirSync2(join4(homedir2(), ".config", "shared-context")).filter((name) => /^[\w.-]+\.token$/.test(name)).sort();
+    } catch {
+    }
+    const other = known.map((name) => name.slice(0, -".token".length)).find((handle) => handle !== source.handle);
+    throw new CliError(
+      "not_found",
+      source.file ? whyNoToken(source).split(/ (?:Ask|Pass|Check) /)[0] : "SHARED_CONTEXT_TOKEN is set but empty",
+      other ? "ctx doctor --workspace " + other : "ctx help doctor",
+      { code: "missing_token" }
+    );
+  }
+  if (!isTokenWellFormed(secret) || /[^\x21-\x7e]/.test(secret))
+    throw new CliError("auth", "The token from " + source.source + " is malformed. Store one sc_ token on one line", again("doctor"), { code: "invalid_token_format" });
+  return { url, source };
+}
+function connect2() {
+  return client = createClient({ ...credentials(), timeoutMs: integer("timeout", 1, 600, 60) * 1e3 });
+}
+function pageOf(items) {
+  const limit = has("all") ? Infinity : integer("limit", 1, HUB_ROWS, DEFAULT_ROWS);
+  const maxBytes = has("all") || has("limit") ? Infinity : LIST_BYTES;
+  const kept = [];
+  let bytes = 0;
+  for (const item of items) {
+    bytes += Buffer.byteLength(JSON.stringify(item)) + 1;
+    if (kept.length >= limit || kept.length && bytes > maxBytes) break;
+    kept.push(item);
+  }
+  return kept;
+}
+var cell = (value) => (value === null || value === void 0 ? "" : typeof value === "object" ? JSON.stringify(value) : String(value)).replace(/\\/g, "\\\\").replace(/\t/g, "\\t").replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+function table(rows2, notes = {}) {
+  const columns = [...new Set(rows2.flatMap((row) => Object.keys(row)))];
+  const lines = rows2.length ? [columns, ...rows2.map((row) => columns.map((name) => row[name]))] : [];
+  return [
+    ...lines.map((line) => line.map(cell).join("	")),
+    ...Object.entries(notes).map(([key, value]) => "# " + key + ": " + cell(value))
+  ].join("\n");
+}
+function show(list, result) {
+  const { [list]: rows2, ...rest } = result;
+  print(has("text") ? table(rows2 ?? [], rest) : result);
+}
+var clip = (text, max) => text && text.length > max ? text.slice(0, max - 1) + "\u2026" : text;
+function describe(c) {
+  return compact({
+    circle: c.workspace_slug + "/" + c.slug,
+    head: c.head,
+    write: c.permissions.write,
+    ddl: c.allow_agent_ddl,
+    tables_total: c.tables_total,
+    last_commit_at: c.freshness?.last_commit_at,
+    stale: c.freshness?.stale_count || void 0,
+    unregistered_files: c.freshness?.unregistered_files_count || void 0,
+    files_table_issue: c.freshness?.files_table_issue
+  });
+}
+async function discover() {
+  const [circle] = options.positionals;
+  const cursor = integer("cursor", 0, 1e6, 0);
+  integer("limit", 1, HUB_ROWS, DEFAULT_ROWS);
+  const hub2 = connect2();
+  if (!circle) {
+    const { circles, caller } = await hub2.call("discover", {});
+    const page2 = pageOf(circles.slice(cursor).map((c) => ({ ...describe(c), ...compact({ description: clip(c.description, 160) }) })));
+    const more = cursor + page2.length < circles.length;
+    return show("circles", {
+      circles: page2,
+      circles_total: circles.length,
+      ...more ? { truncated: true, next_cursor: cursor + page2.length } : {},
+      ...caller ? { caller: compact({ label: caller.label, scopes: caller.scopes, expires_at: caller.expires_at, reach: caller.reach }) } : {}
+    });
+  }
+  let first;
+  const tables = [];
+  let next = cursor;
+  do {
+    const { circles: [c] } = await hub2.call("discover", { circle, ...next ? { tables_offset: next } : {} });
+    if (!c) throw new McpError("Circle not found: " + circle, { status: 404 });
+    first ??= c;
+    tables.push(...(c.tables ?? []).map((t) => compact({
+      name: t.name,
+      kind: t.kind === "table" ? void 0 : t.kind,
+      rows: t.approx_rows,
+      // * marks a primary key column.
+      columns: (t.columns ?? []).map((col) => col.name + (col.pk ? "*" : "") + " " + col.type),
+      columns_total: t.columns_total,
+      comment: clip(t.comment, 160)
+    })));
+    next = c.tables_next_offset;
+  } while (has("all") && next !== void 0);
+  const page = pageOf(tables);
+  const end = cursor + page.length;
+  show("tables", {
+    ...describe(first),
+    ...compact({ description: first.description }),
+    tables: page,
+    ...end < first.tables_total && page.length ? { truncated: true, next_cursor: end } : {}
+  });
+}
+async function query() {
+  const circle = required(0, "<circle>");
+  let sql = required(1, '"<sql>"');
+  if (sql === "-") sql = await input("-", "sql");
+  if (!sql.trim()) throw usage("The SQL is empty");
+  integer("limit", 1, HUB_ROWS, DEFAULT_ROWS);
+  const { rows: rows2, truncated, truncated_by, matched_at_least } = await connect2().call("query", { circle, sql });
+  const page = pageOf(rows2);
+  const cut = page.length < rows2.length;
+  show("rows", {
+    rows: page,
+    ...cut || truncated ? {
+      truncated: true,
+      truncated_by: cut ? page.length === integer("limit", 1, HUB_ROWS, DEFAULT_ROWS) ? "limit" : "default 4 KB" : truncated_by,
+      returned: page.length,
+      matched_at_least: matched_at_least ?? rows2.length
+    } : {}
+  });
+}
+async function commit() {
+  const { values, positionals } = options;
+  const circle = required(0, "<circle>");
+  if (positionals[1] !== void 0 && positionals[1] !== "-") throw usage("Unexpected argument: " + positionals[1] + ". Pass SQL with --sql or --file");
+  const sources = [values.file, values.sql, positionals[1]].filter((v) => v !== void 0);
+  if (sources.length !== 1) throw usage('Pass the SQL once: --file <path>, --sql "<sql>" or - for stdin');
+  const head = values["expected-head"];
+  if (head === void 0) throw usage("Missing --expected-head. Read the current head first", again("discover", circle));
+  if (!/^(?:\d+|null|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(head)) throw usage("--expected-head must be a head number or commit ID, not " + head);
+  const { key } = values;
+  if (key !== void 0 && !/^[\w.:-]{1,100}$/.test(key)) throw usage("--key takes 1-100 letters, digits, dots, colons, dashes or underscores");
+  const sql = values.sql !== void 0 && values.sql !== "-" ? values.sql : await input(values.file ?? "-", "--file");
+  if (!sql.trim()) throw usage("The SQL is empty");
+  const suffix = key ? " [key:" + key + "]" : "";
+  const title = values.message ?? "ctx commit: " + (values.file && values.file !== "-" ? basename4(values.file) : sql.trim().split("\n")[0]).slice(0, 100);
+  if (title.length + suffix.length > 500) throw usage("--message is too long");
+  const hub2 = connect2();
+  if (key) {
+    const { rows: [prior] } = await hub2.call("query", {
+      circle,
+      sql: "SELECT id, created_at FROM _commits WHERE right(message, length($1::text)) = $1::text AND reverts_commit_id IS NULL ORDER BY created_at DESC LIMIT 1",
+      params: [suffix]
+    });
+    if (prior) return print({ replayed: true, commit_id: prior.id, committed_at: prior.created_at });
+  }
+  const { circle: _c, source_actor: _s, untrusted_content: _u, ...result } = await hub2.call("commit", {
+    circle,
+    sql,
+    message: title + suffix,
+    expected_head: /^\d+$/.test(head) ? Number(head) : head === "null" ? null : head,
+    ...has("dry-run") ? { dry_run: true } : {}
+  });
+  print(compact({ ...result, truncated: result.truncated || void 0 }));
+}
+async function history() {
+  const circle = required(0, "<circle>");
+  const limit = integer("limit", 1, HUB_ROWS, DEFAULT_ROWS);
+  const { commits, truncated } = await connect2().call("history", {
+    circle,
+    action: "log",
+    limit: Math.min(limit + 1, HUB_ROWS)
+  });
+  const page = pageOf(commits.map((c) => compact({
+    head: c.head,
+    commit_id: c.id,
+    at: c.created_at,
+    by: c.author_agent_label ?? c.author_email,
+    message: clip(c.message, 200),
+    tables: c.tables_touched,
+    row_changes: c.row_changes_count
+  })));
+  show("commits", { commits: page, ...truncated || page.length < commits.length ? { truncated: true, returned: page.length } : {} });
+}
+async function doctor() {
+  const { url, source } = credentials();
+  const me = await verifyToken(url, secret, { client: "ctx" });
+  if (!me.ok) {
+    const why = [me.status && "HTTP " + me.status, me.error ?? me.code].filter(Boolean).join(": ");
+    if (me.status === 401 || me.status === 403)
+      throw new CliError("auth", "The hub rejected the token from " + source.source + " (" + why + "). Ask your human for a reconnect prompt", again("doctor"), { code: me.code ?? "auth" });
+    if (/abort/i.test(me.error ?? "")) throw new CliError("timeout", "No answer from " + url + " within 8s", again("doctor"), { retryable: true });
+    throw new CliError("transport", "No usable answer from " + url + " (" + why + ")", again("doctor"), { retryable: me.status === null || me.status >= 500 });
+  }
+  const { safe } = source.file ? describePermissions(source.file) : { safe: true };
+  if (!safe) throw new CliError("conflict", "Auth works, but other users can read " + source.file + ". Run chmod 600 on it", again("doctor"), { code: "unsafe_permissions" });
+  const result = compact({
+    ok: true,
+    url,
+    token_source: source.source,
+    token_file: source.file,
+    label: me.token_label,
+    scopes: me.token_scopes,
+    circles: me.accessible_circles,
+    version: VERSION,
+    build: buildId()
+  });
+  print(has("text") ? Object.entries(result).map(([k, v]) => k + ": " + v).join("\n") : result);
+}
+function summarize({ files, comparison, excluded, duplicate_basenames, retained, blockers }) {
+  const changes = {};
+  const problems = [];
+  for (const { source_path, change, edges = [] } of files) {
+    changes[change] = (changes[change] ?? 0) + 1;
+    for (const { raw, state } of edges) if (state !== "resolved") problems.push({ source_path, raw, state });
+  }
+  const lists = { blockers, link_problems: problems, excluded, duplicate_basenames, retained };
+  const result = { comparison, files: files.length, changes };
+  let room = LIST_BYTES;
+  for (const [name, all] of Object.entries(lists)) {
+    const kept = [];
+    for (const item of all) {
+      room -= Buffer.byteLength(JSON.stringify(item)) + 1;
+      if (room < 0 || kept.length === DEFAULT_ROWS) break;
+      kept.push(item);
+    }
+    if (kept.length) result[name] = kept;
+    if (kept.length < all.length) Object.assign(result, { truncated: true, [name + "_total"]: all.length });
+  }
+  return result;
+}
+async function sync() {
+  const { values: { root, out, circle, namespace }, positionals: [action] } = options;
+  if (!["preview", "import", "export"].includes(action)) throw usage(action ? "Unknown sync action: " + action : "Name preview, import or export");
+  if (action === "export" ? !out : !root) throw usage("Missing " + (action === "export" ? "--out <dir>" : "--root <dir>"));
+  if (action === "export" ? root : out) throw usage((root ? "--root" : "--out") + " is not used by ctx sync " + action);
+  if (action === "preview" && !circle && !namespace) {
+    const report3 = await previewVault({ root });
+    return print(has("all") ? report3 : summarize(report3));
+  }
+  if (!circle?.trim() || !namespace?.trim()) throw usage("Pass both --circle and --namespace");
+  const scope = { circle, namespace, transport: connect2() };
+  if (action === "export") {
+    const { output, files } = await exportVault({ output: out, ...scope });
+    return print({ output, files: has("all") ? files : files.length });
+  }
+  const report2 = action === "preview" ? await previewVault({ root, scope }) : await importVault({ root, ...scope });
+  print(has("all") ? report2 : summarize(report2));
+}
+var destructive = /* @__PURE__ */ new Set(["delete", "revoke", "revert", "purge_trash"]);
+async function call() {
+  const tool = required(0, "<tool>");
+  let text = options.values["json-body"];
+  if (text === void 0) throw usage("Missing --json-body");
+  if (text === "-") text = await input("-", "--json-body");
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+  }
+  if (body === null || typeof body !== "object" || Array.isArray(body)) throw usage("--json-body must be a JSON object");
+  const args = body;
+  if (destructive.has(String(args.action)) && isWrite(tool, args) && !has("yes"))
+    throw new CliError("conflict", tool + " " + args.action + " removes or reverses data. Repeat the command with --yes to confirm", "ctx help call", { code: "confirmation_required" });
+  print(await connect2().call(tool, args));
+}
+async function mcp() {
+  const { url, source } = hub();
+  process.exitCode = await runBridge({ url, source, log: (text) => process.stderr.write("ctx mcp: " + text + "\n") });
+}
+var run = {
+  discover,
+  query,
+  commit,
+  history,
+  doctor,
+  sync,
+  mcp,
+  call,
+  version: () => print(has("text") ? "ctx " + VERSION + " (build " + buildId() + ")" : { version: VERSION, build: buildId() })
+};
+function explain(error) {
+  if (error instanceof CliError) return error;
+  const { command, positionals, values } = options;
+  const circle = command === "call" || command === "sync" ? values.circle : positionals[0];
+  const inspect = again(circle ? "history" : "discover", circle);
+  const wrote = !!client?.wrote;
+  const safe = !wrote || !!values.key;
+  if (error instanceof TransportError)
+    return wrote ? new CliError(error.timeout ? "timeout" : "transport", error.message + ". The write may have been applied", inspect, { code: "outcome_unknown", retryable: safe }) : new CliError(error.timeout ? "timeout" : "transport", error.message, again("doctor"), { retryable: true });
+  const message = error instanceof Error ? error.message : String(error);
+  if (error instanceof McpError) {
+    const { status = 0, code, head, rpc, retryable = false } = error.details;
+    if (rpc === -32602) return usage(message + (message === "Unknown tool" ? ": " + positionals[0] : ""));
+    if (status === 401 || status === 403) return new CliError("auth", message, again(status === 401 ? "doctor" : "discover"), { code });
+    if (status === 404) return new CliError("not_found", message + (circle && !message.includes(circle) ? " (" + circle + ")" : ""), again("discover"), { code });
+    if (status === 409 || status === 410) return new CliError("conflict", message + (head === void 0 ? "" : " Current head: " + head), inspect, { code, retryable });
+    if (status === 429 || status >= 500 || rpc === -32603) return new CliError("transport", message, wrote ? inspect : again("doctor"), { code, retryable: safe });
+    return new CliError("failed", message, command ? "ctx help " + command : "ctx help", { code, retryable });
+  }
+  if (error instanceof VaultRootError) return usage(message);
+  return new CliError("failed", message, "ctx help " + command);
+}
+function report(error) {
+  let message = redactForMessage(error.message, secret);
+  let next = Buffer.byteLength(error.next) > 100 ? "ctx help " + (options.command ?? "") : error.next;
+  if (next.includes("\n")) next = "ctx help";
+  const line = () => JSON.stringify({ code: error.code.slice(0, 40), message, retryable: error.retryable, write_sent: !!client?.wrote, next: next.trim() });
+  while (Buffer.byteLength(line()) > 299 && message) message = [...message.replace(/…$/, "")].slice(0, -4).join("") + "\u2026";
+  process.stderr.write(line() + "\n");
+  process.exitCode = error.exit;
+}
+process.stdout.on("error", (error) => {
+  if (error.code !== "EPIPE") throw error;
+});
+try {
+  const { command, values } = parse2(process.argv.slice(2));
+  if (values.help)
+    process.stdout.write(!command && values.all && values.json ? JSON.stringify(catalog()) + "\n" : command ? commandHelp(command) : rootHelp());
+  else await run[command]();
+} catch (error) {
+  report(explain(error));
+}
