@@ -245,7 +245,7 @@ export async function* readEvents(body, onBadEvent) {
   if (buffer.trim()) yield* parse(buffer);
 }
 
-function createBridge({ url, sender, write, log }) {
+function createBridge({ url, sender, write, log, timeoutMs }) {
   let gate = Promise.resolve();
   const inflight = new Set();
 
@@ -267,7 +267,7 @@ function createBridge({ url, sender, write, log }) {
   };
 
   async function forward(message, ids) {
-    const response = await sender.send(JSON.stringify(message));
+    const response = await sender.send(JSON.stringify(message), timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : undefined);
     if (response.status === 202 || response.status === 204) {
       await response.body?.cancel().catch(() => {});
       return;
@@ -434,7 +434,7 @@ export function redactForMessage(text, ...secrets) {
 // Verify one token against a hub origin via /api/me. Never echoes the token value in any message,
 // and never passes a malformed token string to fetch (which would raise an Error quoting the raw
 // bytes in its message).
-export async function verifyToken(url, token, { fetchImpl = fetch, client = 'sc-mcp' } = {}) {
+export async function verifyToken(url, token, { fetchImpl = fetch, client = 'sc-mcp', timeoutMs = 8000 } = {}) {
   if (!isTokenWellFormed(token)) {
     return { ok: false, status: null, code: 'invalid_token_format', error: 'invalid_token_format' };
   }
@@ -443,7 +443,7 @@ export async function verifyToken(url, token, { fetchImpl = fetch, client = 'sc-
   origin.search = '';
   origin.hash = '';
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetchImpl(origin.toString(), {
       method: 'GET',
@@ -669,10 +669,10 @@ async function main() {
 }
 
 /** Serve stdio until stdin closes. Returns 3 when there was no token and no request to report that to. */
-export async function runBridge({ url, source, log }) {
+export async function runBridge({ url, source, log, timeoutMs = 0 }) {
   log('Token source: ' + source.source);
   const sender = createSender({ url, source });
-  const bridge = createBridge({ url, sender, log, write: (m) => process.stdout.write(JSON.stringify(m) + '\n') });
+  const bridge = createBridge({ url, sender, log, timeoutMs, write: (m) => process.stdout.write(JSON.stringify(m) + '\n') });
   let received = false;
   for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
     received ||= !!line.trim();

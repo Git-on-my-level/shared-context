@@ -172,7 +172,7 @@ test('unknown or malformed input exits 2 before any request', { timeout: 30_000 
       [['--json'], /command/], [['doctor', '--json=1'], /--json/],
       [['commit', 'c', '--sql', 'x'], /--expected-head/], [[...write], /SQL once/], [[...write, '--sql', 'x', '-'], /SQL once/],
       [[...write, 'DELETE'], /DELETE/], [[...write, '--sql', ' '], /empty/], [['commit', 'c', '--sql', 'x', '--expected-head', 'abc'], /abc/],
-      [[...write, '--sql', 'x', '--key', 'a b'], /--key/], [[...write, '--sql', 'x', '--text'], /--text/],
+      [[...write, '--sql', 'x', '--key', 'a b'], /--key/], [['version', '--timeout', '0'], /--timeout/], [['doctor', '--timeout', '601'], /--timeout/],
       // A forgotten value must not swallow --dry-run and turn a preview into a write.
       [[...write, '--sql', 'x', '--message', '--dry-run'], /--message/],
       [['sync', 'bogus'], /bogus/], [['sync', 'import', '--root', '.'], /--circle/], [['sync', 'export', '--root', '.'], /--out/],
@@ -372,6 +372,56 @@ test('doctor reports a healthy setup and flags a token file others can read', { 
     failed(await hub.run(['doctor']), 4, 'unsafe_permissions');
   } finally {
     await hub.close();
+  }
+});
+
+test('every command accepts --text and --output text in any position', { timeout: 30_000 }, async () => {
+  const hub = await mockHub((name) => value(name === 'commit' ? { head: 8, commit_id: 'abc' }
+    : { circles: [], commits: [], rows: [], hooks: [{ id: 1 }], note: 'a\nb' }));
+  const vault = mkdtempSync(join(tmpdir(), 'ctx-vault-'));
+  writeFileSync(join(vault, 'a.md'), 'text');
+  const cases: Record<string, [string[], RegExp]> = {
+    discover: [[], /^# circles_total: 0$/m], query: [['c', 'SELECT 1'], /^\n$/], history: [['c'], /^\n$/],
+    commit: [['c', '--sql', 'UPDATE t SET a=1', '--expected-head', '7'], /^head: 8\ncommit_id: abc\n$/],
+    doctor: [[], /^ok: true$/m], sync: [['preview', '--root', vault], /^files: 1\nchanges: \{"add":1\}$/m],
+    call: [['webhooks', '--json-body', '{"action":"list"}'], /^hooks: \[\{"id":1\}\]\nnote: a\\nb$/m],
+    mcp: [[], /^$/], version: [[], /^ctx \d/],
+  };
+  try {
+    assert.deepEqual(Object.keys(cases).sort(), [...commandNames].sort());
+    for (const [name, [args, expected]] of Object.entries(cases)) {
+      const after = await hub.run([name, ...args, '--text']);
+      assert.equal(after.code, 0, name + after.stderr);
+      assert.match(after.stdout, expected, name);
+      for (const same of [['--text', name, ...args], [name, '--output', 'text', ...args], ['--output=text', name, ...args]])
+        assert.deepEqual(await hub.run(same), after, same.join(' '));
+    }
+  } finally {
+    await hub.close();
+  }
+});
+
+test('doctor and mcp honor --timeout', { timeout: 30_000 }, async () => {
+  // Answers after 1.5 s, so only a limit below that can fail.
+  const server = createServer((_req, res) => void setTimeout(() => res.writeHead(200, { 'content-type': 'application/json' })
+    .end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {}, token: { id: 't' } })), 1500));
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  const env = { SHARED_CONTEXT_TOKEN: 'tok', SHARED_CONTEXT_URL: 'http://127.0.0.1:' + (server.address() as { port: number }).port };
+  const stdin = '{"jsonrpc":"2.0","id":1,"method":"ping"}\n';
+  try {
+    const [short, long, bridge, patient] = await Promise.all([
+      run(['doctor', '--timeout', '1'], { env }), run(['--timeout=10', 'doctor'], { env }),
+      run(['mcp', '--timeout', '1'], { env, stdin }), run(['mcp'], { env, stdin }),
+    ]);
+    const error = failed(short, 8, 'timeout');
+    assert.match(error.message, /within 1s/);
+    assert.equal(error.retryable, true);
+    assert.equal(ok(long).ok, true);
+    assert.match(JSON.parse(bridge.stdout).error.message, /timeout/);
+    assert.ok(JSON.parse(patient.stdout).result);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((done) => server.close(() => done()));
   }
 });
 

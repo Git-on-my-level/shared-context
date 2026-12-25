@@ -40,7 +40,13 @@ let options: Options = { positionals: [], values: {} };
 let client: Client | undefined;
 let secret: string | null = null;
 
-const print = (value: unknown) => process.stdout.write((typeof value === 'string' ? value : JSON.stringify(value)) + '\n');
+const write = (text: string) => process.stdout.write(text + '\n');
+/** One result: compact JSON, or with --text a `key: value` line per field. */
+function print(value: unknown) {
+  if (typeof value === 'string') return write(value);
+  const fields = has('text') && value !== null && typeof value === 'object' && !Array.isArray(value);
+  write(fields ? Object.entries(value).map(([key, v]) => key + ': ' + cell(v)).join('\n') : JSON.stringify(value));
+}
 const has = (name: string) => options.values[name] !== undefined;
 /** A runnable follow-up that keeps the caller's token source and hub. */
 function again(command: string, circle = '') {
@@ -126,6 +132,7 @@ function parse(argv: string[]): Options {
   const extra = seen.find((name) => name !== 'version' && !globalFlags.includes(name) && !spec.flags.includes(name));
   if (extra) throw usage('--' + extra + ' is not a flag of ctx ' + command);
   if (values.json && values.text) throw usage('Use either --json or --text');
+  timeoutMs(); // Reject a bad --timeout even where nothing is sent.
   if (positionals.length > spec.max) throw usage('Unexpected argument: ' + positionals[spec.max]);
   if (spec.bareHelp && argv.length === 1) values.help = 'true';
   return options;
@@ -138,6 +145,8 @@ function integer(name: string, min: number, max: number, fallback: number) {
   if (!/^\d+$/.test(text) || value < min || value > max) throw usage('--' + name + ' must be ' + min + '-' + max + ', not ' + text);
   return value;
 }
+
+const timeoutMs = () => integer('timeout', 1, 600, 60) * 1000;
 
 function required(index: number, label: string) {
   const value = options.positionals[index];
@@ -191,7 +200,7 @@ function credentials() {
 }
 
 function connect() {
-  return client = createClient({ ...credentials(), timeoutMs: integer('timeout', 1, 600, 60) * 1000 });
+  return client = createClient({ ...credentials(), timeoutMs: timeoutMs() });
 }
 
 /** Rows for one page: the asked-for count, or the 20-row and 4 KB defaults. */
@@ -348,14 +357,14 @@ async function history() {
 
 async function doctor() {
   const { url, source } = credentials();
-  const me = await verifyToken(url, secret, { client: 'ctx' }) as {
+  const me = await verifyToken(url, secret, { client: 'ctx', timeoutMs: timeoutMs() }) as {
     ok: boolean; status: number | null; code: string | null; error?: string; token_label?: string; token_scopes?: string[]; accessible_circles?: number;
   };
   if (!me.ok) {
     const why = [me.status && 'HTTP ' + me.status, me.error ?? me.code].filter(Boolean).join(': ');
     if (me.status === 401 || me.status === 403)
       throw new CliError('auth', 'The hub rejected the token from ' + source.source + ' (' + why + '). Ask your human for a reconnect prompt', again('doctor'), { code: me.code ?? 'auth' });
-    if (/abort/i.test(me.error ?? '')) throw new CliError('timeout', 'No answer from ' + url + ' within 8s', again('doctor'), { retryable: true });
+    if (/abort/i.test(me.error ?? '')) throw new CliError('timeout', 'No answer from ' + url + ' within ' + timeoutMs() / 1000 + 's', again('doctor'), { retryable: true });
     throw new CliError('transport', 'No usable answer from ' + url + ' (' + why + ')', again('doctor'), { retryable: me.status === null || me.status >= 500 });
   }
   const { safe } = source.file ? describePermissions(source.file) : { safe: true };
@@ -364,7 +373,7 @@ async function doctor() {
     ok: true, url, token_source: source.source, token_file: source.file, label: me.token_label, scopes: me.token_scopes,
     circles: me.accessible_circles, version: VERSION, build: buildId(),
   });
-  print(has('text') ? Object.entries(result).map(([k, v]) => k + ': ' + v).join('\n') : result);
+  print(result);
 }
 
 type Report = Awaited<ReturnType<typeof previewVault>>;
@@ -430,7 +439,7 @@ async function call() {
 
 async function mcp() {
   const { url, source } = hub();
-  process.exitCode = await runBridge({ url, source, log: (text: string) => process.stderr.write('ctx mcp: ' + text + '\n') });
+  process.exitCode = await runBridge({ url, source, ...(has('timeout') ? { timeoutMs: timeoutMs() } : {}), log: (text: string) => process.stderr.write('ctx mcp: ' + text + '\n') });
 }
 
 const run: Record<string, () => unknown> = {

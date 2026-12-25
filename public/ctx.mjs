@@ -161,21 +161,21 @@ async function* readEvents(body, onBadEvent) {
   buffer += decoder.decode();
   if (buffer.trim()) yield* parse3(buffer);
 }
-function createBridge({ url, sender, write, log }) {
+function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }) {
   let gate = Promise.resolve();
   const inflight = /* @__PURE__ */ new Set();
   const idsOf = (message) => (Array.isArray(message) ? message : [message]).filter((m) => m && typeof m === "object" && m.method && m.id !== void 0 && m.id !== null).map((m) => m.id);
   const fail = (ids, code, message) => {
-    for (const id of ids) write({ jsonrpc: "2.0", id, error: { code, message } });
+    for (const id of ids) write2({ jsonrpc: "2.0", id, error: { code, message } });
   };
   const emit = (payload, answered) => {
     for (const m of Array.isArray(payload) ? payload : [payload]) {
       if (m && typeof m === "object" && m.id !== void 0 && !m.method) answered.add(m.id);
-      write(m);
+      write2(m);
     }
   };
   async function forward(message, ids) {
-    const response = await sender.send(JSON.stringify(message));
+    const response = await sender.send(JSON.stringify(message), timeoutMs2 ? { signal: AbortSignal.timeout(timeoutMs2) } : void 0);
     if (response.status === 202 || response.status === 204) {
       await response.body?.cancel().catch(() => {
       });
@@ -214,11 +214,11 @@ function createBridge({ url, sender, write, log }) {
       message = JSON.parse(line);
     } catch {
       log("ignored malformed JSON on stdin");
-      write({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+      write2({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
       return Promise.resolve();
     }
     if (message === null || typeof message !== "object") {
-      write({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+      write2({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
       return Promise.resolve();
     }
     const ids = idsOf(message);
@@ -274,7 +274,7 @@ function redactForMessage(text, ...secrets) {
   out = out.replace(/\bscb?_[\w-]+/g, "[redacted]");
   return out.slice(0, 160);
 }
-async function verifyToken(url, token, { fetchImpl = fetch, client: client2 = "sc-mcp" } = {}) {
+async function verifyToken(url, token, { fetchImpl = fetch, client: client2 = "sc-mcp", timeoutMs: timeoutMs2 = 8e3 } = {}) {
   if (!isTokenWellFormed(token)) {
     return { ok: false, status: null, code: "invalid_token_format", error: "invalid_token_format" };
   }
@@ -283,7 +283,7 @@ async function verifyToken(url, token, { fetchImpl = fetch, client: client2 = "s
   origin.search = "";
   origin.hash = "";
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8e3);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs2);
   try {
     const response = await fetchImpl(origin.toString(), {
       method: "GET",
@@ -355,10 +355,10 @@ async function verifyToken(url, token, { fetchImpl = fetch, client: client2 = "s
     clearTimeout(timeout);
   }
 }
-async function runBridge({ url, source, log }) {
+async function runBridge({ url, source, log, timeoutMs: timeoutMs2 = 0 }) {
   log("Token source: " + source.source);
   const sender = createSender({ url, source });
-  const bridge = createBridge({ url, sender, log, write: (m) => process.stdout.write(JSON.stringify(m) + "\n") });
+  const bridge = createBridge({ url, sender, log, timeoutMs: timeoutMs2, write: (m) => process.stdout.write(JSON.stringify(m) + "\n") });
   let received = false;
   for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
     received ||= !!line.trim();
@@ -404,17 +404,17 @@ var readActions = /* @__PURE__ */ new Set(["list", "log", "diff", "blame", "tras
 var readTools = /* @__PURE__ */ new Set(["discover", "query", "changes"]);
 var isWrite = (tool, args) => !readTools.has(tool) && !(tool === "commit" && args.dry_run === true) && !readActions.has(String(args.action));
 var unsentCodes = /* @__PURE__ */ new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
-function transportError(error, url, timeoutMs) {
+function transportError(error, url, timeoutMs2) {
   if (error instanceof McpError || error instanceof TransportError) return error;
   const { name, message, cause } = error;
   if (name === "TimeoutError" || name === "AbortError")
-    return new TransportError("No answer from " + url + " within " + timeoutMs / 1e3 + "s", { timeout: true });
+    return new TransportError("No answer from " + url + " within " + timeoutMs2 / 1e3 + "s", { timeout: true });
   return new TransportError(
     "Could not reach " + url + ": " + (cause?.code || cause?.message || message),
     { unsent: unsentCodes.has(cause?.code ?? "") }
   );
 }
-function createClient({ url, source, fetchImpl = fetch, timeoutMs = 6e4 }) {
+function createClient({ url, source, fetchImpl = fetch, timeoutMs: timeoutMs2 = 6e4 }) {
   const sender = createSender({ url, source, fetchImpl, client: "ctx" });
   let id = 0;
   let protocol = "2025-11-25";
@@ -424,7 +424,7 @@ function createClient({ url, source, fetchImpl = fetch, timeoutMs = 6e4 }) {
     try {
       const response = await sender.send(JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params }), {
         redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(timeoutMs2),
         headers: { "MCP-Protocol-Version": protocol }
       });
       if (!response.ok) {
@@ -440,7 +440,7 @@ function createClient({ url, source, fetchImpl = fetch, timeoutMs = 6e4 }) {
       if (reply.error) throw new McpError(String(reply.error.message), { rpc: reply.error.code });
       return reply.result;
     } catch (error) {
-      throw transportError(error, url, timeoutMs);
+      throw transportError(error, url, timeoutMs2);
     }
   }
   let initialized;
@@ -464,19 +464,19 @@ function createClient({ url, source, fetchImpl = fetch, timeoutMs = 6e4 }) {
     },
     async call(name, args) {
       await (initialized ??= initialize());
-      const write = isWrite(name, args);
+      const write2 = isWrite(name, args);
       let reply;
       try {
         reply = await rpc("tools/call", { name, arguments: args });
       } catch (error) {
         const unknown = error instanceof TransportError ? !error.unsent : error.details.status >= 500 || error.details.rpc === -32603;
-        wrote ||= write && unknown;
+        wrote ||= write2 && unknown;
         throw error;
       }
       const text = reply?.content?.[0]?.text;
       const value = reply?.structuredContent ?? parse(text) ?? text;
       if (reply?.isError) throw new McpError(value?.error ?? "MCP tool failed", value);
-      wrote ||= write;
+      wrote ||= write2;
       if (value === void 0) throw Error("Missing result from MCP tool " + name);
       return value;
     }
@@ -1189,7 +1189,7 @@ var flags = {
   timeout: { value: "seconds", help: "limit per hub request, 1-600 (default 60)" },
   json: { help: "compact JSON (default)" },
   help: { help: "show help" },
-  text: { help: "plain-text table instead of JSON" },
+  text: { help: "plain text instead of JSON" },
   limit: { value: "N", help: "rows to return, 1-500 (default 20)" },
   all: { help: "every row the hub returns, without the 20-row and 4 KB defaults" },
   cursor: { value: "N", help: "continue from next_cursor" },
@@ -1206,19 +1206,19 @@ var flags = {
   circle: { value: "circle", help: "target circle" },
   namespace: { value: "name", help: "stable name for this vault" }
 };
-var globalFlags = ["workspace", "token-file", "url", "timeout", "json", "help"];
+var globalFlags = ["workspace", "token-file", "url", "timeout", "json", "text", "help"];
 var commands = {
   discover: {
     args: "[circle]",
     max: 1,
-    flags: ["limit", "all", "cursor", "text"],
+    flags: ["limit", "all", "cursor"],
     summary: "List circles, or one circle\u2019s tables, columns and head",
     example: "ctx discover research"
   },
   query: {
     args: '<circle> "<sql>"',
     max: 2,
-    flags: ["limit", "all", "text"],
+    flags: ["limit", "all"],
     summary: "Read one SELECT (sql - reads stdin)",
     example: 'ctx query research "SELECT id, title FROM notes ORDER BY id" --limit 50',
     notes: "Put -- before SQL that starts with a dash. The hub caps a result at 500 rows and 32 KiB."
@@ -1235,14 +1235,14 @@ var commands = {
   history: {
     args: "<circle>",
     max: 1,
-    flags: ["limit", "text"],
+    flags: ["limit"],
     summary: "List commits, newest first",
     example: "ctx history research --limit 5"
   },
   doctor: {
     args: "",
     max: 0,
-    flags: ["text"],
+    flags: [],
     summary: "Check the token file, auth and hub (read-only)",
     example: "ctx doctor --workspace acme",
     notes: "Exits 3 without a token, 4 when others can read the token file, 5 on auth, 6 on transport, 8 on timeout."
@@ -1261,7 +1261,8 @@ var commands = {
     max: 0,
     flags: [],
     summary: "Run the stdio MCP bridge (same as sc-mcp)",
-    example: "ctx mcp --workspace acme"
+    example: "ctx mcp --workspace acme",
+    notes: "stdout is always JSON-RPC. Requests have no time limit unless you pass --timeout."
   },
   call: {
     args: "<tool> --json-body <json>",
@@ -1272,7 +1273,7 @@ var commands = {
     example: `ctx call webhooks --json-body '{"action":"list","circle":"research"}'`,
     notes: "Prints the tool\u2019s raw result."
   },
-  version: { args: "", max: 0, flags: ["text"], summary: "Print version and build", example: "ctx version" }
+  version: { args: "", max: 0, flags: [], summary: "Print version and build", example: "ctx version" }
 };
 var spell = (name) => "--" + name + (flags[name].value ? " <" + flags[name].value + ">" : "");
 var listFlags = (names) => names.map((name) => "  " + spell(name).padEnd(24) + flags[name].help);
@@ -1338,7 +1339,12 @@ var LIST_BYTES = 3500;
 var options = { positionals: [], values: {} };
 var client;
 var secret = null;
-var print = (value) => process.stdout.write((typeof value === "string" ? value : JSON.stringify(value)) + "\n");
+var write = (text) => process.stdout.write(text + "\n");
+function print(value) {
+  if (typeof value === "string") return write(value);
+  const fields = has("text") && value !== null && typeof value === "object" && !Array.isArray(value);
+  write(fields ? Object.entries(value).map(([key, v]) => key + ": " + cell(v)).join("\n") : JSON.stringify(value));
+}
 var has = (name) => options.values[name] !== void 0;
 function again(command, circle = "") {
   const kept = ["workspace", "token-file", "url"].flatMap((name) => options.values[name] ? ["--" + name, options.values[name]] : []);
@@ -1415,6 +1421,7 @@ function parse2(argv) {
   const extra = seen.find((name) => name !== "version" && !globalFlags.includes(name) && !spec.flags.includes(name));
   if (extra) throw usage("--" + extra + " is not a flag of ctx " + command);
   if (values.json && values.text) throw usage("Use either --json or --text");
+  timeoutMs();
   if (positionals.length > spec.max) throw usage("Unexpected argument: " + positionals[spec.max]);
   if (spec.bareHelp && argv.length === 1) values.help = "true";
   return options;
@@ -1426,6 +1433,7 @@ function integer(name, min, max, fallback) {
   if (!/^\d+$/.test(text) || value < min || value > max) throw usage("--" + name + " must be " + min + "-" + max + ", not " + text);
   return value;
 }
+var timeoutMs = () => integer("timeout", 1, 600, 60) * 1e3;
 function required(index, label) {
   const value = options.positionals[index];
   if (!value?.trim()) throw usage("Missing " + label);
@@ -1478,7 +1486,7 @@ function credentials() {
   return { url, source };
 }
 function connect2() {
-  return client = createClient({ ...credentials(), timeoutMs: integer("timeout", 1, 600, 60) * 1e3 });
+  return client = createClient({ ...credentials(), timeoutMs: timeoutMs() });
 }
 function pageOf(items) {
   const limit = has("all") ? Infinity : integer("limit", 1, HUB_ROWS, DEFAULT_ROWS);
@@ -1636,12 +1644,12 @@ async function history() {
 }
 async function doctor() {
   const { url, source } = credentials();
-  const me = await verifyToken(url, secret, { client: "ctx" });
+  const me = await verifyToken(url, secret, { client: "ctx", timeoutMs: timeoutMs() });
   if (!me.ok) {
     const why = [me.status && "HTTP " + me.status, me.error ?? me.code].filter(Boolean).join(": ");
     if (me.status === 401 || me.status === 403)
       throw new CliError("auth", "The hub rejected the token from " + source.source + " (" + why + "). Ask your human for a reconnect prompt", again("doctor"), { code: me.code ?? "auth" });
-    if (/abort/i.test(me.error ?? "")) throw new CliError("timeout", "No answer from " + url + " within 8s", again("doctor"), { retryable: true });
+    if (/abort/i.test(me.error ?? "")) throw new CliError("timeout", "No answer from " + url + " within " + timeoutMs() / 1e3 + "s", again("doctor"), { retryable: true });
     throw new CliError("transport", "No usable answer from " + url + " (" + why + ")", again("doctor"), { retryable: me.status === null || me.status >= 500 });
   }
   const { safe } = source.file ? describePermissions(source.file) : { safe: true };
@@ -1657,7 +1665,7 @@ async function doctor() {
     version: VERSION,
     build: buildId()
   });
-  print(has("text") ? Object.entries(result).map(([k, v]) => k + ": " + v).join("\n") : result);
+  print(result);
 }
 function summarize({ files, comparison, excluded, duplicate_basenames, retained, blockers }) {
   const changes = {};
@@ -1718,7 +1726,7 @@ async function call() {
 }
 async function mcp() {
   const { url, source } = hub();
-  process.exitCode = await runBridge({ url, source, log: (text) => process.stderr.write("ctx mcp: " + text + "\n") });
+  process.exitCode = await runBridge({ url, source, ...has("timeout") ? { timeoutMs: timeoutMs() } : {}, log: (text) => process.stderr.write("ctx mcp: " + text + "\n") });
 }
 var run = {
   discover,

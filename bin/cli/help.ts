@@ -7,7 +7,7 @@ export const flags: Record<string, Flag> = {
   timeout: { value: 'seconds', help: 'limit per hub request, 1-600 (default 60)' },
   json: { help: 'compact JSON (default)' },
   help: { help: 'show help' },
-  text: { help: 'plain-text table instead of JSON' },
+  text: { help: 'plain text instead of JSON' },
   limit: { value: 'N', help: 'rows to return, 1-500 (default 20)' },
   all: { help: 'every row the hub returns, without the 20-row and 4 KB defaults' },
   cursor: { value: 'N', help: 'continue from next_cursor' },
@@ -24,7 +24,7 @@ export const flags: Record<string, Flag> = {
   circle: { value: 'circle', help: 'target circle' },
   namespace: { value: 'name', help: 'stable name for this vault' },
 };
-export const globalFlags = ['workspace', 'token-file', 'url', 'timeout', 'json', 'help'];
+export const globalFlags = ['workspace', 'token-file', 'url', 'timeout', 'json', 'text', 'help'];
 
 type Command = {
   args: string;
@@ -39,12 +39,12 @@ type Command = {
 };
 export const commands: Record<string, Command> = {
   discover: {
-    args: '[circle]', max: 1, flags: ['limit', 'all', 'cursor', 'text'],
+    args: '[circle]', max: 1, flags: ['limit', 'all', 'cursor'],
     summary: 'List circles, or one circle’s tables, columns and head',
     example: 'ctx discover research',
   },
   query: {
-    args: '<circle> "<sql>"', max: 2, flags: ['limit', 'all', 'text'],
+    args: '<circle> "<sql>"', max: 2, flags: ['limit', 'all'],
     summary: 'Read one SELECT (sql - reads stdin)',
     example: 'ctx query research "SELECT id, title FROM notes ORDER BY id" --limit 50',
     notes: 'Put -- before SQL that starts with a dash. The hub caps a result at 500 rows and 32 KiB.',
@@ -57,12 +57,12 @@ export const commands: Record<string, Command> = {
     notes: 'A stale head exits 4 and writes nothing. For writes without a head check, use ctx call commit.',
   },
   history: {
-    args: '<circle>', max: 1, flags: ['limit', 'text'],
+    args: '<circle>', max: 1, flags: ['limit'],
     summary: 'List commits, newest first',
     example: 'ctx history research --limit 5',
   },
   doctor: {
-    args: '', max: 0, flags: ['text'],
+    args: '', max: 0, flags: [],
     summary: 'Check the token file, auth and hub (read-only)',
     example: 'ctx doctor --workspace acme',
     notes: 'Exits 3 without a token, 4 when others can read the token file, 5 on auth, 6 on transport, 8 on timeout.',
@@ -77,6 +77,7 @@ export const commands: Record<string, Command> = {
     args: '', max: 0, flags: [],
     summary: 'Run the stdio MCP bridge (same as sc-mcp)',
     example: 'ctx mcp --workspace acme',
+    notes: 'stdout is always JSON-RPC. Requests have no time limit unless you pass --timeout.',
   },
   call: {
     args: '<tool> --json-body <json>', max: 1, bareHelp: true, flags: ['json-body', 'yes'],
@@ -84,7 +85,7 @@ export const commands: Record<string, Command> = {
     example: `ctx call webhooks --json-body '{"action":"list","circle":"research"}'`,
     notes: 'Prints the tool’s raw result.',
   },
-  version: { args: '', max: 0, flags: ['text'], summary: 'Print version and build', example: 'ctx version' },
+  version: { args: '', max: 0, flags: [], summary: 'Print version and build', example: 'ctx version' },
 };
 
 const spell = (name: string) => '--' + name + (flags[name].value ? ' <' + flags[name].value + '>' : '');
