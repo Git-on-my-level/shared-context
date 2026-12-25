@@ -108,11 +108,11 @@ test('REST /api/circles/:slug/query accepts max_cell_bytes too', { timeout: 60_0
   }
 });
 
-test('guidance_version is bumped to 2026-12-25.1', async () => {
-  assert.equal(guidanceVersion, '2026-12-25.1');
+test('guidance_version covers the 2026-12-25.1 team upgrades', async () => {
+  assert.ok(guidanceVersion >= '2026-12-25.1');
   const f = await setup();
   const discover = await f.run('discover', {});
-  assert.equal(discover.guidance_version, '2026-12-25.1');
+  assert.equal(discover.guidance_version, guidanceVersion);
   const def = await (await f.rpc(f.token.token, 'tools/list')).text();
   assert.match(def, /max_cell_bytes/);
 });

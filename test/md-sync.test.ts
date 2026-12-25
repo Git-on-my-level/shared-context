@@ -5,7 +5,8 @@ import { chmod, mkdir, mkdtemp, open, readFile, readdir, rename, rm, symlink, wr
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { exportVault, importVault, previewVault } from '../bin/md-sync/migration.ts';
-import { McpError, streamableHttp, type Transport } from '../bin/md-sync/mcp.ts';
+import { createClient, McpError, type Transport } from '../bin/cli/client.ts';
+import { normalizeUrl } from '../bin/sc-mcp.mjs';
 import { Store } from '../bin/md-sync/store.ts';
 import type { VaultFile } from '../bin/md-sync/vault.ts';
 import { openPglite } from '../dev/pglite.ts';
@@ -73,7 +74,7 @@ for (const { name, alreadyFinalized, reportedHash, downloadStatus, corrupt, repl
     const requests: string[] = [];
     const commits: string[] = [];
     const transport: Transport = {
-      async call<T>(tool: 'query' | 'commit' | 'files', args: Record<string, unknown>): Promise<T> {
+      async call<T>(tool: string, args: Record<string, unknown>): Promise<T> {
         if (tool === 'query') return { rows: [{ file_id: previousId, ready: false }] } as T;
         if (tool === 'commit') {
           commits.push(String(args.sql));
@@ -213,7 +214,7 @@ test('Markdown migration retries, preserves link identities on rename, and resto
       if (request.method === 'PUT' && object.ok) uploads++;
       return object;
     };
-    const transport = streamableHttp(origin, token.token, send);
+    const transport = createClient({ url: normalizeUrl(origin), source: { value: token.token, source: 'test' }, fetchImpl: send });
     const scope = { transport, circle: 'family', namespace: 'test-vault' };
     const { commit_id: initialHead } = await transport.call<{ commit_id: string }>('commit', {
       circle: scope.circle, message: 'Add the built-in files table',
@@ -375,7 +376,8 @@ test('sc-md-sync reports missing and non-directory roots as usage errors', async
           child.once('close', resolve);
         });
         assert.equal(status, 2);
-        assert.equal(await readFile(diagnostic, 'utf8'), 'sc-md-sync: Vault root not found: ' + root + '\n');
+        assert.equal(await readFile(diagnostic, 'utf8'), 'sc-md-sync is deprecated, use: ctx sync\n' +
+          JSON.stringify({ code: 'usage', message: 'Vault root not found: ' + root, retryable: false, write_sent: false, next: 'ctx help sync' }) + '\n');
       } finally {
         await stderr.close();
       }

@@ -100,6 +100,11 @@ const workingWithOtherTeams = [
   '```',
 ];
 
+// Keep the .mjs name behind a symlink: older Node versions load an extensionless file as CommonJS.
+const install = (origin: string, name: string) =>
+  'mkdir -p ~/.local/bin && curl -fsSL ' + origin + '/' + name + '.mjs -o ~/.local/bin/' + name + '.mjs && chmod +x ~/.local/bin/' + name +
+  '.mjs && ln -sf ' + name + '.mjs ~/.local/bin/' + name;
+
 export function llmsTxt(origin: string) {
   return [
     '# Shared Context',
@@ -114,6 +119,7 @@ export function llmsTxt(origin: string) {
     '',
     '- MCP endpoint (Streamable HTTP): ' + origin + '/mcp',
     '- Stdio bridge for clients that only launch a command: ' + origin + '/sc-mcp.mjs (zero dependencies, Node 18+)',
+    '- `ctx` CLI for shells: ' + origin + '/ctx.mjs (zero dependencies, Node 18+). Install steps are in ' + origin + '/agents.md',
     '',
     ...credentialSteps(origin),
     '',
@@ -174,13 +180,26 @@ export function agentsMd(origin: string) {
     '**Stdio bridge.** For clients that only launch a local command:',
     '',
     '```sh',
-    'mkdir -p ~/.local/bin && curl -fsSL ' + origin + '/sc-mcp.mjs -o ~/.local/bin/sc-mcp && chmod +x ~/.local/bin/sc-mcp',
+    install(origin, 'sc-mcp'),
     'sc-mcp --url ' + origin + '/mcp --workspace <workspace>',
     '```',
     '',
     'The bridge inherits the launching MCP client’s environment. Clients can also pass an `"env": {"SHARED_CONTEXT_TOKEN": "..."}` block on the MCP entry using their secret support.',
     'If `~/.local/bin` is outside the client’s PATH, use the absolute bridge path as the command, or use `node` with the absolute bridge path first in the arguments.',
     'Command-line flags always beat environment variables. The bridge uses the first configured source in this order: `--token-file`, `--workspace` (reads `~/.config/shared-context/<workspace>.token`), `SHARED_CONTEXT_TOKEN_FILE`, nonblank `SHARED_CONTEXT_TOKEN`, then `SHARED_CONTEXT_WORKSPACE`. With no workspace, an unset `SHARED_CONTEXT_TOKEN` selects `~/.config/shared-context/token` and a blank one reports an error. A selected file must be readable and nonempty. Startup logs only the source name to stderr.',
+    '',
+    '**`ctx` CLI.** For agents with a shell. It loads no MCP tool schemas and finds tokens the same way as the bridge:',
+    '',
+    '```sh',
+    install(origin, 'ctx'),
+    'export SHARED_CONTEXT_URL=' + origin + ' SHARED_CONTEXT_WORKSPACE=<workspace>',
+    'ctx doctor',
+    'ctx discover <circle>',
+    'ctx query <circle> "SELECT ..."',
+    'ctx commit <circle> --file change.sql --expected-head <head>',
+    '```',
+    '',
+    'Results are compact JSON on stdout. Errors are one JSON line on stderr with a nonzero exit code. `ctx call <tool> --json-body <json>` reaches every other tool, `ctx mcp` runs the bridge, and `ctx help` lists the rest.',
     '',
     '### REST routes for agent tokens',
     '',
@@ -326,6 +345,7 @@ export function mcpJson(origin: string) {
     },
     docs: { llms_txt: origin + '/llms.txt', agents_md: origin + '/agents.md' },
     stdio_bridge: { url: origin + '/sc-mcp.mjs', runtime: 'node>=18' },
+    cli: { url: origin + '/ctx.mjs', runtime: 'node>=18' },
     tools: publicTools.map((t) => ({ name: t.name, description: t.summary })),
   };
 }
