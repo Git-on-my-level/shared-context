@@ -94,7 +94,6 @@ export function createClient({ url, source, fetchImpl = fetch, timeoutMs = 60_00
 
   return {
     fetch: fetchImpl,
-    get token() { return sender.token; },
     get wrote() { return wrote; },
     async call<T>(name: string, args: Json) {
       await (initialized ??= initialize());

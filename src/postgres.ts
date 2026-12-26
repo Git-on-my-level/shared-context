@@ -1,4 +1,3 @@
-import { check } from './model.ts';
 import type { Database, Store, Query, User, Token, Circle, Code, ClientInfo } from './model.ts';
 export interface SqlConnection {
   connect(): Promise<unknown>;
@@ -44,12 +43,8 @@ function store(query: Query, readOnly: boolean): Store {
 
   return {
     query,
-    async login(u, admitted) {
+    async login(u) {
       await query('SELECT pg_advisory_xact_lock(hashtext($1))', [u.email]);
-      if (!admitted)
-        check(await one(`SELECT 1 FROM users WHERE email=$1
-          UNION ALL SELECT 1 FROM workspace_members WHERE email=$1 LIMIT 1`, [u.email]),
-          403, 'Account not allowed');
       const user = (await one<User & { session_epoch: number }>(
         `INSERT INTO users(email,display_name,avatar_url) VALUES($1,$2,$3)
         ON CONFLICT(email) DO UPDATE SET display_name=excluded.display_name,avatar_url=excluded.avatar_url

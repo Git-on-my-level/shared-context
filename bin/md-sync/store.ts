@@ -44,7 +44,7 @@ const tuple = (...values: Parameters<typeof literal>[0][]) => '(' + values.map(l
 // Keep a row below both query response caps after the MCP JSON envelope is added.
 const CHUNK_BYTES = 6000;
 
-export function edgeId(noteId: string, edge: Edge) {
+function edgeId(noteId: string, edge: Edge) {
   return sha256(Buffer.from(JSON.stringify([noteId, edge.raw, edge.occurrence])));
 }
 

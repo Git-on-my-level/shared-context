@@ -400,7 +400,7 @@ export function guardCommit(sql: string, indexed = false) {
 }
 export function hasSchemaStatements(sql: string) {
   try {
-    return split(sql).some(([head]) => (isDdl(head.toLowerCase()) || head.toLowerCase() === 'drop'));
+    return split(sql).some(([head]) => isDdl(head.toLowerCase()));
   } catch (error) {
     // Legacy entries can contain empty or unrecognized SQL.
     if (error instanceof Problem) return false;
@@ -523,7 +523,7 @@ export function hasSelectWildcard(sql: string) {
   });
 }
 
-export type TableRef = { qualifier: string | null; table: string };
+type TableRef = { qualifier: string | null; table: string };
 // Collect relation names from SELECTs, including nested queries and parenthesized joins.
 export function readTables(sql: string): TableRef[] {
   const parts = split(sql)[0] ?? [];

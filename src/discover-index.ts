@@ -27,7 +27,7 @@ export type DiscoverCaller = {
   other_circles_count?: number;
   hint?: string;
 };
-export type DiscoverValue = { detail: 'summary' | 'full'; circles: Circ[]; caller?: DiscoverCaller; hint?: string };
+type DiscoverValue = { detail: 'summary' | 'full'; circles: Circ[]; caller?: DiscoverCaller; hint?: string };
 
 const MAX_COLUMNS = 12;
 function staleText(f: NonNullable<Circ['freshness']>) {

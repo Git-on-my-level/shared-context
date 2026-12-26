@@ -5,7 +5,7 @@ import { activeInvite } from './invites.ts';
 import { lockMembership } from './offboard.ts';
 import { primaryWorkspace } from './workspaces.ts';
 import { z } from 'zod';
-import { base64, bytes, digest, hash, hmac, hmacKey, random } from './crypto.ts';
+import { base64, bytes, digest, hash, hmac, hmacKey, random, unbase64 } from './crypto.ts';
 import {
   check,
   cleanText,
@@ -57,11 +57,6 @@ async function seal(env: Env, purpose: string, value: string, lifetime: number, 
   const payload = base64(bytes(JSON.stringify({ value, exp: Date.now() + 1000 * lifetime, epoch })));
   return payload + '.' + base64(await hmac(secret(env), purpose + '.' + payload));
 }
-function decode(value: string) {
-  return Uint8Array.from(atob(value.replaceAll('-', '+').replaceAll('_', '/')), (ch) =>
-    ch.charCodeAt(0),
-  );
-}
 async function openPayload(env: Env, purpose: string, signed?: string): Promise<{ value: string; epoch?: number } | undefined> {
   if (!signed) return;
   const key = await hmacKey(secret(env));
@@ -69,10 +64,10 @@ async function openPayload(env: Env, purpose: string, signed?: string): Promise<
     const [payload, sig, ...rest] = signed.split('.');
     if (
       rest.length ||
-      !(await crypto.subtle.verify('HMAC', key, decode(sig), bytes(purpose + '.' + payload)))
+      !(await crypto.subtle.verify('HMAC', key, unbase64(sig), bytes(purpose + '.' + payload)))
     )
       return;
-    const { value, exp, epoch } = JSON.parse(new TextDecoder().decode(decode(payload)));
+    const { value, exp, epoch } = JSON.parse(new TextDecoder().decode(unbase64(payload)));
     if (exp > Date.now() && typeof value === 'string') return { value, epoch };
   } catch {
     return;
@@ -91,7 +86,7 @@ export async function human(c: Ctx, db: Store): Promise<Principal> {
 }
 // What an agent says about itself, shown beside its token so a human can tell which machine holds it.
 // The host comes from the X-Agent-Host header; the client from an MCP initialize clientInfo.
-export function seenBy(c: Ctx, clientInfo?: unknown): Seen {
+function seenBy(c: Ctx, clientInfo?: unknown): Seen {
   const host = cleanText(c.req.header('x-agent-host'), 60);
   const info = clientInfo && typeof clientInfo === 'object' ? (clientInfo as Record<string, unknown>) : {};
   const name = cleanText(info.name, 40);
@@ -285,7 +280,7 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
         check(!invitation.email || invitation.email === email, 403, 'Invite is for a different account');
       }
       const account = await db.login(
-        { email, display_name: u.name || email, avatar_url: u.picture ?? null }, true);
+        { email, display_name: u.name || email, avatar_url: u.picture ?? null });
       // Pending memberships are linked by login, so only someone with no workspace gets a Personal one.
       if (!invite) await primaryWorkspace(db, account);
       return account;

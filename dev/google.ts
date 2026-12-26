@@ -4,7 +4,7 @@
 // answers the token and userinfo calls. Nothing here is reachable from src/index.ts.
 import { email as emailSchema } from '../src/model.ts';
 
-export const googlePrefix = '/__dev/google';
+const googlePrefix = '/__dev/google';
 const authorize = 'https://accounts.google.com/o/oauth2/v2/auth';
 const codePrefix = 'dev_';
 

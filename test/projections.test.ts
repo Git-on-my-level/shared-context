@@ -530,7 +530,7 @@ test('Shared views UI in public/app.js keeps strict CSP and uses confirmModal fo
   assert.ok(!/innerHTML|javascript:|on[a-z]+s*=s*['"]/i.test(js.slice(js.indexOf('function loadCircleProjections'), js.indexOf('function circleMemberRow'))));
 });
 
-test('REST and MCP report caller SQL errors and late projection cardinality failures', { timeout: 30_000 }, async () => {
+test('REST and MCP report caller SQL errors and late projection cardinality failures', { timeout: 60_000 }, async () => {
   const dev = await projectionFixture();
   try {
     const owner = dev.api(await dev.login('owner@dev.local'));

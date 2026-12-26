@@ -60,11 +60,11 @@ export const circleInput = z.strictObject({
   name: label,
   description: z.string().max(4000).optional(),
 });
-export const role = z.enum(['owner', 'editor', 'reader']);
+const role = z.enum(['owner', 'editor', 'reader']);
 export const email = z.email().max(254).toLowerCase();
 export const membership = z.strictObject({ email, role });
 export const workspaceInput = z.strictObject({ name: label, slug: slug.optional() });
-export const workspaceRole = z.enum(['owner', 'admin', 'member']);
+const workspaceRole = z.enum(['owner', 'admin', 'member']);
 export const workspaceMember = z.strictObject({ email, role: workspaceRole });
 export const inviteInput = z.strictObject({
   email: email.nullable().default(null),
@@ -92,7 +92,7 @@ export function foundCircle<T>(value: T | undefined): T {
   check(value !== undefined, 404, circleNotFound);
   return value;
 }
-export function matchesCircle(c: Pick<Circle, 'id' | 'slug' | 'workspace_slug'>, key: string) {
+function matchesCircle(c: Pick<Circle, 'id' | 'slug' | 'workspace_slug'>, key: string) {
   return c.id === key || c.slug === key || c.workspace_slug + '/' + c.slug === key;
 }
 export function resolveCircle<T extends Pick<Circle, 'id' | 'slug' | 'workspace_slug'>>(
@@ -212,7 +212,7 @@ const plain = (max: number) => z.string().transform((s) => {
   return cleanText(s, max);
 }).pipe(z.string().min(1));
 // What finalize_upload writes into the circle's files table. {} registers with the filename as title.
-export const register = z.strictObject({
+const register = z.strictObject({
   title: plain(200).optional(),
   tags: z.array(plain(40)).max(20).optional(),
   owned_by: plain(120).optional(),
@@ -262,7 +262,7 @@ export type FileAction =
   | { action: 'delete'; circle?: string; file_id: string; unregister?: boolean }
   | { action: 'finalize_upload'; circle?: string; file_id: string; sha256?: string; register?: Register; expected_head?: ExpectedHead; agent_label?: string }
   | ({ action: 'list'; circle?: string } & z.output<typeof fileList>);
-export const viewName = z
+const viewName = z
   .string()
   .regex(/^[a-z][a-z0-9_]{0,62}$/, 'view_name must be lowercase letters, digits or underscores starting with a letter')
   .refine((v) => v !== '_commits', 'view_name cannot be _commits');
@@ -459,10 +459,10 @@ export type FileRow = Upload & {
 export type Query = <T = Record<string, unknown>>(sql: string, params?: unknown[], count?: (rowCount: number) => void) => Promise<T[]>;
 // Self-reported by an agent's machine and client. Display text only, never used for access.
 export type Seen = { host?: string; client?: string };
-export type Grant = Pick<Token, 'scopes' | 'allowed_circle_ids' | 'workspace_id'>;
+type Grant = Pick<Token, 'scopes' | 'allowed_circle_ids' | 'workspace_id'>;
 export interface Store {
   query: Query;
-  login(profile: Omit<User, 'id'>, admitted: boolean): Promise<User & { session_epoch: number }>;
+  login(profile: Omit<User, 'id'>): Promise<User & { session_epoch: number }>;
   user(id: string): Promise<(User & { session_epoch: number }) | undefined>;
   authenticate(hash: string, seen?: Seen): Promise<Token | undefined>;
   register(c: ClientInfo): Promise<void>;

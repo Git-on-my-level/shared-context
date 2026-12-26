@@ -38,9 +38,9 @@ const circleManagement =
   'Use proposals to suggest circles or description edits. Workspace owners or admins approve or decline in the web app. Approved circles start with allow_agent_ddl off, including after optional guarded SQL seeding.';
 export const tokenScopeGuidance =
   'An unambiguous circle lookup returns 403 token_not_scoped when the token owner has circle access and the token grant excludes it. The token owner can add the circle or choose Entire workspace under Agents in the web UI.';
-export const trustMarkers =
+const trustMarkers =
   'In your own tables, use source (TEXT) to record provenance and verified_at (TIMESTAMPTZ) to record when a human or agent independently checked a row. Leave verified_at NULL on import until verification.';
-export const refactoring =
+const refactoring =
   'With allow_agent_ddl enabled, commit can rename tables and columns, drop a column’s NOT NULL constraint, create or replace views, drop views, and move tables or columns to trash. Use history trash to list drops and history revert with the commit_id to restore them within 30 days. Circle owners and workspace admins with write-scoped tokens and circle access can run history purge_trash to purge expired entries.';
 export const initializeGuidance = [
   circleManagement,
@@ -105,7 +105,7 @@ const install = (origin: string, name: string) =>
   'mkdir -p ~/.local/bin && curl -fsSL ' + origin + '/' + name + '.mjs -o ~/.local/bin/' + name + '.mjs && chmod +x ~/.local/bin/' + name +
   '.mjs && ln -sf ' + name + '.mjs ~/.local/bin/' + name;
 
-export function llmsTxt(origin: string) {
+function llmsTxt(origin: string) {
   return [
     '# Shared Context',
     '',
@@ -156,7 +156,7 @@ export function llmsTxt(origin: string) {
   ].join('\n');
 }
 
-export function agentsMd(origin: string) {
+function agentsMd(origin: string) {
   return [
     '# Shared Context: agent guide',
     '',
@@ -328,7 +328,7 @@ export function agentsMd(origin: string) {
   ].join('\n');
 }
 
-export function mcpJson(origin: string) {
+function mcpJson(origin: string) {
   return {
     name: 'shared-context',
     title: 'Shared Context',

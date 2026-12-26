@@ -6,7 +6,7 @@ import { basename, dirname, extname, isAbsolute, join, posix, resolve } from 'no
 export const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 
-export type EdgeState = 'resolved' | 'ambiguous' | 'unresolved' | 'out_of_scope' | 'unreadable';
+type EdgeState = 'resolved' | 'ambiguous' | 'unresolved' | 'out_of_scope' | 'unreadable';
 type Rejection = 'out_of_scope' | 'unreadable';
 type Link = {
   raw: string;

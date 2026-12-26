@@ -161,12 +161,10 @@ small {
   color: var(--muted);
 }
 code,
-.mono,
-.mono-num {
+.mono {
   font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
   font-size: 0.92em;
 }
-.mono-num,
 .num {
   font-variant-numeric: tabular-nums;
 }
@@ -686,24 +684,6 @@ details.inactive > summary:hover,
   width: 18px;
   height: 18px;
   flex: none;
-}
-.gate-points {
-  list-style: none;
-  margin: 6px 0 0;
-  padding: 18px 0 0;
-  border-top: 1px solid var(--line);
-  width: 100%;
-  display: grid;
-  gap: 8px;
-  text-align: left;
-  color: var(--muted);
-  font-size: 13.5px;
-}
-.gate-points strong {
-  color: var(--ink);
-  font-weight: 600;
-  display: inline-block;
-  min-width: 64px;
 }
 .invite-card {
   gap: 22px;
@@ -1233,7 +1213,6 @@ details.inactive > summary:hover,
 .page-desc.muted {
   color: var(--muted);
 }
-.page-head .eyebrow-link,
 .page-titles > .back {
   margin-bottom: 2px;
 }
@@ -1275,9 +1254,6 @@ details.inactive > summary:hover,
 }
 .back:hover {
   color: var(--ink);
-}
-.section-title {
-  margin-top: 8px;
 }
 .card {
   background: var(--surface);
@@ -1346,11 +1322,6 @@ details.inactive > summary:hover,
   font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-}
-.prose {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  color: var(--ink-2);
 }
 .banner {
   display: flex;
@@ -2377,14 +2348,12 @@ dialog::backdrop {
   }
   .nav-link[aria-current='page'] {
     color: var(--ink);
-  }
-  .nav-link .ic {
-    display: none;
-  }
-  .nav-link[aria-current='page'] {
     background: none;
     box-shadow: none;
     border-bottom-color: var(--accent);
+  }
+  .nav-link .ic {
+    display: none;
   }
   .side-circles,
   .side-foot {
@@ -2416,9 +2385,6 @@ dialog::backdrop {
   }
   .card:not(.flush) .rows {
     margin: 0 -16px -16px;
-  }
-  .card-head.pad {
-    padding: 12px 16px;
   }
   .row {
     padding: 10px 16px;
@@ -2703,8 +2669,7 @@ dialog::backdrop {
   white-space: nowrap;
   flex: none;
 }
-.trend-up,
-.trend-new {
+.trend-up {
   color: var(--fresh);
 }
 .trend-down {
@@ -2921,24 +2886,6 @@ summary.tree-row:focus-visible {
   flex: none;
   white-space: nowrap;
   padding-top: 2px;
-}
-.shape-stats {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 14px;
-  padding: 0 16px 8px;
-  font-size: 13px;
-  color: var(--ink-2);
-}
-.shape-sub {
-  padding: 10px 16px 0;
-  font-size: 13px;
-  color: var(--muted);
-  font-weight: 560;
-}
-.muted.pad {
-  padding: 0 16px 16px;
 }
 .pill .ic {
   width: 12px;

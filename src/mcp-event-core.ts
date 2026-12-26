@@ -7,7 +7,7 @@ import { Problem, check, reaches, type Principal, type Store } from './model.ts'
 export const EVENT_EXTENSION = 'io.modelcontextprotocol/events';
 export type EventProfile = 'dot-draft' | 'sep-3415';
 const names = ['circle.commit', 'circle.revert'] as const;
-export type EventName = typeof names[number];
+type EventName = typeof names[number];
 const eventArguments = z.strictObject({
   circle_id: z.uuid(),
   ignore_self: z.boolean().default(true),

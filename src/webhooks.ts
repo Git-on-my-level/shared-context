@@ -11,7 +11,7 @@ import { hasSchemaStatements } from './sql-guard.ts';
 
 export const WEBHOOK_CAP = 20;
 // Consecutive failed deliveries before a webhook switches itself off (enabled: false).
-export const DISABLE_AFTER = 50;
+const DISABLE_AFTER = 50;
 const TIMEOUT_MS = 10_000;
 const RETRY_DELAYS_MS = [500, 2_000];
 // Share 25 s from the start of the batch across all webhooks and their serial events.
@@ -149,7 +149,7 @@ export async function openSecret(sessionSecret: string, webhookId: string, seale
   }
 }
 /** sha256=<hex HMAC-SHA256 of the raw request body, keyed with the secret's UTF-8 bytes>. */
-export async function signature(secret: string, body: string) {
+async function signature(secret: string, body: string) {
   return 'sha256=' + hex(await hmac(bytes(secret), body));
 }
 
@@ -168,7 +168,7 @@ type CommitRow = {
 type ChangeRow = CommitRow & { row_changes_count: number; sql_text: string };
 const commitFields =
   'seq AS head,id AS commit_id,circle_id,reverts_commit_id,author_agent_label,message,tables_touched,created_at';
-export function formatCommit(r: CommitRow) {
+function formatCommit(r: CommitRow) {
   return {
     head: Number(r.head),
     commit_id: r.commit_id,
@@ -179,7 +179,7 @@ export function formatCommit(r: CommitRow) {
     at: new Date(r.created_at).toISOString(),
   };
 }
-export type ChangesInput = { since_head?: number; limit: number; tables?: string[] };
+type ChangesInput = { since_head?: number; limit: number; tables?: string[] };
 type ChangesCircle = Pick<Circle, 'id' | 'slug'> & Partial<Pick<Circle, 'workspace_slug'>>;
 export async function changes(q: Query, c: ChangesCircle, input: ChangesInput) {
   const page = await changePage(q, c, input, LIST_BYTES, true);
@@ -317,7 +317,7 @@ const fields =
   'w.last_delivered_at,w.last_status,w.last_error,w.failure_count,w.created_at,u.email AS created_by_email,' +
   'w.auth_header_name,(w.auth_header_name IS NOT NULL OR w.auth_header_sealed IS NOT NULL) AS has_auth_header';
 const iso = (v: string | Date | null) => (v === null ? null : new Date(v).toISOString());
-export type Creator = { user_id: string; token_id: string | null };
+type Creator = { user_id: string; token_id: string | null };
 /** Who may delete: the creating token (or, for a human, the creating user), or an admin. */
 export const createdBy = (w: Pick<WebhookRow, 'created_by_token_id' | 'created_by_user_id'>, by: Creator) =>
   by.token_id ? w.created_by_token_id === by.token_id : w.created_by_user_id === by.user_id;

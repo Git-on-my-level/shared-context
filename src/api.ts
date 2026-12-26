@@ -12,12 +12,12 @@ import { createInvite, listInvites, preview, redeem } from './invites.ts';
 import { lockMembership, offboard, offboardCircle, revokePendingInvites } from './offboard.ts';
 import { createWorkspace, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
 import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
-import { withViewRepair } from './schema-refactor.ts';
+import { identifier, withViewRepair } from './schema-refactor.ts';
 import { CommitPreview, read, restoreTrashItem } from './engine.ts';
 import { browse } from './browse.ts';
 import { provisionCircle } from './circles.ts';
 import { decideProposal, listProposals, proposalInput, propose } from './proposals.ts';
-import { createProjection, boundProjections, formatProjection, revokeProjection, type ProjectionDetailRow } from './projections.ts';
+import { createProjection, boundProjections, formatProjection, projectionDetailSql, revokeProjection, type ProjectionDetailRow } from './projections.ts';
 import { seedSql, templateList, templateName, templates } from './templates.ts';
 import { z } from 'zod';
 import {
@@ -300,11 +300,8 @@ type ExportResult = {
   truncated: boolean;
   tables: Record<string, { columns: string[]; rows: Record<string, unknown>[]; truncated: boolean; error?: string }>;
 };
-async function buildExport(
-  db: Store, p: Principal, info: { id: string; slug: string; workspace_slug: string; schema_name: string; allow_agent_ddl: boolean; head: number | string },
-  member: Parameters<typeof read>[2][0],
-): Promise<ExportResult> {
-  const tables = await visibleTables(db, info.schema_name);
+async function buildExport(db: Store, p: Principal, member: Parameters<typeof read>[2][0]): Promise<ExportResult> {
+  const tables = await visibleTables(db, member.schema_name);
   const limitPerTable = 1000;
   const totalBudget = 4 * 1024 * 1024;
   const out: ExportResult['tables'] = {};
@@ -322,7 +319,7 @@ async function buildExport(
     let released = false;
     try {
       const result = await read(db.query, p, [member], false,
-        `SELECT * FROM ${'"' + table.name.replaceAll('"', '""') + '"'} LIMIT ${limitPerTable + 1}`);
+        `SELECT * FROM ${identifier(table.name)} LIMIT ${limitPerTable + 1}`);
       await db.query('RELEASE SAVEPOINT sc_export_table');
       released = true;
       const rows = result.rows.slice(0, limitPerTable) as Record<string, unknown>[];
@@ -340,17 +337,17 @@ async function buildExport(
       overallTruncated = true;
       entry = { columns, rows: [], truncated: true, error: 'read_failed' };
     }
-    used += Buffer.byteLength(JSON.stringify(entry));
+    used += jsonBytes(entry);
     out[table.name] = entry;
     if (used >= totalBudget) { overallTruncated = true; break; }
   }
   return {
     format: 'shared-context-export/v1',
     exported_at: new Date().toISOString(),
-    workspace: info.workspace_slug,
-    circle: info.slug,
-    head: Number(info.head),
-    allow_agent_ddl: !!info.allow_agent_ddl,
+    workspace: member.workspace_slug,
+    circle: member.slug,
+    head: Number(member.head),
+    allow_agent_ddl: !!member.allow_agent_ddl,
     truncated: overallTruncated,
     tables: out,
   };
@@ -370,7 +367,7 @@ const DDL_KEYWORDS = new Set(['create', 'alter', 'drop', 'comment']);
 
 type DdlFeedCommit = {
   id: string; head: number | string; message: string; author: string;
-  created_at: string | Date; sql_text: string; schema_changes: Record<string, unknown> | null;
+  created_at: string | Date; sql_text: string;
 };
 type DdlFeedTrashRow = {
   id: string; kind: string; original_table: string; current_table: string;
@@ -469,23 +466,20 @@ function circleTeamRoutes(app: Hono<Bindings>) {
   // so the web UI can show a single "schema activity" feed that pairs each drop with its restore button.
   app.get('/api/circles/:slug/ddl', route(async (c, db, p) => {
     const row = reader(await circleAccess(c, db, p));
-    const [info] = await db.query<{ slug: string; workspace_slug: string; schema_name: string; allow_agent_ddl: boolean }>(
-      `SELECT c.slug,c.allow_agent_ddl,c.schema_name,w.slug AS workspace_slug FROM circles c
+    const [info] = await db.query<DdlFeedInfo>(
+      `SELECT c.slug,c.allow_agent_ddl,w.slug AS workspace_slug FROM circles c
         JOIN workspaces w ON w.id=c.workspace_id WHERE c.id=$1`, [row.id],
     );
     // Fetch the raw sql_text and classify each statement in TypeScript, not with a `;\n` regexp
     // that would misclassify a semicolon inside a quoted literal. A commit lands on the feed when
     // any of its statements is DDL (CREATE/ALTER/DROP/COMMENT), or it is a trash restore marker.
-    const commits = await db.query<{
-      id: string; head: number | string; message: string; author: string;
-      created_at: string | Date; sql_text: string; schema_changes: Record<string, unknown> | null;
-    }>(
+    const commits = await db.query<DdlFeedCommit>(
       // Pre-select a superset of commits that MIGHT contain DDL. The TypeScript splitter below
       // classifies each statement in the batch independently; commits without a real DDL
       // statement are dropped by ddlStatementsOf().
       `SELECT id,seq AS head,message,
          coalesce(author_agent_label,author_email) AS author,
-         created_at,sql_text,schema_changes
+         created_at,sql_text
        FROM commits
        WHERE circle_id=$1 AND (
          (schema_changes IS NOT NULL AND (jsonb_array_length(coalesce(schema_changes->'operations','[]'::jsonb))>0
@@ -500,10 +494,7 @@ function circleTeamRoutes(app: Hono<Bindings>) {
     // circle can accumulate thousands of trash rows over the 30-day retention window, and the
     // list is clipped again below to fit LIST_BYTES anyway. 101 is one more than the window, so we
     // can detect the overflow and set truncated = true.
-    const trashRaw = await db.query<{
-      id: string; kind: string; original_table: string; current_table: string;
-      original_column: string | null; commit_id: string; created_at: string | Date; expires_at: string | Date;
-    }>(
+    const trashRaw = await db.query<DdlFeedTrashRow>(
       `SELECT id,kind,original_table,current_table,original_column,commit_id,
          dropped_at AS created_at,expires_at
        FROM circle_trash WHERE circle_id=$1
@@ -569,9 +560,9 @@ function circleTeamRoutes(app: Hono<Bindings>) {
         /^(text$|text\b|character|varchar|character varying|citext|uuid$|name$|json|jsonb)/i.test(col.type));
       if (!textColumns.length) continue;
       const remaining = Math.min(limit - matches.length, 50);
-      const quotedTable = '"' + table.name.replaceAll('"', '""') + '"';
+      const quotedTable = identifier(table.name);
       const matchExpr = textColumns
-        .map((col) => '"' + col.name.replaceAll('"', '""') + "\"::text ILIKE $1 ESCAPE '\\'")
+        .map((col) => identifier(col.name) + "::text ILIKE $1 ESCAPE '\\'")
         .join(' OR ');
       await db.query('SAVEPOINT sc_search_table');
       let released = false;
@@ -635,19 +626,14 @@ function circleTeamRoutes(app: Hono<Bindings>) {
     return envelope(truncated);
   }, 200, true));
 
-  const exportInfoSql =
-    `SELECT c.id,c.slug,c.allow_agent_ddl,c.schema_name,w.slug AS workspace_slug,
-       coalesce((SELECT seq FROM commits WHERE id=c.head_commit_id),0) AS head
-     FROM circles c JOIN workspaces w ON w.id=c.workspace_id WHERE c.id=$1`;
   // Bulk, read-only snapshot of visible user tables with a strict size budget and sanitized
   // filename. Available to any agent token or human with circle read access.
   app.get('/api/circles/:slug/export', async (c) => {
     const slugKey = circleKey.parse(c.req.param('slug'));
     const useToken = /^Bearer /i.test(c.req.header('authorization') ?? '');
-    const { payload, info, principal } = await withViewRepair(c.var.db, async (db) => {
+    const { payload, member, principal } = await withViewRepair(c.var.db, async (db) => {
       const p = useToken ? await bearer(c, db) : await human(c, db);
       let member;
-      let info;
       if (useToken) {
         // Enforce the token's read scope BEFORE resolving a circle, so a write-only token can
         // never export any circle — not its own, not a sibling.
@@ -658,21 +644,18 @@ function circleTeamRoutes(app: Hono<Bindings>) {
         // resolveCircle's scope diagnostic to a 403 token_not_scoped (same-workspace) or a 404
         // (cross-workspace), matching every other agent route.
         const reachable = memberships.filter((m) => reaches(p.agent!, m));
-        const circle = resolveCircle(reachable, slugKey, { agent: p.agent!, memberships });
-        c.var.usage.workspace_id = circle.workspace_id;
-        c.var.usage.circle_id = circle.id;
-        member = circle;
-        [info] = await db.query<{ id: string; slug: string; workspace_slug: string; schema_name: string; allow_agent_ddl: boolean; head: number | string }>(exportInfoSql, [circle.id]);
+        member = resolveCircle(reachable, slugKey, { agent: p.agent!, memberships });
+        c.var.usage.workspace_id = member.workspace_id;
+        c.var.usage.circle_id = member.id;
       } else {
         const row = reader(await circleAccess(c, db, p, slugKey));
         member = found((await db.memberships(p, true)).find((m) => m.id === row.id));
-        [info] = await db.query<{ id: string; slug: string; workspace_slug: string; schema_name: string; allow_agent_ddl: boolean; head: number | string }>(exportInfoSql, [row.id]);
       }
-      const payload = await buildExport(db, p, info, member);
-      return { payload, info, principal: p };
+      const payload = await buildExport(db, p, member);
+      return { payload, member, principal: p };
     }, true);
     scheduleUsage(c, principal);
-    exportHeaders(c, info);
+    exportHeaders(c, member);
     return c.json(payload);
   });
 }
@@ -886,33 +869,29 @@ export function api(app: Hono<Bindings>) {
       return { circle: found((await listCircles(db, p, undefined, false, true)).find(x => x.id === id)) };
     }),
   );
+  const projectionAccess = async (db: Store, p: Principal) => ({
+    mine: new Map((await db.memberships(p, true)).map((m) => [m.id, m])),
+    adminWs: new Set(
+      (
+        await db.query<{ workspace_id: string }>(
+          "SELECT workspace_id FROM workspace_members WHERE user_id=$1 AND role IN ('owner','admin')",
+          [p.user.id],
+        )
+      ).map((w) => w.workspace_id),
+    ),
+  });
   app.get(
     '/api/circles/:slug/projections',
     route(async (c, db, p) => {
       const offset = offsetQuery.default(0).parse(c.req.query('offset'));
       const target = await circle(c, db, p, false);
       const rows = await db.query<ProjectionDetailRow>(
-        `SELECT p.id,p.source_circle_id,p.target_circle_id,p.view_name,p.select_sql,
-          p.created_by_email,p.created_by_token_id,p.created_at,
-          (SELECT label FROM agent_tokens WHERE id=p.created_by_token_id) AS created_by_agent,
-          s.slug AS source_slug,s.name AS source_name,s.schema_name AS source_schema,s.workspace_id AS source_workspace_id,
-          t.slug AS target_slug,t.name AS target_name,t.schema_name AS target_schema,t.workspace_id AS target_workspace_id
-         FROM circle_projections p
-         JOIN circles s ON s.id=p.source_circle_id
-         JOIN circles t ON t.id=p.target_circle_id
+        `${projectionDetailSql}
          WHERE p.source_circle_id=$1 OR p.target_circle_id=$1
          ORDER BY p.created_at DESC,p.id`,
         [target.id],
       );
-      const mine = new Map((await db.memberships(p, true)).map((m) => [m.id, m]));
-      const adminWs = new Set(
-        (
-          await db.query<{ workspace_id: string }>(
-            "SELECT workspace_id FROM workspace_members WHERE user_id=$1 AND role IN ('owner','admin')",
-            [p.user.id],
-          )
-        ).map((w) => w.workspace_id),
-      );
+      const { mine, adminWs } = await projectionAccess(db, p);
       return boundProjections(rows.slice(offset).map((row) => {
           const src = mine.get(row.source_circle_id);
           const tgt = mine.get(row.target_circle_id);
@@ -951,30 +930,9 @@ export function api(app: Hono<Bindings>) {
     route(async (c, db, p, outbox) => {
       const projId = id.parse(c.req.param('id'));
       const proj = found(
-        (
-          await db.query<ProjectionDetailRow>(
-            `SELECT p.id,p.source_circle_id,p.target_circle_id,p.view_name,p.select_sql,
-              p.created_by_email,p.created_by_token_id,p.created_at,
-              (SELECT label FROM agent_tokens WHERE id=p.created_by_token_id) AS created_by_agent,
-              s.slug AS source_slug,s.name AS source_name,s.schema_name AS source_schema,s.workspace_id AS source_workspace_id,
-              t.slug AS target_slug,t.name AS target_name,t.schema_name AS target_schema,t.workspace_id AS target_workspace_id
-             FROM circle_projections p
-             JOIN circles s ON s.id=p.source_circle_id
-             JOIN circles t ON t.id=p.target_circle_id
-             WHERE p.id=$1`,
-            [projId],
-          )
-        )[0],
+        (await db.query<ProjectionDetailRow>(`${projectionDetailSql} WHERE p.id=$1`, [projId]))[0],
       );
-      const mine = new Map((await db.memberships(p, true)).map((m) => [m.id, m]));
-      const adminWs = new Set(
-        (
-          await db.query<{ workspace_id: string }>(
-            "SELECT workspace_id FROM workspace_members WHERE user_id=$1 AND role IN ('owner','admin')",
-            [p.user.id],
-          )
-        ).map((w) => w.workspace_id),
-      );
+      const { mine, adminWs } = await projectionAccess(db, p);
       const canRevoke =
         mine.get(proj.source_circle_id)?.role === 'owner' ||
         adminWs.has(proj.source_workspace_id) ||

@@ -10,7 +10,6 @@ export const accounts: DevAccount[] = [
   { email: 'member@dev.local', label: 'Member', hint: 'Plain workspace member, editor in Family' },
   { email: 'invitee@dev.local', label: 'Invitee', hint: 'No access yet. Use the seeded invite link first' },
 ];
-export const bootstrapEmails = accounts[0].email;
 
 export async function seed(db: Database, origin: string) {
   return db.transaction(async (s) => {
@@ -18,7 +17,7 @@ export async function seed(db: Database, origin: string) {
     if (n) return undefined;
     const users = [];
     for (const a of accounts.slice(0, 3))
-      users.push(await s.login({ email: a.email, display_name: a.label, avatar_url: null }, true));
+      users.push(await s.login({ email: a.email, display_name: a.label, avatar_url: null }));
     const w = await createWorkspace(s, users[0], 'Dev Workspace', 'dev');
     for (const [u, role] of [[users[1], 'admin'], [users[2], 'member']] as const)
       await s.query(

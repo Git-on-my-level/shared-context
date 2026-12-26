@@ -100,8 +100,8 @@ const conventions = [
 // 'starter' is the default for every new circle. The older names stay accepted for API callers.
 export const templateNames = ['starter', 'core', 'family', 'team-knowledge', 'agent-fleet', 'blank'] as const;
 export const templateName = z.enum(templateNames);
-export type TemplateName = z.infer<typeof templateName>;
-export type Template = {
+type TemplateName = z.infer<typeof templateName>;
+type Template = {
   name: TemplateName;
   label: string;
   summary: string;

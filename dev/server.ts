@@ -14,7 +14,7 @@ import { openPglite } from './pglite.ts';
 import { nodeWebhookDeliver, nodeEventWebhookDeliver } from './webhooks.ts';
 import { devStorage } from './storage.ts';
 import { fakeGoogleFetch, handleGoogle, rewriteGoogleRedirect } from './google.ts';
-import { accounts, bootstrapEmails, seed } from './seed.ts';
+import { accounts, seed } from './seed.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const loopback = new Set(['127.0.0.1', 'localhost', '::1']);
@@ -30,7 +30,7 @@ const types: Record<string, string> = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
-export type DevOptions = {
+type DevOptions = {
   port?: number;
   host?: string;
   pgDir?: string;
@@ -97,7 +97,6 @@ export async function startDevServer(options: DevOptions = {}) {
     SESSION_SECRET: secret,
     GOOGLE_CLIENT_ID: 'dev-local',
     GOOGLE_CLIENT_SECRET: 'dev-local',
-    ALLOWED_EMAILS: process.env.DEV_ALLOWED_EMAILS ?? bootstrapEmails,
     DATABASE_URL: '',
     S3_ENDPOINT: '',
     S3_REGION: 'local',
