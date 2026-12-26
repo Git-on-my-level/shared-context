@@ -13,9 +13,11 @@ export function makeSlug(name: string, fallback: string) {
  * gets -2, -3, ... so two people can both create "Family" without thinking about handles.
  */
 export async function freeSlug(db: Store, table: 'circles' | 'workspaces', base: string, explicit: boolean, workspaceId?: string) {
+  // Candidates past 63 chars trim base before adding -N, so match the trimmed prefix when base is long.
+  const pattern = base.length > 55 ? base.slice(0, 55) + '%' : base + '-%';
   const rows = await db.query<{ slug: string }>(
     'SELECT slug FROM ' + table + ' WHERE (slug=$1 OR slug LIKE $2)' + (workspaceId ? ' AND workspace_id=$3' : ''),
-    workspaceId ? [base, base + '-%', workspaceId] : [base, base + '-%']);
+    workspaceId ? [base, pattern, workspaceId] : [base, pattern]);
   const taken = new Set(rows.map((r) => r.slug));
   if (!taken.has(base)) return base;
   if (explicit)

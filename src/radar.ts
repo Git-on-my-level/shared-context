@@ -2,7 +2,7 @@ import type { Hono } from 'hono';
 import { human, type Bindings, type Ctx } from './auth.ts';
 import { scheduleUsage } from './usage.ts';
 import { workspace } from './workspaces.ts';
-import { circleKey, found, resolveCircle, slug, type Principal, type Store } from './model.ts';
+import { circleKey, found, resolveCircle, savepoint, slug, type Principal, type Store } from './model.ts';
 import { identifier as quote } from './schema-refactor.ts';
 
 // High-level, read-only "disk usage tree" for humans: footprint, momentum and
@@ -84,18 +84,9 @@ function addActivity(into: Activity, from: Activity) {
 }
 const withLean = (a: Activity) => ({ ...a, lean: lean(a.reads_7d, a.table_writes_7d) });
 
-async function guarded<T>(db: Store, name: string, fallback: T, fn: () => Promise<T>) {
-  // A failing catalog probe must not abort the surrounding transaction.
-  await db.query('SAVEPOINT ' + name);
-  try {
-    return await fn();
-  } catch {
-    await db.query('ROLLBACK TO SAVEPOINT ' + name);
-    return fallback;
-  } finally {
-    await db.query('RELEASE SAVEPOINT ' + name);
-  }
-}
+// A failing catalog probe must not abort the surrounding transaction.
+const guarded = <T>(db: Store, name: string, fallback: T, fn: () => Promise<T>) =>
+  savepoint(db.query, name, fn).catch(() => fallback);
 
 function catalog(db: Store, schemas: string[]) {
   return guarded(db, 'radar_catalog', [] as CatalogRow[], () =>
@@ -112,7 +103,7 @@ function catalog(db: Store, schemas: string[]) {
           AND a.atttypid IN ('text'::regtype,'varchar'::regtype)) AS has_status
        FROM pg_namespace n JOIN pg_class t ON t.relnamespace=n.oid AND t.relkind IN ('r','v')
        LEFT JOIN pg_stat_user_tables s ON s.relid=t.oid
-       WHERE n.nspname=ANY($1::text[]) AND t.relname<>'_commits'
+       WHERE n.nspname=ANY($1::text[]) AND t.relname<>'_commits' AND left(lower(t.relname),11)<>'__sc_trash_'
        ORDER BY n.nspname,t.relname`,
       [schemas],
     ),
@@ -392,7 +383,7 @@ function read(fn: Handler) {
     const { result, p } = await c.var.db.transaction(async (db) => {
       const p = await human(c, db);
       return { result: await fn(c, db, p), p };
-    });
+    }, true);
     scheduleUsage(c, p);
     return c.json(result);
   };

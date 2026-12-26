@@ -522,7 +522,7 @@ export function local(legacy = false) {
     const attached = new Set(sql.prepare('PRAGMA database_list').all().map((d) => d.name));
     return schemas.filter((x) => attached.has(x)).sort().flatMap((x) =>
       sql.prepare(`SELECT name,type FROM "${x}".sqlite_schema WHERE type IN ('table','view')
-        AND name NOT LIKE 'sqlite_%' ORDER BY name`).all().map(({ name, type }) => {
+        AND name NOT LIKE 'sqlite_%' AND lower(name) NOT LIKE '__sc_trash_%' ORDER BY name`).all().map(({ name, type }) => {
         const columns = sql.prepare(`PRAGMA "${x}".table_info("${name}")`).all().map((c) => c.name);
         const rows = Number(sql.prepare(`SELECT count(*) n FROM "${x}"."${name}"`).get()?.n);
         const table = type === 'table';

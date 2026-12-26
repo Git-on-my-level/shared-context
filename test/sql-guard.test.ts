@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { openPglite } from '../dev/pglite.ts';
-import { guardCommit, guardQuery } from '../src/sql-guard.ts';
+import { guardCommit, guardQuery, hasSelectWildcard } from '../src/sql-guard.ts';
 import { appFixture, setup } from './fixture.ts';
 import { test } from './runner.ts';
 
@@ -174,4 +174,52 @@ test('commit counts COMMENT ON separately and reports the total sent over MCP', 
       status: 400, limit: 50, received,
     });
   }
+});
+
+test('expression FROM (DISTINCT FROM, EXTRACT, TRIM, SUBSTRING) allows qualified and soft columns without weakening cross-schema checks', async () => {
+  for (const sql of [
+    'SELECT t.a FROM t WHERE t.a IS DISTINCT FROM t.b',
+    'SELECT t.a FROM t WHERE t.a IS NOT DISTINCT FROM t.b',
+    'SELECT t.a IS DISTINCT FROM t.b, t.c FROM t',
+    'SELECT t.a IS DISTINCT FROM t.role FROM t',
+    'SELECT extract(year FROM t.created_at) FROM t',
+    "SELECT trim(BOTH ' ' FROM t.name) FROM t",
+    "SELECT trim(BOTH ' ' FROM comment) FROM t",
+    'SELECT substring(t.name FROM t.pos FOR 3) FROM t',
+  ]) assert.doesNotThrow(() => guardQuery(sql), sql);
+
+  // Multi-circle alias must rewrite only the relation FROM, never expression-context FROM.
+  const rewritten = guardQuery(
+    'SELECT extract(year FROM team.created_at) FROM team.notes AS team WHERE team.a IS DISTINCT FROM team.b',
+    new Map([['team', '"r_c_0123456789ab"']]),
+  );
+  assert.match(rewritten, /FROM "r_c_0123456789ab" \. notes AS team/);
+  assert.match(rewritten, /extract \( year FROM team \. created_at \)/);
+  assert.match(rewritten, /IS DISTINCT FROM team \. b/);
+
+  // Cross-schema references remain blocked inside expression FROM and nested subqueries.
+  for (const sql of [
+    'SELECT extract(year FROM other_schema.ts) FROM t',
+    'SELECT extract(year FROM public.ts) FROM t',
+    'SELECT t.a FROM t WHERE t.a IS DISTINCT FROM other_schema.b',
+    'SELECT t.a FROM t WHERE t.a IS DISTINCT FROM public.users',
+    'SELECT extract(year FROM (SELECT x FROM other_schema.t)) FROM t',
+    'SELECT t.a FROM t WHERE t.a IS DISTINCT FROM (SELECT x FROM other_schema.t)',
+  ]) assert.throws(() => guardQuery(sql), { status: 400 }, sql);
+
+  assert.equal(hasSelectWildcard('SELECT a IS DISTINCT FROM b, * FROM t'), true);
+});
+
+test('guard blocks renaming a table to unqueryable soft/only identifiers and rejects CREATE UNIQUE TABLE/VIEW', async () => {
+  for (const sql of [
+    'ALTER TABLE t RENAME TO role',
+    'ALTER TABLE t RENAME TO public',
+    'ALTER TABLE t RENAME TO "Public"',
+    'ALTER TABLE t RENAME TO only',
+    'CREATE UNIQUE TABLE t (id int PRIMARY KEY)',
+    'CREATE UNIQUE VIEW v AS SELECT 1 AS id',
+  ]) assert.throws(() => guardCommit(sql), { status: 400 }, sql);
+
+  // Renaming a column to a soft word stays supported.
+  assert.doesNotThrow(() => guardCommit('ALTER TABLE t RENAME COLUMN a TO role'));
 });

@@ -21,7 +21,7 @@ import { createProjection, boundProjections, formatProjection, projectionDetailS
 import { seedSql, templateList, templateName, templates } from './templates.ts';
 import { z } from 'zod';
 import {
-  commit, discover, changesInput, validChangesSelection, circleInput, circleKey, reaches, resolveCircle, lockActiveCircle, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
+  commit, discover, changesInput, validChangesSelection, circleInput, circleKey, reaches, resolveCircle, lockActiveCircle, savepoint, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
   fileList, query, scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
@@ -156,6 +156,10 @@ const reader = (row: CircleAccess) => {
   check(row.role, 403, 'Read access to this circle required');
   return row;
 };
+async function memberCircle(c: Ctx, db: Store, p: Principal, key?: string) {
+  const row = reader(await circleAccess(c, db, p, key));
+  return found((await db.memberships(p, true)).find((m) => m.id === row.id));
+}
 const changesQuery = z.object({
   since_head: z.coerce.number().int().min(0).default(0),
   limit: z.coerce.number().int().min(1).max(100).default(50),
@@ -175,11 +179,9 @@ function circleWebhookRoutes(app: Hono<Bindings>) {
   const key = (c: Ctx) => c.req.param('id') ?? '';
   app.get('/api/circles/:id/history/:commitId', either(
     viaToken((hub, c) => hub.history({ circle: key(c), action: 'diff', commit_id: id.parse(c.req.param('commitId')) })),
-    route(async (c, db, p) => {
-      const row = reader(await circleAccess(c, db, p));
-      const member = found((await db.memberships(p, true)).find((c) => c.id === row.id));
-      return historyDiff(db, member, id.parse(c.req.param('commitId')));
-    }),
+    route(async (c, db, p) =>
+      historyDiff(db, await memberCircle(c, db, p), id.parse(c.req.param('commitId'))),
+    ),
   ));
   app.get('/api/circles/:id/changes', either(
     viaToken((hub, c) => hub.changes({ circle: key(c), ...changesArgs(c) })),
@@ -315,22 +317,14 @@ async function buildExport(db: Store, p: Principal, member: Parameters<typeof re
     if (used >= totalBudget) { overallTruncated = true; break; }
     const columns = table.columns.map((col) => col.name);
     let entry: { columns: string[]; rows: Record<string, unknown>[]; truncated: boolean; error?: string };
-    await db.query('SAVEPOINT sc_export_table');
-    let released = false;
     try {
-      const result = await read(db.query, p, [member], false,
-        `SELECT * FROM ${identifier(table.name)} LIMIT ${limitPerTable + 1}`);
-      await db.query('RELEASE SAVEPOINT sc_export_table');
-      released = true;
+      const result = await savepoint(db.query, 'sc_export_table', () =>
+        read(db.query, p, [member], false, `SELECT * FROM ${identifier(table.name)} LIMIT ${limitPerTable + 1}`));
       const rows = result.rows.slice(0, limitPerTable) as Record<string, unknown>[];
       const tableTruncated = result.rows.length > limitPerTable || result.truncated;
       if (tableTruncated) overallTruncated = true;
       entry = { columns, rows, truncated: tableTruncated };
     } catch (error) {
-      if (!released) {
-        await db.query('ROLLBACK TO SAVEPOINT sc_export_table').catch(() => {});
-        await db.query('RELEASE SAVEPOINT sc_export_table').catch(() => {});
-      }
       const code = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : '';
       // 42 = undefined/syntax; 2B = dependency; 22 = data exception (bad cast); 57014 = statement_timeout.
       if (!/^(?:42|2B|22)/.test(code) && code !== '57014') throw error;
@@ -413,7 +407,10 @@ function buildDdlFeed(info: DdlFeedInfo, commits: DdlFeedCommit[], trash: DdlFee
     .map((row) => {
       const statements = ddlStatementsOf(row.sql_text)
         .slice(0, DDL_STATEMENTS_PER_COMMIT)
-        .map((s) => clipText(s, DDL_STATEMENT_LIMIT) + (s.length > DDL_STATEMENT_LIMIT ? '…' : ''));
+        .map((s) => {
+          const clipped = clipText(s, DDL_STATEMENT_LIMIT);
+          return clipped !== s ? clipped + '…' : clipped;
+        });
       if (!statements.length) return null;
       return {
         id: row.id,
@@ -484,7 +481,7 @@ function circleTeamRoutes(app: Hono<Bindings>) {
        WHERE circle_id=$1 AND (
          (schema_changes IS NOT NULL AND (jsonb_array_length(coalesce(schema_changes->'operations','[]'::jsonb))>0
            OR (schema_changes->>'other_ddl')::boolean))
-         OR sql_text ~* '(^|;)[[:space:]]*(create|alter|drop|comment)[[:space:]]'
+         OR sql_text ~* '(^|;|[\\r\\n]|\\*/)[[:space:]]*(create|alter|drop|comment)([[:space:]]|/\\*)'
          OR sql_text LIKE '-- restore trash %'
        )
        ORDER BY seq DESC LIMIT 50`,
@@ -509,9 +506,9 @@ function circleTeamRoutes(app: Hono<Bindings>) {
   app.post('/api/circles/:slug/trash/:trashId/restore', route(async (c, db, p, outbox) => {
     const row = await circleAccess(c, db, p);
     check(row.role === 'owner' || row.role === 'editor', 403, 'Write access to this circle required');
-    await lockActiveCircle(db.query, row.id);
     const trashId = id.parse(c.req.param('trashId'));
     const member = found((await db.memberships(p, true)).find((m) => m.id === row.id));
+    // restoreTrashItem takes lockSchema -> lockActiveCircle in canonical lock order.
     const { commit, restored } = await restoreTrashItem(db.query, member, p, trashId);
     await queueCommitWebhooks(db.query, outbox, [
       { circle_id: row.id, commit_id: commit.commit_id, token_id: null, user_id: p.user.id },
@@ -524,16 +521,15 @@ function circleTeamRoutes(app: Hono<Bindings>) {
   // characters in q are escaped before binding, and each table runs its own bounded read under the
   // caller's read-only role, so the 32 KiB response envelope is enforced the same way as query.
   app.get('/api/circles/:slug/search', route(async (c, db, p) => {
-    const row = reader(await circleAccess(c, db, p));
+    const member = await memberCircle(c, db, p);
     const { q, limit } = searchQuery.parse({ q: c.req.query('q'), limit: c.req.query('limit') });
-    const member = found((await db.memberships(p, true)).find((m) => m.id === row.id));
-    const tables = await visibleTables(db, row.schema_name);
+    const tables = await visibleTables(db, member.schema_name);
     const pattern = '%' + escapeLike(q) + '%';
     type Match = { table: string; matched_column: string; snippet: string; row: Record<string, unknown> };
     const matches: Match[] = [];
     const previewBudget = 300;
     const envelope = (truncatedFlag: boolean) => ({
-      circle: row.slug,
+      circle: member.slug,
       query: q,
       matches,
       truncated: truncatedFlag,
@@ -564,15 +560,12 @@ function circleTeamRoutes(app: Hono<Bindings>) {
       const matchExpr = textColumns
         .map((col) => identifier(col.name) + "::text ILIKE $1 ESCAPE '\\'")
         .join(' OR ');
-      await db.query('SAVEPOINT sc_search_table');
-      let released = false;
       try {
-        const result = await read(db.query, p, [member], false,
-          `SELECT * FROM ${quotedTable} WHERE ${matchExpr} LIMIT ${remaining + 1}`,
-          [pattern], undefined, { deadlineMs: deadline },
-        );
-        await db.query('RELEASE SAVEPOINT sc_search_table');
-        released = true;
+        const result = await savepoint(db.query, 'sc_search_table', () =>
+          read(db.query, p, [member], false,
+            `SELECT * FROM ${quotedTable} WHERE ${matchExpr} LIMIT ${remaining + 1}`,
+            [pattern], undefined, { deadlineMs: deadline },
+          ));
         for (const r of result.rows.slice(0, remaining)) {
           if (matches.length >= limit) { truncated = true; stopScanning = true; break; }
           const rowData = r as Record<string, unknown>;
@@ -605,12 +598,6 @@ function circleTeamRoutes(app: Hono<Bindings>) {
         }
         if (result.rows.length > remaining || result.truncated) truncated = true;
       } catch (error) {
-        // A statement_timeout, a corrupt view, or a missing column aborts the transaction in real
-        // Postgres. Roll back the savepoint so the remaining tables can run.
-        if (!released) {
-          await db.query('ROLLBACK TO SAVEPOINT sc_search_table').catch(() => {});
-          await db.query('RELEASE SAVEPOINT sc_search_table').catch(() => {});
-        }
         const code = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : '';
         // 42 = undefined/syntax; 2B = dependency; 22 = data exception (bad cast). These are recoverable
         // per-table failures; mark the response as truncated and keep scanning subsequent tables.
@@ -648,8 +635,7 @@ function circleTeamRoutes(app: Hono<Bindings>) {
         c.var.usage.workspace_id = member.workspace_id;
         c.var.usage.circle_id = member.id;
       } else {
-        const row = reader(await circleAccess(c, db, p, slugKey));
-        member = found((await db.memberships(p, true)).find((m) => m.id === row.id));
+        member = await memberCircle(c, db, p, slugKey);
       }
       const payload = await buildExport(db, p, member);
       return { payload, member, principal: p };
@@ -688,11 +674,9 @@ export function api(app: Hono<Bindings>) {
     }, 200, true),
   ));
   // Rows are for circle members only. Workspace admins outside the circle get 403, as on the other data routes.
-  app.get('/api/circles/:slug/relations/:relation', route(async (c, db, p) => {
-    const { id } = reader(await circleAccess(c, db, p));
-    const member = found((await db.memberships(p, true)).find((m) => m.id === id));
-    return browse(db, p, member, c.req.param('relation'), c.req.query());
-  }, 200, true));
+  app.get('/api/circles/:slug/relations/:relation', route(async (c, db, p) =>
+    browse(db, p, await memberCircle(c, db, p), c.req.param('relation'), c.req.query()),
+  200, true));
   app.post('/api/circles/:slug/commit', viaToken(async (hub, c) => hub.commit({
     ...circleCommit.parse(await c.req.json()), circle: circleKey.parse(c.req.param('slug')),
   })));

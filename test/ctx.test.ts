@@ -505,3 +505,32 @@ test('ctx works against the real hub: discover, commit, replay, query, history a
     await dev.close();
   }
 });
+
+test('ctx report terminates under 300 bytes with heavily escaped next flags and accepts uppercase --expected-head NULL', async () => {
+  // A --token-file path <= 100 bytes raw can expand past 300 bytes once JSON-escaped (\u0001 = 6 bytes).
+  // Use a malformed token so credentials() puts --token-file into `next` via again('doctor').
+  const { home } = newHome();
+  const weirdPath = join(home, '\x01'.repeat(40));
+  writeFileSync(weirdPath, 'bad\ntoken');
+  const escaped = await run(['doctor', '--token-file', weirdPath], { home });
+  assert.equal(escaped.code, 5);
+  assert.ok(Buffer.byteLength(escaped.stderr.trim()) <= 300, 'error line stays within 300 bytes: ' + escaped.stderr);
+  const parsed = JSON.parse(escaped.stderr.trim());
+  assert.equal(parsed.code, 'invalid_token_format');
+  assert.equal(parsed.next, 'ctx help');
+
+  // --expected-head NULL (uppercase) sends JSON null, matching the case-insensitive validator.
+  const hub = await mockHub((tool, args) => {
+    if (tool === 'commit') {
+      assert.strictEqual(args.expected_head, null);
+      return value({ commit_id: 'c1', head: 1 });
+    }
+    return value({});
+  });
+  try {
+    const out = ok(await hub.run(['commit', 'family', '--sql', 'SELECT 1', '--expected-head', 'NULL']));
+    assert.equal(out.head, 1);
+  } finally {
+    await hub.close();
+  }
+});

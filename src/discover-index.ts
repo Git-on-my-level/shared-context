@@ -69,7 +69,7 @@ export function discoverIndex(v: DiscoverValue) {
     const f = c.freshness;
     if (f)
       out.push(
-        '  freshness: last_commit=' + (f.last_commit_at?.slice(0, 16) + 'Z' || 'none').replace('undefinedZ', 'none') +
+        '  freshness: last_commit=' + (f.last_commit_at ? f.last_commit_at.slice(0, 16) + 'Z' : 'none') +
           ' stale=' + staleText(f) + ' unregistered_files=' + (f.unregistered_files_count ?? 'n/a'),
       );
     if (f?.files_table_issue) out.push('  files_table_issue=' + f.files_table_issue);

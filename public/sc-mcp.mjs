@@ -162,18 +162,25 @@ const BridgeError = class extends Error {
 
 /** POST JSON-RPC bodies to the hub with the token and session headers. A 401 re-reads a token file once. */
 export function createSender({ url, source, fetchImpl = fetch, client = 'sc-mcp' }) {
-  let token = source.value ?? null;
+  let token = null;
+  let previousToken = null;
   let sessionId = null;
 
   const loadToken = () => {
-    if (source.file) token = readTokenFile(source.file);
-    if (!token)
+    const next = source.file ? readTokenFile(source.file) : source.value ?? null;
+    if (!next)
       throw new BridgeError(
         -32001,
         source.file
           ? 'No token found. ' + whyNoToken(source)
           : 'SHARED_CONTEXT_TOKEN is set but empty.',
       );
+    if (!isTokenWellFormed(next))
+      throw new BridgeError(
+        -32001,
+        'The token from ' + source.source + ' is malformed. Store one token on one line.',
+      );
+    token = next;
   };
 
   const machine = machineName();
@@ -200,18 +207,20 @@ export function createSender({ url, source, fetchImpl = fetch, client = 'sc-mcp'
     let response = await post(body, init);
     if (response.status === 401 && source.file) {
       const before = token;
-      token = readTokenFile(source.file);
-      if (token && token !== before) {
+      const reloaded = readTokenFile(source.file);
+      if (reloaded && reloaded !== before && isTokenWellFormed(reloaded)) {
+        previousToken = before;
+        token = reloaded;
         await response.body?.cancel().catch(() => {});
         response = await post(body, init);
-      } else token = before;
+      }
     }
     sessionId = response.headers.get('mcp-session-id') || sessionId;
     if (response.status === 404) sessionId = null;
     return response;
   }
 
-  return { send, loadToken };
+  return { send, loadToken, redact: (text) => redactForMessage(text, token, previousToken) };
 }
 
 /** Yield each JSON payload of an SSE body. Stopping early cancels the stream. */
@@ -248,7 +257,7 @@ export async function* readEvents(body, onBadEvent) {
 const isHeaderValue = (value) => typeof value === 'string' && value.length > 0 && !/[\x00-\x1f\x7f]/.test(value);
 
 /** Mirror modern MCP (2026-07-28+) JSON-RPC metadata into the HTTP headers required on /mcp. */
-export function modernHeaders(message) {
+function modernHeaders(message) {
   if (!message || Array.isArray(message) || typeof message !== 'object') return undefined;
   const meta = message.params && typeof message.params === 'object' ? message.params._meta : null;
   const version = meta && typeof meta === 'object' ? meta['io.modelcontextprotocol/protocolVersion'] : undefined;
@@ -293,7 +302,7 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
     }
     const type = (response.headers.get('content-type') || '').toLowerCase();
     if (!response.ok) {
-      const text = (await response.text().catch(() => '')).slice(0, 500);
+      const text = await response.text().catch(() => '');
       let payload = null;
       try {
         payload = JSON.parse(text);
@@ -301,8 +310,8 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
       const rpc = (m) => m && typeof m === 'object' && m.jsonrpc === '2.0' && (m.error || m.result !== undefined);
       if (payload && (Array.isArray(payload) ? payload.every(rpc) : rpc(payload))) return emit(payload, new Set());
       const hint = response.status === 401 ? ' (token rejected; ask your human for a fresh setup prompt)' : '';
-      const code = typeof payload?.code === 'string' ? ' [' + payload.code + ']' : '';
-      const detail = payload && typeof payload.error === 'string' ? ': ' + payload.error + code : '';
+      const code = typeof payload?.code === 'string' ? ' [' + sender.redact(payload.code) + ']' : '';
+      const detail = payload && typeof payload.error === 'string' ? ': ' + sender.redact(payload.error) + code : '';
       log('HTTP ' + response.status + ' from ' + url + detail);
       return fail(ids, -32000, 'Hub returned HTTP ' + response.status + detail + hint);
     }
@@ -340,7 +349,9 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
       try {
         await forward(message, ids);
       } catch (error) {
-        const reason = error instanceof BridgeError ? error.message : 'Could not reach ' + url + ': ' + (error?.cause?.code || error?.message || error);
+        const reason = error instanceof BridgeError
+          ? error.message
+          : 'Could not reach ' + url + ': ' + sender.redact(error?.cause?.code || error?.message || String(error));
         log(reason);
         fail(ids, error instanceof BridgeError ? error.code : -32000, reason);
       }
@@ -423,16 +434,10 @@ function inspectHarnessConfigs({ home = homedir() } = {}) {
   return out;
 }
 
-// A well-formed token has no CR, LF or other control characters: those would smuggle header
-// boundaries into the Authorization header. Reject them before any fetch call.
+// A well-formed token is printable ASCII without whitespace, control chars or non-Latin1 bytes:
+// those would smuggle header boundaries or trigger a ByteString TypeError in fetch().
 export function isTokenWellFormed(token) {
-  if (typeof token !== 'string' || token.length === 0 || token.length > 4096) return false;
-  // Control-char scan: U+0000..U+001F and U+007F are all invalid inside an HTTP header value.
-  for (let i = 0; i < token.length; i++) {
-    const code = token.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return false;
-  }
-  return true;
+  return typeof token === 'string' && token.length > 0 && token.length <= 4096 && !/[^\x21-\x7e]/.test(token);
 }
 
 // Strip any leaked token text or Bearer/sc_ prefix from a diagnostic string. Replaces every match

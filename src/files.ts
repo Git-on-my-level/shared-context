@@ -1,4 +1,4 @@
-import { Problem, type Circle, type Query, type Register } from './model.ts';
+import { Problem, savepoint, type Circle, type Query, type Register } from './model.ts';
 import { clipText } from './bounds.ts';
 import { identifier as quote } from './schema-refactor.ts';
 import type { Storage } from './s3.ts';
@@ -101,22 +101,8 @@ export function registerSql(columns: FileColumn[], file: { id: string; filename:
 }
 
 // Run a cheap probe in a savepoint; any failure (missing table, timeout) yields null instead of failing the request.
-async function probe<T>(q: Query, name: string, fn: () => Promise<T>): Promise<T | null> {
-  try {
-    await q('SAVEPOINT ' + name);
-    try {
-      const value = await fn();
-      await q('RELEASE SAVEPOINT ' + name);
-      return value;
-    } catch (error) {
-      await q('ROLLBACK TO SAVEPOINT ' + name).catch(() => undefined);
-      await q('RELEASE SAVEPOINT ' + name).catch(() => undefined);
-      throw error;
-    }
-  } catch {
-    return null;
-  }
-}
+const probe = <T>(q: Query, name: string, fn: () => Promise<T>): Promise<T | null> =>
+  savepoint(q, name, fn).catch(() => null);
 type StaleReason = 'no_v_stale_queue' | 'unavailable';
 // stale_reason is present only when stale_count is null: no_v_stale_queue when the circle has no v_stale_queue view,
 // unavailable when the view exists but counting it failed or timed out.

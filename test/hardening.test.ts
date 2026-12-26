@@ -4,6 +4,7 @@ import { fixture, json, origin, setup } from './fixture.ts';
 import { csp } from '../src/http.ts';
 import { guardQuery } from '../src/sql-guard.ts';
 import { createApp } from '../src/app.ts';
+import { postgres } from '../src/postgres.ts';
 
 test('HTML from static assets gets the strict CSP, other responses do not', async () => {
   const f = fixture();
@@ -93,6 +94,13 @@ test('a bare POST to the bootstrap exchange reaches auth instead of failing with
     body: 'x',
   });
   assert.equal(form.status, 415);
+  // A headerless POST with a non-empty body (including NUL smuggling) must still be refused with 415.
+  const noTypeBody = await f.request('/api/tokens/exchange', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + minted.bootstrap_token },
+    body: JSON.stringify({ host: 'bad\u0000host' }),
+  });
+  assert.equal(noTypeBody.status, 415);
 });
 
 test('creating circles and workspaces with the same name picks a free slug; explicit clashes say so', async () => {
@@ -132,4 +140,48 @@ test('SQL guard validates qualified relations inside grouped joins', async () =>
   }
   assert.doesNotThrow(() => guardQuery(join.replace('other_schema.t', 't')));
   assert.doesNotThrow(() => guardQuery(join, new Map([['other_schema', 'c_000000000000']])));
+});
+
+test('CLI static asset routes preserve 304 Not Modified from ASSETS', async () => {
+  const f = fixture();
+  f.env.ASSETS.fetch = async () => new Response(null, { status: 304, headers: { etag: '"v1"' } });
+  for (const path of ['/sc-mcp.mjs', '/ctx.mjs']) {
+    const response = await f.request(path, { headers: { 'if-none-match': '"v1"' } });
+    assert.equal(response.status, 304, path);
+    assert.equal(response.headers.get('content-type'), 'text/javascript; charset=utf-8');
+  }
+});
+
+test('freeSlug allocates unique slugs for repeated 63-character display names', async () => {
+  const f = fixture();
+  const a = f.api(await f.login());
+  const longName = 'a'.repeat(63);
+  const first = (await a('/circles', 'POST', { name: longName }, 201)).circle.slug;
+  const second = (await a('/circles', 'POST', { name: longName }, 201)).circle.slug;
+  const third = (await a('/circles', 'POST', { name: longName }, 201)).circle.slug;
+  assert.equal(first, 'a'.repeat(63));
+  assert.equal(second, 'a'.repeat(61) + '-2');
+  assert.equal(third, 'a'.repeat(61) + '-3');
+});
+
+test('postgres transaction preserves original errors and committed results when cleanup fails', async () => {
+  const brokenRollback = postgres(() => ({
+    async connect() {},
+    async query(sql) {
+      if (sql === 'ROLLBACK') throw new Error('socket closed on rollback');
+      return { rows: [] };
+    },
+    async end() { throw new Error('socket closed on end'); },
+  }));
+  await assert.rejects(
+    () => brokenRollback.transaction(async () => { throw new Error('original failure'); }),
+    /original failure/,
+  );
+
+  const brokenEnd = postgres(() => ({
+    async connect() {},
+    async query() { return { rows: [] }; },
+    async end() { throw new Error('socket closed after commit'); },
+  }));
+  assert.equal(await brokenEnd.transaction(async () => 'committed'), 'committed');
 });

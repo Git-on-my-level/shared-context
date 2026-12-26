@@ -131,6 +131,11 @@ function statementName(w: string[]) {
 
 export const trashPrefix = '__sc_trash_';
 export const isTrashName = (name: string) => name.toLowerCase().startsWith(trashPrefix);
+export function isAllowedRelationName(name: string) {
+  const lower = name.toLowerCase();
+  return ident.test(lower) && lower.length <= 63 && !blocked.test(lower) &&
+    !forbidden.has(lower) && !soft.has(lower) && !['_commits', 'only'].includes(lower);
+}
 export type Refactor =
   | { kind: 'drop_table'; ifExists: boolean }
   | { kind: 'drop_view'; ifExists: boolean }
@@ -184,18 +189,18 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
     instrument = true;
     check(!w[target].startsWith('_') && w[target] !== 'files' &&
       !(command.refactor.kind === 'rename_table' &&
-        (command.refactor.to.startsWith('_') || command.refactor.to.toLowerCase() === 'files')),
+        (command.refactor.to.startsWith('_') || ['files', 'only'].includes(command.refactor.to.toLowerCase()))),
     400, 'System relations are protected from schema refactoring');
   } else if (head === 'create') {
     const k = w[1] === 'unique' ? 2 : 1;
     const pos = k + 1 + (w.slice(k + 1, k + 4).join(' ') === 'if not exists' ? 3 : 0);
-    if (w[k] === 'table' && w[pos + 1] === '(') {
+    if (k === 1 && w[1] === 'table' && w[pos + 1] === '(') {
       target = pos;
       instrument = true;
     } else if (w[k] === 'index' && w[pos + 1] === 'on') {
       indexName = pos;
       target = pos + 2;
-    } else if (w[k] === 'view' && w[pos + 1] === 'as' && w[pos + 2] === 'select') {
+    } else if (k === 1 && w[1] === 'view' && w[pos + 1] === 'as' && w[pos + 2] === 'select') {
       target = pos;
       instrument = true;
     }
@@ -213,8 +218,11 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
 
   let depth = 0;
   const from = new Set<number>();
+  const selectDepths = new Set<number>();
+  const relationFroms = new Set<number>();
   const relationGroups = new Set<number>();
   const references = new Set<number>();
+  const isKeyword = (idx: number, word: string) => parts[idx]?.toLowerCase() === word;
   const tableDdl = (head === 'create' || head === 'alter') && w[1] === 'table';
   const qualifiers = new Set<string>();
   // A dot outside a relation position is only a table/alias-qualified column.
@@ -247,14 +255,9 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
         throw new Problem(400, 'Referential actions (ON DELETE/ON UPDATE) are not supported; delete child rows explicitly');
     }
     if (soft.has(name) && !(i === 0 && head === 'comment')) {
-      // IS [NOT] DISTINCT FROM compares columns. The existing cross-schema
-      // checks for qualified names still apply below.
-      const distinctFrom = parts[i - 1]?.toLowerCase() === 'from' &&
-        parts[i - 2]?.toLowerCase() === 'distinct' &&
-        (parts[i - 3]?.toLowerCase() === 'is' ||
-          (parts[i - 3]?.toLowerCase() === 'not' && parts[i - 4]?.toLowerCase() === 'is'));
-      const afterRelationKeyword = relationKeywords.has(prev) && !distinctFrom;
-      const relation = i === target || i === indexName || afterRelationKeyword ||
+      const afterRelationKeyword = prev === 'from' ? relationFroms.has(i - 1) : relationKeywords.has(prev);
+      const renameTableTarget = command?.refactor.kind === 'rename_table' && i === 5;
+      const relation = i === target || i === indexName || renameTableTarget || afterRelationKeyword ||
         relationGroups.has(i - 1) || (prev === ',' && from.has(depth));
       check(i > 0 && next !== '(' && next !== '.' && !relation,
         400, 'Restricted SQL identifier or command: ' + name);
@@ -311,10 +314,21 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
       }
     }
     if (name === ')') {
+      selectDepths.delete(depth);
       from.delete(depth);
       depth--;
     }
-    if (name === 'from' || name === 'join') from.add(depth);
+    if (isKeyword(i, 'select')) selectDepths.add(depth);
+    if (isKeyword(i, 'from')) {
+      // IS [NOT] DISTINCT FROM and function-argument FROM (EXTRACT, TRIM, SUBSTRING) take
+      // expressions rather than relations; only a clause-level FROM introduces tables.
+      const distinctFrom = isKeyword(i - 1, 'distinct') &&
+        (isKeyword(i - 2, 'is') || (isKeyword(i - 2, 'not') && isKeyword(i - 3, 'is')));
+      if (!distinctFrom && (depth === 0 || selectDepths.has(depth))) {
+        relationFroms.add(i);
+        from.add(depth);
+      }
+    } else if (name === 'join') from.add(depth);
     if (['where', 'group', 'order', 'having', 'limit', 'union', 'select'].includes(name))
       from.delete(depth);
     check(depth >= 0 && depth <= 64, 400, 'Invalid SQL nesting');
@@ -347,7 +361,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
     }
     if (name === '.') {
       const relation =
-        relationKeywords.has(w[i - 2]) ||
+        (w[i - 2] === 'from' ? relationFroms.has(i - 2) : relationKeywords.has(w[i - 2])) ||
         i - 1 === target || relationGroups.has(i - 2) ||
         (w[i - 2] === ',' && from.has(depth));
       const commentColumn = head === 'comment' && w[2] === 'column' && i === 4;
@@ -511,7 +525,8 @@ export function hasSelectWildcard(sql: string) {
         depth--;
       }
       if (word === 'select') selectLists.add(depth);
-      if (['from', 'where', 'group', 'having', 'order', 'limit', 'union', 'intersect', 'except'].includes(word))
+      if ((word === 'from' && parts[i - 1]?.toLowerCase() !== 'distinct') ||
+        ['where', 'group', 'having', 'order', 'limit', 'union', 'intersect', 'except'].includes(word))
         selectLists.delete(depth);
       if (word === '*' && selectLists.has(depth) &&
         ['select', 'all', 'distinct', ',', '.', ')'].includes(parts[i - 1]?.toLowerCase()) &&

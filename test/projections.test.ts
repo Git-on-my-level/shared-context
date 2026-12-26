@@ -628,3 +628,25 @@ test('projection create and revoke credit the agent and discovery shows the view
     await dev.pg.close();
   }
 });
+
+test('projection create rejects reserved or blocked view_name identifiers that agents cannot query', async () => {
+  const dev = await projectionFixture();
+  try {
+    const owner = dev.api(await dev.login('owner@dev.local'));
+    const { circle: source } = await owner('/circles/family');
+    const { circle: target } = await owner('/circles/japan-trip');
+    const token = await owner('/tokens', 'POST', {
+      label: 'Publisher', scopes: ['read', 'write'], allowed_circle_ids: [source.id, target.id],
+    }, 201);
+    for (const view_name of ['role', 'public', 'only', 'pg_items', 'sc_items']) {
+      await owner('/projections', 'POST', {
+        source_circle: source.id, target_circle: target.id, view_name, select_sql: 'SELECT 1 AS id',
+      }, 400);
+      await dev.call(token.token, 'projections', {
+        action: 'create', source_circle: source.id, target_circle: target.id, view_name, select_sql: 'SELECT 1 AS id',
+      }, 400);
+    }
+  } finally {
+    await dev.pg.close();
+  }
+});
