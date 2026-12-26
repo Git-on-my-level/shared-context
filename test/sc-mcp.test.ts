@@ -439,7 +439,8 @@ test('the bridge explains empty environment tokens and rejects non-HTTP URLs dur
     }
     const invalid = diagnose(['--help', '--url', 'file:///tmp/hub'], '');
     assert.equal(invalid.status, 2);
-    assert.match(invalid.stderr, /file:\/\/\/tmp\/hub.*https:\/\/hub\.example\/mcp/);
+    assert.match(invalid.stderr, /Invalid MCP URL.*https:\/\/hub\.example\/mcp/);
+    assert.ok(!invalid.stderr.includes('file:///tmp/hub'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -906,18 +907,19 @@ test('Pass 7 bridge hardening: parseArgs prototype safety, normalizeUrl credenti
   }
   for (const malformedCred of [
     'https://alice:supersecret@bad:99999/mcp',
+    'https:/alice:supersecret@bad host/mcp',
     'ftp://user:p@ssword@bad host/mcp',
   ]) {
     assert.throws(
       () => normalizeUrl(malformedCred),
       (err: unknown) => err instanceof Error && /Invalid MCP URL/.test(err.message) &&
-        !err.message.includes('supersecret') && !err.message.includes('p@ssword') && !err.message.includes('alice'),
+        !err.message.includes('supersecret') && !err.message.includes('p@ssword') && !err.message.includes('alice') && !err.message.includes('user'),
     );
   }
   const leaked = 'sc_' + 'aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5kL7nP9r';
   assert.throws(
     () => normalizeUrl('ftp://' + leaked + '.invalid'),
-    (err: unknown) => err instanceof Error && !err.message.includes(leaked) && err.message.includes('[redacted]'),
+    (err: unknown) => err instanceof Error && /Invalid MCP URL/.test(err.message) && !err.message.includes(leaked),
   );
 
   // 3. readBoundedText and verifyToken reject oversized bodies and cancel the underlying stream immediately.

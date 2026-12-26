@@ -178,7 +178,7 @@ test('unknown or malformed input exits 2 before any request', { timeout: 30_000 
       [[...write, '--sql', 'x', '--message', '--dry-run'], /--message/],
       [['sync', 'bogus'], /bogus/], [['sync', 'import', '--root', '.'], /--circle/], [['sync', 'export', '--root', '.'], /--out/],
       [['call', 'files'], /--json-body/], [['call', 'files', '--json-body', '[1]'], /JSON object/],
-      [['discover', '--workspace', '../x'], /\.\.\/x/], [['discover', '--url', 'file:///x'], /file:/],
+      [['discover', '--workspace', '../x'], /\.\.\/x/], [['discover', '--url', 'file:///x'], /Invalid MCP URL/],
     ] as [string[], RegExp][]).map(async ([args, message]) => assert.match(failed(await hub.run(args), 2, 'usage').message, message, args.join(' '))));
     assert.equal(hub.headers.length, 0);
   } finally {
@@ -883,6 +883,7 @@ test('Pass 7 CLI hardening: prototype-named flag values work, credential URLs fa
       'https://alice:hunter2secret@hub.test/mcp',
       'ftp://alice:hunter2secret@hub.test/mcp',
       'https://alice:hunter2secret@bad:99999/mcp',
+      'https:/alice:hunter2secret@bad host/mcp',
     ]) {
       const badUrl = await run(['commit', 'c', '--sql', 'SELECT 1', '--url', credUrl]);
       const err = failed(badUrl, 2, 'usage');

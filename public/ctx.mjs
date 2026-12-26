@@ -31,18 +31,15 @@ function machineName() {
   return name.split(".")[0].replace(/[^\x20-\x7e]/g, "").trim().slice(0, 60);
 }
 function normalizeUrl(input2) {
-  const raw = String(input2).trim();
   let url;
   try {
-    url = new URL(raw);
+    url = new URL(String(input2).trim());
   } catch {
   }
   if (url?.username || url?.password)
     throw new Error("Invalid MCP URL: credentials in the URL are not allowed. Pass tokens via --token-file, --workspace or SHARED_CONTEXT_TOKEN.");
-  if (url?.protocol !== "http:" && url?.protocol !== "https:") {
-    const scrubbed = raw.replace(/((?:[a-z][a-z0-9+.-]*:)?[\\/]{2})[^/?#]*@/gi, "$1[redacted]@");
-    throw new Error("Invalid MCP URL: " + redactForMessage(scrubbed) + ". Use an HTTP(S) URL such as https://hub.example/mcp.");
-  }
+  if (url?.protocol !== "http:" && url?.protocol !== "https:")
+    throw new Error("Invalid MCP URL: must be http:// or https:// without credentials (for example, https://hub.example/mcp).");
   url.hash = "";
   url.search = "";
   const path = url.pathname.replace(/\/+$/, "");
