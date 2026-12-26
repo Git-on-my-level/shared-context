@@ -289,6 +289,15 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
     }
   };
 
+  const redactValue = (v) =>
+    typeof v === 'string'
+      ? sender.redact(v)
+      : Array.isArray(v)
+        ? v.map(redactValue)
+        : v && typeof v === 'object'
+          ? Object.fromEntries(Object.entries(v).map(([k, val]) => [k, redactValue(val)]))
+          : v;
+
   async function forward(message, ids) {
     const headers = modernHeaders(message);
     const init = {
@@ -308,7 +317,7 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
         payload = JSON.parse(text);
       } catch {}
       const rpc = (m) => m && typeof m === 'object' && m.jsonrpc === '2.0' && (m.error || m.result !== undefined);
-      if (payload && (Array.isArray(payload) ? payload.every(rpc) : rpc(payload))) return emit(payload, new Set());
+      if (payload && (Array.isArray(payload) ? payload.every(rpc) : rpc(payload))) return emit(redactValue(payload), new Set());
       const hint = response.status === 401 ? ' (token rejected; ask your human for a fresh setup prompt)' : '';
       const code = typeof payload?.code === 'string' ? ' [' + sender.redact(payload.code) + ']' : '';
       const detail = payload && typeof payload.error === 'string' ? ': ' + sender.redact(payload.error) + code : '';

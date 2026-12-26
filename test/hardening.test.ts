@@ -144,8 +144,12 @@ test('SQL guard validates qualified relations inside grouped joins', async () =>
 
 test('CLI static asset routes preserve 304 Not Modified from ASSETS', async () => {
   const f = fixture();
-  f.env.ASSETS.fetch = async () => new Response(null, { status: 304, headers: { etag: '"v1"' } });
-  for (const path of ['/sc-mcp.mjs', '/ctx.mjs']) {
+  f.env.ASSETS.fetch = async (req: RequestInfo | URL) => {
+    const inm = req instanceof Request ? req.headers.get('if-none-match') : null;
+    if (inm === '"v1"') return new Response(null, { status: 304, headers: { etag: '"v1"' } });
+    return new Response('// body', { status: 200, headers: { etag: '"v1"' } });
+  };
+  for (const path of ['/sc-mcp.mjs', '/ctx.mjs', '/ctx']) {
     const response = await f.request(path, { headers: { 'if-none-match': '"v1"' } });
     assert.equal(response.status, 304, path);
     assert.equal(response.headers.get('content-type'), 'text/javascript; charset=utf-8');

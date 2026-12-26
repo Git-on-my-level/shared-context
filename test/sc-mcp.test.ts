@@ -576,6 +576,15 @@ test('sc-mcp rejects malformed or non-ASCII tokens before fetch and redacts echo
       res.end(JSON.stringify({ jsonrpc: '2.0', id: seen.body.id, error: { code: -32020, message: 'x'.repeat(600) } }));
       return;
     }
+    if (seen.body.method === 'rpc_echo_err') {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: seen.body.id,
+        error: { code: -32021, message: 'bad token ' + secret, data: { detail: 'echo ' + secret } },
+      }));
+      return;
+    }
     res.writeHead(200, { 'content-type': 'application/json' }).end(ok(seen.body.id));
   });
   try {
@@ -605,9 +614,9 @@ test('sc-mcp rejects malformed or non-ASCII tokens before fetch and redacts echo
     assert.ok(!doc.stdout.includes('sc_smart_quoted_secret') && !doc.stderr.includes('sc_smart_quoted_secret'));
     assert.equal(server.seen.length, 0);
 
-    // Echoed bearer token in a non-OK hub error must be redacted from both stdout and stderr.
+    // Echoed bearer token in a non-OK hub error (plain JSON or JSON-RPC) must be redacted from both stdout and stderr.
     const goodFile = tokenFile(secret);
-    const echoed = await run(['--url', server.url, '--token-file', goodFile], [rpc(2, 'echo_err'), rpc(3, 'big_rpc_err')]);
+    const echoed = await run(['--url', server.url, '--token-file', goodFile], [rpc(2, 'echo_err'), rpc(3, 'big_rpc_err'), rpc(4, 'rpc_echo_err')]);
     assert.equal(echoed.code, 0);
     assert.ok(!echoed.stdout.includes(secret), 'stdout must not echo bearer token');
     assert.ok(!echoed.stderr.includes(secret), 'stderr must not echo bearer token');
@@ -616,6 +625,10 @@ test('sc-mcp rejects malformed or non-ASCII tokens before fetch and redacts echo
     // A valid JSON-RPC error larger than 500 bytes on a non-OK status passes through intact.
     assert.equal(byId(3).error.code, -32020);
     assert.equal(byId(3).error.message.length, 600);
+    // A JSON-RPC error payload echoing the bearer token is redacted in both message and nested data.
+    assert.equal(byId(4).error.code, -32021);
+    assert.match(byId(4).error.message, /\[redacted\]/);
+    assert.match(byId(4).error.data.detail, /\[redacted\]/);
   } finally {
     await server.close();
   }

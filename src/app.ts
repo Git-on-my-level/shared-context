@@ -160,7 +160,7 @@ export function createApp(
   });
   // The ctx CLI and the stdio bridge are plain static files; serve them as JavaScript so one curl installs each.
   app.on('GET', ['/sc-mcp.mjs', '/ctx.mjs', '/ctx'], async (c) => {
-    const served = await c.env.ASSETS.fetch(c.req.path === '/ctx' ? new Request(new URL('/ctx.mjs', c.req.url)) : c.req.raw);
+    const served = await c.env.ASSETS.fetch(c.req.path === '/ctx' ? new Request(new URL('/ctx.mjs', c.req.url), c.req.raw) : c.req.raw);
     if (!served.ok && served.status !== 304) return c.json({ error: 'Not found' }, 404);
     const response = staticAsset(served, 'text/javascript; charset=utf-8', 'public, max-age=300');
     response.headers.set('Content-Type', 'text/javascript; charset=utf-8');
