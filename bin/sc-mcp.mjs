@@ -245,6 +245,20 @@ export async function* readEvents(body, onBadEvent) {
   if (buffer.trim()) yield* parse(buffer);
 }
 
+const isHeaderValue = (value) => typeof value === 'string' && value.length > 0 && !/[\x00-\x1f\x7f]/.test(value);
+
+/** Mirror modern MCP (2026-07-28+) JSON-RPC metadata into the HTTP headers required on /mcp. */
+export function modernHeaders(message) {
+  if (!message || Array.isArray(message) || typeof message !== 'object') return undefined;
+  const meta = message.params && typeof message.params === 'object' ? message.params._meta : null;
+  const version = meta && typeof meta === 'object' ? meta['io.modelcontextprotocol/protocolVersion'] : undefined;
+  if (!isHeaderValue(version)) return undefined;
+  const headers = { 'MCP-Protocol-Version': version };
+  if (isHeaderValue(message.method)) headers['Mcp-Method'] = message.method;
+  if (isHeaderValue(message.params?.name)) headers['Mcp-Name'] = message.params.name;
+  return headers;
+}
+
 function createBridge({ url, sender, write, log, timeoutMs }) {
   let gate = Promise.resolve();
   const inflight = new Set();
@@ -267,7 +281,12 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
   };
 
   async function forward(message, ids) {
-    const response = await sender.send(JSON.stringify(message), timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : undefined);
+    const headers = modernHeaders(message);
+    const init = {
+      ...(headers ? { headers } : {}),
+      ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+    };
+    const response = await sender.send(JSON.stringify(message), Object.keys(init).length ? init : undefined);
     if (response.status === 202 || response.status === 204) {
       await response.body?.cancel().catch(() => {});
       return;
@@ -326,8 +345,8 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
         fail(ids, error instanceof BridgeError ? error.code : -32000, reason);
       }
     })();
-    // Hold later messages until initialize has returned, so they carry its session id.
-    if (first && first.method === 'initialize') gate = run;
+    // Hold later messages until initialize or server/discover has returned, so they carry its session id.
+    if (first && (first.method === 'initialize' || first.method === 'server/discover')) gate = run;
     inflight.add(run);
     run.finally(() => inflight.delete(run));
     return run;

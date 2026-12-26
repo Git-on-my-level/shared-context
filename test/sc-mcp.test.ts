@@ -10,7 +10,16 @@ import { setup } from './fixture.ts';
 const root = join(import.meta.dirname, '..');
 const script = join(root, 'bin', 'sc-mcp.mjs');
 
-type Seen = { auth: string | undefined; session: string | undefined; accept: string | undefined; type: string | undefined; body: any };
+type Seen = {
+  auth: string | undefined;
+  session: string | undefined;
+  accept: string | undefined;
+  type: string | undefined;
+  protocolVersion: string | undefined;
+  mcpMethod: string | undefined;
+  mcpName: string | undefined;
+  body: any;
+};
 type Handler = (seen: Seen, res: import('node:http').ServerResponse) => void;
 
 async function mock(handler: Handler) {
@@ -23,6 +32,9 @@ async function mock(handler: Handler) {
       session: req.headers['mcp-session-id'] as string | undefined,
       accept: req.headers.accept,
       type: req.headers['content-type'],
+      protocolVersion: req.headers['mcp-protocol-version'] as string | undefined,
+      mcpMethod: req.headers['mcp-method'] as string | undefined,
+      mcpName: req.headers['mcp-name'] as string | undefined,
       body: JSON.parse(text),
     };
     assert.equal(req.url, '/mcp');
@@ -466,5 +478,87 @@ test('the bridge reports its token source and hub error code with a mocked fetch
     closeSync(stdout);
     closeSync(stderr);
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('modern MCP 2026-07-28 requests forward MCP-Protocol-Version, Mcp-Method and Mcp-Name headers', async () => {
+  const server = await mock((seen, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' }).end(ok(seen.body.id, { ok: true }));
+  });
+  try {
+    const file = tokenFile('modern-tok');
+    const modernMeta = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} };
+    const result = await run(
+      ['--url', server.url, '--token-file', file],
+      [
+        rpc(0, 'server/discover', { _meta: modernMeta }),
+        rpc(1, 'tools/list', { _meta: modernMeta }),
+        rpc(2, 'tools/call', { name: 'discover', arguments: {}, _meta: modernMeta }),
+        rpc(3, 'initialize', { protocolVersion: '2025-11-25' }),
+        rpc(4, 'tools/call', { name: 'discover', arguments: {} }),
+      ],
+    );
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.out.length, 5);
+    assert.equal(server.seen[0].protocolVersion, '2026-07-28');
+    assert.equal(server.seen[0].mcpMethod, 'server/discover');
+    assert.equal(server.seen[0].mcpName, undefined);
+    assert.equal(server.seen[1].protocolVersion, '2026-07-28');
+    assert.equal(server.seen[1].mcpMethod, 'tools/list');
+    assert.equal(server.seen[1].mcpName, undefined);
+    assert.equal(server.seen[2].protocolVersion, '2026-07-28');
+    assert.equal(server.seen[2].mcpMethod, 'tools/call');
+    assert.equal(server.seen[2].mcpName, 'discover');
+    // Legacy requests without _meta protocolVersion must not receive modern headers.
+    for (const legacy of server.seen.slice(3)) {
+      assert.equal(legacy.protocolVersion, undefined);
+      assert.equal(legacy.mcpMethod, undefined);
+      assert.equal(legacy.mcpName, undefined);
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+test('sc-mcp modern MCP 2026-07-28 handshake and tool call succeed against the real hub handler', async () => {
+  const f = await setup();
+  const proxy = createServer(async (req, res) => {
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (typeof v === 'string') headers.set(k, v);
+    }
+    const response = await f.request(req.url || '/mcp', { method: req.method, headers, body: text });
+    res.writeHead(response.status, Object.fromEntries(response.headers.entries()));
+    res.end(await response.text());
+  });
+  await new Promise<void>((ok, fail) => {
+    proxy.once('error', fail);
+    proxy.listen(0, '127.0.0.1', ok);
+  });
+  try {
+    const port = (proxy.address() as { port: number }).port;
+    const file = tokenFile(f.token.token);
+    const meta = {
+      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+      'io.modelcontextprotocol/clientInfo': { name: 'codex-mcp-client', version: '0.178.0' },
+      'io.modelcontextprotocol/clientCapabilities': {},
+    };
+    const result = await run(
+      ['--url', `http://127.0.0.1:${port}/mcp`, '--token-file', file],
+      [
+        rpc(0, 'server/discover', { _meta: meta }),
+        rpc(1, 'tools/list', { _meta: meta }),
+        rpc(2, 'tools/call', { name: 'discover', arguments: {}, _meta: meta }),
+      ],
+    );
+    assert.equal(result.code, 0, result.stderr);
+    const byId = (id: number) => result.out.find((m) => m.id === id);
+    assert.deepEqual(byId(0).result.supportedVersions, ['2026-07-28']);
+    assert.ok(Array.isArray(byId(1).result.tools) && byId(1).result.tools.length > 0);
+    assert.equal(byId(2).result.isError, false);
+  } finally {
+    await new Promise<void>((ok) => proxy.close(() => ok()));
   }
 });

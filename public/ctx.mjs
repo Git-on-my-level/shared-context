@@ -161,6 +161,17 @@ async function* readEvents(body, onBadEvent) {
   buffer += decoder.decode();
   if (buffer.trim()) yield* parse3(buffer);
 }
+var isHeaderValue = (value) => typeof value === "string" && value.length > 0 && !/[\x00-\x1f\x7f]/.test(value);
+function modernHeaders(message) {
+  if (!message || Array.isArray(message) || typeof message !== "object") return void 0;
+  const meta = message.params && typeof message.params === "object" ? message.params._meta : null;
+  const version = meta && typeof meta === "object" ? meta["io.modelcontextprotocol/protocolVersion"] : void 0;
+  if (!isHeaderValue(version)) return void 0;
+  const headers = { "MCP-Protocol-Version": version };
+  if (isHeaderValue(message.method)) headers["Mcp-Method"] = message.method;
+  if (isHeaderValue(message.params?.name)) headers["Mcp-Name"] = message.params.name;
+  return headers;
+}
 function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }) {
   let gate = Promise.resolve();
   const inflight = /* @__PURE__ */ new Set();
@@ -175,7 +186,12 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
     }
   };
   async function forward(message, ids) {
-    const response = await sender.send(JSON.stringify(message), timeoutMs2 ? { signal: AbortSignal.timeout(timeoutMs2) } : void 0);
+    const headers = modernHeaders(message);
+    const init = {
+      ...headers ? { headers } : {},
+      ...timeoutMs2 ? { signal: AbortSignal.timeout(timeoutMs2) } : {}
+    };
+    const response = await sender.send(JSON.stringify(message), Object.keys(init).length ? init : void 0);
     if (response.status === 202 || response.status === 204) {
       await response.body?.cancel().catch(() => {
       });
@@ -235,7 +251,7 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
         fail(ids, error instanceof BridgeError ? error.code : -32e3, reason);
       }
     })();
-    if (first && first.method === "initialize") gate = run2;
+    if (first && (first.method === "initialize" || first.method === "server/discover")) gate = run2;
     inflight.add(run2);
     run2.finally(() => inflight.delete(run2));
     return run2;
