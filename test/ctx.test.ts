@@ -5,7 +5,7 @@ import { createServer, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startDevServer } from '../dev/server.ts';
-import { createClient, McpError } from '../bin/cli/client.ts';
+import { createClient, McpError, TransportError } from '../bin/cli/client.ts';
 import { bundleCtx, stampScMcp } from '../scripts/build-cli.mjs';
 import { issue } from '../src/auth.ts';
 import { tokenInput } from '../src/model.ts';
@@ -642,4 +642,171 @@ test('ctx redacts custom and rotated tokens in error codes/messages, enforces 30
     return true;
   });
   assert.equal(initAttempts, 2, 'client retried initialize after transient error');
+});
+
+test('F1: ctx and createClient recursively redact rotated tokens echoed in details.head and nested isError fields, coerce retryable, and block redirects', { timeout: 30_000 }, async () => {
+  // Initial token is a prefix of the rotated token to also exercise longest-first redaction.
+  const initialToken = 'custom-tok-4444';
+  const rotatedToken = 'custom-tok-4444-rotated-9999';
+  const { home, dir } = newHome({ 'team.token': initialToken + '\n' });
+  let mode: 'rotate_head_echo' | 'empty_auth_code' | 'redirect' = 'rotate_head_echo';
+  let redirectFollowed = false;
+  let mcpHits = 0;
+  const server = createServer(async (req, res) => {
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    if (req.url === '/elsewhere') {
+      redirectFollowed = true;
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (mode === 'redirect') {
+      res.writeHead(302, { location: '/elsewhere' }).end();
+      return;
+    }
+    if (mode === 'empty_auth_code' && req.url === '/api/me') {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'denied ' + initialToken, code: '' }));
+      return;
+    }
+    const { id, method } = JSON.parse(text);
+    mcpHits++;
+    if (mcpHits === 1) {
+      writeFileSync(join(dir, 'team.token'), rotatedToken + '\n', { mode: 0o600 });
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'expired' }));
+      return;
+    }
+    if (method === 'initialize') {
+      res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 's-rot' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: '2025-11-25' } }));
+      return;
+    }
+    if (method === 'notifications/initialized') {
+      res.writeHead(202).end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        isError: true,
+        structuredContent: {
+          status: 409,
+          code: 'head_conflict',
+          error: 'Head changed',
+          head: rotatedToken,
+          retryable: 'huge-' + 'x'.repeat(400),
+          nested: { [rotatedToken]: [initialToken, rotatedToken] },
+        },
+      },
+    }));
+  });
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  const url = 'http://127.0.0.1:' + (server.address() as { port: number }).port;
+  try {
+    // 1. CLI end-to-end: rotated token echoed in details.head must never leak to stderr, and huge non-bool retryable stays boolean & <= 300 bytes.
+    const rotRes = await run(['commit', 'family', '--sql', 'SELECT 1', '--expected-head', '1'], {
+      home, env: { SHARED_CONTEXT_URL: url, SHARED_CONTEXT_WORKSPACE: 'team' },
+    });
+    const rotErr = failed(rotRes, 4, 'head_conflict');
+    assert.equal(rotErr.retryable, false);
+    assert.match(rotErr.message, /Current head: \[redacted\]/);
+    assert.ok(!rotRes.stderr.includes(rotatedToken), 'stderr leaked rotated token: ' + rotRes.stderr);
+    assert.ok(!rotRes.stderr.includes(initialToken), 'stderr leaked initial token: ' + rotRes.stderr);
+    assert.ok(!rotRes.stderr.includes('-rotated-9999'), 'stderr partially leaked longer rotated token: ' + rotRes.stderr);
+
+    // 2. doctor with empty auth code preserves "auth" code rather than falling back to "failed".
+    mode = 'empty_auth_code';
+    writeFileSync(join(dir, 'team.token'), initialToken + '\n', { mode: 0o600 });
+    const docAuth = await run(['doctor'], { home, env: { SHARED_CONTEXT_URL: url, SHARED_CONTEXT_WORKSPACE: 'team' } });
+    failed(docAuth, 5, 'auth');
+    assert.ok(!docAuth.stderr.includes(initialToken));
+
+    // 3. doctor refuses 302 redirects without following them.
+    mode = 'redirect';
+    const docRedir = await run(['doctor'], { home, env: { SHARED_CONTEXT_URL: url, SHARED_CONTEXT_WORKSPACE: 'team' } });
+    failed(docRedir, 6, 'transport');
+    assert.equal(redirectFollowed, false);
+
+    // 4. --output as a missing-value neighbor is not swallowed by --message or --output.
+    const msgSwallow = failed(await run(['commit', 'family', '--sql', 'SELECT 1', '--expected-head', '1', '--message', '--output'], {
+      home, env: { SHARED_CONTEXT_URL: url, SHARED_CONTEXT_WORKSPACE: 'team' },
+    }), 2, 'usage');
+    assert.match(msgSwallow.message, /Missing value for --message/);
+    const outSwallow = failed(await run(['discover', '--output', '--output', 'json'], {
+      home, env: { SHARED_CONTEXT_URL: url, SHARED_CONTEXT_WORKSPACE: 'team' },
+    }), 2, 'usage');
+    assert.match(outSwallow.message, /Missing value for --output/);
+  } finally {
+    await new Promise<void>((done) => { server.close(() => done()); server.closeAllConnections(); });
+  }
+
+  // 5. Direct createClient unit test: rotated token in structuredContent details (head, reason, nested keys/values) is recursively redacted,
+  // non-numeric RPC error code is dropped, and non-object transport rejections produce TransportError instead of TypeError.
+  const tokFile = join(dir, 'direct.token');
+  writeFileSync(tokFile, initialToken + '\n', { mode: 0o600 });
+  let step = 0;
+  const direct = createClient({
+    url: 'http://hub.test/mcp',
+    source: { file: tokFile, source: '--token-file' },
+    fetchImpl: (async (_u, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      step++;
+      if (step === 1) {
+        writeFileSync(tokFile, rotatedToken + '\n', { mode: 0o600 });
+        return new Response(JSON.stringify({ error: 'expired' }), { status: 401, headers: { 'content-type': 'application/json' } });
+      }
+      if (body.method === 'initialize')
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-11-25' } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      if (body.method === 'notifications/initialized') return new Response(null, { status: 202 });
+      if (body.params?.name === 'conflict') {
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            isError: true,
+            structuredContent: {
+              status: 409,
+              code: 'c_' + rotatedToken,
+              error: 'stale ' + initialToken,
+              head: rotatedToken,
+              reason: 'old ' + initialToken,
+              nested: { [rotatedToken]: [{ [initialToken]: rotatedToken }] },
+            },
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (body.params?.name === 'rpc_bad_code') {
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          error: { code: rotatedToken, message: 'bad ' + rotatedToken },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      throw null;
+    }) as typeof fetch,
+  });
+  await assert.rejects(() => direct.call('conflict', {}), (err: unknown) => {
+    assert.ok(err instanceof McpError);
+    assert.equal(err.details.head, '[redacted]');
+    assert.equal(err.details.reason, 'old [redacted]');
+    assert.equal(err.details.code, 'c_[redacted]');
+    assert.equal(err.message, 'stale [redacted]');
+    const raw = JSON.stringify(err.details);
+    assert.ok(!raw.includes(rotatedToken) && !raw.includes(initialToken) && !raw.includes('-rotated-9999'), raw);
+    assert.deepEqual(err.details.nested, { '[redacted]': [{ '[redacted]': '[redacted]' }] });
+    return true;
+  });
+  await assert.rejects(() => direct.call('rpc_bad_code', {}), (err: unknown) => {
+    assert.ok(err instanceof McpError);
+    assert.equal(err.details.rpc, undefined);
+    assert.equal(err.message, 'bad [redacted]');
+    return true;
+  });
+  await assert.rejects(() => direct.call('null_throw', {}), (err: unknown) => {
+    assert.ok(err instanceof TransportError);
+    return true;
+  });
 });

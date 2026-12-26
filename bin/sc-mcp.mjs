@@ -163,8 +163,15 @@ const BridgeError = class extends Error {
 /** POST JSON-RPC bodies to the hub with the token and session headers. A 401 re-reads a token file once. */
 export function createSender({ url, source, fetchImpl = fetch, client = 'sc-mcp' }) {
   let token = null;
-  let previousToken = null;
+  const secrets = new Set();
   let sessionId = null;
+
+  const remember = (value) => {
+    if (typeof value !== 'string' || !value) return;
+    secrets.delete(value);
+    secrets.add(value);
+    if (secrets.size > 64) secrets.delete(secrets.values().next().value);
+  };
 
   const loadToken = () => {
     const next = source.file ? readTokenFile(source.file) : source.value ?? null;
@@ -181,12 +188,14 @@ export function createSender({ url, source, fetchImpl = fetch, client = 'sc-mcp'
         'The token from ' + source.source + ' is malformed. Store one token on one line.',
       );
     token = next;
+    remember(next);
   };
 
   const machine = machineName();
 
   const post = (body, { headers, ...init } = {}) =>
     fetchImpl(url, {
+      redirect: 'error',
       ...init,
       method: 'POST',
       headers: {
@@ -209,8 +218,8 @@ export function createSender({ url, source, fetchImpl = fetch, client = 'sc-mcp'
       const before = token;
       const reloaded = readTokenFile(source.file);
       if (reloaded && reloaded !== before && isTokenWellFormed(reloaded)) {
-        previousToken = before;
         token = reloaded;
+        remember(reloaded);
         await response.body?.cancel().catch(() => {});
         response = await post(body, init);
       }
@@ -220,12 +229,23 @@ export function createSender({ url, source, fetchImpl = fetch, client = 'sc-mcp'
     return response;
   }
 
+  const redactPayload = (text) => redactSecrets(text, ...secrets);
+  const redactValue = (v) =>
+    typeof v === 'string'
+      ? redactPayload(v)
+      : Array.isArray(v)
+        ? v.map(redactValue)
+        : v && typeof v === 'object'
+          ? Object.fromEntries(Object.entries(v).map(([k, val]) => [redactPayload(k), redactValue(val)]))
+          : v;
+
   return {
     send,
     loadToken,
-    redact: (text) => redactForMessage(text, token, previousToken),
-    redactPayload: (text) => redactSecrets(text, token, previousToken),
-    redactExact: (text) => redactExactSecrets(text, token, previousToken),
+    redact: (text) => redactForMessage(text, ...secrets),
+    redactPayload,
+    redactExact: (text) => redactExactSecrets(text, ...secrets),
+    redactValue,
   };
 }
 
@@ -295,15 +315,6 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
     }
   };
 
-  const redactValue = (v) =>
-    typeof v === 'string'
-      ? sender.redactPayload(v)
-      : Array.isArray(v)
-        ? v.map(redactValue)
-        : v && typeof v === 'object'
-          ? Object.fromEntries(Object.entries(v).map(([k, val]) => [sender.redactPayload(k), redactValue(val)]))
-          : v;
-
   async function forward(message, ids) {
     const headers = modernHeaders(message);
     const init = {
@@ -327,8 +338,8 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
         Object.fromEntries(
           Object.entries(m).map(([k, val]) => {
             if (k === 'jsonrpc') return [k, val];
-            if (k === 'id') return [k, typeof val === 'string' ? sender.redactExact(val) : typeof val === 'number' || val === null ? val : redactValue(val)];
-            return [sender.redactPayload(k), redactValue(val)];
+            if (k === 'id') return [k, typeof val === 'string' ? sender.redactExact(val) : typeof val === 'number' || val === null ? val : sender.redactValue(val)];
+            return [sender.redactPayload(k), sender.redactValue(val)];
           }),
         );
       if (payload && (Array.isArray(payload) ? payload.length > 0 && payload.every(rpc) : rpc(payload)))
@@ -468,8 +479,8 @@ export function isTokenWellFormed(token) {
 // Strip exact secret token values without altering unrelated sc_* identifiers or truncating.
 function redactExactSecrets(text, ...secrets) {
   let out = typeof text === 'string' ? text : String(text ?? '');
-  for (const secret of secrets) {
-    if (typeof secret !== 'string' || !secret) continue;
+  const list = [...new Set(secrets.filter((s) => typeof s === 'string' && s))].sort((a, b) => b.length - a.length);
+  for (const secret of list) {
     const quoted = secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     out = out.replace(new RegExp(quoted, 'g'), '[redacted]');
   }
@@ -506,6 +517,7 @@ export async function verifyToken(url, token, { fetchImpl = fetch, client = 'sc-
   try {
     const response = await fetchImpl(origin.toString(), {
       method: 'GET',
+      redirect: 'error',
       headers: { Authorization: 'Bearer ' + token, Accept: 'application/json', 'User-Agent': client + '/' + VERSION },
       signal: controller.signal,
     });

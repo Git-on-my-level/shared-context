@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { openPglite } from '../dev/pglite.ts';
-import { guardCommit, guardQuery, hasSelectWildcard } from '../src/sql-guard.ts';
+import { guardCommit, guardQuery, hasSelectWildcard, isAllowedRelationName } from '../src/sql-guard.ts';
 import { appFixture, setup } from './fixture.ts';
 import { test } from './runner.ts';
 
@@ -222,4 +222,30 @@ test('guard blocks renaming a table to unqueryable soft/only identifiers and rej
 
   // Renaming a column to a soft word stays supported.
   assert.doesNotThrow(() => guardCommit('ALTER TABLE t RENAME COLUMN a TO role'));
+});
+
+test('guard blocks schema-qualified functions/casts, CREATE TABLE LIKE, and unqueryable relation names', async () => {
+  for (const sql of [
+    "SELECT 1 AS s, s.md5('x')",
+    'SELECT s.count(*) FROM t AS s',
+    'SELECT s.lower(s.a) FROM t AS s',
+    "SELECT CAST('1' AS other_schema.text)",
+    "SELECT CAST('1' AS other_schema.varchar(10))",
+    "SELECT 1 AS s, '1'::s.text",
+  ]) assert.throws(() => guardQuery(sql), { status: 400 }, sql);
+
+  for (const sql of [
+    'CREATE TABLE t (LIKE other)',
+    'CREATE TABLE t (id int PRIMARY KEY, LIKE _commits)',
+    'CREATE TABLE t (id int PRIMARY KEY CHECK (1 = (SELECT 1 AS s)), LIKE s.u)',
+  ]) assert.throws(() => guardCommit(sql), { status: 400 }, sql);
+
+  // Column casts and CHECK (... LIKE ...) remain supported.
+  assert.doesNotThrow(() => guardQuery('SELECT t.a::text, CAST(t.a AS varchar(10)) FROM t'));
+  assert.doesNotThrow(() => guardCommit("CREATE TABLE t (id int PRIMARY KEY, name text CHECK (name LIKE 'a%'))"));
+
+  for (const name of ['create', 'alter', 'insert', 'update', 'delete', 'into', 'set', 'do', 'returning'])
+    assert.equal(isAllowedRelationName(name), false, name);
+  for (const name of ['notes', 'updates', 'deleted_items'])
+    assert.equal(isAllowedRelationName(name), true, name);
 });

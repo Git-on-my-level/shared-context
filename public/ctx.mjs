@@ -91,8 +91,14 @@ var BridgeError = class extends Error {
 };
 function createSender({ url, source, fetchImpl = fetch, client: client2 = "sc-mcp" }) {
   let token = null;
-  let previousToken = null;
+  const secrets = /* @__PURE__ */ new Set();
   let sessionId = null;
+  const remember = (value) => {
+    if (typeof value !== "string" || !value) return;
+    secrets.delete(value);
+    secrets.add(value);
+    if (secrets.size > 64) secrets.delete(secrets.values().next().value);
+  };
   const loadToken = () => {
     const next = source.file ? readTokenFile(source.file) : source.value ?? null;
     if (!next)
@@ -106,9 +112,11 @@ function createSender({ url, source, fetchImpl = fetch, client: client2 = "sc-mc
         "The token from " + source.source + " is malformed. Store one token on one line."
       );
     token = next;
+    remember(next);
   };
   const machine = machineName();
   const post = (body, { headers, ...init } = {}) => fetchImpl(url, {
+    redirect: "error",
     ...init,
     method: "POST",
     headers: {
@@ -130,8 +138,8 @@ function createSender({ url, source, fetchImpl = fetch, client: client2 = "sc-mc
       const before = token;
       const reloaded = readTokenFile(source.file);
       if (reloaded && reloaded !== before && isTokenWellFormed(reloaded)) {
-        previousToken = before;
         token = reloaded;
+        remember(reloaded);
         await response.body?.cancel().catch(() => {
         });
         response = await post(body, init);
@@ -141,12 +149,15 @@ function createSender({ url, source, fetchImpl = fetch, client: client2 = "sc-mc
     if (response.status === 404) sessionId = null;
     return response;
   }
+  const redactPayload = (text) => redactSecrets(text, ...secrets);
+  const redactValue = (v) => typeof v === "string" ? redactPayload(v) : Array.isArray(v) ? v.map(redactValue) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, val]) => [redactPayload(k), redactValue(val)])) : v;
   return {
     send,
     loadToken,
-    redact: (text) => redactForMessage(text, token, previousToken),
-    redactPayload: (text) => redactSecrets(text, token, previousToken),
-    redactExact: (text) => redactExactSecrets(text, token, previousToken)
+    redact: (text) => redactForMessage(text, ...secrets),
+    redactPayload,
+    redactExact: (text) => redactExactSecrets(text, ...secrets),
+    redactValue
   };
 }
 async function* readEvents(body, onBadEvent) {
@@ -198,7 +209,6 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
       write2(m);
     }
   };
-  const redactValue = (v) => typeof v === "string" ? sender.redactPayload(v) : Array.isArray(v) ? v.map(redactValue) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, val]) => [sender.redactPayload(k), redactValue(val)])) : v;
   async function forward(message, ids) {
     const headers = modernHeaders(message);
     const init = {
@@ -223,8 +233,8 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
       const redactRpcMessage = (m) => Object.fromEntries(
         Object.entries(m).map(([k, val]) => {
           if (k === "jsonrpc") return [k, val];
-          if (k === "id") return [k, typeof val === "string" ? sender.redactExact(val) : typeof val === "number" || val === null ? val : redactValue(val)];
-          return [sender.redactPayload(k), redactValue(val)];
+          if (k === "id") return [k, typeof val === "string" ? sender.redactExact(val) : typeof val === "number" || val === null ? val : sender.redactValue(val)];
+          return [sender.redactPayload(k), sender.redactValue(val)];
         })
       );
       if (payload && (Array.isArray(payload) ? payload.length > 0 && payload.every(rpc) : rpc(payload)))
@@ -299,8 +309,8 @@ function isTokenWellFormed(token) {
 }
 function redactExactSecrets(text, ...secrets) {
   let out = typeof text === "string" ? text : String(text ?? "");
-  for (const secret2 of secrets) {
-    if (typeof secret2 !== "string" || !secret2) continue;
+  const list = [...new Set(secrets.filter((s) => typeof s === "string" && s))].sort((a, b) => b.length - a.length);
+  for (const secret2 of list) {
     const quoted = secret2.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     out = out.replace(new RegExp(quoted, "g"), "[redacted]");
   }
@@ -328,6 +338,7 @@ async function verifyToken(url, token, { fetchImpl = fetch, client: client2 = "s
   try {
     const response = await fetchImpl(origin.toString(), {
       method: "GET",
+      redirect: "error",
       headers: { Authorization: "Bearer " + token, Accept: "application/json", "User-Agent": client2 + "/" + VERSION },
       signal: controller.signal
     });
@@ -447,7 +458,7 @@ var isWrite = (tool, args) => !readTools.has(tool) && !(tool === "commit" && arg
 var unsentCodes = /* @__PURE__ */ new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
 function transportError(error, url, timeoutMs2, redact) {
   if (error instanceof McpError || error instanceof TransportError) return error;
-  const { name, message, cause } = error;
+  const { name, message, cause } = error && typeof error === "object" ? error : {};
   if (name === "TimeoutError" || name === "AbortError")
     return new TransportError("No answer from " + url + " within " + timeoutMs2 / 1e3 + "s", { timeout: true });
   return new TransportError(
@@ -481,7 +492,10 @@ function createClient({ url, source, fetchImpl = fetch, timeoutMs: timeoutMs2 = 
       if (notification) return void await response.body?.cancel().catch(() => {
       });
       const reply = await answer(response, requestId);
-      if (reply.error) throw new McpError(sender.redactPayload(String(reply.error.message)), { rpc: reply.error.code });
+      if (reply.error)
+        throw new McpError(sender.redactPayload(String(reply.error.message ?? "MCP error")), {
+          ...typeof reply.error.code === "number" ? { rpc: reply.error.code } : {}
+        });
       return reply.result;
     } catch (error) {
       throw transportError(error, url, timeoutMs2, sender.redactPayload);
@@ -503,6 +517,7 @@ function createClient({ url, source, fetchImpl = fetch, timeoutMs: timeoutMs2 = 
     get wrote() {
       return wrote;
     },
+    redact: sender.redactPayload,
     async call(name, args) {
       await (initialized ??= initialize().catch((error) => {
         initialized = void 0;
@@ -520,9 +535,8 @@ function createClient({ url, source, fetchImpl = fetch, timeoutMs: timeoutMs2 = 
       const text = reply?.content?.[0]?.text;
       const value = reply?.structuredContent ?? parse(text) ?? text;
       if (reply?.isError) {
-        const details = value && typeof value === "object" && !Array.isArray(value) ? { ...value } : {};
-        if (typeof details.code === "string") details.code = sender.redactPayload(details.code);
-        const message = typeof details.error === "string" ? details.error : typeof value === "string" && value ? value : "MCP tool failed";
+        const details = value && typeof value === "object" && !Array.isArray(value) ? sender.redactValue(value) : {};
+        const message = typeof details.error === "string" && details.error ? details.error : typeof value === "string" && value ? sender.redactPayload(value) : "MCP tool failed";
         throw new McpError(sender.redactPayload(message), details);
       }
       wrote ||= write2;
@@ -1411,6 +1425,7 @@ function parse2(argv) {
   const values = {};
   const names = { "-h": "help", "-m": "message", "--version": "version", "-v": "version" };
   const nameOf = (token) => names[token] ?? (token.startsWith("--") && Object.hasOwn(flags, token.slice(2)) ? token.slice(2) : void 0);
+  const isFlag = (token) => token === "--output" || nameOf(token) !== void 0;
   let bad;
   let outputArg;
   for (let i = 0; i < argv.length; i++) {
@@ -1428,7 +1443,7 @@ function parse2(argv) {
     let name = nameOf(flag);
     if (flag === "--output") {
       const value2 = eq > 0 ? token.slice(eq + 1) : argv[i + 1];
-      if (!value2 || eq <= 0 && nameOf(value2)) bad ??= "Missing value for --output";
+      if (!value2 || eq <= 0 && isFlag(value2)) bad ??= "Missing value for --output";
       else {
         if (eq <= 0) i++;
         const format = value2 === "json" || value2 === "text";
@@ -1450,7 +1465,7 @@ function parse2(argv) {
       continue;
     }
     const value = eq > 0 ? token.slice(eq + 1) : argv[i + 1];
-    if (!value || eq <= 0 && nameOf(value)) bad ??= "Missing value for " + flag;
+    if (!value || eq <= 0 && isFlag(value)) bad ??= "Missing value for " + flag;
     else {
       values[name] = value;
       if (eq <= 0) i++;
@@ -1706,7 +1721,7 @@ async function doctor() {
   if (!me.ok) {
     const why = [me.status && "HTTP " + me.status, me.error ?? me.code].filter(Boolean).join(": ");
     if (me.status === 401 || me.status === 403)
-      throw new CliError("auth", "The hub rejected the token from " + source.source + " (" + why + "). Ask your human for a reconnect prompt", again("doctor"), { code: me.code ?? "auth" });
+      throw new CliError("auth", "The hub rejected the token from " + source.source + " (" + why + "). Ask your human for a reconnect prompt", again("doctor"), { code: me.code || "auth" });
     if (/abort/i.test(me.error ?? "")) throw new CliError("timeout", "No answer from " + url + " within " + timeoutMs() / 1e3 + "s", again("doctor"), { retryable: true });
     throw new CliError("transport", "No usable answer from " + url + " (" + why + ")", again("doctor"), { retryable: me.status === null || me.status >= 500 });
   }
@@ -1808,7 +1823,10 @@ function explain(error) {
     return wrote ? new CliError(error.timeout ? "timeout" : "transport", error.message + ". The write may have been applied", inspect, { code: "outcome_unknown", retryable: safe }) : new CliError(error.timeout ? "timeout" : "transport", error.message, again("doctor"), { retryable: true });
   const message = error instanceof Error ? error.message : String(error);
   if (error instanceof McpError) {
-    const { status = 0, code, head, rpc, retryable = false } = error.details;
+    const { status = 0, rpc } = error.details;
+    const code = typeof error.details.code === "string" && error.details.code ? error.details.code : void 0;
+    const head = typeof error.details.head === "number" || typeof error.details.head === "string" ? error.details.head : void 0;
+    const retryable = error.details.retryable === true;
     if (rpc === -32602) return usage(message + (message === "Unknown tool" ? ": " + positionals[0] : ""));
     if (status === 401 || status === 403) return new CliError("auth", message, again(status === 401 ? "doctor" : "discover"), { code });
     if (status === 404) return new CliError("not_found", message + (circle && !message.includes(circle) ? " (" + circle + ")" : ""), again("discover"), { code });
@@ -1820,8 +1838,9 @@ function explain(error) {
   return new CliError("failed", message, "ctx help " + command);
 }
 function report(error) {
-  const code = redactForMessage(error.code, secret).replace(/[\x00-\x1f\x7f]/g, "").slice(0, 40) || "failed";
-  let message = redactForMessage(error.message, secret);
+  const redact = (text) => redactForMessage(client ? client.redact(text) : text, secret);
+  const code = redact(error.code).replace(/[\x00-\x1f\x7f]/g, "").slice(0, 40) || "failed";
+  let message = redact(error.message);
   let next = Buffer.byteLength(error.next) > 100 ? "ctx help " + (options.command ?? "") : error.next;
   if (next.includes("\n")) next = "ctx help";
   const line = () => JSON.stringify({ code, message, retryable: error.retryable, write_sent: !!client?.wrote, next: next.trim() });

@@ -279,6 +279,8 @@ export function mcp(app: Hono<Bindings>) {
       const ext=typeof caps==='object'&&caps!==null&&'extensions' in caps ? caps.extensions : undefined;
       const profile:EventProfile=!modern|| (!!c.var.eventTransport && !(typeof ext==='object'&&ext!==null&&EVENT_EXTENSION in ext)) ? 'dot-draft':'sep-3415';
       const response = await withViewRepair(c.var.db, async (db) => {
+        outbox.length = 0;
+        refreshCircles.length = 0;
         const p = await bearer(c, db, request?.method === 'initialize' ? request.params?.clientInfo :
           modern && typeof meta === 'object' && meta !== null && 'io.modelcontextprotocol/clientInfo' in meta ? meta['io.modelcontextprotocol/clientInfo'] : undefined, makeWebhook || request?.method==='events/subscribe');
         principal = p;

@@ -30,6 +30,7 @@ function route(fn: Operation, status: 200 | 201 = 200, readOnly = false) {
   return async (c: Ctx) => {
     const outbox: CommitEvent[] = [];
     const { result, p } = await withViewRepair(c.var.db, async (db) => {
+      outbox.length = 0;
       const p = await human(c, db);
       return { result: await fn(c, db, p, outbox), p };
     }, readOnly);
@@ -117,6 +118,7 @@ function viaToken(run: (hub: Hub, c: Ctx) => Promise<unknown>, { createPipe = fa
     let principal: Principal | undefined;
     try {
       const result = await withViewRepair(c.var.db, async (db) => {
+        outbox.length = 0;
         const p = await bearer(c, db, undefined, createPipe);
         principal = p;
         const hub = await context(db, p, c.var.s3, c.var.usage, c.req.header('x-agent-label'), {
@@ -465,10 +467,10 @@ function circleTeamRoutes(app: Hono<Bindings>) {
   // so the web UI can show a single "schema activity" feed that pairs each drop with its restore button.
   app.get('/api/circles/:slug/ddl', route(async (c, db, p) => {
     const row = reader(await circleAccess(c, db, p));
-    const [info] = await db.query<DdlFeedInfo>(
+    const info = found((await db.query<DdlFeedInfo>(
       `SELECT c.slug,c.allow_agent_ddl,w.slug AS workspace_slug FROM circles c
         JOIN workspaces w ON w.id=c.workspace_id WHERE c.id=$1`, [row.id],
-    );
+    ))[0]);
     // Fetch the raw sql_text and classify each statement in TypeScript, not with a `;\n` regexp
     // that would misclassify a semicolon inside a quoted literal. A commit lands on the feed when
     // any of its statements is DDL (CREATE/ALTER/DROP/COMMENT), or it is a trash restore marker.
@@ -780,7 +782,7 @@ export function api(app: Hono<Bindings>) {
   app.post('/api/invites/:token/accept', route(async (c, db, p) => {
     const { workspace_id, ...details } = await redeem(db, c.req.param('token')!, p.user);
     c.var.usage.workspace_id = workspace_id;
-    const [w] = await db.query<{ slug: string }>('SELECT slug FROM workspaces WHERE id=$1', [workspace_id]);
+    const w = found((await db.query<{ slug: string }>('SELECT slug FROM workspaces WHERE id=$1', [workspace_id]))[0]);
     return { ok: true, workspace_slug: w.slug, ...details };
   }));
   app.get(scope + '/usage', scoped((_, db, p, w) => usageReport(db, w, p.user), false));

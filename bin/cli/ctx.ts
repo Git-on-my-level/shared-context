@@ -69,6 +69,7 @@ function parse(argv: string[]): Options {
   const values: Options['values'] = {};
   const names: Record<string, string> = { '-h': 'help', '-m': 'message', '--version': 'version', '-v': 'version' };
   const nameOf = (token: string) => names[token] ?? (token.startsWith('--') && Object.hasOwn(flags, token.slice(2)) ? token.slice(2) : undefined);
+  const isFlag = (token: string) => token === '--output' || nameOf(token) !== undefined;
   let bad: string | undefined;
   let outputArg: string | undefined;
   for (let i = 0; i < argv.length; i++) {
@@ -87,7 +88,7 @@ function parse(argv: string[]): Options {
     // --output is json|text everywhere, and the older spelling of --out for sync export.
     if (flag === '--output') {
       const value = eq > 0 ? token.slice(eq + 1) : argv[i + 1];
-      if (!value || (eq <= 0 && nameOf(value))) bad ??= 'Missing value for --output';
+      if (!value || (eq <= 0 && isFlag(value))) bad ??= 'Missing value for --output';
       else {
         if (eq <= 0) i++;
         const format = value === 'json' || value === 'text';
@@ -110,7 +111,7 @@ function parse(argv: string[]): Options {
     }
     const value = eq > 0 ? token.slice(eq + 1) : argv[i + 1];
     // A flag in the value's place means the value was forgotten. Taking it would silently drop, say, --dry-run.
-    if (!value || (eq <= 0 && nameOf(value))) bad ??= 'Missing value for ' + flag;
+    if (!value || (eq <= 0 && isFlag(value))) bad ??= 'Missing value for ' + flag;
     else {
       values[name] = value;
       if (eq <= 0) i++;
@@ -370,7 +371,7 @@ async function doctor() {
   if (!me.ok) {
     const why = [me.status && 'HTTP ' + me.status, me.error ?? me.code].filter(Boolean).join(': ');
     if (me.status === 401 || me.status === 403)
-      throw new CliError('auth', 'The hub rejected the token from ' + source.source + ' (' + why + '). Ask your human for a reconnect prompt', again('doctor'), { code: me.code ?? 'auth' });
+      throw new CliError('auth', 'The hub rejected the token from ' + source.source + ' (' + why + '). Ask your human for a reconnect prompt', again('doctor'), { code: me.code || 'auth' });
     if (/abort/i.test(me.error ?? '')) throw new CliError('timeout', 'No answer from ' + url + ' within ' + timeoutMs() / 1000 + 's', again('doctor'), { retryable: true });
     throw new CliError('transport', 'No usable answer from ' + url + ' (' + why + ')', again('doctor'), { retryable: me.status === null || me.status >= 500 });
   }
@@ -468,7 +469,10 @@ function explain(error: unknown): CliError {
       : new CliError(error.timeout ? 'timeout' : 'transport', error.message, again('doctor'), { retryable: true });
   const message = error instanceof Error ? error.message : String(error);
   if (error instanceof McpError) {
-    const { status = 0, code, head, rpc, retryable = false } = error.details;
+    const { status = 0, rpc } = error.details;
+    const code = typeof error.details.code === 'string' && error.details.code ? error.details.code : undefined;
+    const head = typeof error.details.head === 'number' || typeof error.details.head === 'string' ? error.details.head : undefined;
+    const retryable = error.details.retryable === true;
     if (rpc === -32602) return usage(message + (message === 'Unknown tool' ? ': ' + positionals[0] : ''));
     if (status === 401 || status === 403) return new CliError('auth', message, again(status === 401 ? 'doctor' : 'discover'), { code });
     if (status === 404) return new CliError('not_found', message + (circle && !message.includes(circle) ? ' (' + circle + ')' : ''), again('discover'), { code });
@@ -482,8 +486,9 @@ function explain(error: unknown): CliError {
 
 /** One JSON line of at most 300 bytes. The message gives way first, then a long follow-up. */
 function report(error: CliError) {
-  const code = (redactForMessage(error.code, secret) as string).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 40) || 'failed';
-  let message = redactForMessage(error.message, secret) as string;
+  const redact = (text: string) => redactForMessage(client ? client.redact(text) : text, secret) as string;
+  const code = redact(error.code).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 40) || 'failed';
+  let message = redact(error.message);
   let next = Buffer.byteLength(error.next) > 100 ? 'ctx help ' + (options.command ?? '') : error.next;
   if (next.includes('\n')) next = 'ctx help';
   const line = () => JSON.stringify({ code, message, retryable: error.retryable, write_sent: !!client?.wrote, next: next.trim() });
