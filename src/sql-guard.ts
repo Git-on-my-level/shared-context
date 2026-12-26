@@ -129,12 +129,14 @@ function statementName(w: string[]) {
   return head;
 }
 
+const writeKeywords = new Set(['create', 'alter', 'insert', 'update', 'delete', 'into', 'set', 'do']);
 export const trashPrefix = '__sc_trash_';
 export const isTrashName = (name: string) => name.toLowerCase().startsWith(trashPrefix);
 export function isAllowedRelationName(name: string) {
   const lower = name.toLowerCase();
   return ident.test(lower) && lower.length <= 63 && !blocked.test(lower) &&
-    !forbidden.has(lower) && !soft.has(lower) && !['_commits', 'only'].includes(lower);
+    !forbidden.has(lower) && !soft.has(lower) && !writeKeywords.has(lower) &&
+    !['_commits', 'only', 'returning'].includes(lower);
 }
 export type Refactor =
   | { kind: 'drop_table'; ifExists: boolean }
@@ -229,7 +231,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
   if (target >= 0) qualifiers.add(w[target]);
   if (head === 'insert') qualifiers.add('excluded');
   for (let i = 0; i < w.length; i++) {
-    if (w[i] === 'as' || w[i] === ')') qualifiers.add(w[i + 1]);
+    if ((w[i] === 'as' && w[i + 2] !== '.') || w[i] === ')') qualifiers.add(w[i + 1]);
     if (['from', 'join', 'using', 'update', 'into'].includes(w[i])) {
       const table = i + (w[i + 2] === '.' ? 3 : 1);
       qualifiers.add(w[table]);
@@ -248,6 +250,8 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
     }
     if (head === 'create' && w[1] === 'table' && depth === 0 && parts[i].toLowerCase() === 'partition')
       unsupported('CREATE TABLE PARTITION ' + next);
+    if (head === 'create' && w[1] === 'table' && depth === 1 && isKeyword(i, 'like') && (prev === '(' || prev === ','))
+      unsupported('CREATE TABLE LIKE');
     if (tableDdl) {
       if (name === ',' || name === ')') references.delete(depth);
       if (parts[i].toLowerCase() === 'references') references.add(depth);
@@ -267,11 +271,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
       400,
       'Restricted SQL identifier or command: ' + name.slice(0, 64),
     );
-    if (
-      ['create', 'alter', 'insert', 'update', 'delete', 'into', 'set', 'do'].includes(
-        name,
-      )
-    ) {
+    if (writeKeywords.has(name)) {
       const ok =
         !read &&
         (i === 0 ||
@@ -354,7 +354,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
       // ANY/SOME/ALL have special comparison syntax and are not function calls.
       const arrayComparison = quantified.has(name) && comparisons.has(prev) && !parts[i - 1].startsWith('"');
       check(
-        (callable.has(name) || arrayComparison) && !parts[i].startsWith('"'),
+        prev !== '.' && (callable.has(name) || arrayComparison) && !parts[i].startsWith('"'),
         400,
         'Unsupported SQL function: ' + name,
       );
@@ -369,7 +369,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
       if (read && aliases.has(prev) && relation) parts[i - 1] = aliases.get(prev)!;
       else
         check(
-          ((!relation && qualifiers.has(prev)) || commentColumn) &&
+          ((!relation && qualifiers.has(prev) && w[i - 2] !== '::' && w[i - 2] !== 'as' && w[i + 2] !== '(') || commentColumn) &&
             ident.test(prev) &&
             (ident.test(next) || next === '*') &&
             w[i - 2] !== '.',

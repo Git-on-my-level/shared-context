@@ -6,7 +6,7 @@ export type TokenSource = { value?: string; file?: string; source: string };
 
 /** The hub answered with an error: an HTTP status, a JSON-RPC error or a failed tool result. */
 export class McpError extends Error {
-  readonly details: { status?: number; code?: string; sqlstate?: string; reason?: string; rpc?: number; head?: number; retryable?: boolean };
+  readonly details: { status?: number; code?: string; sqlstate?: string; reason?: string; rpc?: number; head?: number | string; retryable?: boolean; [key: string]: unknown };
 
   constructor(message: string, details: McpError['details'] = {}) {
     super(message);
@@ -42,7 +42,7 @@ const unsentCodes = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNR
 
 function transportError(error: unknown, url: string, timeoutMs: number, redact: (text: string) => string) {
   if (error instanceof McpError || error instanceof TransportError) return error;
-  const { name, message, cause } = error as Error & { cause?: { code?: string; message?: string } };
+  const { name, message, cause } = (error && typeof error === 'object' ? error : {}) as Error & { cause?: { code?: string; message?: string } };
   if (name === 'TimeoutError' || name === 'AbortError')
     return new TransportError('No answer from ' + url + ' within ' + timeoutMs / 1000 + 's', { timeout: true });
   return new TransportError('Could not reach ' + url + ': ' + redact(cause?.code || cause?.message || message || String(error)),
@@ -77,7 +77,10 @@ export function createClient({ url, source, fetchImpl = fetch, timeoutMs = 60_00
       }
       if (notification) return void await response.body?.cancel().catch(() => {});
       const reply = await answer(response, requestId!);
-      if (reply.error) throw new McpError(sender.redactPayload(String(reply.error.message)), { rpc: reply.error.code });
+      if (reply.error)
+        throw new McpError(sender.redactPayload(String(reply.error.message ?? 'MCP error')), {
+          ...(typeof reply.error.code === 'number' ? { rpc: reply.error.code } : {}),
+        });
       return reply.result;
     } catch (error) {
       throw transportError(error, url, timeoutMs, sender.redactPayload);
@@ -97,6 +100,7 @@ export function createClient({ url, source, fetchImpl = fetch, timeoutMs = 60_00
   return {
     fetch: fetchImpl,
     get wrote() { return wrote; },
+    redact: sender.redactPayload,
     async call<T>(name: string, args: Json) {
       await (initialized ??= initialize().catch((error) => { initialized = undefined; throw error; }));
       const write = isWrite(name, args);
@@ -112,9 +116,14 @@ export function createClient({ url, source, fetchImpl = fetch, timeoutMs = 60_00
       const text = reply?.content?.[0]?.text;
       const value = reply?.structuredContent ?? parse(text) ?? text;
       if (reply?.isError) {
-        const details = value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : {};
-        if (typeof details.code === 'string') details.code = sender.redactPayload(details.code);
-        const message = typeof details.error === 'string' ? details.error : typeof value === 'string' && value ? value : 'MCP tool failed';
+        const details = value && typeof value === 'object' && !Array.isArray(value)
+          ? (sender.redactValue(value) as McpError['details'])
+          : {};
+        const message = typeof details.error === 'string' && details.error
+          ? details.error
+          : typeof value === 'string' && value
+            ? sender.redactPayload(value)
+            : 'MCP tool failed';
         throw new McpError(sender.redactPayload(message), details);
       }
       wrote ||= write;

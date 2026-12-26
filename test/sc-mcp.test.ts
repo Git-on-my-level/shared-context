@@ -685,3 +685,75 @@ test('sc-mcp fails pending requests on empty JSON array non-OK responses and emp
     await server.close();
   }
 });
+
+test('sc-mcp refuses HTTP redirects and redacts tokens across multiple 401 rotations', async () => {
+  const tokA = 'rot-tok-A';
+  const tokB = 'rot-tok-A-stage2';
+  const tokC = 'rot-tok-A-stage2-final';
+  let redirectFollowed = false;
+  const dir = mkdtempSync(join(tmpdir(), 'sc-mcp-rot-'));
+  const file = join(dir, 'team.token');
+  writeFileSync(file, tokA + '\n', { mode: 0o600 });
+
+  const server = createServer(async (req, res) => {
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    if (req.url === '/elsewhere') {
+      redirectFollowed = true;
+      res.writeHead(200, { 'content-type': 'application/json' }).end('{}');
+      return;
+    }
+    if (req.url === '/api/me') {
+      res.writeHead(302, { location: '/elsewhere' }).end();
+      return;
+    }
+    const body = JSON.parse(text);
+    const auth = req.headers.authorization;
+    if (body.method === 'redir') {
+      res.writeHead(302, { location: '/elsewhere' }).end();
+      return;
+    }
+    if (body.method === 'step1') {
+      if (auth === 'Bearer ' + tokA) {
+        writeFileSync(file, tokB + '\n', { mode: 0o600 });
+        res.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'rotate1' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(ok(body.id));
+      return;
+    }
+    if (body.method === 'step2') {
+      if (auth === 'Bearer ' + tokB) {
+        writeFileSync(file, tokC + '\n', { mode: 0o600 });
+        res.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'rotate2' }));
+        return;
+      }
+      res.writeHead(403, { 'content-type': 'application/json' }).end(JSON.stringify({
+        error: `echo ${tokA} ${tokB} ${tokC}`,
+        code: `code_${tokC}`,
+      }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' }).end(ok(body.id));
+  });
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`;
+  try {
+    const res = await run(['--url', url, '--token-file', file], [rpc(1, 'step1'), rpc(2, 'step2'), rpc(3, 'redir')], {}, { delayMs: 150 });
+    assert.equal(res.code, 0);
+    const byId = (id: number) => res.out.find((m) => m.id === id);
+    assert.ok(byId(1)?.result);
+    assert.equal(byId(2)?.error?.code, -32000);
+    assert.equal(byId(3)?.error?.code, -32000);
+    for (const secret of [tokA, tokB, tokC, '-stage2', '-final']) {
+      assert.ok(!res.stdout.includes(secret), `stdout leaked ${secret}: ${res.stdout}`);
+      assert.ok(!res.stderr.includes(secret), `stderr leaked ${secret}: ${res.stderr}`);
+    }
+    const doc = await run(['doctor', '--json', '--url', url, '--config-dir', dir], []);
+    assert.equal(doc.code, 1);
+    assert.equal(JSON.parse(doc.stdout).workspaces[0].hub_code, 'network_error');
+    assert.equal(redirectFollowed, false);
+  } finally {
+    await new Promise<void>((done) => { server.close(() => done()); server.closeAllConnections(); });
+  }
+});

@@ -7,6 +7,7 @@ import { clipText, jsonBytes, LIST_BYTES, takeWithin } from './bounds.ts';
 import type { Ctx } from './auth.ts';
 import { base64, bytes, hex, hmac, random, unbase64 } from './crypto.ts';
 import { lockActiveCircle, check, found, Problem, reaches, isWebhookTable, type Circle, type Database, type Query, type Token, type WebhookInput } from './model.ts';
+import { findSecret } from './secret-guard.ts';
 import { hasSchemaStatements } from './sql-guard.ts';
 
 export const WEBHOOK_CAP = 20;
@@ -65,7 +66,14 @@ function blockedV6(host: string) {
   const g = v6Groups(host);
   if (!g) return true;
   if ((g[0] & 0xe000) !== 0x2000) return true;
-  return (g[0] === 0x2001 && (g[1] === 0 || g[1] === 0x0db8)) || g[0] === 0x2002;
+  return (
+    (g[0] === 0x2001 && (
+      g[1] === 0 || g[1] === 0x0db8 || (g[1] === 0x0002 && g[2] === 0) ||
+      (g[1] & 0xfff0) === 0x0010 || (g[1] & 0xfff0) === 0x0020
+    )) ||
+    g[0] === 0x2002 ||
+    (g[0] === 0x3fff && (g[1] & 0xf000) === 0)
+  );
 }
 
 /** Fail closed for malformed or non-public IP addresses. */
@@ -321,13 +329,17 @@ type Creator = { user_id: string; token_id: string | null };
 /** Who may delete: the creating token (or, for a human, the creating user), or an admin. */
 export const createdBy = (w: Pick<WebhookRow, 'created_by_token_id' | 'created_by_user_id'>, by: Creator) =>
   by.token_id ? w.created_by_token_id === by.token_id : w.created_by_user_id === by.user_id;
+function redactedOrigin(raw: string) {
+  try { return new URL(raw).origin + '/…'; }
+  catch { return '[redacted]'; }
+}
 // Only the creator sees the full URL (it may carry a receiver token); others see its origin.
 export function formatWebhook(w: WebhookRow, c: Pick<Circle, 'id' | 'slug'> & Partial<Pick<Circle, 'workspace_slug'>>, access: { can_delete: boolean; mine: boolean }) {
   return {
     id: w.id,
     circle: c.slug,
     circle_id: c.id,
-    url: access.mine ? w.url : new URL(w.url).origin + '/…',
+    url: access.mine ? w.url : redactedOrigin(w.url),
     url_redacted: !access.mine,
     tables_filter: w.tables_filter ?? [],
     ignore_self: !!w.ignore_self,
@@ -384,7 +396,7 @@ export async function createWebhook(
   const url = webhookUrl(input.url);
   const filter = input.tables_filter ?? [];
   for (const [index, name] of filter.entries())
-    check(isWebhookTable(name), 400, `tables_filter.${index}: Invalid SQL identifier ${JSON.stringify(name)}`);
+    check(isWebhookTable(name), 400, `tables_filter.${index}: Invalid SQL identifier ${findSecret(name) ? '"[redacted]"' : JSON.stringify(name.slice(0, 80))}`);
   const tables = [...new Set(filter)];
   const present = new Set((tables.length ? await q<{ relname: string }>(
     `SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -398,8 +410,11 @@ export async function createWebhook(
   const rows = await q<Pick<WebhookRow, 'id' | 'url' | 'created_by_user_id'>>(
     'SELECT id,url,created_by_user_id FROM circle_webhooks WHERE circle_id=$1 ORDER BY created_at,id FOR UPDATE', [c.id],
   );
-  const existing = rows.find((w) =>
-    w.created_by_user_id === by.user_id && normalizeWebhookUrl(new URL(w.url)).href === url);
+  const existing = rows.find((w) => {
+    if (w.created_by_user_id !== by.user_id) return false;
+    try { return normalizeWebhookUrl(new URL(w.url)).href === url; }
+    catch { return false; }
+  });
   if (!existing && rows.length >= WEBHOOK_CAP)
     throw new Problem(409, 'This circle already has ' + WEBHOOK_CAP + ' webhooks; delete one first', {
       code: 'webhook_limit',
@@ -441,6 +456,7 @@ export async function createWebhook(
 // request's transaction commits, off the response path (waitUntil), in its own transactions.
 export type CommitEvent = { circle_id: string; commit_id: string; token_id: string | null; user_id: string };
 export async function queueCommitWebhooks(q: Query, outbox: CommitEvent[], events: CommitEvent[], eventDelivery = false) {
+  if (!events.length) return;
   const hooks = await q<{ circle_id: string }>(
     'SELECT DISTINCT circle_id FROM circle_webhooks WHERE circle_id=ANY($1::uuid[]) AND enabled' + (eventDelivery ? ' UNION SELECT circle_id FROM mcp_event_subscriptions WHERE circle_id=ANY($1::uuid[]) AND expires_at>now()' : ''),
     [events.map((event) => event.circle_id)],
@@ -461,9 +477,9 @@ function failedAttempt(w: Target, error: string): Attempt {
 export function scheduleWebhooks(c: Ctx, events: CommitEvent[]) {
   if (!events.length) return;
   const native = c.var.eventTransport ? dispatchEvents(c.var.db,c.var.eventTransport,c.env.SESSION_SECRET,[...new Set(events.map(e=>e.circle_id))]) : Promise.resolve();
-  const task = Promise.all([deliverWebhooks(c.var.db, c.env.SESSION_SECRET, c.var.deliver, events),native]).catch(() =>
-    console.warn('Webhook delivery failed'),
-  );
+  const task = Promise.allSettled([deliverWebhooks(c.var.db, c.env.SESSION_SECRET, c.var.deliver, events), native]).then((settled) => {
+    if (settled.some((r) => r.status === 'rejected')) console.warn('Webhook delivery failed');
+  });
   try {
     c.executionCtx.waitUntil(task);
   } catch {
@@ -541,6 +557,7 @@ async function post(
 }
 
 export async function deliverWebhooks(db: Database, sessionSecret: string, send: Deliver, events: CommitEvent[], now = Date.now) {
+  if (!events.length) return [];
   const deadline = now() + DELIVERY_BUDGET_MS;
   const hasTime = (delay = 0) => now() + delay + TIMEOUT_MS <= deadline;
   const byCircle = new Map<string, CommitEvent[]>();
@@ -582,6 +599,7 @@ export async function deliverWebhooks(db: Database, sessionSecret: string, send:
       !!t &&
       !t.revoked_at &&
       (!t.expires_at || Date.parse(String(t.expires_at)) > now()) &&
+      t.scopes.includes('read') &&
       reaches(t, { id: w.circle_id, workspace_id: w.workspace_id })
     );
   });

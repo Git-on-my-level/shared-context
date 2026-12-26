@@ -138,6 +138,7 @@ export async function createProjection(
   await q('SET LOCAL search_path = ' + quote('r_' + source.schema_name));
   await q('EXPLAIN (COSTS OFF) ' + guarded);
   await q('RESET ROLE');
+  await q('RESET statement_timeout');
 
   // Create the security_barrier view owned by the runtime login, resolving unqualified
   // table/view references strictly against source.schema_name.

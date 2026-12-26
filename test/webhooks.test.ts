@@ -873,3 +873,42 @@ test('on real Postgres (PGlite): commit heads, changes with a tables filter and 
     await pg.close();
   }
 });
+
+test('webhook IPv6 guard blocks benchmarking/ORCHID/RFC9637 ranges, delivery enforces read scope, and errors redact secrets/tolerate bad stored URLs', async () => {
+  for (const ip of ['2001:2::1', '2001:10::1', '2001:20::1', '3fff::1', '3fff:fff::1'])
+    assert.equal(blockedWebhookIp(ip), true, ip);
+  assert.equal(blockedWebhookIp('3fff:1000::1'), false);
+
+  const f = await setup();
+  // Credential-shaped tables_filter values must not be echoed in REST or MCP validation errors.
+  const secret = 'ghp_' + 'aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5';
+  const badFilter = { url: 'https://hooks.example.com/ok', tables_filter: ['bad ' + secret] };
+  const restErr = await f.a('/circles/family/webhooks', 'POST', badFilter, 400);
+  const mcpErr = await json(await f.rpc(f.token.token, 'tools/call', { name: 'webhooks', arguments: { action: 'create', ...badFilter } }));
+  assert.ok(!JSON.stringify(restErr).includes(secret), JSON.stringify(restErr));
+  assert.match(restErr.error, /\[redacted\]/);
+  assert.equal(mcpErr.error.code, -32602);
+  assert.ok(!JSON.stringify(mcpErr).includes(secret), JSON.stringify(mcpErr));
+  assert.match(mcpErr.error.message, /\[redacted\]/);
+
+  // A malformed stored URL row does not break webhooks list (for another user) or create.
+  const created = await f.run('webhooks', { action: 'create', url: 'https://hooks.example.com/live', ignore_self: false });
+  f.sql.prepare('UPDATE circle_webhooks SET url=? WHERE id=?').run('https://bad host/hook', created.webhook.id);
+  const bob = await f.login('bob@example.com');
+  await f.a('/circles/family/members', 'POST', { email: 'bob@example.com', role: 'reader' }, 201);
+  const bobList = await f.api(bob)('/circles/family/webhooks');
+  assert.equal(bobList.webhooks[0].url, '[redacted]');
+  const another = await f.run('webhooks', { action: 'create', url: 'https://hooks.example.com/fresh', ignore_self: false });
+  assert.equal(another.webhook.enabled, true);
+
+  // Delivery must skip webhooks whose creating token no longer has the read scope.
+  const watcher = await f.a('/tokens', 'POST', { label: 'Watcher', scopes: ['read'], allowed_circle_ids: [f.circle.id] }, 201);
+  await f.call(watcher.token, 'webhooks', { action: 'create', url: 'https://hooks.example.com/watcher', ignore_self: false });
+  f.deliveries.length = 0;
+  await f.commit('CREATE TABLE read_scope_before(id int PRIMARY KEY)');
+  assert.ok(f.deliveries.some((d) => d.url === 'https://hooks.example.com/watcher'));
+  f.deliveries.length = 0;
+  f.sql.prepare('UPDATE agent_tokens SET scopes=? WHERE id=?').run(JSON.stringify(['write']), watcher.id);
+  await f.commit('CREATE TABLE read_scope_after(id int PRIMARY KEY)');
+  assert.ok(!f.deliveries.some((d) => d.url === 'https://hooks.example.com/watcher'));
+});

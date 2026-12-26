@@ -638,7 +638,7 @@ test('projection create rejects reserved or blocked view_name identifiers that a
     const token = await owner('/tokens', 'POST', {
       label: 'Publisher', scopes: ['read', 'write'], allowed_circle_ids: [source.id, target.id],
     }, 201);
-    for (const view_name of ['role', 'public', 'only', 'pg_items', 'sc_items']) {
+    for (const view_name of ['role', 'public', 'only', 'pg_items', 'sc_items', 'update', 'delete', 'insert', 'returning']) {
       await owner('/projections', 'POST', {
         source_circle: source.id, target_circle: target.id, view_name, select_sql: 'SELECT 1 AS id',
       }, 400);
