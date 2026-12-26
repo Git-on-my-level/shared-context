@@ -483,3 +483,68 @@ test('Pass 6 md-sync hardening: Store.open uses discover head, Store.commit pres
     await rm(outBase, { recursive: true, force: true });
   }
 });
+
+test('Pass 7 md-sync hardening: Store.pages rejects stalled cursors and Store.download bounds attachment size', async () => {
+  // 1. Store.pages rejects non-advancing/cyclic pagination cursors instead of looping infinitely.
+  let queryCalls = 0;
+  const stalledTransport: Transport = {
+    async call<T>(name: string): Promise<T> {
+      if (name === 'discover') {
+        return { circles: [{ head_commit_id: null, tables: [{ name: 'md_sync_notes', kind: 'table' }] }] } as T;
+      }
+      if (name === 'query') {
+        queryCalls++;
+        return {
+          rows: [{ note_id: crypto.randomUUID(), source_path: 'same.md', sha256: '0'.repeat(64), size_bytes: 0 }],
+          truncated: true,
+        } as T;
+      }
+      throw Error('Unexpected ' + name);
+    },
+    fetch: async () => { throw Error('unexpected fetch'); },
+  };
+  const stalled = new Store(stalledTransport, 'family', 'ns');
+  await stalled.open();
+  await assert.rejects(() => stalled.index(), /pagination cursor did not advance/i);
+  assert.equal(queryCalls, 2);
+
+  // 2. Store.download rejects attachments exceeding 25 MiB via Content-Length or streaming body and cancels the stream.
+  let headerCanceled = false;
+  let streamCanceled = false;
+  let pulls = 0;
+  const makeDownloadStore = (fetchImpl: typeof fetch) => new Store({
+    async call<T>(name: string): Promise<T> {
+      if (name === 'query') return { rows: [{ file_id: crypto.randomUUID(), ready: true }], truncated: false } as T;
+      if (name === 'files') return { download_url: 'https://s3.test/download/big.bin' } as T;
+      throw Error('Unexpected ' + name);
+    },
+    fetch: fetchImpl,
+  }, 'family', 'ns');
+
+  const headerStore = makeDownloadStore(async () => new Response(
+    new ReadableStream({ cancel() { headerCanceled = true; } }),
+    { status: 200, headers: { 'content-length': String(25 * 1024 * 1024 + 1) } },
+  ));
+  await assert.rejects(
+    () => headerStore.attachmentBytes({ source_path: 'big.bin', sha256: '0'.repeat(64), size_bytes: 100 }),
+    /exceeds/,
+  );
+  assert.equal(headerCanceled, true);
+
+  const streamStore = makeDownloadStore(async () => new Response(
+    new ReadableStream({
+      pull(controller) {
+        pulls++;
+        controller.enqueue(new Uint8Array(10 * 1024 * 1024));
+      },
+      cancel() { streamCanceled = true; },
+    }, { highWaterMark: 0 }),
+    { status: 200 },
+  ));
+  await assert.rejects(
+    () => streamStore.attachmentBytes({ source_path: 'stream.bin', sha256: '0'.repeat(64), size_bytes: 100 }),
+    /exceeds/,
+  );
+  assert.equal(streamCanceled, true);
+  assert.equal(pulls, 3, 'download must stop and cancel once 25 MiB is exceeded');
+});

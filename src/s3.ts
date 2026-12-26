@@ -141,7 +141,44 @@ export function storage(config: StorageConfig, clock = () => new Date(), send = 
           void r.body?.cancel().catch(() => undefined);
           return null;
         }
-        return hex(new Uint8Array(await crypto.subtle.digest('SHA-256', await r.arrayBuffer())));
+        const declared = r.headers.get('content-length');
+        if (declared !== null && /^\d+$/.test(declared) && Number(declared) > HASH_MAX_BYTES) {
+          void r.body?.cancel().catch(() => undefined);
+          return null;
+        }
+        let data: Uint8Array<ArrayBuffer>;
+        if (!r.body) {
+          const buf = await r.arrayBuffer();
+          if (buf.byteLength > HASH_MAX_BYTES) return null;
+          data = new Uint8Array(buf);
+        } else {
+          const reader = r.body.getReader();
+          const chunks: Uint8Array[] = [];
+          let total = 0;
+          let finished = false;
+          try {
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) {
+                finished = true;
+                break;
+              }
+              total += value.byteLength;
+              if (total > HASH_MAX_BYTES) return null;
+              chunks.push(value);
+            }
+          } finally {
+            if (!finished) void reader.cancel().catch(() => undefined);
+            else reader.releaseLock();
+          }
+          data = new Uint8Array(total);
+          let offset = 0;
+          for (const chunk of chunks) {
+            data.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
+        }
+        return hex(new Uint8Array(await crypto.subtle.digest('SHA-256', data)));
       } catch {
         return null;
       }
