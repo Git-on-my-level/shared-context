@@ -1853,7 +1853,7 @@ async function inviteModal(preset = {}) {
     emailField.hidden = !emailMode;
     email.required = emailMode;
     maxUses.closest('.field').hidden = emailMode;
-    submit.textContent = emailMode ? 'Create invite' : 'Create link';
+    submit.textContent = emailMode ? 'Send invite' : 'Create link';
   };
   seg.onchange = sync;
   const submit = h('button', { type: 'submit' }, 'Create link');
@@ -1883,12 +1883,15 @@ async function inviteModal(preset = {}) {
   setTimeout(() => (modeEmail.checked ? email : modeLink).focus());
 }
 
-function inviteCreated({ url, invite }, payload, circleNames) {
+function inviteCreated({ url, invite, email_sent, email_status }, payload, circleNames) {
   const ws = state.ws;
   let copied = false;
-  const warn = h('div', { class: 'callout warn', role: 'note' }, icon('alert'), h('span', null, h('strong', null, 'Shown once.'), ' Copy it now — only a hash is stored.'));
+  const sent = !!(payload.email && email_sent);
+  const warn = sent
+    ? h('div', { class: 'callout ok', role: 'status' }, icon('check'), h('span', null, h('strong', null, 'Invite email sent'), ' to ' + payload.email + '. You can also copy the link below as a backup (shown once).'))
+    : h('div', { class: 'callout warn', role: 'note' }, icon('alert'), h('span', null, h('strong', null, 'Shown once.'), payload.email && email_status === 'delivery_failed' ? ' Email delivery failed — copy the link below and share it manually.' : ' Copy it now — only a hash is stored.'));
   const linkField = copyField(url, 'Invite link', {
-    primary: true,
+    primary: !sent,
     onCopied: () => {
       copied = true;
       warn.className = 'callout ok';
@@ -1901,7 +1904,7 @@ function inviteCreated({ url, invite }, payload, circleNames) {
   if (payload.expires_in_days) limits.push('expires in ' + plural(payload.expires_in_days, 'day'));
   if (invite.max_uses) limits.push(plural(invite.max_uses, 'use'));
   const shareRow = h('div', { class: 'share-row' });
-  if (payload.email) {
+  if (payload.email && !sent) {
     const subject = 'Join ' + ws.name + ' on Shared Context';
     const bodyText = 'You are invited to ' + ws.name + '.\n\n' + url + '\n';
     shareRow.append(h('a', { class: 'button secondary', href: 'mailto:' + enc(payload.email) + '?subject=' + enc(subject) + '&body=' + enc(bodyText) }, icon('mail'), 'Open email draft'));
@@ -1910,7 +1913,7 @@ function inviteCreated({ url, invite }, payload, circleNames) {
     shareRow.append(btn([icon('share'), 'Share…'], () => navigator.share({ title: 'Join ' + ws.name, url }).catch(() => {}), 'secondary'));
   }
   openModal({
-    title: 'Invite link ready',
+    title: sent ? 'Invite sent' : 'Invite link ready',
     size: 'md',
     body: [
       h('div', { class: 'reveal' }, h('div', { class: 'reveal-icon' }, icon(payload.email ? 'mail' : 'link')), h('div', null, h('strong', { class: 'truncate', title: payload.email || '' }, payload.email ? 'For ' + payload.email : 'Anyone with the link can join'), h('small', null, summary.join(' · ') + (limits.length ? ' · ' + limits.join(', ') : '')))),
@@ -2707,7 +2710,9 @@ async function copyPending(pending) {
     return false;
   }
 }
-const ACCESS = { write: 'Read & write', read: 'Read only' };
+const ACCESS = { write: 'Read & write', read: 'Read only', admin: 'Admin' };
+const scopesFor = (level) => (level === 'admin' ? ['read', 'write', 'admin'] : level === 'write' ? ['read', 'write'] : ['read']);
+const levelOf = (s) => (s.includes('admin') ? 'admin' : s.includes('write') ? 'write' : 'read');
 // The quick start is the one primary action on the Agents page: pick what the agent may touch,
 // copy one prompt, paste it into the agent. The button itself confirms the copy; a single quiet
 // line says when the code inside stops working. Nothing else repeats it.
@@ -2717,8 +2722,24 @@ function quickStartCard() {
   const options = { '': 'Entire workspace' };
   for (const c of circles) options[c.id] = c.name;
   const scope = selectEl('prompt-scope', options, '');
-  const access = choiceField('Permission', 'prompt-access', ACCESS, 'write');
+  const wsAdmin = typeof isAdmin === 'function' ? isAdmin() : false;
+  const accessOptions = wsAdmin || circles.some((c) => c.role === 'owner')
+    ? { write: ACCESS.write, read: ACCESS.read, admin: ACCESS.admin }
+    : { write: ACCESS.write, read: ACCESS.read };
+  const access = choiceField('Permission', 'prompt-access', accessOptions, 'write');
   const chosen = () => circles.find((c) => c.id === scope.value) || null;
+  const syncAdminOption = () => {
+    const adminInput = access.querySelector('input[value="admin"]');
+    if (!adminInput) return;
+    const c = chosen();
+    const ok = c ? (wsAdmin || c.role === 'owner') : wsAdmin;
+    adminInput.disabled = !ok;
+    if (!ok && adminInput.checked) {
+      const writeInput = access.querySelector('input[value="write"]');
+      if (writeInput) writeInput.checked = true;
+    }
+  };
+  syncAdminOption();
   const handle = workspaceHandle(ws.slug, state.workspaces.map((w) => w.slug));
   const promptText = (bootstrap, circle) => buildPrompt({ origin: location.origin, workspaceName: ws.name, workspaceSlug: handle, circle, bootstrap });
   const preview = h('pre', { class: 'prompt-preview', tabindex: '0', 'aria-label': 'Setup prompt preview' });
@@ -2742,6 +2763,7 @@ function quickStartCard() {
     return ++generation;
   };
   scope.onchange = access.onchange = () => {
+    syncAdminOption();
     retire();
     render();
   };
@@ -2758,7 +2780,8 @@ function quickStartCard() {
       const mine = retire();
       // Read the selection once. The request and the prompt both use this snapshot.
       const circle = chosen();
-      const scopes = access.querySelector('input:checked').value === 'read' ? ['read'] : ['read', 'write'];
+      const level = access.querySelector('input:checked').value;
+      const scopes = level === 'admin' ? ['read', 'write', 'admin'] : level === 'write' ? ['read', 'write'] : ['read'];
       const controls = [scope, access, ...buttons];
       controls.forEach((x) => (x.disabled = true));
       b.setAttribute('aria-busy', 'true');
@@ -2879,7 +2902,7 @@ function tokenScope(t) {
 }
 function tokenRow(t) {
   const expired = t.expires_at && Date.parse(t.expires_at) < Date.now();
-  const meta = [tokenScope(t), t.scopes.includes('write') ? ACCESS.write : ACCESS.read];
+  const meta = [tokenScope(t), ACCESS[levelOf(t.scopes)]];
   meta.push(t.last_used_at ? 'Used ' + relTime(t.last_used_at) : 'Not used yet');
   const seen = [t.last_host && 'on ' + t.last_host, t.last_client && 'via ' + t.last_client].filter(Boolean).join(' ');
   if (seen) meta.push(seen);
@@ -2988,8 +3011,38 @@ function rotateToken(t) {
   });
 }
 // Change what a token can reach or do without minting a new secret: the agent keeps its file.
+function syncGrantAdmin(perm, kind, picker, circles) {
+  const adminInput = perm.querySelector('input[value="admin"]');
+  if (!adminInput) return;
+  const whole = kind.querySelector('input:checked')?.value === 'workspace';
+  let ok = false;
+  if (whole) ok = isAdmin();
+  else {
+    const selected = [...picker.querySelectorAll('input[name="circles"]:checked')].map((x) => x.value);
+    const byId = new Map(circles.map((c) => [c.id, c]));
+    ok = selected.length > 0 && selected.every((id) => isAdmin() || byId.get(id)?.role === 'owner');
+  }
+  adminInput.disabled = !ok;
+  if (!ok && adminInput.checked) {
+    const fallback = perm.querySelector('input[value="write"]');
+    if (fallback) fallback.checked = true;
+  }
+}
+
 function editAccess(t) {
-  const { kind, picker, sync, grant } = grantFields(t);
+  const { circles, kind, picker, sync, grant } = grantFields(t);
+  const canAdmin = isAdmin() || circles.some((c) => c.role === 'owner') || t.scopes.includes('admin');
+  const scopeOptions = canAdmin
+    ? { read: 'Read only', write: 'Read & write', admin: 'Admin' }
+    : { read: 'Read only', write: 'Read & write' };
+  const perm = choiceField('Permission', 'scope', scopeOptions, levelOf(t.scopes));
+  if (canAdmin) perm.append(h('small', { class: 'hint' }, 'Admin agents can mint read/write setup codes, manage DDL locks, archive circles, and decide proposals.'));
+  const syncAll = () => {
+    sync();
+    syncGrantAdmin(perm, kind, picker, circles);
+  };
+  kind.onchange = syncAll;
+  picker.onchange = syncAll;
   openModal({
     title: 'Edit access for ' + t.label,
     size: 'md',
@@ -2997,13 +3050,13 @@ function editAccess(t) {
       h('p', { class: 'modal-text' }, 'The token and its expiry stay the same. The change applies to the agent’s next request.'),
       kind,
       picker,
-      choiceField('Permission', 'scope', { read: 'Read only', write: 'Read & write' }, t.scopes.includes('write') ? 'write' : 'read'),
+      perm,
     ],
     footer: footer('Cancel', 'Save access'),
     onSubmit: async (data) => {
       await api('tokens/' + enc(t.id), 'PATCH', {
         ...grant(data).body,
-        scopes: data.get('scope') === 'read' ? ['read'] : ['read', 'write'],
+        scopes: scopesFor(data.get('scope')),
       });
       modalBusy = false;
       closeModal();
@@ -3011,7 +3064,7 @@ function editAccess(t) {
       route();
     },
   });
-  sync();
+  syncAll();
 }
 
 // Manual tokens for agents that take a bearer token by hand. Same grant model as the quick start:
@@ -3045,8 +3098,18 @@ function grantFields(preset) {
 }
 
 function mintToken() {
-  const { kind, picker, sync, grant: readGrant } = grantFields(null);
+  const { circles, kind, picker, sync, grant: readGrant } = grantFields(null);
   const expires = selectEl('expires', { '': 'Never', 7: 'In 7 days', 30: 'In 30 days', 90: 'In 90 days' }, '');
+  const scopeOptions = isAdmin() || circles.some((c) => c.role === 'owner')
+    ? { read: 'Read only', write: 'Read & write', admin: 'Admin' }
+    : { read: 'Read only', write: 'Read & write' };
+  const perm = choiceField('Permission', 'scope', scopeOptions, 'read');
+  const syncAll = () => {
+    sync();
+    syncGrantAdmin(perm, kind, picker, circles);
+  };
+  kind.onchange = syncAll;
+  picker.onchange = syncAll;
   openModal({
     title: 'New token',
     size: 'md',
@@ -3054,7 +3117,7 @@ function mintToken() {
       field('Name', input('label', { required: true, maxlength: 80, placeholder: 'Claude on my laptop', autofocus: true })),
       kind,
       picker,
-      h('div', { class: 'grid-2 stack' }, choiceField('Permission', 'scope', { read: 'Read only', write: 'Read & write' }, 'read'), field('Expires', expires)),
+      h('div', { class: 'grid-2 stack' }, perm, field('Expires', expires)),
     ],
     footer: footer('Cancel', 'Create token'),
     onSubmit: async (data) => {
@@ -3063,7 +3126,7 @@ function mintToken() {
       const { token } = await api('tokens', 'POST', {
         label: data.get('label').trim(),
         ...reach,
-        scopes: data.get('scope') === 'read' ? ['read'] : ['read', 'write'],
+        scopes: scopesFor(data.get('scope')),
         expires_at: days ? new Date(Date.now() + days * 86400000).toISOString() : null,
       });
       modalBusy = false;
@@ -3084,7 +3147,7 @@ function mintToken() {
       dialog.querySelector('.copy-btn').focus();
     },
   });
-  sync();
+  syncAll();
 }
 
 /* ---------- invite landing (/invite/:token) ---------- */

@@ -79,7 +79,8 @@ export async function propose(db: Store, p: Principal, input: z.output<typeof pr
   const chosen = input.workspace === undefined ? reachable : reachable.filter(w => w.slug === input.workspace);
   check(input.workspace === undefined || chosen.length, 403, 'Workspace access required');
   if (input.action === 'list') {
-    const admins = agent ? [] : chosen.filter(w => w.role !== 'member').map(w => w.id);
+    const admins = (!agent || (agent.scopes.includes('admin') && agent.workspace_id !== null))
+      ? chosen.filter(w => w.role !== 'member').map(w => w.id) : [];
     if (chosen.length === 1) usage.workspace_id = chosen[0].id;
     return listProposals(db, p.user.id, chosen.map(w => w.id), admins, circles.map(c => c.id),
       input.status, input.limit, input.offset);
@@ -128,7 +129,9 @@ export async function decideProposal(db: Store, p: Principal, id: string, action
   if (action === 'approve' && proposal.kind === 'create_circle') {
     const seeds = [{ sql: seedSql(templates.starter), message: 'Add the built-in files table' }];
     if (proposal.seed_sql) seeds.push({ sql: proposal.seed_sql, message: 'Seed from approved circle proposal' });
-    const circle = await provisionCircle(db, p, w.id, { ...proposal, explicitSlug: false, allow_agent_ddl: false }, seeds);
+    // Provisioning a newly approved circle runs as the approving human's authority so initial
+    // table seeding succeeds even when an admin-scoped agent approves a proposal.
+    const circle = await provisionCircle(db, { user: p.user }, w.id, { ...proposal, explicitSlug: false, allow_agent_ddl: false }, seeds);
     created = circle.id;
   } else if (action === 'approve') {
     await lockActiveCircle(db.query, proposal.circle_id);

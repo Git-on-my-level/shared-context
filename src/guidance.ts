@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-26.4',
+    date: '2026-12-26',
+    title: 'Admin agent scope, automatic email invites, and unlocked DDL by default',
+    summary: 'Workspace owners/admins and circle owners can grant an opt-in admin scope (["read","write","admin"]) to trusted agents. Admin-scoped tokens unlock the admin tool to mint 10-minute read/write setup codes for other agents (never admin), list/revoke non-admin tokens, toggle allow_agent_ddl, archive/unarchive circles, and approve/decline workspace proposals. New circles start with allow_agent_ddl unlocked (locking is opt-in), and email-bound workspace invites send transactional invite emails automatically when Email Sending is configured.',
+  },
+  {
     version: '2026-12-26.3',
     date: '2026-12-26',
     title: 'Core and CLI hardening',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-23',
     title: 'Webhook authentication and retries',
     summary: 'Signed circle webhooks can send an optional sealed auth_header such as Authorization. Transient delivery failures get up to three attempts with the same delivery ID. The agent guide shows how to poll from scheduled runs or receive a signed webhook.',
-  },
-  {
-    version: '2026-12-23.1',
-    date: '2026-12-23',
-    title: 'Live guidance and thin setup prompts',
-    summary: 'Setup and reconnect prompts now point to MCP initialize, discover and the live /agents.md guide. Read the guide each session and save only a pointer. /agents.md lists the working rules. Discover, initialize, /agents.md and /llms.txt now show the guidance version and changelog.',
   },
 ] as const;
 

@@ -68,7 +68,7 @@ function mcp(dev: Dev, token: string) {
 test('dev:local boots with real migrations, local sign-in and seeded personas', async () => {
   const dev = await startDevServer({ port: 0, quiet: true });
   try {
-    assert.deepEqual(dev.applied, ['001_init.sql', '002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql', '004_workspace_tokens.sql', '005_token_seen.sql', '006_projections.sql', '007_webhooks.sql', '008_table_activity.sql', '009_concurrent_commit_seq.sql', '010_membership_root.sql', '011_token_history_rotation.sql', '012_workspace_slugs_archive.sql', '013_session_epoch.sql', '014_proposals_trash.sql', '015_mcp_events.sql', '016_webhook_auth_header.sql']);
+    assert.deepEqual(dev.applied, ['001_init.sql', '002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql', '004_workspace_tokens.sql', '005_token_seen.sql', '006_projections.sql', '007_webhooks.sql', '008_table_activity.sql', '009_concurrent_commit_seq.sql', '010_membership_root.sql', '011_token_history_rotation.sql', '012_workspace_slugs_archive.sql', '013_session_epoch.sql', '014_proposals_trash.sql', '015_mcp_events.sql', '016_webhook_auth_header.sql', '017_admin_agent_scope.sql']);
     assert.ok(dev.bootMs < 30000);
     const { rows } = await dev.pg.query<{ n: number }>(
       "SELECT count(*)::int AS n FROM pg_roles WHERE rolname='shared_context_sql_exec'",
@@ -114,7 +114,7 @@ test('dev:local persists Postgres and files across restarts', async () => {
     await dev.close();
     dev = await startDevServer({ port: 0, quiet: true, pgDir: join(dir, 'pg'), s3Dir: join(dir, 's3') });
     try {
-      assert.deepEqual(dev.applied, ['002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql', '004_workspace_tokens.sql', '005_token_seen.sql', '006_projections.sql', '007_webhooks.sql', '008_table_activity.sql', '009_concurrent_commit_seq.sql', '010_membership_root.sql', '011_token_history_rotation.sql', '012_workspace_slugs_archive.sql', '013_session_epoch.sql', '014_proposals_trash.sql', '015_mcp_events.sql', '016_webhook_auth_header.sql']);
+      assert.deepEqual(dev.applied, ['002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql', '004_workspace_tokens.sql', '005_token_seen.sql', '006_projections.sql', '007_webhooks.sql', '008_table_activity.sql', '009_concurrent_commit_seq.sql', '010_membership_root.sql', '011_token_history_rotation.sql', '012_workspace_slugs_archive.sql', '013_session_epoch.sql', '014_proposals_trash.sql', '015_mcp_events.sql', '016_webhook_auth_header.sql', '017_admin_agent_scope.sql']);
       assert.equal(dev.seeded, undefined);
       const { rows } = await dev.pg.query<{ n: number }>('SELECT count(*)::int AS n FROM circles');
       assert.equal(rows[0].n, 2);
@@ -140,7 +140,7 @@ test('agent flows over real HTTP: MCP tools, SQL history, files, usage and error
     const init = await agent.rpc('initialize', { protocolVersion: '2025-06-18' });
     assert.equal(init.body.result.protocolVersion, '2025-06-18');
     const tools = (await agent.rpc('tools/list')).body.result.tools.map((t: { name: string }) => t.name);
-    assert.deepEqual(tools, ['discover', 'query', 'commit', 'history', 'proposals', 'files', 'projections', 'changes', 'webhooks']);
+    assert.deepEqual(tools, ['discover', 'query', 'commit', 'history', 'proposals', 'files', 'projections', 'changes', 'webhooks', 'admin']);
     const found = await agent.call('discover', {});
     assert.deepEqual(found.circles.map((c: { slug: string }) => c.slug), ['family']);
     const first = await agent.call('commit', {
@@ -361,8 +361,7 @@ test('real Postgres: a workspace-wide setup code works at zero circles and follo
     const { circle } = await owner('/workspaces/' + workspace.slug + '/circles', 'POST', { name: 'Product', description: 'Omi facts' }, 201);
     const found = (await agent.call('discover', {})).circles;
     assert.deepEqual(found.map((c: { slug: string }) => c.slug), ['product']);
-    assert.equal(found[0].allow_agent_ddl, false);
-    await owner('/circles/' + circle.id, 'PATCH', { allow_agent_ddl: true });
+    assert.equal(found[0].allow_agent_ddl, true);
     assert.deepEqual(found[0].tables.map((t: { name: string }) => t.name).filter((n: string) => n !== '_commits'), ['files']);
     const wrote = await agent.call('commit', {
       circle: 'product', expected_head: circle.head_commit_id, message: 'Shape',

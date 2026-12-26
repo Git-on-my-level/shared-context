@@ -9,7 +9,7 @@ test('every starter statement passes the SQL guard unchanged in meaning and is D
     const t = templates[name];
     if (name === 'starter') {
       assert.deepEqual(t.tables, ['files']);
-      assert.equal(t.allow_agent_ddl, false);
+      assert.equal(t.allow_agent_ddl, true);
       assert.equal(t.description, '');
       assert.equal(guardCommit(seedSql(t)).length, 1);
       continue;
@@ -28,7 +28,7 @@ test('every starter statement passes the SQL guard unchanged in meaning and is D
     assert.deepEqual([...t.tables, ...t.views].sort(), plan.map((s) => s.table).sort());
     for (const s of t.statements) assert.equal(guardCommit(s).length, 1, s);
     assert.ok(!/\breferences\b|\bowner\b/i.test(seedSql(t)), 'no REFERENCES or reserved owner column');
-    assert.equal(t.allow_agent_ddl, false);
+    assert.equal(t.allow_agent_ddl, true);
     const lines = t.description.split('\n');
     assert.match(lines.find((line) => line.includes('allow_agent_ddl')) ?? '',
       /^\d+\. When discover shows allow_agent_ddl: false the schema is locked/);
@@ -73,16 +73,16 @@ test('circle creation seeds each template in one audited commit and lists templa
   }
   // Explicit settings win over template defaults; unknown templates are rejected.
   const custom = await a('/circles', 'POST',
-    { name: 'Custom', template: 'core', description: 'Ours', allow_agent_ddl: true }, 201);
+    { name: 'Custom', template: 'core', description: 'Ours', allow_agent_ddl: false }, 201);
   assert.equal(custom.circle.description, 'Ours');
-  assert.equal(custom.circle.allow_agent_ddl, true);
+  assert.equal(custom.circle.allow_agent_ddl, false);
   await a('/circles', 'POST', { name: 'Bad', template: 'notes' }, 400);
 });
 
 test('allow_agent_ddl=false blocks agent DDL but not DML, queries, humans seeding or toggled DDL', async () => {
   const f = fixture();
   const a = f.api(await f.login());
-  const { circle } = await a('/circles', 'POST', { name: 'Team', slug: 'team', template: 'core' }, 201);
+  const { circle } = await a('/circles', 'POST', { name: 'Team', slug: 'team', template: 'core', allow_agent_ddl: false }, 201);
   const token = await a('/tokens', 'POST',
     { label: 'Agent', scopes: ['read', 'write'], allowed_circle_ids: [circle.id] }, 201);
   const run = (name: string, args: object, status = 200) => f.call(token.token, name, args, status);

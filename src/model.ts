@@ -396,7 +396,7 @@ export type WebhookAction =
   | { action: 'list'; circle?: string }
   | ({ action: 'create'; circle?: string } & WebhookInput)
   | { action: 'delete'; circle?: string; webhook_id: string };
-export const scopes = z
+export const delegatedScopes = z
   .array(z.enum(['read', 'write']))
   .min(1)
   .max(2)
@@ -404,6 +404,70 @@ export const scopes = z
     (v) => v.includes('read') && new Set(v).size === v.length,
     'Include read and use unique scopes',
   );
+export const scopes = z
+  .array(z.enum(['read', 'write', 'admin']))
+  .min(1)
+  .max(3)
+  .refine(
+    (v) => v.includes('read') && (!v.includes('admin') || v.includes('write')) && new Set(v).size === v.length,
+    'Include read (and write when granting admin) with unique scopes',
+  );
+const adminFields = {
+  mint_setup_code: ['label', 'scopes', 'workspace', 'circles', 'expires_at'],
+  list_tokens: ['workspace'],
+  revoke_token: ['token_id'],
+  set_circle_ddl: ['circle', 'allow_agent_ddl'],
+  archive_circle: ['circle'],
+  unarchive_circle: ['circle'],
+  decide_proposal: ['proposal_id', 'decision'],
+} as const;
+export const adminInput = z
+  .strictObject({
+    action: z.enum([
+      'mint_setup_code',
+      'list_tokens',
+      'revoke_token',
+      'set_circle_ddl',
+      'archive_circle',
+      'unarchive_circle',
+      'decide_proposal',
+    ]),
+    label: tokenLabel.min(1).max(80).optional(),
+    scopes: delegatedScopes.optional(),
+    workspace: slug.optional(),
+    circles: z.array(circleKey).min(1).max(100).optional(),
+    expires_at: z.iso.datetime({ offset: true }).nullable().optional(),
+    token_id: id.optional(),
+    circle: circleKey.optional(),
+    allow_agent_ddl: z.boolean().optional(),
+    proposal_id: id.optional(),
+    decision: z.enum(['approve', 'decline']).optional(),
+  })
+  .superRefine((v, ctx) => {
+    const allowed: readonly string[] = adminFields[v.action];
+    for (const key of Object.keys(v) as (keyof typeof v)[]) {
+      if (key !== 'action' && v[key] !== undefined && !allowed.includes(key))
+        ctx.addIssue({ code: 'custom', path: [key], message: 'Field is unavailable for this action' });
+    }
+    if (v.action === 'mint_setup_code') {
+      if (v.label === undefined) ctx.addIssue({ code: 'custom', path: ['label'], message: 'Required' });
+      const hasWs = v.workspace !== undefined;
+      const hasCircles = v.circles !== undefined && v.circles.length > 0;
+      if (hasWs === hasCircles)
+        ctx.addIssue({ code: 'custom', path: ['workspace'], message: 'Supply either workspace or circles, not both' });
+    } else if (v.action === 'revoke_token') {
+      if (v.token_id === undefined) ctx.addIssue({ code: 'custom', path: ['token_id'], message: 'Required' });
+    } else if (v.action === 'set_circle_ddl') {
+      if (v.circle === undefined) ctx.addIssue({ code: 'custom', path: ['circle'], message: 'Required' });
+      if (v.allow_agent_ddl === undefined) ctx.addIssue({ code: 'custom', path: ['allow_agent_ddl'], message: 'Required' });
+    } else if (v.action === 'archive_circle' || v.action === 'unarchive_circle') {
+      if (v.circle === undefined) ctx.addIssue({ code: 'custom', path: ['circle'], message: 'Required' });
+    } else if (v.action === 'decide_proposal') {
+      if (v.proposal_id === undefined) ctx.addIssue({ code: 'custom', path: ['proposal_id'], message: 'Required' });
+      if (v.decision === undefined) ctx.addIssue({ code: 'custom', path: ['decision'], message: 'Required' });
+    }
+  });
+export type AdminAction = z.output<typeof adminInput>;
 export const validGrantReach = (grant: { workspace_id: string | null; allowed_circle_ids: string[] }) =>
   (grant.workspace_id === null) === (grant.allowed_circle_ids.length > 0);
 export const grantReachError = 'Select circles or a whole workspace, not both';

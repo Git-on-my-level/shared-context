@@ -9,6 +9,7 @@ import {
   WEBHOOK_CAP, type CommitEvent,
 } from './webhooks.ts';
 import { createInvite, listInvites, preview, redeem } from './invites.ts';
+import { sendInviteEmail } from './email.ts';
 import { lockMembership, offboard, offboardCircle, revokePendingInvites } from './offboard.ts';
 import { createWorkspace, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
 import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
@@ -764,8 +765,39 @@ export function api(app: Hono<Bindings>) {
     return remove ? { ok: true } : { member };
   }));
   app.get(invites, scoped((c, db, _, w) => listInvites(db, w, adminPage.parse(c.req.query()))));
-  app.post(invites, scoped(async (c, db, p, w) =>
-    createInvite(db, w, p.user, inviteInput.parse(await c.req.json()), c.env.APP_ORIGIN), true, 201));
+  app.post(invites, async (c) => {
+    const { created, workspaceName, circleNames, inviter, p } = await c.var.db.transaction(async (db) => {
+      const p = await human(c, db);
+      const w = await workspace(db, p.user, slug.parse(c.req.param('slug')));
+      const created = await createInvite(db, w, p.user, inviteInput.parse(await c.req.json()), c.env.APP_ORIGIN);
+      const circleNames = created.invite.circle_ids.length
+        ? (await db.query<{ name: string }>(
+            'SELECT name FROM circles WHERE workspace_id=$1 AND id=ANY($2::uuid[]) ORDER BY name,id',
+            [w.id, created.invite.circle_ids],
+          )).map((r) => r.name)
+        : [];
+      c.var.usage.workspace_id = w.id;
+      return { created, workspaceName: w.name, circleNames, inviter: p.user, p };
+    });
+    scheduleUsage(c, p);
+    if (!created.invite.email) return c.json(created, 201);
+    const delivery = await sendInviteEmail(c.env, {
+      to: created.invite.email,
+      inviterName: inviter.display_name,
+      inviterEmail: inviter.email,
+      workspaceName,
+      workspaceRole: created.invite.workspace_role,
+      circleNames,
+      circleRole: created.invite.circle_role,
+      url: created.url,
+      expiresAt: created.invite.expires_at,
+    });
+    return c.json({
+      ...created,
+      email_sent: delivery.sent,
+      ...(!delivery.sent ? { email_status: delivery.reason } : {}),
+    }, 201);
+  });
   app.delete(invites + '/:id', scoped(async (c, db, _, w) => {
     found((await db.query(
       'UPDATE invites SET revoked_at=coalesce(revoked_at,now()) WHERE workspace_id=$1 AND id=$2 RETURNING id',
