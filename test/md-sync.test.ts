@@ -386,3 +386,100 @@ test('sc-md-sync reports missing and non-directory roots as usage errors', async
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('Pass 6 md-sync hardening: Store.open uses discover head, Store.commit preserves head on skipped commits, and exportVault rejects path-prefix collisions upfront', async () => {
+  // 1. Store.open reads authoritative head_commit_id and schema existence via discover,
+  // and Store.commit preserves head when a no-op commit is skipped (commit_id: null).
+  const head1 = crypto.randomUUID();
+  const head2 = crypto.randomUUID();
+  const seenCalls: { name: string; args: Record<string, unknown> }[] = [];
+  const transport: Transport = {
+    async call<T>(name: string, args: Record<string, unknown>): Promise<T> {
+      seenCalls.push({ name, args });
+      if (name === 'discover') {
+        return { circles: [{ head_commit_id: head1, tables: [{ name: 'md_sync_notes', kind: 'table' }] }] } as T;
+      }
+      if (name === 'commit' && args.message === 'No-op') {
+        assert.equal(args.expected_head, head1);
+        return { skipped: true, commit_id: null, head: 3, head_commit_id: head1 } as T;
+      }
+      if (name === 'commit' && args.message === 'Next') {
+        assert.equal(args.expected_head, head1);
+        return { commit_id: head2, head: 4 } as T;
+      }
+      throw Error('Unexpected call ' + name);
+    },
+    fetch: async () => { throw Error('unexpected fetch'); },
+  };
+  const store = new Store(transport, 'family', 'ns');
+  await store.open();
+  assert.equal(store.head, head1);
+  assert.equal(store.exists, true);
+  assert.deepEqual(seenCalls.map((c) => c.name), ['discover']);
+
+  await store.commit('No-op', 'INSERT INTO md_sync_note_chunks VALUES (1) ON CONFLICT DO NOTHING');
+  assert.equal(store.head, head1, 'skipped commit must not wipe store.head to null');
+  await store.commit('Next', 'INSERT INTO md_sync_notes VALUES (1)');
+  assert.equal(store.head, head2);
+
+  // 2. exportVault rejects file-vs-directory path-prefix collisions upfront (before downloading any bytes).
+  const outBase = await mkdtemp(join(tmpdir(), 'sc-md-export-collision-'));
+  try {
+    for (const paths of [['notes', 'notes/a.md'], ['notes/a.md', 'notes']]) {
+      let fetchedChunks = false;
+      const collideTransport: Transport = {
+        async call<T>(name: string, args: Record<string, unknown>): Promise<T> {
+          if (name === 'discover') {
+            return { circles: [{ head_commit_id: head1, tables: [{ name: 'md_sync_notes', kind: 'table' }] }] } as T;
+          }
+          if (name === 'query') {
+            const sql = String(args.sql);
+            if (sql.includes('FROM md_sync_notes')) {
+              return {
+                rows: paths.map((source_path) => ({
+                  note_id: crypto.randomUUID(), source_path, sha256: '0'.repeat(64), size_bytes: 0,
+                })),
+                truncated: false,
+              } as T;
+            }
+            if (sql.includes('FROM md_sync_note_chunks')) fetchedChunks = true;
+            return { rows: [], truncated: false } as T;
+          }
+          throw Error('Unexpected call ' + name);
+        },
+        fetch: async () => { throw Error('unexpected fetch'); },
+      };
+      await assert.rejects(
+        () => exportVault({ transport: collideTransport, circle: 'family', namespace: 'ns', output: join(outBase, 'out') }),
+        /Unsafe or duplicate export path/,
+      );
+      assert.equal(fetchedChunks, false, 'collision must fail before downloading note bytes');
+    }
+
+    if (process.platform === 'darwin' || process.platform === 'win32') {
+      const nfcTransport: Transport = {
+        async call<T>(name: string, args: Record<string, unknown>): Promise<T> {
+          if (name === 'discover') {
+            return { circles: [{ head_commit_id: head1, tables: [{ name: 'md_sync_notes', kind: 'table' }] }] } as T;
+          }
+          if (name === 'query' && String(args.sql).includes('FROM md_sync_notes')) {
+            return {
+              rows: ['Cafe\u0301.md', 'Caf\u00e9.md'].map((source_path) => ({
+                note_id: crypto.randomUUID(), source_path, sha256: '0'.repeat(64), size_bytes: 0,
+              })),
+              truncated: false,
+            } as T;
+          }
+          return { rows: [], truncated: false } as T;
+        },
+        fetch: async () => { throw Error('unexpected fetch'); },
+      };
+      await assert.rejects(
+        () => exportVault({ transport: nfcTransport, circle: 'family', namespace: 'ns', output: join(outBase, 'nfc') }),
+        /Unsafe or duplicate export path/,
+      );
+    }
+  } finally {
+    await rm(outBase, { recursive: true, force: true });
+  }
+});

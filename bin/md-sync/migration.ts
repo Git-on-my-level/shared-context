@@ -155,11 +155,22 @@ export async function exportVault(options: Scope & { output: string }) {
   const store = await connect(options);
   const { notes, attachments } = await store.index();
   const files = [...notes, ...attachments].sort((a, b) => a.source_path.localeCompare(b.source_path));
+  const foldExport = (value: string) =>
+    process.platform === 'win32' || process.platform === 'darwin'
+      ? value.normalize('NFC').toLowerCase()
+      : value;
   const used = new Set<string>();
+  const dirs = new Set<string>();
   for (const file of files) {
     const path = file.source_path;
-    const key = process.platform === 'win32' || process.platform === 'darwin' ? path.toLowerCase() : path;
-    if (!safeRelative(path) || used.has(key)) throw Error('Unsafe or duplicate export path: ' + path);
+    const key = foldExport(path);
+    if (!safeRelative(path) || used.has(key) || dirs.has(key)) throw Error('Unsafe or duplicate export path: ' + path);
+    const parts = key.split('/');
+    for (let i = 1; i < parts.length; i++) {
+      const parent = parts.slice(0, i).join('/');
+      if (used.has(parent)) throw Error('Unsafe or duplicate export path: ' + path);
+      dirs.add(parent);
+    }
     used.add(key);
   }
 

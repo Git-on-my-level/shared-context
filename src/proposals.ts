@@ -40,7 +40,7 @@ export async function listProposals(
   db: Store, userId: string, workspaceIds: string[], adminIds: string[], circleIds: string[],
   filter: z.infer<typeof status> = 'pending', limit = 50, offset = 0,
 ) {
-  if (!workspaceIds.length) return { proposals: [] };
+  if (!workspaceIds.length) return { proposals: [], untrusted_content: true };
   const rows = await db.query(
     `SELECT p.id,p.workspace_id,w.slug AS workspace_slug,p.kind,p.circle_id,
       c.name AS circle_name,c.slug AS circle_slug,p.name,p.slug,p.description,
@@ -94,7 +94,13 @@ export async function propose(db: Store, p: Principal, input: z.output<typeof pr
   usage.circle_id = circle?.id;
   const id = crypto.randomUUID();
   const handle = input.name ? makeSlug(input.name, 'circle-' + id.slice(0, 8)) : null;
-  if (input.seed_sql) guardCommit(input.seed_sql);
+  if (input.seed_sql) {
+    const guarded = guardCommit(input.seed_sql);
+    for (const step of guarded) {
+      const unquoted = step.sql.replace(/'(?:''|[^'])*'/g, "''");
+      check(!/\$\d+\b/.test(unquoted), 400, 'Proposal seed_sql cannot use $1 parameters; use literal values');
+    }
+  }
   const [proposal] = await db.query(
     `INSERT INTO circle_proposals(id,workspace_id,kind,circle_id,name,slug,description,seed_sql,
       proposed_by_user_id,proposed_by_token_id,proposed_by_label)

@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, hostname, platform } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
@@ -477,7 +477,7 @@ export function isTokenWellFormed(token) {
 
 // Strip exact secret token values (and unremembered well-formed hub tokens) in one pass
 // without altering unrelated short identifiers or truncating.
-function redactExactSecrets(text, ...secrets) {
+export function redactExactSecrets(text, ...secrets) {
   let out = typeof text === 'string' ? text : String(text ?? '');
   const list = [...new Set(secrets.filter((s) => typeof s === 'string' && s))].sort((a, b) => b.length - a.length);
   if (list.length) {
@@ -616,7 +616,7 @@ async function runStatus(args, { home = homedir(), env = process.env, fetchImpl 
   files.sort();
   const workspaces = [];
   for (const path of files) {
-    const handle = handleFromFile(path.split('/').pop());
+    const handle = handleFromFile(basename(path));
     let token = null;
     let readError = null;
     try { token = readFileSync(path, 'utf8').trim(); }

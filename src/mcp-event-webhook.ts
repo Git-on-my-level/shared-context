@@ -3,7 +3,7 @@
 // pin that address, preserve TLS hostname verification, and reject redirects.
 import { z } from 'zod';
 import { hash, hmac, random } from './crypto.ts';
-import { check, Problem, reaches, type Principal, type Store, type Database } from './model.ts';
+import { check, lockActiveCircle, Problem, reaches, type Principal, type Store, type Database } from './model.ts';
 import { openSecret, sealSecret, webhookUrl, type Deliver } from './webhooks.ts';
 import { encodeEvent, eventOccurrence, type EventProfile, callbackErrorCode } from './mcp-event-core.ts';
 
@@ -82,11 +82,13 @@ export async function subscribe(db:Store,p:Principal,send:VerifiedEventTransport
   const id=await subId(agent.id,profile,url,s.name,s.arguments);
   // Serialize creation for a circle and enforce a bounded number of subscriptions.
   await db.query('SELECT pg_advisory_xact_lock(hashtext($1))',['mcp_events:'+circle.id]);
+  await lockActiveCircle(db.query,circle.id);
   await db.query('DELETE FROM mcp_event_subscriptions WHERE circle_id=$1 AND expires_at<=now() AND id<>$2',[circle.id,id]);
   const [existing]=await db.query<SubRow>('SELECT * FROM mcp_event_subscriptions WHERE id=$1 FOR UPDATE',[id]);
   const [count]=await db.query<{n:number}>('SELECT count(*)::int AS n FROM mcp_event_subscriptions WHERE circle_id=$1',[circle.id]);
   if(!existing&&count.n>=20)throw new EventProtocolError(profile==='sep-3415'?-32025:-32602,'Event subscription limit reached');
   const [state]=await db.query<{head:string|number}>('SELECT coalesce(h.seq,0) AS head FROM circles c LEFT JOIN commits h ON h.id=c.head_commit_id WHERE c.id=$1',[circle.id]);
+  check(state,403,'Event circle is not accessible');
   const head=Number(state.head);
   const live=existing&&new Date(existing.expires_at).getTime()>Date.now();
   const start=s.cursor===null?head:readWatermark(s.cursor,id);

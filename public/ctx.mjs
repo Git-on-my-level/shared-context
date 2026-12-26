@@ -4,13 +4,13 @@
 // bin/cli/ctx.ts
 import { readFileSync as readFileSync2, readdirSync as readdirSync2 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
-import { basename as basename4, join as join4 } from "node:path";
+import { basename as basename5, join as join4 } from "node:path";
 
 // bin/sc-mcp.mjs
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, hostname, platform } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 var VERSION = "1.1.0";
@@ -429,7 +429,7 @@ if (false) await main();
 // bin/md-sync/migration.ts
 import { randomUUID } from "node:crypto";
 import { lstat as lstat2, mkdir, mkdtemp, readdir as readdir2, rename, rm, writeFile } from "node:fs/promises";
-import { basename as basename3, dirname as dirname2, join as join3, resolve as resolve2 } from "node:path";
+import { basename as basename4, dirname as dirname2, join as join3, resolve as resolve2 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 // bin/cli/client.ts
@@ -450,9 +450,15 @@ var TransportError = class extends Error {
     this.unsent = unsent;
   }
 };
-var readActions = /* @__PURE__ */ new Set(["list", "log", "diff", "blame", "trash", "get_download_url"]);
+var readActions = {
+  history: /* @__PURE__ */ new Set(["log", "diff", "blame", "trash"]),
+  files: /* @__PURE__ */ new Set(["list", "get_download_url"]),
+  proposals: /* @__PURE__ */ new Set(["list"]),
+  projections: /* @__PURE__ */ new Set(["list"]),
+  webhooks: /* @__PURE__ */ new Set(["list"])
+};
 var readTools = /* @__PURE__ */ new Set(["discover", "query", "changes"]);
-var isWrite = (tool, args) => !readTools.has(tool) && !(tool === "commit" && args.dry_run === true) && !readActions.has(String(args.action));
+var isWrite = (tool, args) => !readTools.has(tool) && !(tool === "commit" && args.dry_run === true) && !(Object.hasOwn(readActions, tool) && readActions[tool].has(String(args.action)));
 var unsentCodes = /* @__PURE__ */ new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
 function transportError(error, url, timeoutMs2, redact) {
   if (error instanceof McpError || error instanceof TransportError) return error;
@@ -516,6 +522,7 @@ function createClient({ url, source, fetchImpl = fetch, timeoutMs: timeoutMs2 = 
       return wrote;
     },
     redact: sender.redactPayload,
+    redactExact: sender.redactExact,
     async call(name, args) {
       await (initialized ??= initialize().catch((error) => {
         initialized = void 0;
@@ -566,13 +573,13 @@ async function answer(response, id) {
 }
 
 // bin/md-sync/store.ts
-import { basename as basename2 } from "node:path";
+import { basename as basename3 } from "node:path";
 
 // bin/md-sync/vault.ts
 import { createHash as createHash2 } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
-import { basename, dirname, extname, isAbsolute, join as join2, posix, resolve } from "node:path";
+import { basename as basename2, dirname, extname, isAbsolute, join as join2, posix, resolve } from "node:path";
 var sha256 = (bytes) => createHash2("sha256").update(bytes).digest("hex");
 var MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 function safeRelative(path) {
@@ -653,7 +660,7 @@ async function vaultRoot(input2) {
   }
 }
 var fold = (value) => value.normalize("NFC").toLowerCase().normalize("NFC");
-var noteName = (path) => basename(path).replace(/\.md$/i, "");
+var noteName = (path) => basename2(path).replace(/\.md$/i, "");
 async function scanVault(input2) {
   const root = await vaultRoot(input2);
   const files = [];
@@ -703,7 +710,7 @@ async function scanVault(input2) {
       }
     }
   }
-  const inRoot = (use) => withEntry(dirname(root), basename(root), "", true, use);
+  const inRoot = (use) => withEntry(dirname(root), basename2(root), "", true, use);
   await inRoot((access) => walk(access, ""));
   const byPath = new Map(files.map((f) => [f.source_path, f]));
   const toolDirectories = new Set(excluded.filter((entry) => entry.reason === "tool_directory").map((entry) => entry.source_path));
@@ -744,7 +751,7 @@ async function scanVault(input2) {
       } else if (target && link.wiki && !target.includes("/")) {
         const explicitNote = /\.md$/i.test(target);
         candidates = (byName.get(fold(noteName(target))) ?? []).filter((path) => !explicitNote || /\.md$/i.test(path));
-        const exact = candidates.filter((path) => (explicitNote ? basename(path) : noteName(path)) === target);
+        const exact = candidates.filter((path) => (explicitNote ? basename2(path) : noteName(path)) === target);
         if (exact.length) candidates = exact;
         state = candidates.length > 1 ? "ambiguous" : candidates.length ? status(candidates[0]) : "unresolved";
       } else if (target) {
@@ -858,25 +865,22 @@ var Store = class {
     }
   }
   async open() {
-    this.head = (await this.query("SELECT id FROM _commits ORDER BY created_at DESC, id DESC LIMIT 1")).rows[0]?.id ?? null;
-    try {
-      await this.query("SELECT note_id FROM md_sync_notes LIMIT 0");
-      this.exists = true;
-    } catch (error) {
-      if (!(error instanceof McpError) || error.details.sqlstate !== "42P01") throw error;
-    }
+    const { circles: [circle] } = await this.transport.call("discover", { circle: this.circle, detail: "summary", tables: ["md_sync_notes"] });
+    if (!circle) throw new McpError("Circle not found: " + this.circle, { status: 404 });
+    this.head = circle.head_commit_id ?? null;
+    this.exists = (circle.tables ?? []).some((t) => t.name === "md_sync_notes" && t.kind === "table");
   }
   async commit(message, sql) {
     if (!sql) return;
     if (sql.length > 25e4) throw Error("A Markdown index update exceeds the hub commit size limit");
     try {
-      const { commit_id } = await this.transport.call("commit", {
+      const { commit_id, head_commit_id } = await this.transport.call("commit", {
         circle: this.circle,
         message,
         sql,
         expected_head: this.head
       });
-      this.head = commit_id;
+      this.head = commit_id ?? (head_commit_id !== void 0 ? head_commit_id : this.head);
     } catch (error) {
       if (error instanceof McpError && error.details.code === "head_conflict") {
         throw new McpError("The circle changed during migration. Rerun the command to resume against the new head.", error.details);
@@ -1004,7 +1008,7 @@ var Store = class {
     const stored = await this.object(hash);
     if (stored?.ready) return;
     const mime = "application/octet-stream";
-    const filename = basename2(file.source_path).trim().slice(0, 180) || "attachment";
+    const filename = basename3(file.source_path).trim().slice(0, 180) || "attachment";
     const finalize = (id) => this.files("finalize_upload", {
       file_id: id,
       ...bytes.length <= 10 * 1024 * 1024 ? { sha256: hash } : {}
@@ -1046,7 +1050,8 @@ var Store = class {
         body: bytes,
         redirect: "error"
       });
-      await response.body?.cancel();
+      await response.body?.cancel().catch(() => {
+      });
       if (!response.ok) throw Error("Attachment upload returned HTTP " + response.status + " for " + file.source_path);
       const finalized = await finalize(fileId);
       if (!await matchesHash(fileId, finalized.sha256)) {
@@ -1063,7 +1068,8 @@ var Store = class {
     try {
       const response = await this.transport.fetch(download_url, { redirect: "error" });
       if (!response.ok) {
-        await response.body?.cancel();
+        await response.body?.cancel().catch(() => {
+        });
         throw Error("HTTP " + response.status);
       }
       return Buffer.from(await response.arrayBuffer());
@@ -1212,11 +1218,19 @@ async function exportVault(options2) {
   const store = await connect(options2);
   const { notes, attachments } = await store.index();
   const files = [...notes, ...attachments].sort((a, b) => a.source_path.localeCompare(b.source_path));
+  const foldExport = (value) => process.platform === "win32" || process.platform === "darwin" ? value.normalize("NFC").toLowerCase() : value;
   const used = /* @__PURE__ */ new Set();
+  const dirs = /* @__PURE__ */ new Set();
   for (const file of files) {
     const path = file.source_path;
-    const key = process.platform === "win32" || process.platform === "darwin" ? path.toLowerCase() : path;
-    if (!safeRelative(path) || used.has(key)) throw Error("Unsafe or duplicate export path: " + path);
+    const key = foldExport(path);
+    if (!safeRelative(path) || used.has(key) || dirs.has(key)) throw Error("Unsafe or duplicate export path: " + path);
+    const parts = key.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      const parent = parts.slice(0, i).join("/");
+      if (used.has(parent)) throw Error("Unsafe or duplicate export path: " + path);
+      dirs.add(parent);
+    }
     used.add(key);
   }
   const output = resolve2(options2.output);
@@ -1226,7 +1240,7 @@ async function exportVault(options2) {
   if (existing && (!existing.isDirectory() || (await readdir2(output)).length)) {
     throw Error("Export output must be a new or empty directory");
   }
-  const stage = await mkdtemp(join3(dirname2(output), "." + basename3(output) + ".sc-md-"));
+  const stage = await mkdtemp(join3(dirname2(output), "." + basename4(output) + ".sc-md-"));
   try {
     for (const file of files) {
       const bytes = "note_id" in file ? await store.noteBytes(file.sha256) : await store.attachmentBytes(file);
@@ -1629,7 +1643,8 @@ async function discover() {
       columns_total: t.columns_total,
       comment: clip(t.comment, 160)
     })));
-    next = c.tables_next_offset;
+    const prev = next ?? 0;
+    next = typeof c.tables_next_offset === "number" && Number.isSafeInteger(c.tables_next_offset) && c.tables_next_offset > prev ? c.tables_next_offset : void 0;
   } while (has("all") && next !== void 0);
   const page = pageOf(tables);
   const end = cursor + page.length;
@@ -1674,7 +1689,7 @@ async function commit() {
   const sql = values.sql !== void 0 && values.sql !== "-" ? values.sql : await input(values.file ?? "-", "--file");
   if (!sql.trim()) throw usage("The SQL is empty");
   const suffix = key ? " [key:" + key + "]" : "";
-  const title = values.message ?? "ctx commit: " + (values.file && values.file !== "-" ? basename4(values.file) : sql.trim().split("\n")[0]).slice(0, 100);
+  const title = values.message ?? "ctx commit: " + (values.file && values.file !== "-" ? basename5(values.file) : sql.trim().split(/\r?\n/)[0]).slice(0, 100);
   if (title.length + suffix.length > 500) throw usage("--message is too long");
   const hub2 = connect2();
   if (key) {
@@ -1837,10 +1852,12 @@ function explain(error) {
 }
 function report(error) {
   const redact = (text) => redactForMessage(client ? client.redact(text) : text, secret);
+  const redactNext = (text) => client ? client.redactExact(text) : redactExactSecrets(text, secret);
   const code = redact(error.code).replace(/[\x00-\x1f\x7f]/g, "").slice(0, 40) || "failed";
   let message = redact(error.message);
-  let next = Buffer.byteLength(error.next) > 100 ? "ctx help " + (options.command ?? "") : error.next;
-  if (next.includes("\n")) next = "ctx help";
+  let next = redactNext(error.next);
+  if (Buffer.byteLength(next) > 100) next = "ctx help " + (options.command ?? "");
+  if (/[\x00-\x1f\x7f]/.test(next)) next = "ctx help";
   const line = () => JSON.stringify({ code, message, retryable: error.retryable, write_sent: !!client?.wrote, next: next.trim() });
   while (Buffer.byteLength(line()) > 299 && message) {
     const body = [...message.replace(/…$/, "")];

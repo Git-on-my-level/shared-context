@@ -80,24 +80,26 @@ export class Store {
   }
 
   async open() {
-    // The built-in read-only commit view exposes the same head used by optimistic commits.
-    this.head = (await this.query<{ id: string }>('SELECT id FROM _commits ORDER BY created_at DESC, id DESC LIMIT 1')).rows[0]?.id ?? null;
-    try {
-      await this.query('SELECT note_id FROM md_sync_notes LIMIT 0');
-      this.exists = true;
-    } catch (error) {
-      if (!(error instanceof McpError) || error.details.sqlstate !== '42P01') throw error;
-    }
+    // Use discover for the authoritative head_commit_id (immune to equal timestamps / clock skew)
+    // and check whether the md_sync_notes index table exists in the same round trip.
+    const { circles: [circle] } = await this.transport.call<{
+      circles: { head_commit_id: string | null; tables?: { name: string; kind: string }[] }[];
+    }>('discover', { circle: this.circle, detail: 'summary', tables: ['md_sync_notes'] });
+    if (!circle) throw new McpError('Circle not found: ' + this.circle, { status: 404 });
+    this.head = circle.head_commit_id ?? null;
+    this.exists = (circle.tables ?? []).some((t) => t.name === 'md_sync_notes' && t.kind === 'table');
   }
 
   async commit(message: string, sql: string) {
     if (!sql) return;
     if (sql.length > 250_000) throw Error('A Markdown index update exceeds the hub commit size limit');
     try {
-      const { commit_id } = await this.transport.call<{ commit_id: string }>('commit', {
+      const { commit_id, head_commit_id } = await this.transport.call<{
+        commit_id: string | null; head_commit_id?: string | null;
+      }>('commit', {
         circle: this.circle, message, sql, expected_head: this.head,
       });
-      this.head = commit_id;
+      this.head = commit_id ?? (head_commit_id !== undefined ? head_commit_id : this.head);
     } catch (error) {
       if (error instanceof McpError && error.details.code === 'head_conflict') {
         throw new McpError('The circle changed during migration. Rerun the command to resume against the new head.', error.details);
@@ -255,7 +257,7 @@ export class Store {
       const response = await this.transport.fetch(upload.upload_url, {
         method: 'PUT', headers: upload.headers, body: bytes as Buffer<ArrayBuffer>, redirect: 'error',
       });
-      await response.body?.cancel();
+      await response.body?.cancel().catch(() => {});
       if (!response.ok) throw Error('Attachment upload returned HTTP ' + response.status + ' for ' + file.source_path);
       const finalized = await finalize(fileId);
       if (!await matchesHash(fileId, finalized.sha256)) {
@@ -273,7 +275,7 @@ export class Store {
     try {
       const response = await this.transport.fetch(download_url, { redirect: 'error' });
       if (!response.ok) {
-        await response.body?.cancel();
+        await response.body?.cancel().catch(() => {});
         throw Error('HTTP ' + response.status);
       }
       return Buffer.from(await response.arrayBuffer());

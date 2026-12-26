@@ -80,7 +80,10 @@ const tools = [
     'Inspect or revert history', destructive,
     'Filter log by author (email or case-insensitive label), agent (case-insensitive exact match on the bot label, token label or combined label), or token_id (UUID). An agent filter with no results returns up to 10 recent distinct known_agent_labels. Log and diff commit entries include the integer head, usable as since_head or expected_head, and author_token_id. Use log, diff by commit_id, blame by table and pk, or revert by commit_id. Blame accepts pk: "production-rollback" for a single-column primary key or pk: {"slug":"production-rollback"} as a record. Revert accepts agent_label or X-Agent-Label like commit. The original human author with write access, circle owners and workspace admins with circle access can revert recorded row changes and supported schema refactors, including in mixed row and schema batches. A successful revert creates a new commit. Diff output is bounded to 32 KiB. A repeat returns 409 already_reverted with reverted_by. If an affected row has changed, 409 revert_conflict identifies its table and pk. Use action trash to list hidden table and column drops. Restore soft-dropped tables and columns within 30 days. Use purge_trash as a circle owner or workspace admin with write scope and circle access.',
     history,
-    (h, s, id) => h.history(s, RETURNING_BYTES - bytes(JSON.stringify(diffReply(id, null))).length + 4),
+    (h, s, id) => {
+      const envelope = diffReply(id, null);
+      return h.history(s, RETURNING_BYTES - bytes(JSON.stringify({ ...envelope, result: complete(envelope.result) })).length + 4);
+    },
     (id, value, args) => {
       const full = result(id, value);
       if (args.action !== 'diff' || !('changes' in value) || !Array.isArray(value.changes) || fits(full)) return full;
@@ -313,16 +316,18 @@ export function mcp(app: Hono<Bindings>) {
           case 'events/list':
             if (!modern && !c.var.eventTransport) return failure(id, -32601, 'Method not found');
             return reply(id, {
-              events: p.agent?.scopes.includes('read') && (await db.memberships(p, true)).some(circle => !circle.archived_at && reachesForEvent(p.agent!, circle))
+              events: p.agent?.scopes.includes('read') && (await db.memberships(p)).some(circle => reachesForEvent(p.agent!, circle))
                 ? eventCatalog(profile,!!c.var.eventTransport) : [],
             });
           case 'events/poll':
             if (!modern) return failure(id, -32601, 'Method not found');
+            if (containsNul(params)) return failure(id, -32602, nulInput);
             if (typeof params.name === 'string' && !['circle.commit','circle.revert'].includes(params.name)) return failure(id,-32023,'Event not found');
             try { return reply(id, await pollEvents(db, p, params)); }
             catch (error) { const e = eventRpcError(error); return failure(id,e.code,e.message); }
           case 'events/subscribe':
             if (!c.var.eventTransport) return failure(id,-32601,'Method not found');
+            if (containsNul(params)) return failure(id, -32602, nulInput);
             try {
               const result=await subscribe(db,p,c.var.eventTransport,c.env.SESSION_SECRET,profile,params);
               if(typeof params.arguments==='object'&&params.arguments!==null&&'circle_id' in params.arguments&&typeof params.arguments.circle_id==='string')
@@ -335,6 +340,7 @@ export function mcp(app: Hono<Bindings>) {
             }
           case 'events/unsubscribe':
             if (!c.var.eventTransport) return failure(id,-32601,'Method not found');
+            if (containsNul(params)) return failure(id, -32602, nulInput);
             try{return reply(id,await unsubscribe(db,p,profile,params));}
             catch(error){if(error instanceof EventProtocolError)return failure(id,error.code,error.message);const e=eventRpcError(error);return failure(id,e.code,e.message);}
           case 'initialize': {

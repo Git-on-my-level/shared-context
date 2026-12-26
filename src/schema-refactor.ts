@@ -296,7 +296,7 @@ export async function applyRefactor(
     if (definition !== undefined) {
       await run(`CREATE OR REPLACE VIEW ${qualifiedTarget} WITH (security_barrier=true) AS ${definition}`);
       await validateViewDependencies(q, c.schema_name, table);
-      if (op.kind === 'restore_view' && op.prior?.comment !== previousView?.comment) {
+      if (op.kind === 'restore_view' && (op.prior?.comment ?? null) !== (previousView?.comment ?? null)) {
         const comment = op.prior?.comment;
         await run(`COMMENT ON VIEW ${qualifiedTarget} IS ${comment == null ? 'NULL' : "'" + comment.replaceAll("'", "''") + "'"}`);
       }
@@ -342,7 +342,7 @@ export async function applyRefactor(
   if (op.kind === 'drop_not_null' || op.kind === 'set_not_null') {
     if (op.kind === 'drop_not_null' && !col!.not_null) return;
     if (op.kind === 'set_not_null')
-      check(col!.id === op.columnId && !col!.not_null, 409, 'Column nullability has changed since this commit');
+      check(!col!.not_null, 409, 'Column nullability has changed since this commit');
     await run(`ALTER TABLE ${target} ALTER COLUMN ${identifier(op.column)} ${op.kind === 'set_not_null' ? 'SET' : 'DROP'} NOT NULL`);
     return { table, undo: op.kind === 'set_not_null' ? { kind: 'drop_not_null', column: op.column, relationId: rel.id, columnId: col!.id } :
       { kind: 'set_not_null', column: op.column, relationId: rel.id, columnId: col!.id } };
