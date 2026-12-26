@@ -26,10 +26,10 @@ function newHome(tokens: Record<string, string> = {}) {
   return { home, dir };
 }
 
-type RunOptions = { env?: Record<string, string>; stdin?: string; home?: string; script?: string };
-async function run(args: string[], { env = {}, stdin = '', home = newHome().home, script = ctxBin }: RunOptions = {}) {
+type RunOptions = { env?: Record<string, string>; stdin?: string; home?: string; script?: string; cwd?: string };
+async function run(args: string[], { env = {}, stdin = '', home = newHome().home, script = ctxBin, cwd }: RunOptions = {}) {
   const child = spawn(process.execPath, [script, ...args], {
-    env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home, ...env }, stdio: ['pipe', 'pipe', 'pipe'],
+    cwd, env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home, ...env }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   let stdout = '';
   let stderr = '';
@@ -511,9 +511,9 @@ test('ctx report terminates under 300 bytes with heavily escaped next flags and 
   // A --token-file path <= 100 bytes raw can expand past 300 bytes once JSON-escaped (\u0001 = 6 bytes).
   // Use a malformed token so credentials() puts --token-file into `next` via again('doctor').
   const { home } = newHome();
-  const weirdPath = join(home, '\x01'.repeat(40));
-  writeFileSync(weirdPath, 'bad\ntoken');
-  const escaped = await run(['doctor', '--token-file', weirdPath], { home });
+  const relWeirdPath = './' + '\x01'.repeat(40);
+  writeFileSync(join(home, relWeirdPath), 'bad\ntoken');
+  const escaped = await run(['doctor', '--token-file', relWeirdPath], { home, cwd: home });
   assert.equal(escaped.code, 5);
   assert.ok(Buffer.byteLength(escaped.stderr.trim()) <= 300, 'error line stays within 300 bytes: ' + escaped.stderr);
   const parsed = JSON.parse(escaped.stderr.trim());
