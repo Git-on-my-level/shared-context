@@ -141,7 +141,12 @@ function createSender({ url, source, fetchImpl = fetch, client: client2 = "sc-mc
     if (response.status === 404) sessionId = null;
     return response;
   }
-  return { send, loadToken, redact: (text) => redactForMessage(text, token, previousToken) };
+  return {
+    send,
+    loadToken,
+    redact: (text) => redactForMessage(text, token, previousToken),
+    redactPayload: (text) => redactSecrets(text, token, previousToken)
+  };
 }
 async function* readEvents(body, onBadEvent) {
   const decoder = new TextDecoder();
@@ -192,6 +197,7 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
       write2(m);
     }
   };
+  const redactValue = (v) => typeof v === "string" ? sender.redactPayload(v) : Array.isArray(v) ? v.map(redactValue) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, val]) => [sender.redactPayload(k), redactValue(val)])) : v;
   async function forward(message, ids) {
     const headers = modernHeaders(message);
     const init = {
@@ -213,7 +219,7 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
       } catch {
       }
       const rpc = (m) => m && typeof m === "object" && m.jsonrpc === "2.0" && (m.error || m.result !== void 0);
-      if (payload && (Array.isArray(payload) ? payload.every(rpc) : rpc(payload))) return emit(payload, /* @__PURE__ */ new Set());
+      if (payload && (Array.isArray(payload) ? payload.every(rpc) : rpc(payload))) return emit(redactValue(payload), /* @__PURE__ */ new Set());
       const hint = response.status === 401 ? " (token rejected; ask your human for a fresh setup prompt)" : "";
       const code = typeof payload?.code === "string" ? " [" + sender.redact(payload.code) + "]" : "";
       const detail = payload && typeof payload.error === "string" ? ": " + sender.redact(payload.error) + code : "";
@@ -281,7 +287,7 @@ function describePermissions(path) {
 function isTokenWellFormed(token) {
   return typeof token === "string" && token.length > 0 && token.length <= 4096 && !/[^\x21-\x7e]/.test(token);
 }
-function redactForMessage(text, ...secrets) {
+function redactSecrets(text, ...secrets) {
   let out = typeof text === "string" ? text : String(text ?? "");
   for (const secret2 of secrets) {
     if (typeof secret2 !== "string" || !secret2) continue;
@@ -290,7 +296,10 @@ function redactForMessage(text, ...secrets) {
   }
   out = out.replace(/Bearer\s+\S+/gi, "Bearer [redacted]");
   out = out.replace(/\bscb?_[\w-]+/g, "[redacted]");
-  return out.slice(0, 160);
+  return out;
+}
+function redactForMessage(text, ...secrets) {
+  return redactSecrets(text, ...secrets).slice(0, 160);
 }
 async function verifyToken(url, token, { fetchImpl = fetch, client: client2 = "sc-mcp", timeoutMs: timeoutMs2 = 8e3 } = {}) {
   if (!isTokenWellFormed(token)) {
