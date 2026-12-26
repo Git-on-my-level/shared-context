@@ -168,19 +168,19 @@ export function local(legacy = false) {
     revision = '';
   const arrays = ['allowed_circle_ids', 'scopes', 'redirect_uris', 'tables_touched', 'tables_filter'];
   const json = ['pk', 'before_diff', 'after_diff', 'circle_ids', 'schema_changes'];
-  function instrument() {
-    for (const row of sql.prepare("SELECT name FROM temp.sqlite_schema WHERE type='trigger' AND name LIKE ?").all('audit_' + schema + '_%'))
+  function instrument(target = schema) {
+    for (const row of sql.prepare("SELECT name FROM temp.sqlite_schema WHERE type='trigger' AND name LIKE ?").all('audit_' + target + '_%'))
       sql.exec('DROP TRIGGER temp.' + identifier(String(row.name)));
-    const tables = sql.prepare(`SELECT name FROM ${schema}.sqlite_schema WHERE type='table'`).all();
+    const tables = sql.prepare(`SELECT name FROM ${target}.sqlite_schema WHERE type='table'`).all();
     return tables.filter(({ name }) => !isTrashName(String(name))).map(({ name }) => {
-      const columns = sql.prepare(`PRAGMA ${schema}.table_info("${name}")`).all();
+      const columns = sql.prepare(`PRAGMA ${target}.table_info("${name}")`).all();
       const keys = columns.filter((c) => c.pk);
       if (!keys.length)
         throw Object.assign(Error('Declare a PRIMARY KEY on table ' + name), { code: 'P0001' });
       const obj = (alias: string, cols = columns) =>
         'json_object(' + cols.map((c) => `'${c.name}',${alias}."${c.name}"`).join(',') + ')';
       for (const op of ['INSERT', 'UPDATE', 'DELETE']) {
-        sql.exec(`CREATE TEMP TRIGGER IF NOT EXISTS audit_${schema}_${name}_${op} AFTER ${op} ON ${schema}."${name}"
+        sql.exec(`CREATE TEMP TRIGGER IF NOT EXISTS audit_${target}_${name}_${op} AFTER ${op} ON ${target}."${name}"
           BEGIN SELECT audit('${name}','${op}',${obj(op === 'DELETE' ? 'old' : 'new', keys)},
           ${op === 'INSERT' ? 'NULL' : obj('old')},${op === 'DELETE' ? 'NULL' : obj('new')}); END`);
       }
@@ -269,8 +269,9 @@ export function local(legacy = false) {
       settings.clear();
       s = 'BEGIN';
     }
+    if (s === 'SET LOCAL search_path = public' || s === 'RESET search_path') schema = '';
     if (s.startsWith('SET LOCAL search_path = "')) schema = s.split('"')[1].replace(/^[rw]_/, '');
-    if (/^(SET LOCAL|RESET ROLE|GRANT |REVOKE |SELECT pg_advisory|EXPLAIN |SELECT public\.sc_read_view|DROP VIEW IF EXISTS "[rw]_|CREATE SCHEMA IF NOT EXISTS|CREATE OR REPLACE VIEW "w_)/.test(s)) return [];
+    if (/^(SET LOCAL|RESET (?:ROLE|search_path|statement_timeout)|GRANT |REVOKE |SELECT pg_advisory|EXPLAIN |SELECT public\.sc_read_view|DROP VIEW IF EXISTS "[rw]_|CREATE SCHEMA IF NOT EXISTS|CREATE OR REPLACE VIEW "w_)/.test(s)) return [];
     if (/^CREATE VIEW "c_/.test(s) && s.includes('security_barrier') && !schema) return [];
     s = s.replace(' WITH (security_barrier=true) AS ', ' AS ');
     if (/^WITH RECURSIVE view_(dependents|sources)|^SELECT DISTINCT n.nspname AS schema_name,v.relname/.test(s)) return [];
@@ -379,16 +380,17 @@ export function local(legacy = false) {
       return [];
     }
     if (s.startsWith('SELECT public.sc_instrument')) {
-      instrument();
+      const row = sql.prepare('SELECT schema_name FROM circles WHERE id=?').get(String(params[0]));
+      instrument(row?.schema_name ? String(row.schema_name) : schema);
       return [];
     }
     if (s.startsWith('SELECT n.nspname AS schema_name')) return radarCatalog(params[0] as string[]);
     if (s.includes('pg_total_relation_size')) return [];
     if (s.startsWith('SELECT t.relname')) {
-      schema = String(params[0]);
-      const views = sql.prepare("SELECT name,sql AS definition FROM " + schema + ".sqlite_schema WHERE type='view'").all();
+      const target = String(params[0]);
+      const views = sql.prepare("SELECT name,sql AS definition FROM " + target + ".sqlite_schema WHERE type='view'").all();
       return [
-        ...instrument().map((t) => ({ ...t, kind: 'table' })),
+        ...instrument(target).map((t) => ({ ...t, kind: 'table' })),
         ...views.map(({ name, definition }) => ({ name, kind: 'view',
           definition: String(definition).replace(/^.*?\sAS\s/is, ''), columns: [] })),
       ];
@@ -483,7 +485,7 @@ export function local(legacy = false) {
       .replaceAll(/DEFAULT now \( \)/gi, 'DEFAULT (now())')
       .replaceAll(/DEFAULT (current_setting \( '[\w.]+' (?:, \w+ )?\))/gi, 'DEFAULT ($1)')
       .replaceAll("nextval('public.sc_commit_seq_tmp')", "NULL")
-      .replaceAll(/::\w+/g, '');
+      .replaceAll(/\s*::\s*\w+/g, '');
     if (s.includes('LIMIT $3') && params[2] === null) params[2] = -1;
     const args = params.map((v) =>
       typeof v === 'boolean' ? Number(v)

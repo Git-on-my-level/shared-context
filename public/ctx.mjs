@@ -227,7 +227,7 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
           return [sender.redactPayload(k), redactValue(val)];
         })
       );
-      if (payload && (Array.isArray(payload) ? payload.every(rpc) : rpc(payload)))
+      if (payload && (Array.isArray(payload) ? payload.length > 0 && payload.every(rpc) : rpc(payload)))
         return emit(Array.isArray(payload) ? payload.map(redactRpcMessage) : redactRpcMessage(payload), /* @__PURE__ */ new Set());
       const hint = response.status === 401 ? " (token rejected; ask your human for a fresh setup prompt)" : "";
       const code = typeof payload?.code === "string" ? " [" + sender.redact(payload.code) + "]" : "";
@@ -237,8 +237,9 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
     }
     const answered = /* @__PURE__ */ new Set();
     if (type.includes("text/event-stream")) {
-      for await (const payload of readEvents(response.body, () => log("ignored a non-JSON event from the server")))
-        emit(payload, answered);
+      if (response.body)
+        for await (const payload of readEvents(response.body, () => log("ignored a non-JSON event from the server")))
+          emit(payload, answered);
     } else {
       const text = await response.text();
       if (text.trim()) emit(JSON.parse(text), answered);
@@ -444,13 +445,13 @@ var readActions = /* @__PURE__ */ new Set(["list", "log", "diff", "blame", "tras
 var readTools = /* @__PURE__ */ new Set(["discover", "query", "changes"]);
 var isWrite = (tool, args) => !readTools.has(tool) && !(tool === "commit" && args.dry_run === true) && !readActions.has(String(args.action));
 var unsentCodes = /* @__PURE__ */ new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
-function transportError(error, url, timeoutMs2) {
+function transportError(error, url, timeoutMs2, redact) {
   if (error instanceof McpError || error instanceof TransportError) return error;
   const { name, message, cause } = error;
   if (name === "TimeoutError" || name === "AbortError")
     return new TransportError("No answer from " + url + " within " + timeoutMs2 / 1e3 + "s", { timeout: true });
   return new TransportError(
-    "Could not reach " + url + ": " + (cause?.code || cause?.message || message),
+    "Could not reach " + url + ": " + redact(cause?.code || cause?.message || message || String(error)),
     { unsent: unsentCodes.has(cause?.code ?? "") }
   );
 }
@@ -469,18 +470,21 @@ function createClient({ url, source, fetchImpl = fetch, timeoutMs: timeoutMs2 = 
       });
       if (!response.ok) {
         const body = parse(await response.text().catch(() => ""));
-        const text = typeof body?.error === "string" ? body.error : body?.error?.message;
-        throw new McpError("Hub returned HTTP " + response.status + (typeof text === "string" ? ": " + text : ""), {
+        const rawText = typeof body?.error === "string" ? body.error : body?.error?.message;
+        const text = typeof rawText === "string" ? sender.redactPayload(rawText) : void 0;
+        const code = typeof body?.code === "string" ? sender.redactPayload(body.code) : void 0;
+        throw new McpError("Hub returned HTTP " + response.status + (text ? ": " + text : ""), {
           status: response.status,
-          ...typeof body?.code === "string" ? { code: body.code } : {}
+          ...code ? { code } : {}
         });
       }
-      if (notification) return void await response.body?.cancel();
+      if (notification) return void await response.body?.cancel().catch(() => {
+      });
       const reply = await answer(response, requestId);
-      if (reply.error) throw new McpError(String(reply.error.message), { rpc: reply.error.code });
+      if (reply.error) throw new McpError(sender.redactPayload(String(reply.error.message)), { rpc: reply.error.code });
       return reply.result;
     } catch (error) {
-      throw transportError(error, url, timeoutMs2);
+      throw transportError(error, url, timeoutMs2, sender.redactPayload);
     }
   }
   let initialized;
@@ -500,7 +504,10 @@ function createClient({ url, source, fetchImpl = fetch, timeoutMs: timeoutMs2 = 
       return wrote;
     },
     async call(name, args) {
-      await (initialized ??= initialize());
+      await (initialized ??= initialize().catch((error) => {
+        initialized = void 0;
+        throw error;
+      }));
       const write2 = isWrite(name, args);
       let reply;
       try {
@@ -512,7 +519,12 @@ function createClient({ url, source, fetchImpl = fetch, timeoutMs: timeoutMs2 = 
       }
       const text = reply?.content?.[0]?.text;
       const value = reply?.structuredContent ?? parse(text) ?? text;
-      if (reply?.isError) throw new McpError(value?.error ?? "MCP tool failed", value);
+      if (reply?.isError) {
+        const details = value && typeof value === "object" && !Array.isArray(value) ? { ...value } : {};
+        if (typeof details.code === "string") details.code = sender.redactPayload(details.code);
+        const message = typeof details.error === "string" ? details.error : typeof value === "string" && value ? value : "MCP tool failed";
+        throw new McpError(sender.redactPayload(message), details);
+      }
       wrote ||= write2;
       if (value === void 0) throw Error("Missing result from MCP tool " + name);
       return value;
@@ -531,7 +543,9 @@ async function answer(response, id) {
     throw new TransportError("The hub sent a reply that is not JSON");
   };
   if (response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
-    for await (const message2 of readEvents(response.body, bad)) if (message2?.id === id) return message2;
+    if (response.body) {
+      for await (const message2 of readEvents(response.body, bad)) if (message2?.id === id) return message2;
+    }
     throw new TransportError("The hub closed the event stream without a reply");
   }
   const message = parse(await response.text()) ?? bad();
@@ -1398,6 +1412,7 @@ function parse2(argv) {
   const names = { "-h": "help", "-m": "message", "--version": "version", "-v": "version" };
   const nameOf = (token) => names[token] ?? (token.startsWith("--") && Object.hasOwn(flags, token.slice(2)) ? token.slice(2) : void 0);
   let bad;
+  let outputArg;
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (token === "--") {
@@ -1412,13 +1427,16 @@ function parse2(argv) {
     const flag = eq > 0 ? token.slice(0, eq) : token;
     let name = nameOf(flag);
     if (flag === "--output") {
-      const value2 = eq > 0 ? token.slice(eq + 1) : argv[++i];
-      const format = value2 === "json" || value2 === "text";
-      name = format ? value2 : "out";
-      if (!value2 || nameOf(value2)) bad ??= "Missing value for --output";
-      else if (!format && !words.includes("sync")) bad ??= "--output must be json or text, not " + value2;
-      seen.push(name);
-      values[name] = value2;
+      const value2 = eq > 0 ? token.slice(eq + 1) : argv[i + 1];
+      if (!value2 || eq <= 0 && nameOf(value2)) bad ??= "Missing value for --output";
+      else {
+        if (eq <= 0) i++;
+        const format = value2 === "json" || value2 === "text";
+        name = format ? value2 : "out";
+        if (!format) outputArg = value2;
+        seen.push(name);
+        values[name] = value2;
+      }
       continue;
     }
     if (!name) {
@@ -1455,6 +1473,8 @@ function parse2(argv) {
     return options;
   }
   const spec = commands[options.command];
+  if (outputArg !== void 0 && options.command !== "sync")
+    throw usage("--output must be json or text, not " + outputArg);
   const extra = seen.find((name) => name !== "version" && !globalFlags.includes(name) && !spec.flags.includes(name));
   if (extra) throw usage("--" + extra + " is not a flag of ctx " + command);
   if (values.json && values.text) throw usage("Use either --json or --text");
@@ -1634,7 +1654,8 @@ async function commit() {
   if (sources.length !== 1) throw usage('Pass the SQL once: --file <path>, --sql "<sql>" or - for stdin');
   const head = values["expected-head"];
   if (head === void 0) throw usage("Missing --expected-head. Read the current head first", again("discover", circle));
-  if (!/^(?:\d+|null|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(head)) throw usage("--expected-head must be a head number or commit ID, not " + head);
+  if (!/^(?:\d+|null|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(head) || /^\d+$/.test(head) && !Number.isSafeInteger(Number(head)))
+    throw usage("--expected-head must be a head number or commit ID, not " + head);
   const { key } = values;
   if (key !== void 0 && !/^[\w.:-]{1,100}$/.test(key)) throw usage("--key takes 1-100 letters, digits, dots, colons, dashes or underscores");
   const sql = values.sql !== void 0 && values.sql !== "-" ? values.sql : await input(values.file ?? "-", "--file");
@@ -1799,10 +1820,11 @@ function explain(error) {
   return new CliError("failed", message, "ctx help " + command);
 }
 function report(error) {
+  const code = redactForMessage(error.code, secret).replace(/[\x00-\x1f\x7f]/g, "").slice(0, 40) || "failed";
   let message = redactForMessage(error.message, secret);
   let next = Buffer.byteLength(error.next) > 100 ? "ctx help " + (options.command ?? "") : error.next;
   if (next.includes("\n")) next = "ctx help";
-  const line = () => JSON.stringify({ code: error.code.slice(0, 40), message, retryable: error.retryable, write_sent: !!client?.wrote, next: next.trim() });
+  const line = () => JSON.stringify({ code, message, retryable: error.retryable, write_sent: !!client?.wrote, next: next.trim() });
   while (Buffer.byteLength(line()) > 299 && message) {
     const body = [...message.replace(/…$/, "")];
     message = body.length > 4 ? body.slice(0, -4).join("") + "\u2026" : "";

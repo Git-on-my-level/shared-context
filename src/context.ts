@@ -295,6 +295,7 @@ export async function context(
     usage.circle_id ??= c.id;
     return c;
   }
+  // Caller holds lockSchema(q, c.id) -> lockActiveCircle(q, c.id) in canonical lock order.
   async function probeRegister(
     c: Circle,
     file: { id: string; filename: string; mime_type: string },
@@ -304,7 +305,6 @@ export async function context(
     let registration: { done: Awaited<ReturnType<typeof write>>; register_note?: string };
     try {
       registration = await savepoint(q, 'register_file', async () => {
-        await lockSchema(q, c.id);
         const { sql, ...notes } = registerSql(await filesColumns(q, c.schema_name), file, r);
         const done = await write(q, c, p, { circle: c.id, message: 'Register file ' + file.filename, sql, expected_head: commitControls.expected_head },
           commitControls.agent_label,
@@ -366,6 +366,9 @@ export async function context(
     );
     const c = select(f.circle_id, input.action !== 'get_download_url');
     if (input.action !== 'get_download_url') {
+      // Canonical lock order across the hub: lockSchema -> lockActiveCircle -> row locks.
+      if ((input.action === 'delete' && input.unregister) || (input.action === 'finalize_upload' && input.register))
+        await lockSchema(q, c.id);
       await lockActiveCircle(q, c.id);
       // Serialize finalization, registration retries and deletion for this upload.
       f = found((await q<FileRow>(
@@ -380,7 +383,6 @@ export async function context(
         // The unregister commit records the stored filename and the label.
         const label = attribution(labelHeader);
         assertNoSecrets(f.filename);
-        await lockSchema(q, c.id);
         const columns = await filesColumns(q, c.schema_name);
         if (columns.some((col) => col.name === 'file_id')) {
           removal = await write(q, c, p, {
@@ -547,6 +549,7 @@ export async function context(
     if (input.action === 'create')
       return { ...(await createWebhook(q, sessionSecret, c, by, input)), source_actor: actor };
     if (input.action === 'delete') {
+      await lockActiveCircle(q, c.id);
       const w = await getWebhook(q, c.id, input.webhook_id);
       check(createdBy(w, by) || (await canAdminister(c)), 403, 'Only the token that created this webhook, a circle owner or a workspace admin can delete it');
       return deleteWebhook(q, c.id, w.id);

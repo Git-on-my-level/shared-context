@@ -297,7 +297,7 @@ export function mcp(app: Hono<Bindings>) {
           if (typeof bodyVersion === 'string' && version === bodyVersion && version !== modernVersion)
             return { jsonrpc: '2.0', id, error: { code: -32022, message: 'Unsupported protocol version', data: { supported: [modernVersion, ...versions], requested: version } } };
           if (version !== modernVersion || bodyVersion !== modernVersion || c.req.header('Mcp-Method') !== method ||
-              (named && c.req.header('Mcp-Name') !== params.name))
+              (named && (typeof params.name !== 'string' || !params.name || c.req.header('Mcp-Name') !== params.name)))
             return failure(id, -32020, 'Header mismatch or missing modern MCP protocol metadata');
         }
         switch (method) {
