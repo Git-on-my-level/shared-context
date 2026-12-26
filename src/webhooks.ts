@@ -658,10 +658,13 @@ export async function deliverWebhooks(db: Database, sessionSecret: string, send:
   );
   const results = attempts.flat();
   if (!results.length) return results;
-  // Record outcomes. A failure here never affects the commit, which is already durable.
+  // Record outcomes in deterministic webhook ID order to avoid cross-circle lock inversions.
+  // Stable sort preserves per-webhook delivery sequence when multiple events ran for one hook.
+  // A failure here never affects the commit, which is already durable.
   // A delivery started before re-registration must not change the new registration's state.
+  const ordered = [...results].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   await db.transaction(async (s) => {
-    for (const a of results)
+    for (const a of ordered)
       await s.query(
         `UPDATE circle_webhooks SET last_delivered_at=now(),last_status=$2,last_error=$3,
            failure_count=CASE WHEN $4 THEN 0 ELSE failure_count+1 END,

@@ -860,3 +860,37 @@ test('Pass 6 CLI hardening: non-advancing discover pagination terminates, error.
     await hub.close();
   }
 });
+
+test('Pass 7 CLI hardening: prototype-named flag values work, credential URLs fail eagerly without leaking, and stdin is bounded', { timeout: 30_000 }, async () => {
+  let lastMessage = '';
+  const hub = await mockHub((name, args) => {
+    if (name === 'commit') {
+      lastMessage = String(args.message ?? '');
+      return value({ commit_id: 'c1', head: 2 });
+    }
+    return value({ rows: [] });
+  });
+  try {
+    // 1. Prototype property names (toString, constructor, valueOf) are accepted as ordinary flag values.
+    ok(await hub.run(['commit', 'c', '--message', 'toString', '--sql', 'INSERT INTO t VALUES (1)', '--expected-head', '1']));
+    assert.equal(lastMessage, 'toString');
+    ok(await hub.run(['commit', 'c', '-m', 'constructor', '--sql', 'INSERT INTO t VALUES (1)', '--expected-head', '1']));
+    assert.equal(lastMessage, 'constructor');
+
+    // 2. Credential-bearing --url fails eagerly in parse() (even when another flag like --expected-head is missing)
+    // and never leaks the credentials into error.message or error.next.
+    const credUrl = 'https://alice:hunter2secret@hub.test/mcp';
+    const badUrl = await run(['commit', 'c', '--sql', 'SELECT 1', '--url', credUrl]);
+    const err = failed(badUrl, 2, 'usage');
+    assert.match(err.message, /credentials in the URL are not allowed/);
+    assert.ok(!badUrl.stderr.includes('hunter2secret'), 'stderr leaked URL credentials: ' + badUrl.stderr);
+
+    // 3. Stdin larger than 4 MiB exits 2 without buffering unboundedly or hitting the hub.
+    const bigStdin = 'a'.repeat(4 * 1024 * 1024 + 1024);
+    const over = await hub.run(['commit', 'c', '-', '--expected-head', '1'], { stdin: bigStdin });
+    failed(over, 2, 'usage');
+    assert.match(over.stderr, /stdin exceeds 4 MiB/);
+  } finally {
+    await hub.close();
+  }
+});

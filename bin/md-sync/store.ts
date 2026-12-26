@@ -1,6 +1,6 @@
 import { basename } from 'node:path';
 import { McpError, type Transport } from '../cli/client.ts';
-import { sha256, type Edge, type VaultFile } from './vault.ts';
+import { MAX_ATTACHMENT_BYTES, sha256, type Edge, type VaultFile } from './vault.ts';
 
 export type Note = { note_id: string; source_path: string; sha256: string; size_bytes: number };
 export type Attachment = Omit<Note, 'note_id'>;
@@ -67,6 +67,7 @@ export class Store {
 
   private async *pages<T, K>(statement: string, params: unknown[], start: K, key: (row: T) => K) {
     let cursor = start;
+    const seen = new Set<K>([start]);
     for (;;) {
       const { rows, truncated } = await this.query<T>(statement, [...params, cursor]);
       if (!rows.length) {
@@ -74,8 +75,12 @@ export class Store {
         return;
       }
       yield* rows;
-      cursor = key(rows.at(-1)!);
       if (!truncated && rows.length < 100) return;
+      const next = key(rows.at(-1)!);
+      if (next === undefined || next === null || seen.has(next))
+        throw Error('Markdown index pagination cursor did not advance');
+      seen.add(next);
+      cursor = next;
     }
   }
 
@@ -278,7 +283,36 @@ export class Store {
         await response.body?.cancel().catch(() => {});
         throw Error('HTTP ' + response.status);
       }
-      return Buffer.from(await response.arrayBuffer());
+      const declared = response.headers.get('content-length');
+      if (declared !== null && /^\d+$/.test(declared) && Number(declared) > MAX_ATTACHMENT_BYTES) {
+        await response.body?.cancel().catch(() => {});
+        throw Error('Attachment exceeds ' + MAX_ATTACHMENT_BYTES + ' bytes');
+      }
+      if (!response.body) {
+        const buf = Buffer.from(await response.arrayBuffer());
+        if (buf.byteLength > MAX_ATTACHMENT_BYTES) throw Error('Attachment exceeds ' + MAX_ATTACHMENT_BYTES + ' bytes');
+        return buf;
+      }
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      let finished = false;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) {
+            finished = true;
+            break;
+          }
+          total += value.byteLength;
+          if (total > MAX_ATTACHMENT_BYTES) throw Error('Attachment exceeds ' + MAX_ATTACHMENT_BYTES + ' bytes');
+          chunks.push(value);
+        }
+      } finally {
+        if (!finished) await reader.cancel().catch(() => {});
+        else reader.releaseLock();
+      }
+      return Buffer.concat(chunks, total);
     } catch (error) {
       throw new AttachmentDownloadError('Attachment download failed: ' + String(error), { cause: error });
     }

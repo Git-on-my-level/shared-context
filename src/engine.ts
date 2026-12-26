@@ -301,36 +301,39 @@ export async function log(q: Query, c: Circle, input: History, metadata: Record<
     )
   )`;
   if (input.agent !== undefined) await q(readTimeout);
-  const commits = await q<Record<string, unknown> & { truncated: boolean; head: number | string }>(
-    `SELECT seq AS head,${summary} FROM commits h WHERE circle_id=$1 AND ($2::text IS NULL OR author_email=$2 OR lower(author_agent_label)=lower($2))
-    ${agentFilter}
-    AND ($5::uuid IS NULL OR author_token_id=$5)
-    ${blame ? 'AND EXISTS (SELECT 1 FROM commit_changes d WHERE d.circle_id=$1 AND d.commit_id=h.id AND d.table_name=$6 AND (d.pk=$7::jsonb OR d.pk=$8::jsonb))' : ''}
-    ORDER BY created_at DESC LIMIT $3`,
-    params,
-  );
-  let clipped = false;
-  const budget = LIST_BYTES - jsonBytes({ ...metadata, commits: [], truncated: true });
-  const rows = commits.map((commit) => {
-    const message = typeof commit.message === 'string' ? clipText(commit.message, 2048) : commit.message;
-    clipped ||= message !== commit.message;
-    return revertability({ ...commit, head: Number(commit.head), message });
-  });
-  if (rows.length && jsonBytes(rows[0]) > budget) {
-    boundRow(rows[0], budget);
-    clipped = true;
+  try {
+    const commits = await q<Record<string, unknown> & { truncated: boolean; head: number | string }>(
+      `SELECT seq AS head,${summary} FROM commits h WHERE circle_id=$1 AND ($2::text IS NULL OR author_email=$2 OR lower(author_agent_label)=lower($2))
+      ${agentFilter}
+      AND ($5::uuid IS NULL OR author_token_id=$5)
+      ${blame ? 'AND EXISTS (SELECT 1 FROM commit_changes d WHERE d.circle_id=$1 AND d.commit_id=h.id AND d.table_name=$6 AND (d.pk=$7::jsonb OR d.pk=$8::jsonb))' : ''}
+      ORDER BY created_at DESC LIMIT $3`,
+      params,
+    );
+    let clipped = false;
+    const budget = LIST_BYTES - jsonBytes({ ...metadata, commits: [], truncated: true });
+    const rows = commits.map((commit) => {
+      const message = typeof commit.message === 'string' ? clipText(commit.message, 2048) : commit.message;
+      clipped ||= message !== commit.message;
+      return revertability({ ...commit, head: Number(commit.head), message });
+    });
+    if (rows.length && jsonBytes(rows[0]) > budget) {
+      boundRow(rows[0], budget);
+      clipped = true;
+    }
+    const { kept, truncated } = takeWithin(rows, budget);
+    const labels = input.agent !== undefined && !commits.length
+      ? await q<{ label: string }>(
+          `SELECT author_agent_label AS label FROM commits WHERE circle_id=$1 AND author_agent_label IS NOT NULL
+           GROUP BY author_agent_label ORDER BY max(seq) DESC LIMIT 10`,
+          [c.id],
+        )
+      : undefined;
+    return { commits: kept, ...(labels ? { known_agent_labels: labels.map(({ label }) => label) } : {}),
+      ...(truncated || clipped ? { truncated: true } : {}) };
+  } finally {
+    if (input.agent !== undefined) await q('RESET statement_timeout').catch(() => {});
   }
-  const { kept, truncated } = takeWithin(rows, budget);
-  const labels = input.agent !== undefined && !commits.length
-    ? await q<{ label: string }>(
-        `SELECT author_agent_label AS label FROM commits WHERE circle_id=$1 AND author_agent_label IS NOT NULL
-         GROUP BY author_agent_label ORDER BY max(seq) DESC LIMIT 10`,
-        [c.id],
-      )
-    : undefined;
-  if (input.agent !== undefined) await q('RESET statement_timeout');
-  return { commits: kept, ...(labels ? { known_agent_labels: labels.map(({ label }) => label) } : {}),
-    ...(truncated || clipped ? { truncated: true } : {}) };
 }
 type DiffChange = { payload: string | null };
 
@@ -721,6 +724,7 @@ export async function write(
   const expected = typeof input === 'string' ? undefined : input.expected_head;
   const dryRun = typeof input !== 'string' && input.dry_run === true;
   const reverting = typeof input === 'string';
+  await q("SET LOCAL statement_timeout = '5000ms'");
   const initial = await gate(q, c, p, expected, undefined, reverting);
   if (reverting) await lockSchema(q, c.id);
   const revert = reverting ? await revertPlan(q, c, input, p, initial) : null;
@@ -982,6 +986,7 @@ type RestoredItem = { id: string; kind: 'table' | 'column'; original_table: stri
 export async function restoreTrashItem(
   q: Query, c: Circle, p: Principal, trashId: string,
 ): Promise<{ commit: Written; restored: RestoredItem }> {
+  await q("SET LOCAL statement_timeout = '5000ms'");
   await gate(q, c, p, undefined, undefined, false);
   await lockSchema(q, c.id);
   await lockActiveCircle(q, c.id);

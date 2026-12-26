@@ -13,7 +13,7 @@ import { lockMembership, offboard, offboardCircle, revokePendingInvites } from '
 import { createWorkspace, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
 import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
 import { identifier, withViewRepair } from './schema-refactor.ts';
-import { CommitPreview, read, restoreTrashItem } from './engine.ts';
+import { CommitPreview, read, restoreTrashItem, RETURNING_ROWS } from './engine.ts';
 import { browse } from './browse.ts';
 import { provisionCircle } from './circles.ts';
 import { decideProposal, listProposals, proposalInput, propose } from './proposals.ts';
@@ -310,7 +310,7 @@ async function buildExport(db: Store, p: Principal, member: Parameters<typeof re
   const tables = await visibleTables(db, member.schema_name);
   const limitPerTable = 1000;
   const totalBudget = 4 * 1024 * 1024;
-  const out: ExportResult['tables'] = {};
+  const out: ExportResult['tables'] = Object.create(null);
   let used = 0;
   let overallTruncated = false;
   // Wrap each per-table read in a SAVEPOINT. A broken view, a missing column, or a statement_timeout
@@ -571,12 +571,13 @@ function circleTeamRoutes(app: Hono<Bindings>) {
           if (matches.length >= limit) { truncated = true; stopScanning = true; break; }
           const rowData = r as Record<string, unknown>;
           const hitColumn = textColumns.find((col) => {
+            if (!Object.hasOwn(rowData, col.name)) return false;
             const value = rowData[col.name];
             if (value === null || value === undefined) return false;
             const text = typeof value === 'string' ? value : JSON.stringify(value);
             return text.toLowerCase().includes(q.toLowerCase());
           }) ?? textColumns[0];
-          const rawValue = rowData[hitColumn.name];
+          const rawValue = Object.hasOwn(rowData, hitColumn.name) ? rowData[hitColumn.name] : undefined;
           const rawText = typeof rawValue === 'string' ? rawValue :
             rawValue === null || rawValue === undefined ? '' : JSON.stringify(rawValue);
           const needle = rawText.toLowerCase().indexOf(q.toLowerCase());
@@ -667,8 +668,9 @@ export function api(app: Hono<Bindings>) {
       // The whole serialized response must fit inside LIST_BYTES (32 KiB). Allow for the keys the
       // route adds on top of read()'s own rows/row_count/truncated/truncated_by/returned so two
       // large cells totaling just under 32 KiB cannot push the final JSON over the envelope.
+      const maxCount = RETURNING_ROWS + 1;
       const envelopeOverhead = jsonBytes({ untrusted_content: true,
-        rows: [], row_count: 0, truncated: true, truncated_by: 'bytes', returned: 0, matched_at_least: 0 });
+        rows: [], row_count: maxCount, truncated: true, truncated_by: 'bytes', returned: RETURNING_ROWS, matched_at_least: maxCount });
       const byteBudget = Math.max(2, LIST_BYTES - envelopeOverhead);
       return { ...await read(db.query, p, [await readableCircle(c, db, p)], false, sql, params, max_cell_bytes,
         { byteBudget }), untrusted_content: true };

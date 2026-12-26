@@ -118,8 +118,9 @@ export async function bearer(c: Ctx, db: Store, clientInfo?: unknown, lockCreato
     throw code ? new Problem(401, invalid + '. Ask your human to rotate or reconnect this token.', { code })
       : new Problem(401, invalid);
   }
-  const user = await db.user(agent.user_id);
-  check(user, 401, 'User unavailable');
+  const account = await db.user(agent.user_id);
+  check(account, 401, 'User unavailable');
+  const { session_epoch: _, ...user } = account;
   return { user, agent };
 }
 // Shared by bearer tokens and bootstrap codes: a human may only delegate live circle access.

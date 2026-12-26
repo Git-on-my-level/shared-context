@@ -4,7 +4,14 @@ import { appFixture, file, fixture, json, origin, setup, setupAgent } from './fi
 import { openPglite } from '../dev/pglite.ts';
 import { containsNul, csp, nulInput } from '../src/http.ts';
 import { listProposals } from '../src/proposals.ts';
-import { guardQuery } from '../src/sql-guard.ts';
+import { guardQuery, hasParameters } from '../src/sql-guard.ts';
+import { findSecret } from '../src/secret-guard.ts';
+import { HASH_MAX_BYTES, storage } from '../src/s3.ts';
+import { filesColumns } from '../src/files.ts';
+import { context } from '../src/context.ts';
+import { projectionDetailSql, revokeProjection, type ProjectionDetailRow } from '../src/projections.ts';
+import { subscribe } from '../src/mcp-event-webhook.ts';
+import { deliverWebhooks } from '../src/webhooks.ts';
 import { createApp } from '../src/app.ts';
 import { postgres } from '../src/postgres.ts';
 
@@ -658,6 +665,249 @@ test('Pass 6 hardening: auth control-char/JSON guards, proposal $1 rejection, MC
     const dropView = await p.commit('DROP VIEW v_plain', 'Drop plain view');
     const revertDrop = await trace(() => p.run('history', { action: 'revert', commit_id: dropView.commit_id }));
     assert.equal(revertDrop.calls.some((c) => c.sql.startsWith('COMMENT ON VIEW')), false);
+  } finally {
+    await pg.close();
+  }
+});
+
+test('Pass 7 hardening: bounds, prototype safety, unread stream cancel, timeout-before-lock, revoke TOCTOU, and canonical lock/update ordering', { timeout: 60_000 }, async () => {
+  // 1. hasParameters detects unquoted $1..$N placeholders while ignoring single-quoted literals.
+  assert.equal(hasParameters('SELECT $1'), true);
+  assert.equal(hasParameters("SELECT '$1', $2"), true);
+  assert.equal(hasParameters("SELECT '$1', 'it''s $99'"), false);
+
+  // 2. findSecret iterates arrays directly and detects nested secrets in array items, objects, and keys.
+  const ghSecret = 'ghp_' + 'aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5';
+  assert.equal(findSecret([1, 'clean', ['ok', { k: [ghSecret] }]]), 'github_token');
+  assert.equal(findSecret([{ [ghSecret]: 'v' }]), 'github_token');
+  assert.equal(findSecret([0, 1, 'safe', ['nested']]), undefined);
+
+  // 3. s3.sha256() enforces HASH_MAX_BYTES via both Content-Length and streaming body reads, canceling immediately.
+  const s3Cfg = {
+    S3_ENDPOINT: 'https://s3.test', S3_REGION: 'us-east-1', S3_BUCKET: 'b',
+    S3_ACCESS_KEY_ID: 'ak', S3_SECRET_ACCESS_KEY: 'sk',
+  };
+  let headerCanceled = false;
+  const headerS3 = storage(s3Cfg, () => new Date('2026-12-26T00:00:00Z'), async () => new Response(
+    new ReadableStream({ cancel() { headerCanceled = true; } }),
+    { status: 200, headers: { 'content-length': String(HASH_MAX_BYTES + 1) } },
+  ));
+  assert.equal(await headerS3.sha256('circles/c/id/big.bin'), null);
+  assert.equal(headerCanceled, true);
+
+  let streamCanceled = false;
+  let pulls = 0;
+  const streamS3 = storage(s3Cfg, () => new Date('2026-12-26T00:00:00Z'), async () => new Response(
+    new ReadableStream({
+      pull(controller) {
+        pulls++;
+        controller.enqueue(new Uint8Array(4 * 1024 * 1024));
+      },
+      cancel() { streamCanceled = true; },
+    }, { highWaterMark: 0 }),
+    { status: 200 },
+  ));
+  assert.equal(await streamS3.sha256('circles/c/id/stream.bin'), null);
+  assert.equal(streamCanceled, true);
+  assert.equal(pulls, 3, 'stream must stop and cancel as soon as HASH_MAX_BYTES is exceeded');
+
+  const okS3 = storage(s3Cfg, () => new Date('2026-12-26T00:00:00Z'), async () => new Response('abc', { status: 200 }));
+  assert.equal(await okS3.sha256('circles/c/id/ok.txt'), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+
+  // 4. app.ts cancels unread ASSETS.fetch bodies when discarding 404/fallback responses.
+  const cancelledPaths: string[] = [];
+  const af = fixture();
+  af.env.ASSETS.fetch = async (req) => {
+    const pathname = new URL(req.url).pathname;
+    if (pathname === '/') return new Response('<html>ok</html>', { status: 200, headers: { 'content-type': 'text/html' } });
+    return new Response(new ReadableStream({ cancel() { cancelledPaths.push(pathname); } }), { status: 404 });
+  };
+  assert.equal((await af.request('/ctx.mjs')).status, 404);
+  assert.equal((await af.request('/')).status, 200);
+  assert.equal((await af.request('/workspace/team')).status, 200);
+  assert.deepEqual(cancelledPaths, ['/ctx.mjs', '/landing.html', '/workspace/team']);
+
+  // 5. Real Postgres (PGlite): timeouts before lockSchema, revokeProjection TOCTOU re-check,
+  // legacy proposal secret guard, S3 delete failure rollback, __sc_trash_ exclusion in filesColumns,
+  // SKIP LOCKED in pending sweep, mcp-event subscribe lock ordering, webhook outcome sort order,
+  // __proto__ export safety, prototype-named column search safety, and 32 KiB human query cap.
+  const { pg, database } = await openPglite();
+  const recorded: { sql: string; params: unknown[] }[] = [];
+  const spyDb = {
+    transaction<T>(fn: Parameters<typeof database.transaction<T>>[0], readOnly?: boolean) {
+      return database.transaction((store) => fn({
+        ...store,
+        query: (sql, params = [], count) => {
+          recorded.push({ sql, params });
+          return store.query(sql, params, count);
+        },
+      }), readOnly);
+    },
+  };
+  try {
+    const p = await setupAgent(appFixture(spyDb));
+    const trace = async <T>(fn: () => Promise<T>) => {
+      const start = recorded.length;
+      const out = await fn();
+      return { out, calls: recorded.slice(start) };
+    };
+    const isSchemaLock = (c: { sql: string }) => c.sql.includes("hashtext('sc_schema:'");
+    const isArchiveLock = (c: { sql: string }) => c.sql.includes('pg_advisory_xact_lock_shared(hashtext($1))');
+    const isTimeout5s = (c: { sql: string }) => c.sql === "SET LOCAL statement_timeout = '5000ms'";
+
+    // bearer GET /api/me never leaks session_epoch.
+    const meRes = await json(await p.request('/api/me', { headers: { authorization: 'Bearer ' + p.token.token } }));
+    assert.equal('session_epoch' in meRes.user, false);
+
+    // write() and restoreTrashItem() arm 5000ms statement_timeout before lockSchema.
+    const ddlWrite = await trace(() => p.commit('CREATE TABLE items (id int PRIMARY KEY, note text)', 'Init'));
+    const writeTo = ddlWrite.calls.findIndex(isTimeout5s);
+    const writeSchema = ddlWrite.calls.findIndex(isSchemaLock);
+    assert.ok(writeTo >= 0 && writeSchema > writeTo, `expected timeout(${writeTo}) before lockSchema(${writeSchema})`);
+
+    await p.commit('DROP TABLE items', 'Soft drop');
+    const [trashRow] = (await p.run('history', { action: 'trash' })).trash;
+    const restored = await trace(() => p.a('/circles/family/trash/' + trashRow.id + '/restore', 'POST', {}));
+    const resTo = restored.calls.findIndex(isTimeout5s);
+    const resSchema = restored.calls.findIndex(isSchemaLock);
+    assert.ok(resTo >= 0 && resSchema > resTo, `expected restore timeout(${resTo}) before lockSchema(${resSchema})`);
+
+    // createProjection & revokeProjection arm 5000ms timeout before lockSchema,
+    // and revokeProjection re-verifies owner/admin role under the lock.
+    const { circle: target } = await p.a('/circles', 'POST', { name: 'Target', slug: 'target', template: 'blank' }, 201);
+    const bothToken = await p.a('/tokens', 'POST', { label: 'Both', scopes: ['read', 'write'], allowed_circle_ids: [p.circle.id, target.id] }, 201);
+    const pub = await trace(() => p.call(bothToken.token, 'projections', {
+      action: 'create', source_circle: 'family', target_circle: 'target', view_name: 'v_items', select_sql: 'SELECT id FROM items',
+    }));
+    const pubTo = pub.calls.findIndex(isTimeout5s);
+    const pubSchema = pub.calls.findIndex(isSchemaLock);
+    assert.ok(pubTo >= 0 && pubSchema > pubTo);
+
+    // Simulate a demoted user invoking revokeProjection with a stale ProjectionDetailRow.
+    const secondCookie = await p.login('demoted@example.test');
+    const secondUser = (await p.api(secondCookie)('/me')).user;
+    await p.a('/circles/target/members', 'POST', { email: 'demoted@example.test', role: 'editor' }, 201);
+    const [projRow] = (await pg.query<ProjectionDetailRow>(`${projectionDetailSql} WHERE p.id=$1`, [pub.out.projection.id])).rows;
+    await assert.rejects(
+      () => database.transaction((db) => revokeProjection(db.query, projRow, { user: secondUser })),
+      (err: unknown) => err instanceof Error && /Circle owner or workspace admin required/.test(err.message),
+    );
+    const rev = await trace(() => p.call(bothToken.token, 'projections', { action: 'revoke', projection_id: pub.out.projection.id }));
+    const revTo = rev.calls.findIndex(isTimeout5s);
+    const revSchema = rev.calls.findIndex(isSchemaLock);
+    assert.ok(revTo >= 0 && revSchema > revTo);
+
+    // Approving a legacy proposal whose stored seed_sql contains a credential fails with 400 secret_rejected.
+    const prop = await p.run('proposals', { action: 'propose_circle', name: 'Legacy Prop', description: 'Safe' });
+    await pg.query('UPDATE circle_proposals SET seed_sql=$1 WHERE id=$2', [`CREATE TABLE t(id text DEFAULT '${ghSecret}')`, prop.proposal.id]);
+    const approveDenied = await p.a('/proposals/' + prop.proposal.id + '/approve', 'POST', {}, 400);
+    assert.equal(approveDenied.code, 'secret_rejected');
+
+    // filesColumns excludes soft-dropped __sc_trash_* columns and sweepExpiredPendingFiles uses FOR UPDATE SKIP LOCKED.
+    await p.commit('CREATE TABLE files (file_id uuid PRIMARY KEY, title text NOT NULL, old_col text)', 'Create files');
+    const schemaName = (await pg.query<{ schema_name: string }>('SELECT schema_name FROM circles WHERE id=$1', [p.circle.id])).rows[0].schema_name;
+    await pg.query(`ALTER TABLE "${schemaName}".files RENAME COLUMN old_col TO __sc_trash_1234567890abcdef`);
+    const cols = await database.transaction((db) => filesColumns(db.query, schemaName), true);
+    assert.equal(cols.some((c) => c.name.startsWith('__sc_trash_')), false);
+    await pg.query(`ALTER TABLE "${schemaName}".files RENAME COLUMN __sc_trash_1234567890abcdef TO old_col`);
+    const listSweep = await trace(() => p.run('files', { action: 'list', status: 'all' }));
+    assert.ok(listSweep.calls.some((c) => c.sql.includes('FOR UPDATE SKIP LOCKED')));
+
+    // files delete with unregister: true must not record usage/outbox when S3 delete returns 500.
+    const up = await p.run('files', { action: 'request_upload', filename: 'fail.txt', mime_type: 'text/plain', size_bytes: 5 });
+    await p.commit(`INSERT INTO files(file_id,title) VALUES ('${up.file_id}','fail.txt')`, 'Register');
+    const failOutbox: unknown[] = [];
+    const failUsage: { commits?: number } = {};
+    const failingS3 = { ...okS3, delete: async () => 500 };
+    await assert.rejects(
+      () => database.transaction(async (db) => {
+        const hub = await context(db, { user: p.user, agent: p.token }, failingS3, failUsage, null, {
+          sessionSecret: p.env.SESSION_SECRET, outbox: failOutbox as never,
+        });
+        await hub.files({ action: 'delete', circle: 'family', file_id: up.file_id, unregister: true });
+      }),
+      /Storage delete failed/,
+    );
+    assert.equal(failOutbox.length, 0);
+    assert.equal(failUsage.commits, undefined);
+
+    // subscribe() acquires circle_archive BEFORE mcp_events advisory lock.
+    const subTrace = await trace(async () => {
+      const secret = 'whsec_' + Buffer.alloc(32, 7).toString('base64');
+      await spyDb.transaction((db) => subscribe(
+        db,
+        { user: p.user, agent: p.token },
+        async (_url, init) => {
+          const { challenge } = JSON.parse(String(init.body));
+          return Response.json({ challenge });
+        },
+        p.env.SESSION_SECRET,
+        'sep-3415',
+        {
+          name: 'circle.commit',
+          arguments: { circle_id: p.circle.id, ignore_self: true },
+          delivery: { mode: 'webhook', url: 'https://hooks.receiver.org/hook', secret },
+        },
+      ));
+    });
+    const subArchive = subTrace.calls.findIndex(isArchiveLock);
+    const subAdvisory = subTrace.calls.findIndex((c) => c.sql.includes('pg_advisory_xact_lock(hashtext($1))') && String(c.params[0]).startsWith('mcp_events:'));
+    assert.ok(subArchive >= 0 && subAdvisory > subArchive, `expected archive(${subArchive}) before mcp_events(${subAdvisory})`);
+
+    // deliverWebhooks() updates circle_webhooks rows in deterministic webhook id order.
+    const w1 = await p.a('/circles/family/webhooks', 'POST', { url: 'https://hooks.receiver.org/a', ignore_self: false }, 201);
+    const w2 = await p.a('/circles/target/webhooks', 'POST', { url: 'https://hooks.receiver.org/b', ignore_self: false }, 201);
+    const c1 = await p.commit("INSERT INTO items VALUES (1, 'a')", 'One');
+    const c2 = await p.call(bothToken.token, 'commit', { circle: 'target', message: 'Two', sql: 'CREATE TABLE x (id int PRIMARY KEY)' });
+    const delTrace = await trace(() => deliverWebhooks(
+      spyDb, p.env.SESSION_SECRET, async () => new Response('ok', { status: 200 }),
+      [
+        { circle_id: p.circle.id, commit_id: c1.commit_id, token_id: null, user_id: p.user.id },
+        { circle_id: target.id, commit_id: c2.commit_id, token_id: null, user_id: p.user.id },
+      ],
+    ));
+    const updatedIds = delTrace.calls
+      .filter((c) => c.sql.startsWith('UPDATE circle_webhooks SET last_delivered_at'))
+      .map((c) => String(c.params[0]));
+    assert.deepEqual(updatedIds, [w1.webhook.id, w2.webhook.id].sort());
+
+    // export preserves a table named __proto__ as an own property without corrupting prototype.
+    await p.commit('CREATE TABLE __proto__ (id int PRIMARY KEY, label text); INSERT INTO __proto__ VALUES (1, \'safe\')', 'Proto table');
+    const expRaw = await (await p.request('/api/circles/family/export', { headers: { cookie: p.cookie } })).text();
+    const expParsed = JSON.parse(expRaw);
+    assert.equal(Object.hasOwn(expParsed.tables, '__proto__'), true);
+    assert.deepEqual(expParsed.tables['__proto__'].rows, [{ id: 1, label: 'safe' }]);
+
+    // search does not crash with HTTP 500 when boundRow omits a prototype-named column (toString / constructor).
+    await p.commit(
+      'CREATE TABLE proto_cols (id int PRIMARY KEY, a text, b text, c text, d text, "toString" text, "constructor" text)',
+      'Proto cols table',
+    );
+    const pad = 'm'.repeat(7500);
+    await p.commit(
+      `INSERT INTO proto_cols VALUES (1, 'needle_${pad}', '${pad}', '${pad}', '${pad}', 'x_${pad}', 'y_${pad}')`,
+      'Wide proto cols row',
+    );
+    const searchRes = await p.request('/api/circles/family/search?q=needle', { headers: { cookie: p.cookie } });
+    assert.equal(searchRes.status, 200);
+    const searchBody = await searchRes.json();
+    assert.ok(searchBody.matches.some((m: { table: string }) => m.table === 'proto_cols'));
+
+    // Human REST POST /api/circles/:slug/query stays strictly <= 32 KiB even with 3-digit row_count / returned / matched_at_least.
+    await p.commit('CREATE TABLE many (id int PRIMARY KEY, body text)', 'Many rows');
+    const vals = Array.from({ length: 260 }, (_, i) => `(${i}, '${'q'.repeat(130)}')`).join(',');
+    await p.commit('INSERT INTO many VALUES ' + vals, 'Insert 260 rows');
+    const qRes = await p.request('/api/circles/family/query', {
+      method: 'POST',
+      headers: { cookie: p.cookie, origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ sql: 'SELECT id, body FROM many ORDER BY id' }),
+    });
+    assert.equal(qRes.status, 200);
+    const qRaw = await qRes.text();
+    assert.ok(Buffer.byteLength(qRaw) <= 32 * 1024, `human query exceeded 32 KiB: ${Buffer.byteLength(qRaw)}`);
+    const qData = JSON.parse(qRaw);
+    assert.equal(qData.truncated, true);
+    assert.ok(qData.returned >= 100);
   } finally {
     await pg.close();
   }

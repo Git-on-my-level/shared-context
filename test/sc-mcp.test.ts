@@ -4,6 +4,7 @@ import { chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, r
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { MAX_ERROR_BYTES, normalizeUrl, readBoundedText, readEvents, verifyToken } from '../bin/sc-mcp.mjs';
 import { test } from './runner.ts';
 import { setup } from './fixture.ts';
 
@@ -882,4 +883,60 @@ test('sc-mcp retains prior tokens past 64 rotations and redacts earliest tokens 
     rmSync(dir, { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('Pass 7 bridge hardening: parseArgs prototype safety, normalizeUrl credentials/redaction, and bounded HTTP/SSE reads', async () => {
+  // 1. parseArgs rejects Object.prototype property names as unknown options instead of mutating parsed options.
+  for (const bad of [['toString'], ['constructor=1'], ['__proto__=1'], ['valueOf']]) {
+    const res = spawnSync(process.execPath, [script, ...bad], { encoding: 'utf8' });
+    assert.equal(res.status, 2, bad.join(' '));
+    assert.match(res.stderr, /Unknown option/);
+  }
+
+  // 2. normalizeUrl rejects credentials in URLs and redacts hub tokens in invalid URL errors.
+  assert.throws(
+    () => normalizeUrl('https://user:supersecret@hub.test/mcp'),
+    /credentials in the URL are not allowed/,
+  );
+  const leaked = 'sc_' + 'aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5kL7nP9r';
+  assert.throws(
+    () => normalizeUrl('ftp://' + leaked + '.invalid'),
+    (err: unknown) => err instanceof Error && !err.message.includes(leaked) && err.message.includes('[redacted]'),
+  );
+
+  // 3. readBoundedText and verifyToken reject oversized bodies and cancel the underlying stream immediately.
+  let canceled = false;
+  let pulls = 0;
+  const bigStream = () => new Response(new ReadableStream({
+    pull(controller) {
+      pulls++;
+      controller.enqueue(new Uint8Array(600 * 1024));
+    },
+    cancel() { canceled = true; },
+  }, { highWaterMark: 0 }), { status: 200, headers: { 'content-type': 'application/json' } });
+
+  await assert.rejects(() => readBoundedText(bigStream(), MAX_ERROR_BYTES), /Response exceeded/);
+  assert.equal(canceled, true);
+  assert.equal(pulls, 2);
+
+  canceled = false;
+  pulls = 0;
+  const check = await verifyToken('https://hub.test/mcp', 'valid-token', { fetchImpl: async () => bigStream() });
+  assert.equal(check.ok, false);
+  assert.equal(check.code, 'invalid_response');
+  assert.equal(check.error, 'response_too_large');
+  assert.equal(canceled, true);
+
+  // 4. readEvents rejects an unterminated SSE message exceeding maxBufferBytes.
+  const endlessSse = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: ' + 'x'.repeat(2048)));
+      controller.close();
+    },
+  });
+  await assert.rejects(async () => {
+    for await (const _ of readEvents(endlessSse, () => {}, 1024)) {
+      // should reject before yielding
+    }
+  }, /Event stream message exceeded/);
 });

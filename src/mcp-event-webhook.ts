@@ -80,9 +80,9 @@ export async function subscribe(db:Store,p:Principal,send:VerifiedEventTransport
   check(!new URL(s.delivery.url).hash,400,'Callback URL must not contain a fragment');
   secretBytes(s.delivery.secret);
   const id=await subId(agent.id,profile,url,s.name,s.arguments);
-  // Serialize creation for a circle and enforce a bounded number of subscriptions.
-  await db.query('SELECT pg_advisory_xact_lock(hashtext($1))',['mcp_events:'+circle.id]);
+  // Enforce canonical lock order: circle_archive -> per-feature advisory lock -> row locks.
   await lockActiveCircle(db.query,circle.id);
+  await db.query('SELECT pg_advisory_xact_lock(hashtext($1))',['mcp_events:'+circle.id]);
   await db.query('DELETE FROM mcp_event_subscriptions WHERE circle_id=$1 AND expires_at<=now() AND id<>$2',[circle.id,id]);
   const [existing]=await db.query<SubRow>('SELECT * FROM mcp_event_subscriptions WHERE id=$1 FOR UPDATE',[id]);
   const [count]=await db.query<{n:number}>('SELECT count(*)::int AS n FROM mcp_event_subscriptions WHERE circle_id=$1',[circle.id]);

@@ -392,10 +392,10 @@ export async function context(
         }
       }
       await q('DELETE FROM files WHERE id=$1 AND circle_id=$2', [id, c.id]);
-      if (removal) await committed(c, removal);
       const registered = input.unregister ? null : await registeredIds(q, c.schema_name, [id]);
       const status = await s3.delete(s3_key);
       check(gone(status), 502, 'Storage delete failed (HTTP ' + status + ')');
+      if (removal) await committed(c, removal);
       return {
         ...provenance(c, actor),
         deleted: true,
@@ -416,7 +416,6 @@ export async function context(
       check(f.status === 'ready', 409, 'File is not ready');
       return { ...tagged, download_url: await s3.get(s3_key), expires_in: ttl };
     }
-    check(input.action === 'finalize_upload', 400, 'Unsupported action');
     check(f.uploaded_by === actor, 403, 'Only the uploader can finalize');
     const controls = {
       expected_head: input.expected_head,
@@ -568,9 +567,8 @@ export async function context(
   }
   return {
     async me() {
-      const { session_epoch: _, ...user } = p.user as typeof p.user & { session_epoch?: number };
       const { id, label, scopes, workspace_id, expires_at } = agent;
-      return { user, token: { id, label, scopes, workspace_id, expires_at, allowed_circle_ids: agent.allowed_circle_ids } };
+      return { user: p.user, token: { id, label, scopes, workspace_id, expires_at, allowed_circle_ids: agent.allowed_circle_ids } };
     },
     proposals(input: z.output<typeof proposalInput>) {
       return propose(db, p, input, usage, memberships);

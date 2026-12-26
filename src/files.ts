@@ -14,7 +14,7 @@ export async function sweepExpiredPendingFiles(q: Query, s3: Storage, circleId: 
     q<{ s3_key: string }>(
       `DELETE FROM files WHERE id IN (
         SELECT id FROM files WHERE circle_id=$1 AND status='pending' AND created_at < $2
-        ORDER BY created_at LIMIT ${SWEEP_LIMIT}) RETURNING s3_key`,
+        ORDER BY created_at,id LIMIT ${SWEEP_LIMIT} FOR UPDATE SKIP LOCKED) RETURNING s3_key`,
       [circleId, new Date(Date.now() - PENDING_TTL_MS).toISOString()],
     ),
   );
@@ -49,6 +49,7 @@ export function filesColumns(q: Query, schema: string) {
     FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
     JOIN pg_attribute a ON a.attrelid=t.oid
     WHERE n.nspname=$1 AND t.relname='files' AND t.relkind='r' AND a.attnum>0 AND NOT a.attisdropped
+      AND left(lower(a.attname),11)<>'__sc_trash_'
     ORDER BY a.attnum`,
     [schema],
   );

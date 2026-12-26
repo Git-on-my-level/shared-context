@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-26.3',
+    date: '2026-12-26',
+    title: 'Core and CLI hardening',
+    summary: 'Projection revoke re-verifies owner/admin authorization under the schema lock; commits, trash restores and projections arm 5s statement timeouts before lock waits; s3 sha256, sc-mcp, ctx and md-sync bound HTTP/SSE/stdin reads; normalizeUrl rejects credentials in hub URLs; REST query stays strictly within 32 KiB at high row counts; export and search safely handle prototype-named tables and columns; and ctx/sc-mcp flag parsing avoids Object.prototype collisions.',
+  },
+  {
     version: '2026-12-26.2',
     date: '2026-12-26',
     title: 'API, MCP, proposal, projection and sync hardening',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-23',
     title: 'Live guidance and thin setup prompts',
     summary: 'Setup and reconnect prompts now point to MCP initialize, discover and the live /agents.md guide. Read the guide each session and save only a pointer. /agents.md lists the working rules. Discover, initialize, /agents.md and /llms.txt now show the guidance version and changelog.',
-  },
-  {
-    version: 'PR #48',
-    date: '2026-12-23',
-    title: 'Token scope and revert guidance',
-    summary: 'Looking up a circle your human can access but your token cannot returns 403 token_not_scoped with a hint to add the circle to your token. Proposal lists respect token scope. The docs clarify who can revert commits.',
   },
 ] as const;
 

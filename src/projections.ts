@@ -1,7 +1,7 @@
 import { clipText, jsonBytes, LIST_BYTES, takeWithin } from './bounds.ts';
-import { lockActiveCircle, check, Problem, type Circle, type Principal, type Query } from './model.ts';
+import { lockActiveCircle, check, Problem, reaches, type Circle, type Principal, type Query } from './model.ts';
 import { assertNoSecrets } from './secret-guard.ts';
-import { guardQuery, hasSelectWildcard, isAllowedRelationName } from './sql-guard.ts';
+import { guardQuery, hasParameters, hasSelectWildcard, isAllowedRelationName } from './sql-guard.ts';
 import { identifier as quote, lockSchema, protectProjectionSource, validateViewDependencies } from './schema-refactor.ts';
 import { recordMetaCommit } from './engine.ts';
 
@@ -44,13 +44,13 @@ export const projectionDetailSql =
 export function validateProjectionSql(sql: string) {
   // Guard with an empty alias map so NO cross-schema or catalog references can pass.
   const guarded = guardQuery(sql, new Map());
-  // Views cannot take $1 parameters; strip single-quoted literals before checking.
-  const unquoted = guarded.replace(/'(?:''|[^'])*'/g, "''");
-  check(!/\$\d+\b/.test(unquoted), 400, 'Projection SQL cannot use $1 parameters; use literal values');
+  // Views cannot take $1 parameters.
+  check(!hasParameters(guarded), 400, 'Projection SQL cannot use $1 parameters; use literal values');
   return guarded;
 }
 
 async function lockProjectionCircles(q: Query, source: string, target: string, beforeArchive?: () => Promise<void>) {
+  await q("SET LOCAL statement_timeout = '5000ms'");
   const ids = [source, target].sort();
   for (const id of ids) await lockSchema(q, id);
   if (beforeArchive) await beforeArchive();
@@ -213,7 +213,34 @@ export async function revokeProjection(q: Query, proj: ProjectionDetailRow, p: P
     const [existing] = await q('SELECT id FROM circle_projections WHERE id=$1', [proj.id]);
     check(existing, 404, 'Projection not found');
   });
-  await q("SET LOCAL statement_timeout = '5000ms'");
+  const [auth] = await q<{ source_role: string | null; target_role: string | null; source_admin: boolean; target_admin: boolean }>(
+    `SELECT
+       (SELECT m.role FROM circle_members m JOIN workspace_members wm
+          ON wm.workspace_id=s.workspace_id AND wm.user_id=m.user_id
+        WHERE m.circle_id=s.id AND m.user_id=$3) AS source_role,
+       (SELECT m.role FROM circle_members m JOIN workspace_members wm
+          ON wm.workspace_id=t.workspace_id AND wm.user_id=m.user_id
+        WHERE m.circle_id=t.id AND m.user_id=$3) AS target_role,
+       EXISTS (SELECT 1 FROM workspace_members wm
+         WHERE wm.workspace_id=s.workspace_id AND wm.user_id=$3 AND wm.role IN ('owner','admin')) AS source_admin,
+       EXISTS (SELECT 1 FROM workspace_members wm
+         WHERE wm.workspace_id=t.workspace_id AND wm.user_id=$3 AND wm.role IN ('owner','admin')) AS target_admin
+     FROM circles s, circles t WHERE s.id=$1 AND t.id=$2`,
+    [proj.source_circle_id, proj.target_circle_id, p.user.id],
+  );
+  if (p.agent) {
+    const canRevoke = p.agent.scopes.includes('write') && (
+      (auth?.source_role === 'owner' && reaches(p.agent, { id: proj.source_circle_id, workspace_id: proj.source_workspace_id })) ||
+      (auth?.target_role === 'owner' && reaches(p.agent, { id: proj.target_circle_id, workspace_id: proj.target_workspace_id }))
+    );
+    check(canRevoke, 403, 'Owner write access to source or target circle required');
+  } else {
+    check(
+      auth?.source_role === 'owner' || auth?.source_admin || auth?.target_role === 'owner' || auth?.target_admin,
+      403,
+      'Circle owner or workspace admin required',
+    );
+  }
   await protectProjectionSource(q, proj.target_schema, proj.view_name);
   await q(`DROP VIEW IF EXISTS ${quote('r_' + proj.target_schema)}.${quote(proj.view_name)} CASCADE`);
   await q(`DROP VIEW IF EXISTS ${quote(proj.target_schema)}.${quote(proj.view_name)} CASCADE`);
