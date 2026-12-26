@@ -475,13 +475,17 @@ export function isTokenWellFormed(token) {
   return typeof token === 'string' && token.length > 0 && token.length <= 4096 && !/[^\x21-\x7e]/.test(token);
 }
 
-// Strip exact secret token values in one longest-first pass without altering unrelated identifiers or truncating.
+// Strip exact secret token values (and unremembered well-formed hub tokens) in one pass
+// without altering unrelated short identifiers or truncating.
 function redactExactSecrets(text, ...secrets) {
-  const out = typeof text === 'string' ? text : String(text ?? '');
+  let out = typeof text === 'string' ? text : String(text ?? '');
   const list = [...new Set(secrets.filter((s) => typeof s === 'string' && s))].sort((a, b) => b.length - a.length);
-  if (!list.length) return out;
-  const pattern = new RegExp(list.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g');
-  return out.replace(pattern, '[redacted]');
+  if (list.length) {
+    const pattern = new RegExp(list.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g');
+    out = out.replace(pattern, '[redacted]');
+  }
+  out = out.replace(/(?<![A-Za-z0-9])scb?_(?=[\w-]{0,80}[a-z])(?=[\w-]{0,80}[A-Z])[\w-]{43}(?![A-Za-z0-9])/g, '[redacted]');
+  return out;
 }
 
 // Strip any leaked token text or Bearer/sc_ prefix from a string without truncating it.
@@ -490,7 +494,6 @@ function redactSecrets(text, ...secrets) {
   // Also catch the forms that frequently appear in error text even when the raw secret is not here.
   out = out.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]');
   out = out.replace(/\bscb?_[\w-]+/g, '[redacted]');
-  out = out.replace(/(?<![A-Za-z0-9])scb?_(?=[\w-]{0,80}[a-z])(?=[\w-]{0,80}[A-Z])[\w-]{43}(?![A-Za-z0-9])/g, '[redacted]');
   return out;
 }
 

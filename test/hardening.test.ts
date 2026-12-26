@@ -475,6 +475,11 @@ test('Pass 5 core audit: postgres connect cleanup, timeout/session resets, legac
     const conflict = await f.a('/circles/family/trash/' + trash.id + '/restore', 'POST', {}, 409);
     assert.equal(conflict.code, 'restore_conflict');
 
+    // write() keeps its 5000ms statement_timeout armed through the FOR NO KEY UPDATE circle row lock.
+    const timedWrite = await trace(() => f.commit("INSERT INTO items VALUES (99, 'bounded')", 'Bounded commit'));
+    assert.equal(timedWrite.calls.includes('RESET statement_timeout'), false);
+    assert.ok(timedWrite.calls.some((s) => s.includes('FOR NO KEY UPDATE')));
+
     // radar sets statement_timeout before catalog and skips catalog on empty workspaces.
     const wsSlug = (await f.a('/workspaces')).workspaces[0].slug;
     const rad = await trace(() => f.a('/workspaces/' + wsSlug + '/radar'));

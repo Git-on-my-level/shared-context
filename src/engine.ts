@@ -842,7 +842,6 @@ export async function write(
     if (dryRun) preview.push({ statement: index, row_count: count });
   }
   await executeAs(undefined);
-  await q('RESET statement_timeout');
   if (schemaChanges.operations.length)
     await q('UPDATE commits SET schema_changes=$1::jsonb WHERE id=$2', [JSON.stringify(schemaChanges), id]);
   if (c.shared_executor) await q(`REVOKE ALL ON SCHEMA ${schema} FROM ${shared}`);
@@ -1020,12 +1019,12 @@ export async function restoreTrashItem(
       { kind: 'restore_trash', id: trashId }, false);
   } catch (error) {
     const mapped = sqlError(error);
-    if (mapped && !mapped.retryable) throw new Problem(409, 'Trash restore conflict: ' + mapped.error, { code: 'restore_conflict' });
+    if (mapped?.sqlstate && RESTORE_CONFLICT_SQLSTATES.has(mapped.sqlstate))
+      throw new Problem(409, 'Trash restore conflict: ' + mapped.error, { code: 'restore_conflict' });
     throw error;
   }
   check(change, 409, 'Trash item could not be restored');
   await executeAs(undefined);
-  await q('RESET statement_timeout');
   const [{ row_changes_count }] = await q<{ row_changes_count: number }>(
     'SELECT row_changes_count FROM commits WHERE id=$1', [commitId],
   );
@@ -1047,6 +1046,19 @@ export async function restoreTrashItem(
     },
   };
 }
+
+const RESTORE_CONFLICT_SQLSTATES = new Set([
+  '42P07', // duplicate_table
+  '42701', // duplicate_column
+  '42710', // duplicate_object
+  '42P01', // undefined_table
+  '42703', // undefined_column
+  '23502', // not_null_violation
+  '23503', // foreign_key_violation
+  '23505', // unique_violation
+  '23514', // check_violation
+  '2BP01', // dependent_objects_still_exist
+]);
 
 function revertConflict(table: string, pk: string) {
   return new Problem(409, 'Revert conflict: the row has changed', {

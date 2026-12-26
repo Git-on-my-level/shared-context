@@ -803,6 +803,7 @@ test('sc-mcp retains prior tokens past 64 rotations and redacts earliest tokens 
     if (body.method === 'echo_id') {
       res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify([
         { jsonrpc: '2.0', id: tok(0), error: { code: -32022, message: 'id echo' } },
+        { jsonrpc: '2.0', id: unrememberedHub, error: { code: -32023, message: 'unremembered id echo' } },
       ]));
       return;
     }
@@ -841,12 +842,15 @@ test('sc-mcp retains prior tokens past 64 rotations and redacts earliest tokens 
     });
     child.stderr.on('data', (d) => (stderr += d));
     const done = new Promise<number | null>((resolve) => child.on('close', resolve));
-    const ask = async (line: string) => {
-      child.stdin.write(line + '\n');
+    const nextLine = async () => {
       const reply = queue.length
         ? queue.shift()!
         : await new Promise<string>((resolve) => { waiter = resolve; });
       return JSON.parse(reply);
+    };
+    const ask = async (line: string) => {
+      child.stdin.write(line + '\n');
+      return nextLine();
     };
 
     for (let i = 0; i < rotations; i++) {
@@ -856,6 +860,7 @@ test('sc-mcp retains prior tokens past 64 rotations and redacts earliest tokens 
     const plain = await ask(rpc(1001, 'echo_plain'));
     const rpcErr = await ask(rpc(1002, 'echo_rpc'));
     const idErr = await ask(rpc(1003, 'echo_id'));
+    const idErr2 = await nextLine();
     child.stdin.end();
     assert.equal(await done, 0);
 
@@ -866,6 +871,7 @@ test('sc-mcp retains prior tokens past 64 rotations and redacts earliest tokens 
     assert.match(rpcErr.error.data.nested, /\[redacted\]/);
     assert.ok(Object.keys(rpcErr.error.data).some((k) => k.includes('[redacted]')));
     assert.equal(idErr.id, '[redacted]');
+    assert.equal(idErr2.id, '[redacted]');
 
     for (const secret of [tok(0), tok(35), tok(rotations), unrememberedHub]) {
       assert.ok(!stdout.includes(secret), `stdout leaked ${secret}`);
