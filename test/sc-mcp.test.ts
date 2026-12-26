@@ -576,6 +576,11 @@ test('sc-mcp rejects malformed or non-ASCII tokens before fetch and redacts echo
       res.end(JSON.stringify({ jsonrpc: '2.0', id: seen.body.id, error: { code: -32020, message: 'x'.repeat(600) } }));
       return;
     }
+    if (seen.body.method === 'rpc_obj_id_err') {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: { leaked: secret }, error: { code: -32023, message: 'err' } }));
+      return;
+    }
     if (seen.body.method === 'rpc_token_id_err') {
       res.writeHead(400, { 'content-type': 'application/json' });
       res.end(JSON.stringify([{ jsonrpc: '2.0', id: secret, error: { code: -32022, message: 'err' } }]));
@@ -625,7 +630,7 @@ test('sc-mcp rejects malformed or non-ASCII tokens before fetch and redacts echo
 
     // Echoed bearer token in a non-OK hub error (plain JSON or JSON-RPC) must be redacted from both stdout and stderr.
     const goodFile = tokenFile(secret);
-    const echoed = await run(['--url', server.url, '--token-file', goodFile], [rpc(2, 'echo_err'), rpc(3, 'big_rpc_err'), rpc('sc_job_1' as unknown as number, 'rpc_echo_err'), rpc(5, 'rpc_token_id_err')]);
+    const echoed = await run(['--url', server.url, '--token-file', goodFile], [rpc(2, 'echo_err'), rpc(3, 'big_rpc_err'), rpc('sc_job_1' as unknown as number, 'rpc_echo_err'), rpc(5, 'rpc_token_id_err'), rpc(6, 'rpc_obj_id_err')]);
     assert.equal(echoed.code, 0);
     assert.ok(!echoed.stdout.includes(secret), 'stdout must not echo bearer token');
     assert.ok(!echoed.stderr.includes(secret), 'stderr must not echo bearer token');
@@ -643,6 +648,8 @@ test('sc-mcp rejects malformed or non-ASCII tokens before fetch and redacts echo
     // A hub returning the bearer token as a batch response ID has the ID redacted.
     const tokenIdResp = echoed.out.find((m) => m.error?.code === -32022);
     assert.equal(tokenIdResp.id, '[redacted]');
+    // A hub returning a non-scalar object id with the token fails the JSON-RPC guard and never leaks.
+    assert.equal(byId(6).error.code, -32000);
   } finally {
     await server.close();
   }

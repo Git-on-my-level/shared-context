@@ -219,11 +219,11 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
         payload = JSON.parse(text);
       } catch {
       }
-      const rpc = (m) => m && typeof m === "object" && m.jsonrpc === "2.0" && (m.error || m.result !== void 0);
+      const rpc = (m) => m && typeof m === "object" && m.jsonrpc === "2.0" && (m.error || m.result !== void 0) && (m.id === void 0 || m.id === null || typeof m.id === "string" || typeof m.id === "number");
       const redactRpcMessage = (m) => Object.fromEntries(
         Object.entries(m).map(([k, val]) => {
           if (k === "jsonrpc") return [k, val];
-          if (k === "id") return [k, typeof val === "string" ? sender.redactExact(val) : val];
+          if (k === "id") return [k, typeof val === "string" ? sender.redactExact(val) : typeof val === "number" || val === null ? val : redactValue(val)];
           return [sender.redactPayload(k), redactValue(val)];
         })
       );

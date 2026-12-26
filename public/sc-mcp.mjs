@@ -322,12 +322,12 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
       try {
         payload = JSON.parse(text);
       } catch {}
-      const rpc = (m) => m && typeof m === 'object' && m.jsonrpc === '2.0' && (m.error || m.result !== undefined);
+      const rpc = (m) => m && typeof m === 'object' && m.jsonrpc === '2.0' && (m.error || m.result !== undefined) && (m.id === undefined || m.id === null || typeof m.id === 'string' || typeof m.id === 'number');
       const redactRpcMessage = (m) =>
         Object.fromEntries(
           Object.entries(m).map(([k, val]) => {
             if (k === 'jsonrpc') return [k, val];
-            if (k === 'id') return [k, typeof val === 'string' ? sender.redactExact(val) : val];
+            if (k === 'id') return [k, typeof val === 'string' ? sender.redactExact(val) : typeof val === 'number' || val === null ? val : redactValue(val)];
             return [sender.redactPayload(k), redactValue(val)];
           }),
         );
