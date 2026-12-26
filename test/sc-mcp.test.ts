@@ -757,3 +757,129 @@ test('sc-mcp refuses HTTP redirects and redacts tokens across multiple 401 rotat
     await new Promise<void>((done) => { server.close(() => done()); server.closeAllConnections(); });
   }
 });
+
+test('sc-mcp retains prior tokens past 64 rotations and redacts earliest tokens across errors and IDs', { timeout: 30_000 }, async () => {
+  const rotations = 70;
+  const tok = (i: number) => 'rot-tok-' + String(i).padStart(3, '0');
+  const unrememberedHub = 'sc_' + 'aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5kL7nP9r';
+  const dir = mkdtempSync(join(tmpdir(), 'sc-mcp-rot70-'));
+  const file = join(dir, 'team.token');
+  writeFileSync(file, tok(0) + '\n', { mode: 0o600 });
+
+  const server = createServer(async (req, res) => {
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    const body = JSON.parse(text);
+    const auth = req.headers.authorization;
+    if (body.method?.startsWith('rot_')) {
+      const idx = Number(body.method.slice(4));
+      if (auth === 'Bearer ' + tok(idx)) {
+        writeFileSync(file, tok(idx + 1) + '\n', { mode: 0o600 });
+        res.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'rotate ' + idx }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(ok(body.id, { auth_ok: auth === 'Bearer ' + tok(idx + 1) }));
+      return;
+    }
+    if (body.method === 'echo_plain') {
+      res.writeHead(403, { 'content-type': 'application/json' }).end(JSON.stringify({
+        error: `echo ${tok(0)} ${tok(35)} ${tok(rotations)} bad_${unrememberedHub}`,
+        code: `c_${tok(0)}`,
+      }));
+      return;
+    }
+    if (body.method === 'echo_rpc') {
+      res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: body.id,
+        error: {
+          code: -32021,
+          message: `oldest ${tok(0)} latest ${tok(rotations)}`,
+          data: { nested: `mid ${tok(35)}`, ['k_' + tok(0)]: tok(0) },
+        },
+      }));
+      return;
+    }
+    if (body.method === 'echo_id') {
+      res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify([
+        { jsonrpc: '2.0', id: tok(0), error: { code: -32022, message: 'id echo' } },
+        { jsonrpc: '2.0', id: unrememberedHub, error: { code: -32023, message: 'unremembered id echo' } },
+      ]));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' }).end(ok(body.id));
+  });
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`;
+  const home = mkdtempSync(join(tmpdir(), 'sc-mcp-home70-'));
+  try {
+    const child = spawn(process.execPath, [script, '--url', url, '--token-file', file], {
+      env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let buf = '';
+    const queue: string[] = [];
+    let waiter: ((line: string) => void) | null = null;
+    child.stdout.on('data', (d) => {
+      const s = String(d);
+      stdout += s;
+      buf += s;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        if (waiter) {
+          const resolve = waiter;
+          waiter = null;
+          resolve(line);
+        } else {
+          queue.push(line);
+        }
+      }
+    });
+    child.stderr.on('data', (d) => (stderr += d));
+    const done = new Promise<number | null>((resolve) => child.on('close', resolve));
+    const nextLine = async () => {
+      const reply = queue.length
+        ? queue.shift()!
+        : await new Promise<string>((resolve) => { waiter = resolve; });
+      return JSON.parse(reply);
+    };
+    const ask = async (line: string) => {
+      child.stdin.write(line + '\n');
+      return nextLine();
+    };
+
+    for (let i = 0; i < rotations; i++) {
+      const r = await ask(rpc(i + 1, 'rot_' + i));
+      assert.deepEqual(r.result, { auth_ok: true }, 'rotation ' + i);
+    }
+    const plain = await ask(rpc(1001, 'echo_plain'));
+    const rpcErr = await ask(rpc(1002, 'echo_rpc'));
+    const idErr = await ask(rpc(1003, 'echo_id'));
+    const idErr2 = await nextLine();
+    child.stdin.end();
+    assert.equal(await done, 0);
+
+    assert.equal(plain.error.code, -32000);
+    assert.match(plain.error.message, /\[redacted\]/);
+    assert.equal(rpcErr.error.code, -32021);
+    assert.match(rpcErr.error.message, /\[redacted\]/);
+    assert.match(rpcErr.error.data.nested, /\[redacted\]/);
+    assert.ok(Object.keys(rpcErr.error.data).some((k) => k.includes('[redacted]')));
+    assert.equal(idErr.id, '[redacted]');
+    assert.equal(idErr2.id, '[redacted]');
+
+    for (const secret of [tok(0), tok(35), tok(rotations), unrememberedHub]) {
+      assert.ok(!stdout.includes(secret), `stdout leaked ${secret}`);
+      assert.ok(!stderr.includes(secret), `stderr leaked ${secret}`);
+    }
+  } finally {
+    await new Promise<void>((done) => { server.close(() => done()); server.closeAllConnections(); });
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});

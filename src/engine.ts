@@ -14,7 +14,7 @@ import {
   type commit,
   type history,
 } from './model.ts';
-import { assertNoSecrets } from './secret-guard.ts';
+import { assertNoSecrets, findSecret } from './secret-guard.ts';
 import { guardCommit, guardQuery, hasSchemaStatements, readTables } from './sql-guard.ts';
 import { applyRefactor, checkLegacyViews, identifier as quote, lockSchema, purgeExpiredTrash, relation, syncAddedColumns, validateViewDependencies, type SchemaChange } from './schema-refactor.ts';
 import { sqlError } from './sql-errors.ts';
@@ -87,6 +87,7 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
           .join(' UNION ALL '),
       );
       for (const r of rows) small[Number(r.i)].approx_rows = Number(r.n);
+      await q('RESET statement_timeout');
     }).catch(() => {});
   }
   for (const t of tables)
@@ -153,10 +154,11 @@ async function leave(q: Query) {
 // helper is called multiple times per transaction (cross-table search, bulk export), so a leaked
 // restricted role and schema-only search_path from the previous call would break the next query
 // on real PostgreSQL. Resetting timeout too keeps every call free to pick its own bound.
-async function resetSession(q: Query) {
+async function resetSession(q: Query, clearReadIds = false) {
   await q('RESET ROLE');
-  await q('RESET search_path');
+  await q('SET LOCAL search_path = public');
   await q('RESET statement_timeout');
+  if (clearReadIds) await q("SELECT set_config('app.read_ids',$1,true)", ['']);
 }
 const readTimeout = "SET LOCAL statement_timeout = '2000ms'";
 
@@ -217,7 +219,7 @@ export async function read(
     return { ...result, ...(result.truncated ? { matched_at_least: row_count } : {}) };
   } finally {
     // Release role and schema search_path so a later read() in the same transaction starts clean.
-    await resetSession(q).catch(() => {});
+    await resetSession(q, mirror).catch(() => {});
   }
 }
 
@@ -256,7 +258,7 @@ export async function log(q: Query, c: Circle, input: History, metadata: Record<
   const params: unknown[] = [c.id, input.author ?? null, input.limit ?? (blame ? null : 30), input.agent ?? null, input.token_id ?? null];
   if (blame) {
     let pk = input.pk;
-    check(input.table && pk !== undefined, 400, 'Supply table and pk');
+    check(input.table && pk !== undefined && pk !== null && !Array.isArray(pk), 400, 'Supply table and pk');
     const cols = await q<{ name: string; type: string; is_pk: boolean }>(
       `SELECT a.attname AS name, format_type(a.atttypid, NULL) AS type,
         EXISTS (
@@ -277,15 +279,17 @@ export async function log(q: Query, c: Circle, input: History, metadata: Record<
     // Integers/numerics past 2^53 are returned as strings; coerce only numeric columns back to JSON numbers.
     const colTypes = new Map(cols.map((col) => [col.name, col.type]));
     const numericTypes = new Set(['bigint', 'integer', 'smallint', 'numeric']);
-    const numeric = Object.entries(pk).map(([key, value]) => {
-      const type = colTypes.get(key);
-      const isNum = typeof value === 'string' && (
-        type !== undefined
-          ? numericTypes.has(type) && /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)
-          : /^-?[1-9]\d{15,}$/.test(value)
-      );
-      return JSON.stringify(key) + ':' + (isNum ? value : JSON.stringify(value));
-    });
+    const numeric = Object.entries(pk)
+      .filter(([, value]) => value !== undefined)
+      .map(([key, value]) => {
+        const type = colTypes.get(key);
+        const isNum = typeof value === 'string' && (
+          type !== undefined
+            ? numericTypes.has(type) && /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)
+            : /^-?[1-9]\d{15,}$/.test(value)
+        );
+        return JSON.stringify(key) + ':' + (isNum ? value : JSON.stringify(value));
+      });
     params.push(input.table, JSON.stringify(pk), '{' + numeric.join(',') + '}');
   }
   // Match the stored label first. A token's literal label can itself end in parentheses.
@@ -324,6 +328,7 @@ export async function log(q: Query, c: Circle, input: History, metadata: Record<
         [c.id],
       )
     : undefined;
+  if (input.agent !== undefined) await q('RESET statement_timeout');
   return { commits: kept, ...(labels ? { known_agent_labels: labels.map(({ label }) => label) } : {}),
     ...(truncated || clipped ? { truncated: true } : {}) };
 }
@@ -486,7 +491,7 @@ async function revertPlan(q: Query, c: Circle, target: string, p: Principal, acc
   return {
     author: meta.author_user_id,
     schema: meta.schema_changes?.other_ddl ?? hasSchemaStatements(meta.sql_text),
-    message: `Revert ${target.slice(0, 8)}: ${meta.message}`,
+    message: `Revert ${target.slice(0, 8)}: ${findSecret(meta.message) ? '[redacted]' : meta.message}`,
     statements,
   };
 }
@@ -1004,12 +1009,20 @@ export async function restoreTrashItem(
     tablesTouched: [item.kind === 'table' ? item.original_table : item.current_table],
   });
   const { schema, executeAs } = await beginExecution(q, c, p, commitId);
-  const change = await applyRefactor(q, c, async (sql: string) => {
-    await executeAs('raw');
-    await q(sql);
-    await executeAs(undefined);
-  }, commitId, item.kind === 'table' ? item.original_table : item.current_table,
-    { kind: 'restore_trash', id: trashId }, false);
+  let change;
+  try {
+    change = await applyRefactor(q, c, async (sql: string) => {
+      await executeAs('raw');
+      await q(sql);
+      await executeAs(undefined);
+    }, commitId, item.kind === 'table' ? item.original_table : item.current_table,
+      { kind: 'restore_trash', id: trashId }, false);
+  } catch (error) {
+    const mapped = sqlError(error);
+    if (mapped?.sqlstate && RESTORE_CONFLICT_SQLSTATES.has(mapped.sqlstate))
+      throw new Problem(409, 'Trash restore conflict: ' + mapped.error, { code: 'restore_conflict' });
+    throw error;
+  }
   check(change, 409, 'Trash item could not be restored');
   await executeAs(undefined);
   const [{ row_changes_count }] = await q<{ row_changes_count: number }>(
@@ -1033,6 +1046,19 @@ export async function restoreTrashItem(
     },
   };
 }
+
+const RESTORE_CONFLICT_SQLSTATES = new Set([
+  '42P07', // duplicate_table
+  '42701', // duplicate_column
+  '42710', // duplicate_object
+  '42P01', // undefined_table
+  '42703', // undefined_column
+  '23502', // not_null_violation
+  '23503', // foreign_key_violation
+  '23505', // unique_violation
+  '23514', // check_violation
+  '2BP01', // dependent_objects_still_exist
+]);
 
 function revertConflict(table: string, pk: string) {
   return new Problem(409, 'Revert conflict: the row has changed', {

@@ -350,8 +350,9 @@ const blockedWebhookHeaders = new Set([
 export const webhookInput = z.strictObject({
   url: z.string().trim().min(1).max(2048),
   tables_filter: z.array(z.string().superRefine((name, ctx) => {
+    assertNoSecrets(name);
     if (!isWebhookTable(name))
-      ctx.addIssue({ code: 'custom', message: 'Invalid SQL identifier ' + (findSecret(name) ? '"[redacted]"' : JSON.stringify(name.slice(0, 80))) });
+      ctx.addIssue({ code: 'custom', message: 'Invalid SQL identifier ' + JSON.stringify(name.slice(0, 80)) });
   })).max(50).optional(),
   ignore_self: z.boolean().optional(),
   auth_header: z.strictObject({

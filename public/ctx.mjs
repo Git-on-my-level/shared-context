@@ -94,10 +94,7 @@ function createSender({ url, source, fetchImpl = fetch, client: client2 = "sc-mc
   const secrets = /* @__PURE__ */ new Set();
   let sessionId = null;
   const remember = (value) => {
-    if (typeof value !== "string" || !value) return;
-    secrets.delete(value);
-    secrets.add(value);
-    if (secrets.size > 64) secrets.delete(secrets.values().next().value);
+    if (typeof value === "string" && value) secrets.add(value);
   };
   const loadToken = () => {
     const next = source.file ? readTokenFile(source.file) : source.value ?? null;
@@ -310,10 +307,11 @@ function isTokenWellFormed(token) {
 function redactExactSecrets(text, ...secrets) {
   let out = typeof text === "string" ? text : String(text ?? "");
   const list = [...new Set(secrets.filter((s) => typeof s === "string" && s))].sort((a, b) => b.length - a.length);
-  for (const secret2 of list) {
-    const quoted = secret2.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    out = out.replace(new RegExp(quoted, "g"), "[redacted]");
+  if (list.length) {
+    const pattern = new RegExp(list.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+    out = out.replace(pattern, "[redacted]");
   }
+  out = out.replace(/(?<![A-Za-z0-9])scb?_(?=[\w-]{0,80}[a-z])(?=[\w-]{0,80}[A-Z])[\w-]{43}(?![A-Za-z0-9])/g, "[redacted]");
   return out;
 }
 function redactSecrets(text, ...secrets) {

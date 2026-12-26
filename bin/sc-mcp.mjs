@@ -166,11 +166,10 @@ export function createSender({ url, source, fetchImpl = fetch, client = 'sc-mcp'
   const secrets = new Set();
   let sessionId = null;
 
+  // Retain every locally-loaded token for the lifetime of this sender so a hub echoing
+  // an earlier token after many rotations can never bypass redaction.
   const remember = (value) => {
-    if (typeof value !== 'string' || !value) return;
-    secrets.delete(value);
-    secrets.add(value);
-    if (secrets.size > 64) secrets.delete(secrets.values().next().value);
+    if (typeof value === 'string' && value) secrets.add(value);
   };
 
   const loadToken = () => {
@@ -476,14 +475,16 @@ export function isTokenWellFormed(token) {
   return typeof token === 'string' && token.length > 0 && token.length <= 4096 && !/[^\x21-\x7e]/.test(token);
 }
 
-// Strip exact secret token values without altering unrelated sc_* identifiers or truncating.
+// Strip exact secret token values (and unremembered well-formed hub tokens) in one pass
+// without altering unrelated short identifiers or truncating.
 function redactExactSecrets(text, ...secrets) {
   let out = typeof text === 'string' ? text : String(text ?? '');
   const list = [...new Set(secrets.filter((s) => typeof s === 'string' && s))].sort((a, b) => b.length - a.length);
-  for (const secret of list) {
-    const quoted = secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    out = out.replace(new RegExp(quoted, 'g'), '[redacted]');
+  if (list.length) {
+    const pattern = new RegExp(list.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g');
+    out = out.replace(pattern, '[redacted]');
   }
+  out = out.replace(/(?<![A-Za-z0-9])scb?_(?=[\w-]{0,80}[a-z])(?=[\w-]{0,80}[A-Z])[\w-]{43}(?![A-Za-z0-9])/g, '[redacted]');
   return out;
 }
 

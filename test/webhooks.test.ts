@@ -11,9 +11,9 @@ import { devStorage } from '../dev/storage.ts';
 import { createApp } from '../src/app.ts';
 import { issue } from '../src/auth.ts';
 import { containsNul, nulInput } from '../src/http.ts';
-import { tokenInput } from '../src/model.ts';
+import { isWebhookTable, Problem, tokenInput } from '../src/model.ts';
 import { nodeWebhookDeliver } from '../dev/webhooks.ts';
-import { blockedWebhookIp, deliverWebhooks, webhookUrl, openSecret, sealSecret, WEBHOOK_CAP } from '../src/webhooks.ts';
+import { blockedWebhookIp, createWebhook, deliverWebhooks, formatWebhookWarnings, webhookUrl, openSecret, sealSecret, WEBHOOK_CAP } from '../src/webhooks.ts';
 
 type Fixture = Awaited<ReturnType<typeof setup>>;
 type Delivery = Fixture['deliveries'][number];
@@ -880,16 +880,69 @@ test('webhook IPv6 guard blocks benchmarking/ORCHID/RFC9637 ranges, delivery enf
   assert.equal(blockedWebhookIp('3fff:1000::1'), false);
 
   const f = await setup();
-  // Credential-shaped tables_filter values must not be echoed in REST or MCP validation errors.
-  const secret = 'ghp_' + 'aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5';
-  const badFilter = { url: 'https://hooks.example.com/ok', tables_filter: ['bad ' + secret] };
-  const restErr = await f.a('/circles/family/webhooks', 'POST', badFilter, 400);
-  const mcpErr = await json(await f.rpc(f.token.token, 'tools/call', { name: 'webhooks', arguments: { action: 'create', ...badFilter } }));
-  assert.ok(!JSON.stringify(restErr).includes(secret), JSON.stringify(restErr));
-  assert.match(restErr.error, /\[redacted\]/);
-  assert.equal(mcpErr.error.code, -32602);
-  assert.ok(!JSON.stringify(mcpErr).includes(secret), JSON.stringify(mcpErr));
-  assert.match(mcpErr.error.message, /\[redacted\]/);
+  // Every tables_filter entry must be scanned for credentials regardless of isWebhookTable(name):
+  // valid SQL identifiers (ghp_..., hyphen-less sc_...) and invalid identifiers alike reject with 400 secret_rejected.
+  const ghpSecret = 'ghp_' + 'aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5';
+  const scSecret = 'sc_' + 'aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5kL7nP9r';
+  assert.equal(isWebhookTable(ghpSecret), true);
+  assert.equal(isWebhookTable(scSecret), true);
+  assert.equal(isWebhookTable('bad ' + ghpSecret), false);
+  for (const [entry, rule, secret] of [
+    [ghpSecret, 'github_token', ghpSecret],
+    [scSecret, 'shared_context_token', scSecret],
+    ['bad ' + ghpSecret, 'github_token', ghpSecret],
+  ] as const) {
+    const payload = { url: 'https://hooks.example.com/ok', tables_filter: [entry] };
+    const restErr = await f.a('/circles/family/webhooks', 'POST', payload, 400);
+    assert.equal(restErr.code, 'secret_rejected', entry);
+    assert.ok(restErr.error.includes(rule), restErr.error);
+    assert.ok(!JSON.stringify(restErr).includes(secret), JSON.stringify(restErr));
+    const mcpErr = await json(await f.rpc(f.token.token, 'tools/call', { name: 'webhooks', arguments: { action: 'create', ...payload } }));
+    assert.equal(mcpErr.result.isError, true, entry);
+    assert.deepEqual(
+      [mcpErr.result.structuredContent.status, mcpErr.result.structuredContent.code, mcpErr.result.structuredContent.rule],
+      [400, 'secret_rejected', rule],
+      entry,
+    );
+    assert.ok(!JSON.stringify(mcpErr).includes(secret), JSON.stringify(mcpErr));
+    await assert.rejects(
+      () => f.db.transaction((db) => createWebhook(
+        db.query,
+        f.env.SESSION_SECRET,
+        f.circle,
+        { user_id: f.user.id, token_id: f.token.id },
+        payload,
+      )),
+      (err: unknown) => err instanceof Problem && err.status === 400 && err.details.code === 'secret_rejected' && err.details.rule === rule,
+    );
+  }
+  assert.equal(f.sql.prepare('SELECT count(*) n FROM circle_webhooks').get()?.n, 0);
+
+  // Ordinary sc_* identifiers remain valid, and legacy stored credential-shaped tables_filter values are redacted in list & warnings.
+  const okIdent = await f.run('webhooks', { action: 'create', url: 'https://hooks.example.com/safe', tables_filter: ['sc_UserPreferencesArchive'] });
+  assert.deepEqual(okIdent.webhook.tables_filter, ['sc_UserPreferencesArchive']);
+  f.sql.prepare('UPDATE circle_webhooks SET tables_filter=? WHERE id=?').run(JSON.stringify([ghpSecret, scSecret, 'notes']), okIdent.webhook.id);
+  const listedRest = await f.a('/circles/family/webhooks');
+  const listedMcp = await f.run('webhooks', { action: 'list' });
+  for (const listed of [listedRest, listedMcp]) {
+    const foundHook = listed.webhooks.find((w: { id: string }) => w.id === okIdent.webhook.id);
+    assert.deepEqual(foundHook.tables_filter, ['[redacted]', '[redacted]', 'notes']);
+    assert.ok(!JSON.stringify(listed).includes(ghpSecret));
+    assert.ok(!JSON.stringify(listed).includes(scSecret));
+  }
+  const legacyWarnings = formatWebhookWarnings([ghpSecret, scSecret, 'notes', 'existing'], new Set(['existing']));
+  assert.deepEqual(legacyWarnings, [
+    'Table "[redacted]" does not exist in this circle yet',
+    'Table "[redacted]" does not exist in this circle yet',
+    'Table "notes" does not exist in this circle yet',
+  ]);
+  assert.ok(!JSON.stringify(legacyWarnings).includes(ghpSecret) && !JSON.stringify(legacyWarnings).includes(scSecret));
+  await f.run('webhooks', { action: 'delete', webhook_id: okIdent.webhook.id });
+
+  // multiChanges redacts credential-shaped since_heads keys in 400 errors.
+  const badSince = await f.run('changes', { circles: ['family'], since_heads: { [ghpSecret]: 0 } }, 400);
+  assert.ok(!JSON.stringify(badSince).includes(ghpSecret), JSON.stringify(badSince));
+  assert.match(badSince.error, /\[redacted\]/);
 
   // A malformed stored URL row does not break webhooks list (for another user) or create.
   const created = await f.run('webhooks', { action: 'create', url: 'https://hooks.example.com/live', ignore_self: false });

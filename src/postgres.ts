@@ -11,9 +11,11 @@ export function postgres(open: () => SqlConnection): Database {
   return {
     async transaction(fn, readOnly = false) {
       const client = open();
-      await client.connect();
+      let began = false;
       try {
+        await client.connect();
         await client.query(readOnly ? 'BEGIN TRANSACTION READ ONLY' : 'BEGIN');
+        began = true;
         await client.query('SET LOCAL search_path = public');
         await client.query('SET LOCAL standard_conforming_strings = on');
         const query: Query = async <T>(sql: string, params?: unknown[], count?: (rowCount: number) => void) => {
@@ -25,7 +27,7 @@ export function postgres(open: () => SqlConnection): Database {
         await client.query('COMMIT');
         return result;
       } catch (error) {
-        await client.query('ROLLBACK').catch(() => {});
+        if (began) await client.query('ROLLBACK').catch(() => {});
         throw error;
       } finally {
         await client.end().catch(() => {});

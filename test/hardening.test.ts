@@ -386,3 +386,110 @@ test('canonical lock order holds on real Postgres across files, trash restore, p
     await pg.close();
   }
 });
+
+test('Pass 5 core audit: postgres connect cleanup, timeout/session resets, legacy revert redaction, restore conflict 409, and radar ordering', { timeout: 60_000 }, async () => {
+  // 1. postgres(): connect() failure still calls end() and never issues ROLLBACK; BEGIN failure skips ROLLBACK.
+  for (const mode of ['connect', 'begin'] as const) {
+    const events: string[] = [];
+    const db = postgres(() => ({
+      async connect() {
+        events.push('connect');
+        if (mode === 'connect') throw new Error('connect boom');
+      },
+      async query(sql: string) {
+        events.push(sql);
+        if (mode === 'begin' && sql === 'BEGIN') throw new Error('begin boom');
+        return { rows: [], rowCount: 0 };
+      },
+      async end() {
+        events.push('end');
+      },
+    }));
+    await assert.rejects(() => db.transaction(async () => 'never'), new RegExp(mode + ' boom'));
+    assert.ok(events.includes('end'), `${mode}: end() must run`);
+    assert.ok(!events.includes('ROLLBACK'), `${mode}: must not ROLLBACK before BEGIN succeeds: ${events.join(', ')}`);
+  }
+
+  // 2. engine/files/radar SQL behavior on real Postgres (PGlite).
+  const { pg, database } = await openPglite();
+  const recorded: string[] = [];
+  const spyDb = {
+    transaction<T>(fn: Parameters<typeof database.transaction<T>>[0], readOnly?: boolean) {
+      return database.transaction((store) => fn({
+        ...store,
+        query: (sql, params = [], count) => {
+          recorded.push(sql);
+          return store.query(sql, params, count);
+        },
+      }), readOnly);
+    },
+  };
+  try {
+    const f = await setupAgent(appFixture(spyDb));
+    await f.commit(
+      'CREATE TABLE items (id int PRIMARY KEY, body text); ' +
+      'CREATE TABLE files (file_id uuid PRIMARY KEY, title text NOT NULL); ' +
+      'CREATE VIEW v_stale_queue AS SELECT id FROM items; ' +
+      "INSERT INTO items VALUES (1, 'hello')",
+      'Seed items',
+    );
+    const trace = async <T>(fn: () => Promise<T>) => {
+      const start = recorded.length;
+      const out = await fn();
+      return { out, calls: recorded.slice(start) };
+    };
+
+    // discover() resets statement_timeout after describe_counts, fresh_stale, and fresh_files probes.
+    const disc = await trace(() => f.run('discover', { circle: 'family' }));
+    assert.equal(disc.out.circles[0].freshness.stale_count, 1);
+    const setTimeouts = disc.calls.filter((s) => s.includes('statement_timeout') && !s.startsWith('RESET'));
+    const resetTimeouts = disc.calls.filter((s) => s === 'RESET statement_timeout');
+    assert.ok(setTimeouts.length >= 3, 'expected bounded describe/stale/files probes');
+    assert.equal(resetTimeouts.length, setTimeouts.length, 'every bounded probe resets statement_timeout');
+
+    // read() on shared_executor restores SET LOCAL search_path = public, resets statement_timeout, and clears app.read_ids.
+    await pg.query('UPDATE circles SET shared_executor=true WHERE id=$1', [f.circle.id]);
+    const sharedRead = await trace(() => f.run('query', { circle: 'family', sql: 'SELECT id FROM items' }));
+    assert.deepEqual(sharedRead.out.rows, [{ id: 1 }]);
+    assert.ok(sharedRead.calls.includes('SET LOCAL search_path = public'));
+    assert.ok(sharedRead.calls.includes('RESET statement_timeout'));
+    assert.ok(sharedRead.calls.filter((s) => s.startsWith("SELECT set_config('app.read_ids'")).length >= 2);
+    await pg.query('UPDATE circles SET shared_executor=false WHERE id=$1', [f.circle.id]);
+
+    // Reverting a legacy commit whose message holds a credential still succeeds without re-persisting the secret.
+    const ins = await f.commit("INSERT INTO items VALUES (2, 'temp')", 'Temp row');
+    const legacySecret = 'ghp_' + 'aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5';
+    await pg.query('UPDATE commits SET message=$1 WHERE id=$2', ['Leaked ' + legacySecret, ins.commit_id]);
+    const reverted = await f.run('history', { action: 'revert', commit_id: ins.commit_id });
+    assert.equal(reverted.reverts_commit_id, ins.commit_id);
+    const hist = await f.run('history', { action: 'log', limit: 2 });
+    assert.equal(hist.commits[0].id, reverted.commit_id);
+    assert.match(hist.commits[0].message, /^Revert [0-9a-f]{8}: \[redacted\]$/);
+    assert.ok(!hist.commits[0].message.includes(legacySecret));
+
+    // Restoring a trashed table when a table with the same name was recreated returns 409 restore_conflict.
+    await f.commit('CREATE TABLE scratch (id int PRIMARY KEY)', 'Create scratch');
+    await f.commit('DROP TABLE scratch', 'Drop scratch');
+    const [trash] = (await f.run('history', { action: 'trash' })).trash;
+    await f.commit('CREATE TABLE scratch (id int PRIMARY KEY)', 'Recreate scratch');
+    const conflict = await f.a('/circles/family/trash/' + trash.id + '/restore', 'POST', {}, 409);
+    assert.equal(conflict.code, 'restore_conflict');
+
+    // write() keeps its 5000ms statement_timeout armed through the FOR NO KEY UPDATE circle row lock.
+    const timedWrite = await trace(() => f.commit("INSERT INTO items VALUES (99, 'bounded')", 'Bounded commit'));
+    assert.equal(timedWrite.calls.includes('RESET statement_timeout'), false);
+    assert.ok(timedWrite.calls.some((s) => s.includes('FOR NO KEY UPDATE')));
+
+    // radar sets statement_timeout before catalog and skips catalog on empty workspaces.
+    const wsSlug = (await f.a('/workspaces')).workspaces[0].slug;
+    const rad = await trace(() => f.a('/workspaces/' + wsSlug + '/radar'));
+    const radTimeoutIdx = rad.calls.findIndex((s) => s === "SET LOCAL statement_timeout = '3000ms'");
+    const radCatalogIdx = rad.calls.findIndex((s) => s.includes('pg_total_relation_size'));
+    assert.ok(radTimeoutIdx >= 0 && radCatalogIdx > radTimeoutIdx, `expected timeout(${radTimeoutIdx}) before catalog(${radCatalogIdx})`);
+    const emptyWs = (await f.a('/workspaces', 'POST', { name: 'Empty Radar' }, 201)).workspace;
+    const emptyRad = await trace(() => f.a('/workspaces/' + emptyWs.slug + '/radar'));
+    assert.equal(emptyRad.calls.some((s) => s.includes('pg_total_relation_size')), false);
+  } finally {
+    await pg.close();
+  }
+});

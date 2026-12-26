@@ -7,7 +7,7 @@ import { clipText, jsonBytes, LIST_BYTES, takeWithin } from './bounds.ts';
 import type { Ctx } from './auth.ts';
 import { base64, bytes, hex, hmac, random, unbase64 } from './crypto.ts';
 import { lockActiveCircle, check, found, Problem, reaches, isWebhookTable, type Circle, type Database, type Query, type Token, type WebhookInput } from './model.ts';
-import { findSecret } from './secret-guard.ts';
+import { assertNoSecrets, findSecret } from './secret-guard.ts';
 import { hasSchemaStatements } from './sql-guard.ts';
 
 export const WEBHOOK_CAP = 20;
@@ -272,14 +272,15 @@ export async function multiChanges(
   }
   const cursors = new Map<string, number>();
   for (const [key, head] of Object.entries(input.since_heads ?? {})) {
+    const safeKey = safeWebhookTable(key);
     const circle = await Promise.resolve().then(() => resolve(key)).catch((error: unknown) => {
       if (error instanceof Problem && [403, 404].includes(error.status))
-        throw new Problem(400, `since_heads key "${key}" does not resolve to a readable circle`);
+        throw new Problem(400, `since_heads key "${safeKey}" does not resolve to a readable circle`);
       throw error;
     });
-    check(requested.has(circle.id), 400, `since_heads key "${key}" does not match a requested circle`);
+    check(requested.has(circle.id), 400, `since_heads key "${safeKey}" does not match a requested circle`);
     check(!cursors.has(circle.id) || cursors.get(circle.id) === head, 400,
-      `Conflicting since_heads cursors for circle "${key}"`);
+      `Conflicting since_heads cursors for circle "${safeKey}"`);
     cursors.set(circle.id, head);
   }
   // Reserve space for the outer envelope and the alias and cursor overhead on each page.
@@ -333,6 +334,12 @@ function redactedOrigin(raw: string) {
   try { return new URL(raw).origin + '/…'; }
   catch { return '[redacted]'; }
 }
+const safeWebhookTable = (name: string) => (findSecret(name) ? '[redacted]' : name);
+export function formatWebhookWarnings(tables: string[], present: ReadonlySet<string>) {
+  return tables
+    .filter((name) => !present.has(name))
+    .map((name) => `Table "${safeWebhookTable(name)}" does not exist in this circle yet`);
+}
 // Only the creator sees the full URL (it may carry a receiver token); others see its origin.
 export function formatWebhook(w: WebhookRow, c: Pick<Circle, 'id' | 'slug'> & Partial<Pick<Circle, 'workspace_slug'>>, access: { can_delete: boolean; mine: boolean }) {
   return {
@@ -341,7 +348,7 @@ export function formatWebhook(w: WebhookRow, c: Pick<Circle, 'id' | 'slug'> & Pa
     circle_id: c.id,
     url: access.mine ? w.url : redactedOrigin(w.url),
     url_redacted: !access.mine,
-    tables_filter: w.tables_filter ?? [],
+    tables_filter: (w.tables_filter ?? []).map(safeWebhookTable),
     ignore_self: !!w.ignore_self,
     enabled: !!w.enabled,
     has_auth_header: !!w.has_auth_header,
@@ -395,15 +402,17 @@ export async function createWebhook(
   await lockActiveCircle(q, c.id);
   const url = webhookUrl(input.url);
   const filter = input.tables_filter ?? [];
-  for (const [index, name] of filter.entries())
-    check(isWebhookTable(name), 400, `tables_filter.${index}: Invalid SQL identifier ${findSecret(name) ? '"[redacted]"' : JSON.stringify(name.slice(0, 80))}`);
+  for (const [index, name] of filter.entries()) {
+    assertNoSecrets(name);
+    check(isWebhookTable(name), 400, `tables_filter.${index}: Invalid SQL identifier ${JSON.stringify(name.slice(0, 80))}`);
+  }
   const tables = [...new Set(filter)];
   const present = new Set((tables.length ? await q<{ relname: string }>(
     `SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
      WHERE n.nspname=$1 AND c.relname=ANY($2::text[]) AND c.relkind IN ('r','p')`,
     [c.schema_name, tables],
   ) : []).map((row) => row.relname));
-  const warnings = tables.filter((name) => !present.has(name)).map((name) => `Table "${name}" does not exist in this circle yet`);
+  const warnings = formatWebhookWarnings(tables, present);
 
   // Serialize registrations for both the upsert and cap. Lock existing rows against concurrent deletion.
   await q('SELECT pg_advisory_xact_lock(hashtext($1))', ['circle_webhooks:' + c.id]);
@@ -598,7 +607,7 @@ export async function deliverWebhooks(db: Database, sessionSecret: string, send:
     return (
       !!t &&
       !t.revoked_at &&
-      (!t.expires_at || Date.parse(String(t.expires_at)) > now()) &&
+      (!t.expires_at || new Date(t.expires_at).getTime() > now()) &&
       t.scopes.includes('read') &&
       reaches(t, { id: w.circle_id, workspace_id: w.workspace_id })
     );
