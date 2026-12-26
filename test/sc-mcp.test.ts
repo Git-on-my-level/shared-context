@@ -581,7 +581,11 @@ test('sc-mcp rejects malformed or non-ASCII tokens before fetch and redacts echo
       res.end(JSON.stringify({
         jsonrpc: '2.0',
         id: seen.body.id,
-        error: { code: -32021, message: 'bad token ' + secret, data: { detail: 'echo ' + secret } },
+        error: {
+          code: -32021,
+          message: 'bad token ' + secret,
+          data: { detail: 'echo ' + secret, ['key_' + secret]: 'nested ' + secret },
+        },
       }));
       return;
     }
@@ -625,10 +629,12 @@ test('sc-mcp rejects malformed or non-ASCII tokens before fetch and redacts echo
     // A valid JSON-RPC error larger than 500 bytes on a non-OK status passes through intact.
     assert.equal(byId(3).error.code, -32020);
     assert.equal(byId(3).error.message.length, 600);
-    // A JSON-RPC error payload echoing the bearer token is redacted in both message and nested data.
+    // A JSON-RPC error payload echoing the bearer token is redacted across message, nested values, and object keys.
     assert.equal(byId(4).error.code, -32021);
     assert.match(byId(4).error.message, /\[redacted\]/);
     assert.match(byId(4).error.data.detail, /\[redacted\]/);
+    assert.ok(Object.keys(byId(4).error.data).some((k) => k.includes('[redacted]')));
+    assert.ok(Object.keys(byId(4).error.data).every((k) => !k.includes(secret)));
   } finally {
     await server.close();
   }

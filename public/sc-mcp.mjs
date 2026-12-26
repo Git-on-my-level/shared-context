@@ -220,7 +220,12 @@ export function createSender({ url, source, fetchImpl = fetch, client = 'sc-mcp'
     return response;
   }
 
-  return { send, loadToken, redact: (text) => redactForMessage(text, token, previousToken) };
+  return {
+    send,
+    loadToken,
+    redact: (text) => redactForMessage(text, token, previousToken),
+    redactPayload: (text) => redactSecrets(text, token, previousToken),
+  };
 }
 
 /** Yield each JSON payload of an SSE body. Stopping early cancels the stream. */
@@ -291,11 +296,11 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
 
   const redactValue = (v) =>
     typeof v === 'string'
-      ? sender.redact(v)
+      ? sender.redactPayload(v)
       : Array.isArray(v)
         ? v.map(redactValue)
         : v && typeof v === 'object'
-          ? Object.fromEntries(Object.entries(v).map(([k, val]) => [k, redactValue(val)]))
+          ? Object.fromEntries(Object.entries(v).map(([k, val]) => [sender.redactPayload(k), redactValue(val)]))
           : v;
 
   async function forward(message, ids) {
@@ -449,9 +454,8 @@ export function isTokenWellFormed(token) {
   return typeof token === 'string' && token.length > 0 && token.length <= 4096 && !/[^\x21-\x7e]/.test(token);
 }
 
-// Strip any leaked token text or Bearer/sc_ prefix from a diagnostic string. Replaces every match
-// with a fixed marker instead of the original bytes, and keeps the message short.
-export function redactForMessage(text, ...secrets) {
+// Strip any leaked token text or Bearer/sc_ prefix from a string without truncating it.
+function redactSecrets(text, ...secrets) {
   let out = typeof text === 'string' ? text : String(text ?? '');
   for (const secret of secrets) {
     if (typeof secret !== 'string' || !secret) continue;
@@ -461,7 +465,12 @@ export function redactForMessage(text, ...secrets) {
   // Also catch the forms that frequently appear in error text even when the raw secret is not here.
   out = out.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]');
   out = out.replace(/\bscb?_[\w-]+/g, '[redacted]');
-  return out.slice(0, 160);
+  return out;
+}
+
+// Strip any leaked token text or Bearer/sc_ prefix from a diagnostic string, keeping it short.
+export function redactForMessage(text, ...secrets) {
+  return redactSecrets(text, ...secrets).slice(0, 160);
 }
 
 // Verify one token against a hub origin via /api/me. Never echoes the token value in any message,
