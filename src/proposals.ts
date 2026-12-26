@@ -3,7 +3,7 @@ import { LIST_BYTES, takeWithin } from './bounds.ts';
 import { provisionCircle } from './circles.ts';
 import { check, circleInput, circleKey, found, lockActiveCircle, reaches, resolveCircle, slug, type Circle, type Principal, type Store } from './model.ts';
 import { assertNoSecrets } from './secret-guard.ts';
-import { guardCommit } from './sql-guard.ts';
+import { guardCommit, hasParameters } from './sql-guard.ts';
 import { seedSql, templates } from './templates.ts';
 import type { Activity } from './usage.ts';
 import { makeSlug, workspace, workspaces } from './workspaces.ts';
@@ -96,11 +96,8 @@ export async function propose(db: Store, p: Principal, input: z.output<typeof pr
   const id = crypto.randomUUID();
   const handle = input.name ? makeSlug(input.name, 'circle-' + id.slice(0, 8)) : null;
   if (input.seed_sql) {
-    const guarded = guardCommit(input.seed_sql);
-    for (const step of guarded) {
-      const unquoted = step.sql.replace(/'(?:''|[^'])*'/g, "''");
-      check(!/\$\d+\b/.test(unquoted), 400, 'Proposal seed_sql cannot use $1 parameters; use literal values');
-    }
+    for (const step of guardCommit(input.seed_sql))
+      check(!hasParameters(step.sql), 400, 'Proposal seed_sql cannot use $1 parameters; use literal values');
   }
   const [proposal] = await db.query(
     `INSERT INTO circle_proposals(id,workspace_id,kind,circle_id,name,slug,description,seed_sql,
@@ -127,6 +124,7 @@ export async function decideProposal(db: Store, p: Principal, id: string, action
      WHERE id=$1 AND workspace_id=$2 FOR NO KEY UPDATE`, [id, w.id],
   ))[0]);
   check(proposal.status === 'pending', 409, 'Proposal has already been decided');
+  if (action === 'approve') assertNoSecrets(proposal.name, proposal.description, proposal.seed_sql);
   let created: string | null = null;
   if (action === 'approve' && proposal.kind === 'create_circle') {
     const seeds = [{ sql: seedSql(templates.starter), message: 'Add the built-in files table' }];

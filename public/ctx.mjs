@@ -36,8 +36,10 @@ function normalizeUrl(input2) {
     url = new URL(String(input2).trim());
   } catch {
   }
+  if (url?.username || url?.password)
+    throw new Error("Invalid MCP URL: credentials in the URL are not allowed. Pass tokens via --token-file, --workspace or SHARED_CONTEXT_TOKEN.");
   if (url?.protocol !== "http:" && url?.protocol !== "https:")
-    throw new Error("Invalid MCP URL: " + input2 + ". Use an HTTP(S) URL such as https://hub.example/mcp.");
+    throw new Error("Invalid MCP URL: must be http:// or https:// without credentials (for example, https://hub.example/mcp).");
   url.hash = "";
   url.search = "";
   const path = url.pathname.replace(/\/+$/, "");
@@ -157,9 +159,63 @@ function createSender({ url, source, fetchImpl = fetch, client: client2 = "sc-mc
     redactValue
   };
 }
-async function* readEvents(body, onBadEvent) {
-  const decoder = new TextDecoder();
-  let buffer = "";
+var MAX_ERROR_BYTES = 1024 * 1024;
+var MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+async function readBoundedText(response, maxBytes) {
+  if (!response.body) {
+    const text = await response.text();
+    if (Buffer.byteLength(text) > maxBytes) {
+      const err = new Error("Response exceeded " + maxBytes + " bytes");
+      err.code = "RESPONSE_TOO_LARGE";
+      throw err;
+    }
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  let finished = false;
+  try {
+    for (; ; ) {
+      const { done, value } = await reader.read();
+      if (done) {
+        finished = true;
+        break;
+      }
+      total += value.byteLength;
+      if (total > maxBytes) {
+        const err = new Error("Response exceeded " + maxBytes + " bytes");
+        err.code = "RESPONSE_TOO_LARGE";
+        throw err;
+      }
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    if (!finished) await reader.cancel().catch(() => {
+    });
+    else reader.releaseLock();
+  }
+}
+function findSseSeparator(buf, limit) {
+  let pos = 0;
+  while (pos < buf.length) {
+    const i = buf.indexOf(10, pos);
+    if (i === -1) return null;
+    const start = i > 0 && buf[i - 1] === 13 ? i - 1 : i;
+    if (start > limit) return null;
+    if (i + 1 < buf.length && buf[i + 1] === 10) return { start, end: i + 2 };
+    if (i + 2 < buf.length && buf[i + 1] === 13 && buf[i + 2] === 10) return { start, end: i + 3 };
+    pos = i + 1;
+  }
+  return null;
+}
+async function* readEvents(body, onBadEvent, maxBufferBytes = MAX_RESPONSE_BYTES) {
+  const tooLarge = () => {
+    const err = new Error("Event stream message exceeded " + maxBufferBytes + " bytes");
+    err.code = "RESPONSE_TOO_LARGE";
+    return err;
+  };
   const parse3 = (block) => {
     const data = block.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n");
     if (!data.trim()) return [];
@@ -170,17 +226,36 @@ async function* readEvents(body, onBadEvent) {
       return [];
     }
   };
-  for await (const chunk of body) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let m;
-    while (m = /\r?\n\r?\n/.exec(buffer)) {
-      const block = buffer.slice(0, m.index);
-      buffer = buffer.slice(m.index + m[0].length);
-      yield* parse3(block);
+  const reader = body.getReader();
+  let buf = Buffer.alloc(0);
+  let finished = false;
+  try {
+    for (; ; ) {
+      const { done, value } = await reader.read();
+      if (done) {
+        finished = true;
+        break;
+      }
+      const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+      let sep;
+      while (sep = findSseSeparator(buf, maxBufferBytes)) {
+        const block = buf.subarray(0, sep.start).toString("utf8");
+        buf = buf.subarray(sep.end);
+        yield* parse3(block);
+      }
+      if (buf.length > maxBufferBytes) throw tooLarge();
     }
+    if (buf.length > maxBufferBytes) throw tooLarge();
+    if (buf.length) {
+      const tail = buf.toString("utf8");
+      if (tail.trim()) yield* parse3(tail);
+    }
+  } finally {
+    if (!finished) await reader.cancel().catch(() => {
+    });
+    else reader.releaseLock();
   }
-  buffer += decoder.decode();
-  if (buffer.trim()) yield* parse3(buffer);
 }
 var isHeaderValue = (value) => typeof value === "string" && value.length > 0 && !/[\x00-\x1f\x7f]/.test(value);
 function modernHeaders(message) {
@@ -220,7 +295,7 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
     }
     const type = (response.headers.get("content-type") || "").toLowerCase();
     if (!response.ok) {
-      const text = await response.text().catch(() => "");
+      const text = await readBoundedText(response, MAX_ERROR_BYTES).catch(() => "");
       let payload = null;
       try {
         payload = JSON.parse(text);
@@ -230,7 +305,7 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
       const redactRpcMessage = (m) => Object.fromEntries(
         Object.entries(m).map(([k, val]) => {
           if (k === "jsonrpc") return [k, val];
-          if (k === "id") return [k, typeof val === "string" ? sender.redactExact(val) : typeof val === "number" || val === null ? val : sender.redactValue(val)];
+          if (k === "id") return [k, typeof val === "string" ? sender.redactExact(val) : val];
           return [sender.redactPayload(k), sender.redactValue(val)];
         })
       );
@@ -248,7 +323,7 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
         for await (const payload of readEvents(response.body, () => log("ignored a non-JSON event from the server")))
           emit(payload, answered);
     } else {
-      const text = await response.text();
+      const text = await readBoundedText(response, MAX_RESPONSE_BYTES);
       if (text.trim()) emit(JSON.parse(text), answered);
     }
     fail(ids.filter((id) => !answered.has(id)), -32e3, "Hub closed the response without answering");
@@ -342,8 +417,11 @@ async function verifyToken(url, token, { fetchImpl = fetch, client: client2 = "s
     });
     let text = "";
     try {
-      text = await response.text();
+      text = await readBoundedText(response, MAX_ERROR_BYTES);
     } catch (readError) {
+      if (readError?.code === "RESPONSE_TOO_LARGE") {
+        return { ok: false, status: response.status, code: "invalid_response", error: "response_too_large" };
+      }
       return {
         ok: false,
         status: response.status,
@@ -383,15 +461,14 @@ async function verifyToken(url, token, { fetchImpl = fetch, client: client2 = "s
     if (!(validBearerMe || validSessionMe)) {
       return { ok: false, status: response.status, code: "invalid_response", error: "invalid_response" };
     }
-    const tokenInfo = tokenObject;
     const circleCount = hasCirclesArray ? data.circles.length : null;
     return {
       ok: true,
       status: response.status,
-      token_label: typeof tokenInfo?.label === "string" ? redactForMessage(tokenInfo.label, token) : null,
-      token_scopes: Array.isArray(tokenInfo?.scopes) ? tokenInfo.scopes.filter((s) => typeof s === "string").map((s) => redactForMessage(s, token)) : null,
-      token_workspace_id: typeof tokenInfo?.workspace_id === "string" ? redactForMessage(tokenInfo.workspace_id, token) : null,
-      allowed_circles: Array.isArray(tokenInfo?.allowed_circle_ids) ? tokenInfo.allowed_circle_ids.length : null,
+      token_label: typeof tokenObject?.label === "string" ? redactForMessage(tokenObject.label, token) : null,
+      token_scopes: Array.isArray(tokenObject?.scopes) ? tokenObject.scopes.filter((s) => typeof s === "string").map((s) => redactForMessage(s, token)) : null,
+      token_workspace_id: typeof tokenObject?.workspace_id === "string" ? redactForMessage(tokenObject.workspace_id, token) : null,
+      allowed_circles: Array.isArray(tokenObject?.allowed_circle_ids) ? tokenObject.allowed_circle_ids.length : null,
       accessible_circles: circleCount
     };
   } catch (error) {
@@ -484,7 +561,7 @@ function createClient({ url, source, fetchImpl = fetch, timeoutMs: timeoutMs2 = 
         headers: { "MCP-Protocol-Version": protocol }
       });
       if (!response.ok) {
-        const body = parse(await response.text().catch(() => ""));
+        const body = parse(await readBoundedText(response, MAX_ERROR_BYTES).catch(() => ""));
         const rawText = typeof body?.error === "string" ? body.error : body?.error?.message;
         const text = typeof rawText === "string" ? sender.redactPayload(rawText) : void 0;
         const code = typeof body?.code === "string" ? sender.redactPayload(body.code) : void 0;
@@ -567,7 +644,7 @@ async function answer(response, id) {
     }
     throw new TransportError("The hub closed the event stream without a reply");
   }
-  const message = parse(await response.text()) ?? bad();
+  const message = parse(await readBoundedText(response, MAX_RESPONSE_BYTES)) ?? bad();
   if (message.id !== id) throw new TransportError("The hub\u2019s reply ID did not match the request");
   return message;
 }
@@ -853,6 +930,7 @@ var Store = class {
   }
   async *pages(statement, params, start, key) {
     let cursor = start;
+    const seen = /* @__PURE__ */ new Set([start]);
     for (; ; ) {
       const { rows: rows2, truncated } = await this.query(statement, [...params, cursor]);
       if (!rows2.length) {
@@ -860,8 +938,12 @@ var Store = class {
         return;
       }
       yield* rows2;
-      cursor = key(rows2.at(-1));
       if (!truncated && rows2.length < 100) return;
+      const next = key(rows2.at(-1));
+      if (next === void 0 || next === null || seen.has(next))
+        throw Error("Markdown index pagination cursor did not advance");
+      seen.add(next);
+      cursor = next;
     }
   }
   async open() {
@@ -1072,7 +1154,38 @@ var Store = class {
         });
         throw Error("HTTP " + response.status);
       }
-      return Buffer.from(await response.arrayBuffer());
+      const declared = response.headers.get("content-length");
+      if (declared !== null && /^\d+$/.test(declared) && Number(declared) > MAX_ATTACHMENT_BYTES) {
+        await response.body?.cancel().catch(() => {
+        });
+        throw Error("Attachment exceeds " + MAX_ATTACHMENT_BYTES + " bytes");
+      }
+      if (!response.body) {
+        const buf = Buffer.from(await response.arrayBuffer());
+        if (buf.byteLength > MAX_ATTACHMENT_BYTES) throw Error("Attachment exceeds " + MAX_ATTACHMENT_BYTES + " bytes");
+        return buf;
+      }
+      const reader = response.body.getReader();
+      const chunks = [];
+      let total = 0;
+      let finished = false;
+      try {
+        for (; ; ) {
+          const { done, value } = await reader.read();
+          if (done) {
+            finished = true;
+            break;
+          }
+          total += value.byteLength;
+          if (total > MAX_ATTACHMENT_BYTES) throw Error("Attachment exceeds " + MAX_ATTACHMENT_BYTES + " bytes");
+          chunks.push(value);
+        }
+      } finally {
+        if (!finished) await reader.cancel().catch(() => {
+        });
+        else reader.releaseLock();
+      }
+      return Buffer.concat(chunks, total);
     } catch (error) {
       throw new AttachmentDownloadError("Attachment download failed: " + String(error), { cause: error });
     }
@@ -1413,6 +1526,7 @@ var CliError = class extends Error {
 var DEFAULT_ROWS = 20;
 var HUB_ROWS = 500;
 var LIST_BYTES = 3500;
+var MAX_INPUT_BYTES = 4 * 1024 * 1024;
 var options = { positionals: [], values: {} };
 var client;
 var secret = null;
@@ -1436,7 +1550,7 @@ function parse2(argv) {
   const seen = [];
   const values = {};
   const names = { "-h": "help", "-m": "message", "--version": "version", "-v": "version" };
-  const nameOf = (token) => names[token] ?? (token.startsWith("--") && Object.hasOwn(flags, token.slice(2)) ? token.slice(2) : void 0);
+  const nameOf = (token) => (Object.hasOwn(names, token) ? names[token] : void 0) ?? (token.startsWith("--") && Object.hasOwn(flags, token.slice(2)) ? token.slice(2) : void 0);
   const isFlag = (token) => token === "--output" || nameOf(token) !== void 0;
   let bad;
   let outputArg;
@@ -1505,6 +1619,13 @@ function parse2(argv) {
   const extra = seen.find((name) => name !== "version" && !globalFlags.includes(name) && !spec.flags.includes(name));
   if (extra) throw usage("--" + extra + " is not a flag of ctx " + command);
   if (values.json && values.text) throw usage("Use either --json or --text");
+  if (values.url !== void 0) {
+    try {
+      normalizeUrl(values.url);
+    } catch (error) {
+      throw usage(error.message, "ctx help doctor");
+    }
+  }
   timeoutMs();
   if (positionals.length > spec.max) throw usage("Unexpected argument: " + positionals[spec.max]);
   if (spec.bareHelp && argv.length === 1) values.help = "true";
@@ -1527,8 +1648,14 @@ async function input(source, label) {
   if (source === "-") {
     if (process.stdin.isTTY) throw usage(label + " - needs input piped to stdin");
     const chunks = [];
-    for await (const chunk of process.stdin) chunks.push(chunk);
-    return Buffer.concat(chunks).toString("utf8");
+    let total = 0;
+    for await (const chunk of process.stdin) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.byteLength;
+      if (total > MAX_INPUT_BYTES) throw usage(label + " stdin exceeds " + MAX_INPUT_BYTES / 1024 / 1024 + " MiB");
+      chunks.push(buf);
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
   }
   try {
     return readFileSync2(source, "utf8");

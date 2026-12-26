@@ -2713,7 +2713,6 @@ async function copyPending(pending) {
 const ACCESS = { write: 'Read & write', read: 'Read only', admin: 'Admin' };
 const scopesFor = (level) => (level === 'admin' ? ['read', 'write', 'admin'] : level === 'write' ? ['read', 'write'] : ['read']);
 const levelOf = (s) => (s.includes('admin') ? 'admin' : s.includes('write') ? 'write' : 'read');
-const canGrantAdmin = (circles) => isAdmin() || (circles.length > 0 && circles.every((c) => c.role === 'owner'));
 // The quick start is the one primary action on the Agents page: pick what the agent may touch,
 // copy one prompt, paste it into the agent. The button itself confirms the copy; a single quiet
 // line says when the code inside stops working. Nothing else repeats it.
@@ -2723,7 +2722,8 @@ function quickStartCard() {
   const options = { '': 'Entire workspace' };
   for (const c of circles) options[c.id] = c.name;
   const scope = selectEl('prompt-scope', options, '');
-  const accessOptions = isAdmin() || circles.some((c) => c.role === 'owner')
+  const wsAdmin = typeof isAdmin === 'function' ? isAdmin() : false;
+  const accessOptions = wsAdmin || circles.some((c) => c.role === 'owner')
     ? { write: ACCESS.write, read: ACCESS.read, admin: ACCESS.admin }
     : { write: ACCESS.write, read: ACCESS.read };
   const access = choiceField('Permission', 'prompt-access', accessOptions, 'write');
@@ -2732,10 +2732,11 @@ function quickStartCard() {
     const adminInput = access.querySelector('input[value="admin"]');
     if (!adminInput) return;
     const c = chosen();
-    const ok = c ? (isAdmin() || c.role === 'owner') : isAdmin();
+    const ok = c ? (wsAdmin || c.role === 'owner') : wsAdmin;
     adminInput.disabled = !ok;
     if (!ok && adminInput.checked) {
-      access.querySelector('input[value="write"]').checked = true;
+      const writeInput = access.querySelector('input[value="write"]');
+      if (writeInput) writeInput.checked = true;
     }
   };
   syncAdminOption();
@@ -2779,7 +2780,8 @@ function quickStartCard() {
       const mine = retire();
       // Read the selection once. The request and the prompt both use this snapshot.
       const circle = chosen();
-      const scopes = scopesFor(access.querySelector('input:checked').value);
+      const level = access.querySelector('input:checked').value;
+      const scopes = level === 'admin' ? ['read', 'write', 'admin'] : level === 'write' ? ['read', 'write'] : ['read'];
       const controls = [scope, access, ...buttons];
       controls.forEach((x) => (x.disabled = true));
       b.setAttribute('aria-busy', 'true');
@@ -3009,6 +3011,24 @@ function rotateToken(t) {
   });
 }
 // Change what a token can reach or do without minting a new secret: the agent keeps its file.
+function syncGrantAdmin(perm, kind, picker, circles) {
+  const adminInput = perm.querySelector('input[value="admin"]');
+  if (!adminInput) return;
+  const whole = kind.querySelector('input:checked')?.value === 'workspace';
+  let ok = false;
+  if (whole) ok = isAdmin();
+  else {
+    const selected = [...picker.querySelectorAll('input[name="circles"]:checked')].map((x) => x.value);
+    const byId = new Map(circles.map((c) => [c.id, c]));
+    ok = selected.length > 0 && selected.every((id) => isAdmin() || byId.get(id)?.role === 'owner');
+  }
+  adminInput.disabled = !ok;
+  if (!ok && adminInput.checked) {
+    const fallback = perm.querySelector('input[value="write"]');
+    if (fallback) fallback.checked = true;
+  }
+}
+
 function editAccess(t) {
   const { circles, kind, picker, sync, grant } = grantFields(t);
   const canAdmin = isAdmin() || circles.some((c) => c.role === 'owner') || t.scopes.includes('admin');
@@ -3017,6 +3037,12 @@ function editAccess(t) {
     : { read: 'Read only', write: 'Read & write' };
   const perm = choiceField('Permission', 'scope', scopeOptions, levelOf(t.scopes));
   if (canAdmin) perm.append(h('small', { class: 'hint' }, 'Admin agents can mint read/write setup codes, manage DDL locks, archive circles, and decide proposals.'));
+  const syncAll = () => {
+    sync();
+    syncGrantAdmin(perm, kind, picker, circles);
+  };
+  kind.onchange = syncAll;
+  picker.onchange = syncAll;
   openModal({
     title: 'Edit access for ' + t.label,
     size: 'md',
@@ -3038,7 +3064,7 @@ function editAccess(t) {
       route();
     },
   });
-  sync();
+  syncAll();
 }
 
 // Manual tokens for agents that take a bearer token by hand. Same grant model as the quick start:
@@ -3077,6 +3103,13 @@ function mintToken() {
   const scopeOptions = isAdmin() || circles.some((c) => c.role === 'owner')
     ? { read: 'Read only', write: 'Read & write', admin: 'Admin' }
     : { read: 'Read only', write: 'Read & write' };
+  const perm = choiceField('Permission', 'scope', scopeOptions, 'read');
+  const syncAll = () => {
+    sync();
+    syncGrantAdmin(perm, kind, picker, circles);
+  };
+  kind.onchange = syncAll;
+  picker.onchange = syncAll;
   openModal({
     title: 'New token',
     size: 'md',
@@ -3084,7 +3117,7 @@ function mintToken() {
       field('Name', input('label', { required: true, maxlength: 80, placeholder: 'Claude on my laptop', autofocus: true })),
       kind,
       picker,
-      h('div', { class: 'grid-2 stack' }, choiceField('Permission', 'scope', scopeOptions, 'read'), field('Expires', expires)),
+      h('div', { class: 'grid-2 stack' }, perm, field('Expires', expires)),
     ],
     footer: footer('Cancel', 'Create token'),
     onSubmit: async (data) => {
@@ -3114,7 +3147,7 @@ function mintToken() {
       dialog.querySelector('.copy-btn').focus();
     },
   });
-  sync();
+  syncAll();
 }
 
 /* ---------- invite landing (/invite/:token) ---------- */

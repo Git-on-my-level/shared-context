@@ -102,7 +102,7 @@ test('radar reports footprint, row counts, staleness, momentum and pulse per cir
   assert.equal(old.rows, 2);
   assert.equal(old.tables[0].freshness, 'stale');
   assert.equal(old.allow_agent_ddl, true);
-  assert.equal(n.allow_agent_ddl, false);
+  assert.equal(n.allow_agent_ddl, true);
   assert.deepEqual(n.contributors.map((c: { agent_label: string | null; commits: number }) => [c.agent_label, c.commits]),
     [['Agent', 2], [null, 1]]);
   assert.equal(n.contributors[0].author_email, googleEmail);

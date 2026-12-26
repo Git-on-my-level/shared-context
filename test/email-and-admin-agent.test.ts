@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { PGlite } from '@electric-sql/pglite';
 import { openPglite } from '../dev/pglite.ts';
-import { fixture, json, setup } from './fixture.ts';
+import { json, setup } from './fixture.ts';
 import { test } from './runner.ts';
 
 test('email invites send via Cloudflare EMAIL binding when configured and degrade gracefully otherwise', async () => {
@@ -277,7 +276,3 @@ test('migration 017 applies cleanly on real Postgres, is re-runnable, and enforc
     await pg.close();
   }
 });
-
-// Keep unused imports clean (verify PGlite import is available if needed).
-void PGlite;
-void fixture;

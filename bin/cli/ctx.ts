@@ -33,6 +33,7 @@ const DEFAULT_ROWS = 20;
 const HUB_ROWS = 500;
 // Default lists stay under 4 KB with room for the surrounding fields.
 const LIST_BYTES = 3500;
+const MAX_INPUT_BYTES = 4 * 1024 * 1024;
 
 type Options = { command?: string; positionals: string[]; values: Record<string, string | undefined> };
 
@@ -68,7 +69,9 @@ function parse(argv: string[]): Options {
   const seen: string[] = [];
   const values: Options['values'] = {};
   const names: Record<string, string> = { '-h': 'help', '-m': 'message', '--version': 'version', '-v': 'version' };
-  const nameOf = (token: string) => names[token] ?? (token.startsWith('--') && Object.hasOwn(flags, token.slice(2)) ? token.slice(2) : undefined);
+  const nameOf = (token: string) =>
+    (Object.hasOwn(names, token) ? names[token] : undefined) ??
+    (token.startsWith('--') && Object.hasOwn(flags, token.slice(2)) ? token.slice(2) : undefined);
   const isFlag = (token: string) => token === '--output' || nameOf(token) !== undefined;
   let bad: string | undefined;
   let outputArg: string | undefined;
@@ -139,6 +142,10 @@ function parse(argv: string[]): Options {
   const extra = seen.find((name) => name !== 'version' && !globalFlags.includes(name) && !spec.flags.includes(name));
   if (extra) throw usage('--' + extra + ' is not a flag of ctx ' + command);
   if (values.json && values.text) throw usage('Use either --json or --text');
+  if (values.url !== undefined) {
+    try { normalizeUrl(values.url); }
+    catch (error) { throw usage((error as Error).message, 'ctx help doctor'); }
+  }
   timeoutMs(); // Reject a bad --timeout even where nothing is sent.
   if (positionals.length > spec.max) throw usage('Unexpected argument: ' + positionals[spec.max]);
   if (spec.bareHelp && argv.length === 1) values.help = 'true';
@@ -165,8 +172,14 @@ async function input(source: string, label: string) {
   if (source === '-') {
     if (process.stdin.isTTY) throw usage(label + ' - needs input piped to stdin');
     const chunks: Buffer[] = [];
-    for await (const chunk of process.stdin) chunks.push(chunk);
-    return Buffer.concat(chunks).toString('utf8');
+    let total = 0;
+    for await (const chunk of process.stdin) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.byteLength;
+      if (total > MAX_INPUT_BYTES) throw usage(label + ' stdin exceeds ' + MAX_INPUT_BYTES / 1024 / 1024 + ' MiB');
+      chunks.push(buf);
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
   }
   try {
     return readFileSync(source, 'utf8');

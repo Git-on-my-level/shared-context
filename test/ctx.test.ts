@@ -178,7 +178,7 @@ test('unknown or malformed input exits 2 before any request', { timeout: 30_000 
       [[...write, '--sql', 'x', '--message', '--dry-run'], /--message/],
       [['sync', 'bogus'], /bogus/], [['sync', 'import', '--root', '.'], /--circle/], [['sync', 'export', '--root', '.'], /--out/],
       [['call', 'files'], /--json-body/], [['call', 'files', '--json-body', '[1]'], /JSON object/],
-      [['discover', '--workspace', '../x'], /\.\.\/x/], [['discover', '--url', 'file:///x'], /file:/],
+      [['discover', '--workspace', '../x'], /\.\.\/x/], [['discover', '--url', 'file:///x'], /Invalid MCP URL/],
     ] as [string[], RegExp][]).map(async ([args, message]) => assert.match(failed(await hub.run(args), 2, 'usage').message, message, args.join(' '))));
     assert.equal(hub.headers.length, 0);
   } finally {
@@ -856,6 +856,47 @@ test('Pass 6 CLI hardening: non-advancing discover pagination terminates, error.
     const err = failed(leaked, 3, 'not_found');
     assert.ok(!leaked.stderr.includes(fakeHubTok), 'stderr must not leak hub token in next: ' + leaked.stderr);
     assert.ok(!err.next.includes(fakeHubTok));
+  } finally {
+    await hub.close();
+  }
+});
+
+test('Pass 7 CLI hardening: prototype-named flag values work, credential URLs fail eagerly without leaking, and stdin is bounded', { timeout: 30_000 }, async () => {
+  let lastMessage = '';
+  const hub = await mockHub((name, args) => {
+    if (name === 'commit') {
+      lastMessage = String(args.message ?? '');
+      return value({ commit_id: 'c1', head: 2 });
+    }
+    return value({ rows: [] });
+  });
+  try {
+    // 1. Prototype property names (toString, constructor, valueOf) are accepted as ordinary flag values.
+    ok(await hub.run(['commit', 'c', '--message', 'toString', '--sql', 'INSERT INTO t VALUES (1)', '--expected-head', '1']));
+    assert.equal(lastMessage, 'toString');
+    ok(await hub.run(['commit', 'c', '-m', 'constructor', '--sql', 'INSERT INTO t VALUES (1)', '--expected-head', '1']));
+    assert.equal(lastMessage, 'constructor');
+
+    // 2. Credential-bearing --url fails eagerly in parse() (including non-HTTP(S) and malformed URLs)
+    // and never leaks the credentials into error.message or error.next.
+    for (const credUrl of [
+      'https://alice:hunter2secret@hub.test/mcp',
+      'ftp://alice:hunter2secret@hub.test/mcp',
+      'https://alice:hunter2secret@bad:99999/mcp',
+      'https:/alice:hunter2secret@bad host/mcp',
+    ]) {
+      const badUrl = await run(['commit', 'c', '--sql', 'SELECT 1', '--url', credUrl]);
+      const err = failed(badUrl, 2, 'usage');
+      assert.match(err.message, /Invalid MCP URL/);
+      assert.ok(!badUrl.stderr.includes('hunter2secret'), 'stderr leaked URL credentials: ' + badUrl.stderr);
+      assert.ok(!badUrl.stderr.includes('alice'), 'stderr leaked URL username: ' + badUrl.stderr);
+    }
+
+    // 3. Stdin larger than 4 MiB exits 2 without buffering unboundedly or hitting the hub.
+    const bigStdin = 'a'.repeat(4 * 1024 * 1024 + 1024);
+    const over = await hub.run(['commit', 'c', '-', '--expected-head', '1'], { stdin: bigStdin });
+    failed(over, 2, 'usage');
+    assert.match(over.stderr, /stdin exceeds 4 MiB/);
   } finally {
     await hub.close();
   }

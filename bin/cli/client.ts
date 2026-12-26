@@ -1,5 +1,5 @@
 // MCP client for the ctx CLI, on top of the token and transport code in ../sc-mcp.mjs.
-import { createSender, readEvents, VERSION } from '../sc-mcp.mjs';
+import { createSender, MAX_ERROR_BYTES, MAX_RESPONSE_BYTES, readBoundedText, readEvents, VERSION } from '../sc-mcp.mjs';
 
 type Json = Record<string, unknown>;
 export type TokenSource = { value?: string; file?: string; source: string };
@@ -75,7 +75,7 @@ export function createClient({ url, source, fetchImpl = fetch, timeoutMs = 60_00
         headers: { 'MCP-Protocol-Version': protocol },
       });
       if (!response.ok) {
-        const body = parse(await response.text().catch(() => ''));
+        const body = parse(await readBoundedText(response, MAX_ERROR_BYTES).catch(() => ''));
         const rawText = typeof body?.error === 'string' ? body.error : body?.error?.message;
         const text = typeof rawText === 'string' ? sender.redactPayload(rawText) : undefined;
         const code = typeof body?.code === 'string' ? sender.redactPayload(body.code) : undefined;
@@ -158,7 +158,7 @@ async function answer(response: Response, id: number) {
       for await (const message of readEvents(response.body, bad)) if (message?.id === id) return message;
     throw new TransportError('The hub closed the event stream without a reply');
   }
-  const message = parse(await response.text()) ?? bad();
+  const message = parse(await readBoundedText(response, MAX_RESPONSE_BYTES)) ?? bad();
   if (message.id !== id) throw new TransportError('The hub’s reply ID did not match the request');
   return message;
 }

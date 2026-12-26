@@ -4,6 +4,7 @@ import { chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, r
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { MAX_ERROR_BYTES, normalizeUrl, readBoundedText, readEvents, verifyToken } from '../bin/sc-mcp.mjs';
 import { test } from './runner.ts';
 import { setup } from './fixture.ts';
 
@@ -438,7 +439,8 @@ test('the bridge explains empty environment tokens and rejects non-HTTP URLs dur
     }
     const invalid = diagnose(['--help', '--url', 'file:///tmp/hub'], '');
     assert.equal(invalid.status, 2);
-    assert.match(invalid.stderr, /file:\/\/\/tmp\/hub.*https:\/\/hub\.example\/mcp/);
+    assert.match(invalid.stderr, /Invalid MCP URL.*https:\/\/hub\.example\/mcp/);
+    assert.ok(!invalid.stderr.includes('file:///tmp/hub'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -882,4 +884,98 @@ test('sc-mcp retains prior tokens past 64 rotations and redacts earliest tokens 
     rmSync(dir, { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('Pass 7 bridge hardening: parseArgs prototype safety, normalizeUrl credentials/redaction, and bounded HTTP/SSE reads', async () => {
+  // 1. parseArgs rejects Object.prototype property names as unknown options instead of mutating parsed options.
+  for (const bad of [['toString'], ['constructor=1'], ['__proto__=1'], ['valueOf']]) {
+    const res = spawnSync(process.execPath, [script, ...bad], { encoding: 'utf8' });
+    assert.equal(res.status, 2, bad.join(' '));
+    assert.match(res.stderr, /Unknown option/);
+  }
+
+  // 2. normalizeUrl rejects credentials in URLs (including non-HTTP(S) and malformed URLs) and redacts tokens in invalid URL errors.
+  for (const credUrl of [
+    'https://user:supersecret@hub.test/mcp',
+    'ftp://alice:supersecret@hub.test/mcp',
+  ]) {
+    assert.throws(
+      () => normalizeUrl(credUrl),
+      (err: unknown) => err instanceof Error && /credentials in the URL are not allowed/.test(err.message) &&
+        !err.message.includes('supersecret') && !err.message.includes('alice'),
+    );
+  }
+  for (const malformedCred of [
+    'https://alice:supersecret@bad:99999/mcp',
+    'https:/alice:supersecret@bad host/mcp',
+    'ftp://user:p@ssword@bad host/mcp',
+  ]) {
+    assert.throws(
+      () => normalizeUrl(malformedCred),
+      (err: unknown) => err instanceof Error && /Invalid MCP URL/.test(err.message) &&
+        !err.message.includes('supersecret') && !err.message.includes('p@ssword') && !err.message.includes('alice') && !err.message.includes('user'),
+    );
+  }
+  const leaked = 'sc_' + 'aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5kL7nP9r';
+  assert.throws(
+    () => normalizeUrl('ftp://' + leaked + '.invalid'),
+    (err: unknown) => err instanceof Error && /Invalid MCP URL/.test(err.message) && !err.message.includes(leaked),
+  );
+
+  // 3. readBoundedText and verifyToken reject oversized bodies and cancel the underlying stream immediately.
+  let canceled = false;
+  let pulls = 0;
+  const bigStream = () => new Response(new ReadableStream({
+    pull(controller) {
+      pulls++;
+      controller.enqueue(new Uint8Array(600 * 1024));
+    },
+    cancel() { canceled = true; },
+  }, { highWaterMark: 0 }), { status: 200, headers: { 'content-type': 'application/json' } });
+
+  await assert.rejects(() => readBoundedText(bigStream(), MAX_ERROR_BYTES), /Response exceeded/);
+  assert.equal(canceled, true);
+  assert.equal(pulls, 2);
+
+  canceled = false;
+  pulls = 0;
+  const check = await verifyToken('https://hub.test/mcp', 'valid-token', { fetchImpl: async () => bigStream() });
+  assert.equal(check.ok, false);
+  assert.equal(check.code, 'invalid_response');
+  assert.equal(check.error, 'response_too_large');
+  assert.equal(canceled, true);
+
+  // 4. readEvents enforces UTF-8 byte limits on terminated blocks and EOF tails before JSON.parse, and cancels the stream.
+  const multibyte = '€'.repeat(400); // 400 JS chars, 1200 UTF-8 bytes (> 1024)
+  for (const suffix of ['\n\n', '']) {
+    let sseCanceled = false;
+    let badEventCalls = 0;
+    const sse = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(`data: {"text":"${multibyte}"}${suffix}`));
+        controller.enqueue(new TextEncoder().encode('data: {"after":true}\n\n'));
+      },
+      cancel() { sseCanceled = true; },
+    });
+    await assert.rejects(async () => {
+      for await (const _ of readEvents(sse, () => { badEventCalls++; }, 1024)) {
+        // should reject before yielding or parsing
+      }
+    }, /Event stream message exceeded/);
+    assert.equal(badEventCalls, 0);
+    assert.equal(sseCanceled, true, 'stream must cancel on oversize SSE block (suffix=' + JSON.stringify(suffix) + ')');
+  }
+
+  // Multi-byte UTF-8 split across chunks still parses cleanly when under maxBufferBytes.
+  const splitPayload = new TextEncoder().encode('data: {"ok":"café €"}\n\n');
+  const splitSse = new ReadableStream({
+    start(controller) {
+      controller.enqueue(splitPayload.subarray(0, 17));
+      controller.enqueue(splitPayload.subarray(17));
+      controller.close();
+    },
+  });
+  const parsed: unknown[] = [];
+  for await (const ev of readEvents(splitSse, () => { throw Error('unexpected bad event'); }, 1024)) parsed.push(ev);
+  assert.deepEqual(parsed, [{ ok: 'café €' }]);
 });

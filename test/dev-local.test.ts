@@ -361,8 +361,7 @@ test('real Postgres: a workspace-wide setup code works at zero circles and follo
     const { circle } = await owner('/workspaces/' + workspace.slug + '/circles', 'POST', { name: 'Product', description: 'Omi facts' }, 201);
     const found = (await agent.call('discover', {})).circles;
     assert.deepEqual(found.map((c: { slug: string }) => c.slug), ['product']);
-    assert.equal(found[0].allow_agent_ddl, false);
-    await owner('/circles/' + circle.id, 'PATCH', { allow_agent_ddl: true });
+    assert.equal(found[0].allow_agent_ddl, true);
     assert.deepEqual(found[0].tables.map((t: { name: string }) => t.name).filter((n: string) => n !== '_commits'), ['files']);
     const wrote = await agent.call('commit', {
       circle: 'product', expected_head: circle.head_commit_id, message: 'Shape',

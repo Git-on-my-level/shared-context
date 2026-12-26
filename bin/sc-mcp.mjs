@@ -76,11 +76,11 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') out.help = true;
     else if (arg === '--version' || arg === '-v') out.version = true;
-    else if (arg in bools) out[bools[arg]] = true;
+    else if (Object.hasOwn(bools, arg)) out[bools[arg]] = true;
     else {
       const eq = arg.indexOf('=');
       const flag = eq > 0 ? arg.slice(0, eq) : arg;
-      if (!(flag in names)) throw new Error('Unknown option: ' + arg);
+      if (!Object.hasOwn(names, flag)) throw new Error('Unknown option: ' + arg);
       const value = eq > 0 ? arg.slice(eq + 1) : argv[++i];
       if (!value) throw new Error('Missing value for ' + flag);
       out[names[flag]] = flag === '--url' ? normalizeUrl(value) : value;
@@ -97,8 +97,10 @@ export function normalizeUrl(input) {
   } catch {
     // Use the same diagnostic for malformed URLs and unsupported protocols.
   }
+  if (url?.username || url?.password)
+    throw new Error('Invalid MCP URL: credentials in the URL are not allowed. Pass tokens via --token-file, --workspace or SHARED_CONTEXT_TOKEN.');
   if (url?.protocol !== 'http:' && url?.protocol !== 'https:')
-    throw new Error('Invalid MCP URL: ' + input + '. Use an HTTP(S) URL such as https://hub.example/mcp.');
+    throw new Error('Invalid MCP URL: must be http:// or https:// without credentials (for example, https://hub.example/mcp).');
   url.hash = '';
   url.search = '';
   const path = url.pathname.replace(/\/+$/, '');
@@ -248,10 +250,67 @@ export function createSender({ url, source, fetchImpl = fetch, client = 'sc-mcp'
   };
 }
 
-/** Yield each JSON payload of an SSE body. Stopping early cancels the stream. */
-export async function* readEvents(body, onBadEvent) {
-  const decoder = new TextDecoder();
-  let buffer = '';
+export const MAX_ERROR_BYTES = 1024 * 1024;
+export const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+
+/** Read a UTF-8 response body up to maxBytes, canceling the stream immediately if exceeded. */
+export async function readBoundedText(response, maxBytes) {
+  if (!response.body) {
+    const text = await response.text();
+    if (Buffer.byteLength(text) > maxBytes) {
+      const err = new Error('Response exceeded ' + maxBytes + ' bytes');
+      err.code = 'RESPONSE_TOO_LARGE';
+      throw err;
+    }
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  let finished = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        finished = true;
+        break;
+      }
+      total += value.byteLength;
+      if (total > maxBytes) {
+        const err = new Error('Response exceeded ' + maxBytes + ' bytes');
+        err.code = 'RESPONSE_TOO_LARGE';
+        throw err;
+      }
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } finally {
+    if (!finished) await reader.cancel().catch(() => {});
+    else reader.releaseLock();
+  }
+}
+
+function findSseSeparator(buf, limit) {
+  let pos = 0;
+  while (pos < buf.length) {
+    const i = buf.indexOf(0x0a, pos);
+    if (i === -1) return null;
+    const start = i > 0 && buf[i - 1] === 0x0d ? i - 1 : i;
+    if (start > limit) return null;
+    if (i + 1 < buf.length && buf[i + 1] === 0x0a) return { start, end: i + 2 };
+    if (i + 2 < buf.length && buf[i + 1] === 0x0d && buf[i + 2] === 0x0a) return { start, end: i + 3 };
+    pos = i + 1;
+  }
+  return null;
+}
+
+/** Yield each JSON payload of an SSE body. Bounds each SSE block in UTF-8 bytes and cancels the stream on error or early stop. */
+export async function* readEvents(body, onBadEvent, maxBufferBytes = MAX_RESPONSE_BYTES) {
+  const tooLarge = () => {
+    const err = new Error('Event stream message exceeded ' + maxBufferBytes + ' bytes');
+    err.code = 'RESPONSE_TOO_LARGE';
+    return err;
+  };
   const parse = (block) => {
     const data = block
       .split(/\r?\n/)
@@ -266,17 +325,35 @@ export async function* readEvents(body, onBadEvent) {
       return [];
     }
   };
-  for await (const chunk of body) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let m;
-    while ((m = /\r?\n\r?\n/.exec(buffer))) {
-      const block = buffer.slice(0, m.index);
-      buffer = buffer.slice(m.index + m[0].length);
-      yield* parse(block);
+  const reader = body.getReader();
+  let buf = Buffer.alloc(0);
+  let finished = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        finished = true;
+        break;
+      }
+      const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+      let sep;
+      while ((sep = findSseSeparator(buf, maxBufferBytes))) {
+        const block = buf.subarray(0, sep.start).toString('utf8');
+        buf = buf.subarray(sep.end);
+        yield* parse(block);
+      }
+      if (buf.length > maxBufferBytes) throw tooLarge();
     }
+    if (buf.length > maxBufferBytes) throw tooLarge();
+    if (buf.length) {
+      const tail = buf.toString('utf8');
+      if (tail.trim()) yield* parse(tail);
+    }
+  } finally {
+    if (!finished) await reader.cancel().catch(() => {});
+    else reader.releaseLock();
   }
-  buffer += decoder.decode();
-  if (buffer.trim()) yield* parse(buffer);
 }
 
 const isHeaderValue = (value) => typeof value === 'string' && value.length > 0 && !/[\x00-\x1f\x7f]/.test(value);
@@ -327,7 +404,7 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
     }
     const type = (response.headers.get('content-type') || '').toLowerCase();
     if (!response.ok) {
-      const text = await response.text().catch(() => '');
+      const text = await readBoundedText(response, MAX_ERROR_BYTES).catch(() => '');
       let payload = null;
       try {
         payload = JSON.parse(text);
@@ -337,7 +414,7 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
         Object.fromEntries(
           Object.entries(m).map(([k, val]) => {
             if (k === 'jsonrpc') return [k, val];
-            if (k === 'id') return [k, typeof val === 'string' ? sender.redactExact(val) : typeof val === 'number' || val === null ? val : sender.redactValue(val)];
+            if (k === 'id') return [k, typeof val === 'string' ? sender.redactExact(val) : val];
             return [sender.redactPayload(k), sender.redactValue(val)];
           }),
         );
@@ -355,7 +432,7 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
         for await (const payload of readEvents(response.body, () => log('ignored a non-JSON event from the server')))
           emit(payload, answered);
     } else {
-      const text = await response.text();
+      const text = await readBoundedText(response, MAX_RESPONSE_BYTES);
       if (text.trim()) emit(JSON.parse(text), answered);
     }
     fail(ids.filter((id) => !answered.has(id)), -32000, 'Hub closed the response without answering');
@@ -523,8 +600,11 @@ export async function verifyToken(url, token, { fetchImpl = fetch, client = 'sc-
       signal: controller.signal,
     });
     let text = '';
-    try { text = await response.text(); }
+    try { text = await readBoundedText(response, MAX_ERROR_BYTES); }
     catch (readError) {
+      if (readError?.code === 'RESPONSE_TOO_LARGE') {
+        return { ok: false, status: response.status, code: 'invalid_response', error: 'response_too_large' };
+      }
       return { ok: false, status: response.status, code: 'network_error',
         error: redactForMessage(readError?.cause?.code || readError?.message || 'network_error', token) };
     }
@@ -567,17 +647,16 @@ export async function verifyToken(url, token, { fetchImpl = fetch, client = 'sc-
     // Every string pulled from the parsed `/api/me` body is redacted. A compromised hub that echoes
     // the bearer token inside `label`, `workspace_id` or anywhere else must not land it in the
     // status report that the caller then prints or saves to disk.
-    const tokenInfo = tokenObject;
     const circleCount = hasCirclesArray ? data.circles.length : null;
     return {
       ok: true,
       status: response.status,
-      token_label: typeof tokenInfo?.label === 'string' ? redactForMessage(tokenInfo.label, token) : null,
-      token_scopes: Array.isArray(tokenInfo?.scopes)
-        ? tokenInfo.scopes.filter((s) => typeof s === 'string').map((s) => redactForMessage(s, token))
+      token_label: typeof tokenObject?.label === 'string' ? redactForMessage(tokenObject.label, token) : null,
+      token_scopes: Array.isArray(tokenObject?.scopes)
+        ? tokenObject.scopes.filter((s) => typeof s === 'string').map((s) => redactForMessage(s, token))
         : null,
-      token_workspace_id: typeof tokenInfo?.workspace_id === 'string' ? redactForMessage(tokenInfo.workspace_id, token) : null,
-      allowed_circles: Array.isArray(tokenInfo?.allowed_circle_ids) ? tokenInfo.allowed_circle_ids.length : null,
+      token_workspace_id: typeof tokenObject?.workspace_id === 'string' ? redactForMessage(tokenObject.workspace_id, token) : null,
+      allowed_circles: Array.isArray(tokenObject?.allowed_circle_ids) ? tokenObject.allowed_circle_ids.length : null,
       accessible_circles: circleCount,
     };
   } catch (error) {
@@ -628,7 +707,7 @@ async function runStatus(args, { home = homedir(), env = process.env, fetchImpl 
     if (readError) {
       // An unreadable token file is reported as an error, and the status exits non-zero.
       workspaces.push({ handle, path, readable: false, valid: false, reason: 'unreadable',
-        error: redactForMessage(readError?.cause?.code || readError?.message || 'unreadable', token) });
+        error: redactForMessage(readError?.cause?.code || readError?.message || 'unreadable') });
       continue;
     }
     const permissions = describePermissions(path);

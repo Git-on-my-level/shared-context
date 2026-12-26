@@ -161,7 +161,10 @@ export function createApp(
   // The ctx CLI and the stdio bridge are plain static files; serve them as JavaScript so one curl installs each.
   app.on('GET', ['/sc-mcp.mjs', '/ctx.mjs', '/ctx'], async (c) => {
     const served = await c.env.ASSETS.fetch(c.req.path === '/ctx' ? new Request(new URL('/ctx.mjs', c.req.url), c.req.raw) : c.req.raw);
-    if (!served.ok && served.status !== 304) return c.json({ error: 'Not found' }, 404);
+    if (!served.ok && served.status !== 304) {
+      void served.body?.cancel().catch(() => {});
+      return c.json({ error: 'Not found' }, 404);
+    }
     const response = staticAsset(served, 'text/javascript; charset=utf-8', 'public, max-age=300');
     response.headers.set('Content-Type', 'text/javascript; charset=utf-8');
     return response;
@@ -171,7 +174,10 @@ export function createApp(
   app.get('/', async (c) => {
     const page = (path: string) => c.env.ASSETS.fetch(new Request(new URL(path, c.req.url)));
     let served = await page(hasSessionCookie(c) ? '/' : '/landing.html');
-    if (served.status === 404) served = await page('/');
+    if (served.status === 404) {
+      void served.body?.cancel().catch(() => {});
+      served = await page('/');
+    }
     const response = staticAsset(served, 'text/html; charset=utf-8', 'private, no-cache');
     response.headers.set('Content-Type', 'text/html; charset=utf-8');
     response.headers.set('Vary', 'Cookie');
@@ -200,6 +206,7 @@ export function createApp(
     const isPage = !/\.[^/]+$/.test(path) || c.req.header('sec-fetch-mode') === 'navigate';
     const served = await c.env.ASSETS.fetch(c.req.raw);
     if (served.status === 404 && isPage && path !== '/') {
+      void served.body?.cancel().catch(() => {});
       const shell = await c.env.ASSETS.fetch(new Request(new URL('/', c.req.url), c.req.raw));
       return staticAsset(shell, 'text/html; charset=utf-8', 'no-cache');
     }

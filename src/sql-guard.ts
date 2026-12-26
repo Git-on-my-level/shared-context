@@ -412,6 +412,10 @@ export function guardCommit(sql: string, indexed = false) {
     }
   });
 }
+export function hasParameters(sql: string) {
+  return /\$\d+\b/.test(sql.replace(/'(?:''|[^'])*'/g, "''"));
+}
+
 export function hasSchemaStatements(sql: string) {
   try {
     return split(sql).some(([head]) => isDdl(head.toLowerCase()));

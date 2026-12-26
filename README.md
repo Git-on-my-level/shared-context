@@ -29,6 +29,7 @@ psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/014_proposa
 # Skip this next command in production while native MCP push is deferred.
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/015_mcp_events.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/016_webhook_auth_header.sql
+psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/017_admin_agent_scope.sql
 ```
 
 Migration 016 adds nullable fields for sealed webhook auth headers and can run directly after 014. Migration 017 relaxes the `scopes` CHECK constraint on `agent_tokens` and `bootstrap_tokens` to allow the opt-in `admin` scope (requiring `read` and `write`). Apply both before deploying this Worker. Production skips 015 until native MCP push has a self-hosted relay or a verified egress adapter that validates and pins destination IPs.

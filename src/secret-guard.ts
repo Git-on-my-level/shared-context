@@ -35,8 +35,11 @@ export function findSecret(value: unknown): SecretRule | undefined {
     if (typeof item === 'string') {
       const match = rules.find(({ pattern }) => pattern.test(item));
       if (match) return match.rule;
+    } else if (Array.isArray(item)) {
+      for (let i = item.length - 1; i >= 0; i--) pending.push(item[i]);
     } else if (item !== null && typeof item === 'object') {
-      for (const [key, child] of Object.entries(item)) pending.push(key, child);
+      const entries = Object.entries(item);
+      for (let i = entries.length - 1; i >= 0; i--) pending.push(entries[i][1], entries[i][0]);
     }
   }
 }
