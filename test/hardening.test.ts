@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from './runner.ts';
-import { fixture, json, origin, setup } from './fixture.ts';
+import { appFixture, file, fixture, json, origin, setup, setupAgent } from './fixture.ts';
+import { openPglite } from '../dev/pglite.ts';
 import { csp } from '../src/http.ts';
 import { guardQuery } from '../src/sql-guard.ts';
 import { createApp } from '../src/app.ts';
@@ -188,4 +189,200 @@ test('postgres transaction preserves original errors and committed results when 
     async end() { throw new Error('socket closed after commit'); },
   }));
   assert.equal(await brokenEnd.transaction(async () => 'committed'), 'committed');
+});
+
+test('lock acquisition follows canonical order (sc_schema -> circle_archive -> row locks) across files, trash, projections and webhooks', async () => {
+  const f = await setup();
+  await f.commit(
+    'CREATE TABLE files (file_id uuid PRIMARY KEY, title text NOT NULL, mime_type text, tags text, owned_by text, notes text); ' +
+    'CREATE TABLE notes (id int PRIMARY KEY, body text)',
+    'Create files and notes tables',
+  );
+
+  const schemaLock = (s: string) => s.includes("hashtext('sc_schema:'");
+  const archiveLock = (s: string) => s.includes('pg_advisory_xact_lock_shared(hashtext($1))');
+  const filesForUpdate = (s: string) => s.includes('FROM files WHERE id=$1 AND circle_id=$2') && s.includes('FOR UPDATE');
+  const webhookForUpdate = (s: string) => s.includes('FROM circle_webhooks w') && s.includes('FOR UPDATE OF w');
+
+  // Helper: slice calls recorded during one operation and assert canonical lock order.
+  async function trace<T>(fn: () => Promise<T>) {
+    const start = f.calls.length;
+    const out = await fn();
+    return { out, calls: f.calls.slice(start) };
+  }
+
+  // 1. files finalize_upload WITH register: lockSchema -> lockActiveCircle -> files FOR UPDATE (no lockSchema after lockActiveCircle).
+  const up1 = await f.run('files', { action: 'request_upload', ...file });
+  const key1 = 'circles/' + f.circle.id + '/' + up1.file_id + '/' + file.filename;
+  f.objects.set(key1, file.size_bytes);
+  const finReg = await trace(() => f.run('files', {
+    action: 'finalize_upload',
+    file_id: up1.file_id,
+    register: { title: 'Receipt' },
+    expected_head: 0, // stale head so we can also test registration retry
+  }));
+  assert.equal(finReg.out.status, 'ready');
+  assert.equal(finReg.out.registered, false);
+  assert.equal(finReg.out.register_code, 'head_conflict');
+  const s1 = finReg.calls.findIndex(schemaLock);
+  const a1 = finReg.calls.findIndex(archiveLock);
+  const r1 = finReg.calls.findIndex(filesForUpdate);
+  assert.ok(s1 >= 0 && a1 > s1 && r1 > a1, `expected schema(${s1}) < archive(${a1}) < files FOR UPDATE(${r1})`);
+  assert.equal(finReg.calls.findIndex((c, i) => i > a1 && schemaLock(c)), -1, 'no lockSchema after lockActiveCircle');
+
+  // 2. files finalize_upload retry on ready file WITH register: same canonical order.
+  const finRetry = await trace(() => f.run('files', {
+    action: 'finalize_upload',
+    file_id: up1.file_id,
+    register: { title: 'Receipt' },
+    expected_head: finReg.out.head,
+  }));
+  assert.equal(finRetry.out.registered, true);
+  const s2 = finRetry.calls.findIndex(schemaLock);
+  const a2 = finRetry.calls.findIndex(archiveLock);
+  const r2 = finRetry.calls.findIndex(filesForUpdate);
+  assert.ok(s2 >= 0 && a2 > s2 && r2 > a2, `expected schema(${s2}) < archive(${a2}) < files FOR UPDATE(${r2})`);
+  assert.equal(finRetry.calls.findIndex((c, i) => i > a2 && schemaLock(c)), -1);
+
+  // 3. files delete WITH unregister: lockSchema -> lockActiveCircle -> files FOR UPDATE.
+  const delUnreg = await trace(() => f.run('files', { action: 'delete', file_id: up1.file_id, unregister: true }));
+  assert.equal(delUnreg.out.deleted, true);
+  assert.equal(delUnreg.out.unregistered, true);
+  const s3 = delUnreg.calls.findIndex(schemaLock);
+  const a3 = delUnreg.calls.findIndex(archiveLock);
+  const r3 = delUnreg.calls.findIndex(filesForUpdate);
+  assert.ok(s3 >= 0 && a3 > s3 && r3 > a3, `expected schema(${s3}) < archive(${a3}) < files FOR UPDATE(${r3})`);
+  assert.equal(delUnreg.calls.findIndex((c, i) => i > a3 && schemaLock(c)), -1);
+
+  // 4. files finalize_upload WITHOUT register and delete WITHOUT unregister: no unnecessary schema lock.
+  const up2 = await f.run('files', { action: 'request_upload', ...file });
+  const key2 = 'circles/' + f.circle.id + '/' + up2.file_id + '/' + file.filename;
+  f.objects.set(key2, file.size_bytes);
+  const finPlain = await trace(() => f.run('files', { action: 'finalize_upload', file_id: up2.file_id }));
+  assert.equal(finPlain.calls.findIndex(schemaLock), -1, 'finalize without register takes no schema lock');
+  assert.ok(finPlain.calls.findIndex(archiveLock) < finPlain.calls.findIndex(filesForUpdate));
+  const delPlain = await trace(() => f.run('files', { action: 'delete', file_id: up2.file_id }));
+  assert.equal(delPlain.calls.findIndex(schemaLock), -1, 'delete without unregister takes no schema lock');
+  assert.ok(delPlain.calls.findIndex(archiveLock) < delPlain.calls.findIndex(filesForUpdate));
+
+  // 5. history purge_trash: lockSchema -> lockActiveCircle.
+  const purge = await trace(() => f.run('history', { action: 'purge_trash' }));
+  assert.ok(purge.calls.findIndex(schemaLock) >= 0 && purge.calls.findIndex(schemaLock) < purge.calls.findIndex(archiveLock));
+
+  // 6. webhooks delete (MCP and human REST): lockActiveCircle strictly BEFORE circle_webhooks FOR UPDATE OF w.
+  const wh1 = await f.run('webhooks', { action: 'create', url: 'https://hooks.example.org/a' });
+  const mcpDel = await trace(() => f.run('webhooks', { action: 'delete', webhook_id: wh1.webhook.id }));
+  const wa1 = mcpDel.calls.findIndex(archiveLock);
+  const wr1 = mcpDel.calls.findIndex(webhookForUpdate);
+  assert.ok(wa1 >= 0 && wr1 > wa1, `MCP webhook delete: expected archive(${wa1}) < webhook FOR UPDATE(${wr1})`);
+  assert.equal(mcpDel.calls.findIndex((c, i) => i > wr1 && archiveLock(c)), -1, 'no lockActiveCircle after webhook FOR UPDATE');
+
+  const wh2 = await f.a('/circles/family/webhooks', 'POST', { url: 'https://hooks.example.org/b' }, 201);
+  const restDel = await trace(() => f.a('/circles/family/webhooks/' + wh2.webhook.id, 'DELETE'));
+  const wa2 = restDel.calls.findIndex(archiveLock);
+  const wr2 = restDel.calls.findIndex(webhookForUpdate);
+  assert.ok(wa2 >= 0 && wr2 > wa2, `REST webhook delete: expected archive(${wa2}) < webhook FOR UPDATE(${wr2})`);
+  assert.equal(restDel.calls.findIndex((c, i) => i > wr2 && archiveLock(c)), -1);
+});
+
+test('modern MCP 2026-07-28 rejects named methods when both Mcp-Name header and params.name are missing', async () => {
+  const f = await setup();
+  const headers = { 'MCP-Protocol-Version': '2026-07-28' };
+  const meta = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' };
+  for (const method of ['tools/call', 'events/poll']) {
+    const missing = await json(
+      await f.rpc(f.token.token, method, { _meta: meta }, 1, { ...headers, 'Mcp-Method': method }),
+      400,
+    );
+    assert.equal(missing.error.code, -32020, method);
+    const emptyName = await json(
+      await f.rpc(f.token.token, method, { name: '', _meta: meta }, 2, { ...headers, 'Mcp-Method': method, 'Mcp-Name': '' }),
+      400,
+    );
+    assert.equal(emptyName.error.code, -32020, method + ' empty name');
+  }
+});
+
+test('canonical lock order holds on real Postgres across files, trash restore, projections and webhooks', { timeout: 60_000 }, async () => {
+  const { pg, database } = await openPglite();
+  const recorded: { sql: string; params: unknown[] }[] = [];
+  const spyDb = {
+    transaction<T>(fn: Parameters<typeof database.transaction<T>>[0], readOnly?: boolean) {
+      return database.transaction((store) => fn({
+        ...store,
+        query: (sql, params = [], count) => {
+          recorded.push({ sql, params });
+          return store.query(sql, params, count);
+        },
+      }), readOnly);
+    },
+  };
+  try {
+    const f = await setupAgent(appFixture(spyDb));
+    await f.commit(
+      'CREATE TABLE files (file_id uuid PRIMARY KEY, title text NOT NULL, mime_type text, tags text, owned_by text, notes text); ' +
+      'CREATE TABLE notes (id int PRIMARY KEY, body text)',
+      'Create files and notes tables',
+    );
+    const trace = async <T>(fn: () => Promise<T>) => {
+      const start = recorded.length;
+      const out = await fn();
+      return { out, calls: recorded.slice(start) };
+    };
+    const isSchemaLock = (c: { sql: string; params: unknown[] }, id?: string) =>
+      c.sql.includes("hashtext('sc_schema:'") && (!id || c.params[0] === id);
+    const isArchiveLock = (c: { sql: string; params: unknown[] }, id?: string) =>
+      c.sql.includes('pg_advisory_xact_lock_shared(hashtext($1))') &&
+      (id ? c.params[0] === 'circle_archive:' + id : String(c.params[0] ?? '').startsWith('circle_archive:'));
+
+    // files finalize_upload + register and delete + unregister on real Postgres.
+    const up = await f.run('files', { action: 'request_upload', ...file });
+    f.objects.set('circles/' + f.circle.id + '/' + up.file_id + '/' + file.filename, file.size_bytes);
+    const fin = await trace(() => f.run('files', { action: 'finalize_upload', file_id: up.file_id, register: { title: 'Doc' } }));
+    assert.equal(fin.out.registered, true);
+    const fs = fin.calls.findIndex((c) => isSchemaLock(c, f.circle.id));
+    const fa = fin.calls.findIndex((c) => isArchiveLock(c, f.circle.id));
+    const fr = fin.calls.findIndex((c) => c.sql.includes('FROM files WHERE id=$1 AND circle_id=$2') && c.sql.includes('FOR UPDATE'));
+    assert.ok(fs >= 0 && fa > fs && fr > fa, `finalize+register PG order: schema=${fs}, archive=${fa}, row=${fr}`);
+
+    const del = await trace(() => f.run('files', { action: 'delete', file_id: up.file_id, unregister: true }));
+    assert.equal(del.out.unregistered, true);
+    const ds = del.calls.findIndex((c) => isSchemaLock(c, f.circle.id));
+    const da = del.calls.findIndex((c) => isArchiveLock(c, f.circle.id));
+    const dr = del.calls.findIndex((c) => c.sql.includes('FROM files WHERE id=$1 AND circle_id=$2') && c.sql.includes('FOR UPDATE'));
+    assert.ok(ds >= 0 && da > ds && dr > da, `delete+unregister PG order: schema=${ds}, archive=${da}, row=${dr}`);
+
+    // trash restore on real Postgres: lockSchema -> lockActiveCircle -> circle_trash FOR UPDATE.
+    await f.commit('DROP TABLE notes', 'Soft-drop notes');
+    const trash = await f.run('history', { action: 'trash' });
+    const rest = await trace(() => f.a('/circles/family/trash/' + trash.trash[0].id + '/restore', 'POST', {}));
+    assert.equal(rest.out.ok, true);
+    const rs = rest.calls.findIndex((c) => isSchemaLock(c, f.circle.id));
+    const ra = rest.calls.findIndex((c) => isArchiveLock(c, f.circle.id));
+    const rr = rest.calls.findIndex((c) => c.sql.includes('FROM circle_trash') && c.sql.includes('FOR UPDATE'));
+    assert.ok(rs >= 0 && ra > rs && rr > ra, `trash restore PG order: schema=${rs}, archive=${ra}, row=${rr}`);
+
+    // projections create & revoke on real Postgres: all lockSchema before all lockActiveCircle.
+    const { circle: target } = await f.a('/circles', 'POST', { name: 'Target', slug: 'target', template: 'blank' }, 201);
+    const bothToken = await f.a('/tokens', 'POST', { label: 'Both', scopes: ['read', 'write'], allowed_circle_ids: [f.circle.id, target.id] }, 201);
+    const pub = await trace(() => f.call(bothToken.token, 'projections', {
+      action: 'create', source_circle: 'family', target_circle: 'target', view_name: 'v_notes', select_sql: 'SELECT id FROM notes',
+    }));
+    const lastPubSchema = pub.calls.findLastIndex((c) => isSchemaLock(c));
+    const firstPubArchive = pub.calls.findIndex((c) => isArchiveLock(c));
+    assert.ok(lastPubSchema >= 0 && firstPubArchive > lastPubSchema, `projection create PG order: lastSchema=${lastPubSchema}, firstArchive=${firstPubArchive}`);
+    const rev = await trace(() => f.call(bothToken.token, 'projections', { action: 'revoke', projection_id: pub.out.projection.id }));
+    const lastRevSchema = rev.calls.findLastIndex((c) => isSchemaLock(c));
+    const firstRevArchive = rev.calls.findIndex((c) => isArchiveLock(c));
+    assert.ok(lastRevSchema >= 0 && firstRevArchive > lastRevSchema, `projection revoke PG order: lastSchema=${lastRevSchema}, firstArchive=${firstRevArchive}`);
+
+    // webhook delete (MCP & REST) on real Postgres: lockActiveCircle strictly before FOR UPDATE OF w.
+    const wh = await f.run('webhooks', { action: 'create', url: 'https://hooks.example.org/pg' });
+    const whDel = await trace(() => f.run('webhooks', { action: 'delete', webhook_id: wh.webhook.id }));
+    const wa = whDel.calls.findIndex((c) => isArchiveLock(c, f.circle.id));
+    const wr = whDel.calls.findIndex((c) => c.sql.includes('FROM circle_webhooks w') && c.sql.includes('FOR UPDATE OF w'));
+    assert.ok(wa >= 0 && wr > wa && whDel.calls.findIndex((c, i) => i > wr && isArchiveLock(c)) === -1);
+  } finally {
+    await pg.close();
+  }
 });

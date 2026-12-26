@@ -233,7 +233,9 @@ function circleWebhookRoutes(app: Hono<Bindings>) {
     viaToken((hub, c) => hub.webhooks({ action: 'delete', circle: key(c), webhook_id: id.parse(c.req.param('webhookId')) })),
     route(async (c, db, p) => {
       const row = await circleAccess(c, db, p);
-      const w = await getWebhook(db.query, row.id, id.parse(c.req.param('webhookId')));
+      const webhookId = id.parse(c.req.param('webhookId'));
+      await lockActiveCircle(db.query, row.id);
+      const w = await getWebhook(db.query, row.id, webhookId);
       // A human may remove webhooks they or their own agents created, or any as circle owner or workspace admin.
       check(w.created_by_user_id === p.user.id || row.role === 'owner' || row.admin, 403,
         'Circle owner or workspace admin required');

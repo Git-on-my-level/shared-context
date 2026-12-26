@@ -654,3 +654,34 @@ test('sc-mcp rejects malformed or non-ASCII tokens before fetch and redacts echo
     await server.close();
   }
 });
+
+test('sc-mcp fails pending requests on empty JSON array non-OK responses and empty SSE streams', async () => {
+  const server = await mock((seen, res) => {
+    if (seen.body.method === 'empty_array_err') {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end('[]');
+      return;
+    }
+    if (seen.body.method === 'empty_sse') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' }).end(ok(seen.body.id));
+  });
+  try {
+    const file = tokenFile('sc_test_token_1234567890');
+    const res = await run(
+      ['--url', server.url, '--token-file', file],
+      [rpc(1, 'empty_array_err'), rpc(2, 'empty_sse')],
+    );
+    assert.equal(res.code, 0);
+    const byId = (id: number) => res.out.find((m) => m.id === id);
+    assert.equal(byId(1)?.error?.code, -32000);
+    assert.match(byId(1)?.error?.message, /HTTP 400/);
+    assert.equal(byId(2)?.error?.code, -32000);
+    assert.match(byId(2)?.error?.message, /without answering/);
+  } finally {
+    await server.close();
+  }
+});

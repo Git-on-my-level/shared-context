@@ -5,6 +5,7 @@ import { createServer, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startDevServer } from '../dev/server.ts';
+import { createClient, McpError } from '../bin/cli/client.ts';
 import { bundleCtx, stampScMcp } from '../scripts/build-cli.mjs';
 import { issue } from '../src/auth.ts';
 import { tokenInput } from '../src/model.ts';
@@ -533,4 +534,112 @@ test('ctx report terminates under 300 bytes with heavily escaped next flags and 
   } finally {
     await hub.close();
   }
+});
+
+test('ctx redacts custom and rotated tokens in error codes/messages, enforces 300-byte cap on control-char codes, and hardens CLI parsing', async () => {
+  // 1. Hostile hub echoing a custom non-sc_ bearer token and control chars inside HTTP error code/body.
+  const secretToken = 'custom-secret-value-98765';
+  const rotatedToken = 'rotated-secret-value-54321';
+  const { home, dir } = newHome({ 'team.token': secretToken + '\n' });
+  let mode: 'echo' | 'control' | 'rotate_echo' = 'echo';
+  let hits = 0;
+  const hostile = createServer(async (req, res) => {
+    for await (const _ of req) {}
+    hits++;
+    if (mode === 'echo') {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'denied ' + secretToken, code: 'err_' + secretToken }));
+      return;
+    }
+    if (mode === 'control') {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'bad', code: '\x01'.repeat(40) }));
+      return;
+    }
+    if (hits === 1) {
+      writeFileSync(join(dir, 'team.token'), rotatedToken + '\n', { mode: 0o600 });
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'expired' }));
+      return;
+    }
+    res.writeHead(403, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'echoed ' + rotatedToken + ' and ' + secretToken, code: 'c_' + rotatedToken }));
+  });
+  await new Promise<void>((done) => hostile.listen(0, '127.0.0.1', done));
+  const url = 'http://127.0.0.1:' + (hostile.address() as { port: number }).port;
+  try {
+    const echoRes = await run(['discover'], { home, env: { SHARED_CONTEXT_URL: url, SHARED_CONTEXT_WORKSPACE: 'team' } });
+    const echoErr = failed(echoRes, 5);
+    assert.ok(!echoRes.stderr.includes(secretToken), 'stderr must not leak custom token in code or message: ' + echoRes.stderr);
+    assert.match(echoErr.code, /\[redacted\]/);
+
+    mode = 'control';
+    const ctrlRes = await run(['discover'], { home, env: { SHARED_CONTEXT_URL: url, SHARED_CONTEXT_WORKSPACE: 'team' } });
+    const ctrlErr = failed(ctrlRes, 1, 'failed');
+    assert.ok(Buffer.byteLength(ctrlRes.stderr) <= 300, ctrlRes.stderr);
+    assert.equal(ctrlErr.code, 'failed');
+
+    mode = 'rotate_echo';
+    hits = 0;
+    const rotRes = await run(['discover'], { home, env: { SHARED_CONTEXT_URL: url, SHARED_CONTEXT_WORKSPACE: 'team' } });
+    failed(rotRes, 5);
+    assert.ok(!rotRes.stderr.includes(rotatedToken), 'stderr must not leak 401-reloaded token: ' + rotRes.stderr);
+    assert.ok(!rotRes.stderr.includes(secretToken), 'stderr must not leak pre-reload token: ' + rotRes.stderr);
+  } finally {
+    await new Promise<void>((done) => { hostile.close(() => done()); hostile.closeAllConnections(); });
+  }
+
+  // 2. --output before sync works, --output --dry-run does not swallow --dry-run, and >MAX_SAFE_INTEGER --expected-head exits 2.
+  const hub = await mockHub(() => value({}));
+  try {
+    const overflow = failed(await hub.run(['commit', 'family', '--sql', 'SELECT 1', '--expected-head', '99999999999999999999']), 2, 'usage');
+    assert.match(overflow.message, /--expected-head/);
+    const swallow = failed(await hub.run(['commit', 'family', '--sql', 'SELECT 1', '--expected-head', '1', '--output', '--dry-run']), 2, 'usage');
+    assert.match(swallow.message, /Missing value for --output/);
+    const beforeSync = failed(await hub.run(['--output', './out-dir', 'sync', 'export']), 2, 'usage');
+    assert.match(beforeSync.message, /--circle and --namespace/);
+    assert.equal(hub.headers.length, 0);
+  } finally {
+    await hub.close();
+  }
+
+  // 3. createClient recovers after a transient initialize failure and safely handles null/plain-text isError replies.
+  let initAttempts = 0;
+  const mockClient = createClient({
+    url: 'http://hub.test/mcp',
+    source: { value: 'custom-client-secret-42', source: 'test' },
+    fetchImpl: (async (_u, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      if (body.method === 'initialize') {
+        initAttempts++;
+        if (initAttempts === 1) throw new Error('connect failed custom-client-secret-42');
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-11-25' } }),
+          { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (body.method === 'notifications/initialized') return new Response(null, { status: 202 });
+      if (body.params?.name === 'null_err') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { isError: true, structuredContent: null } }),
+          { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { isError: true, content: [{ type: 'text', text: 'boom custom-client-secret-42' }] } }),
+        { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch,
+  });
+  await assert.rejects(() => mockClient.call('discover', {}), (err: unknown) => {
+    assert.ok(err instanceof Error && !err.message.includes('custom-client-secret-42'));
+    return true;
+  });
+  await assert.rejects(() => mockClient.call('null_err', {}), (err: unknown) => {
+    assert.ok(err instanceof McpError);
+    assert.deepEqual(err.details, {});
+    assert.equal(err.message, 'MCP tool failed');
+    return true;
+  });
+  await assert.rejects(() => mockClient.call('plain_err', {}), (err: unknown) => {
+    assert.ok(err instanceof McpError);
+    assert.equal(err.message, 'boom [redacted]');
+    assert.deepEqual(err.details, {});
+    return true;
+  });
+  assert.equal(initAttempts, 2, 'client retried initialize after transient error');
 });

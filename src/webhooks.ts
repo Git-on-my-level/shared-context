@@ -368,8 +368,8 @@ export async function getWebhook(q: Query, circleId: string, webhookId: string) 
     )[0],
   );
 }
+// Caller holds lockActiveCircle(q, circleId) before locking the webhook row via getWebhook().
 export async function deleteWebhook(q: Query, circleId: string, webhookId: string) {
-  await lockActiveCircle(q, circleId);
   await q('DELETE FROM circle_webhooks WHERE circle_id=$1 AND id=$2', [circleId, webhookId]);
   return { ok: true, deleted: true, id: webhookId };
 }

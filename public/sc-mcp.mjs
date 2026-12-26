@@ -331,7 +331,7 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
             return [sender.redactPayload(k), redactValue(val)];
           }),
         );
-      if (payload && (Array.isArray(payload) ? payload.every(rpc) : rpc(payload)))
+      if (payload && (Array.isArray(payload) ? payload.length > 0 && payload.every(rpc) : rpc(payload)))
         return emit(Array.isArray(payload) ? payload.map(redactRpcMessage) : redactRpcMessage(payload), new Set());
       const hint = response.status === 401 ? ' (token rejected; ask your human for a fresh setup prompt)' : '';
       const code = typeof payload?.code === 'string' ? ' [' + sender.redact(payload.code) + ']' : '';
@@ -341,8 +341,9 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
     }
     const answered = new Set();
     if (type.includes('text/event-stream')) {
-      for await (const payload of readEvents(response.body, () => log('ignored a non-JSON event from the server')))
-        emit(payload, answered);
+      if (response.body)
+        for await (const payload of readEvents(response.body, () => log('ignored a non-JSON event from the server')))
+          emit(payload, answered);
     } else {
       const text = await response.text();
       if (text.trim()) emit(JSON.parse(text), answered);

@@ -70,6 +70,7 @@ function parse(argv: string[]): Options {
   const names: Record<string, string> = { '-h': 'help', '-m': 'message', '--version': 'version', '-v': 'version' };
   const nameOf = (token: string) => names[token] ?? (token.startsWith('--') && Object.hasOwn(flags, token.slice(2)) ? token.slice(2) : undefined);
   let bad: string | undefined;
+  let outputArg: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (token === '--') {
@@ -85,13 +86,16 @@ function parse(argv: string[]): Options {
     let name = nameOf(flag);
     // --output is json|text everywhere, and the older spelling of --out for sync export.
     if (flag === '--output') {
-      const value = eq > 0 ? token.slice(eq + 1) : argv[++i];
-      const format = value === 'json' || value === 'text';
-      name = format ? value : 'out';
-      if (!value || nameOf(value)) bad ??= 'Missing value for --output';
-      else if (!format && !words.includes('sync')) bad ??= '--output must be json or text, not ' + value;
-      seen.push(name);
-      values[name] = value;
+      const value = eq > 0 ? token.slice(eq + 1) : argv[i + 1];
+      if (!value || (eq <= 0 && nameOf(value))) bad ??= 'Missing value for --output';
+      else {
+        if (eq <= 0) i++;
+        const format = value === 'json' || value === 'text';
+        name = format ? value : 'out';
+        if (!format) outputArg = value;
+        seen.push(name);
+        values[name] = value;
+      }
       continue;
     }
     if (!name) {
@@ -129,6 +133,8 @@ function parse(argv: string[]): Options {
     return options;
   }
   const spec = commands[options.command];
+  if (outputArg !== undefined && options.command !== 'sync')
+    throw usage('--output must be json or text, not ' + outputArg);
   const extra = seen.find((name) => name !== 'version' && !globalFlags.includes(name) && !spec.flags.includes(name));
   if (extra) throw usage('--' + extra + ' is not a flag of ctx ' + command);
   if (values.json && values.text) throw usage('Use either --json or --text');
@@ -315,7 +321,8 @@ async function commit() {
   if (sources.length !== 1) throw usage('Pass the SQL once: --file <path>, --sql "<sql>" or - for stdin');
   const head = values['expected-head'];
   if (head === undefined) throw usage('Missing --expected-head. Read the current head first', again('discover', circle));
-  if (!/^(?:\d+|null|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(head)) throw usage('--expected-head must be a head number or commit ID, not ' + head);
+  if (!/^(?:\d+|null|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(head) || (/^\d+$/.test(head) && !Number.isSafeInteger(Number(head))))
+    throw usage('--expected-head must be a head number or commit ID, not ' + head);
   const { key } = values;
   if (key !== undefined && !/^[\w.:-]{1,100}$/.test(key)) throw usage('--key takes 1-100 letters, digits, dots, colons, dashes or underscores');
   const sql = values.sql !== undefined && values.sql !== '-' ? values.sql : await input(values.file ?? '-', '--file');
@@ -475,10 +482,11 @@ function explain(error: unknown): CliError {
 
 /** One JSON line of at most 300 bytes. The message gives way first, then a long follow-up. */
 function report(error: CliError) {
+  const code = (redactForMessage(error.code, secret) as string).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 40) || 'failed';
   let message = redactForMessage(error.message, secret) as string;
   let next = Buffer.byteLength(error.next) > 100 ? 'ctx help ' + (options.command ?? '') : error.next;
   if (next.includes('\n')) next = 'ctx help';
-  const line = () => JSON.stringify({ code: error.code.slice(0, 40), message, retryable: error.retryable, write_sent: !!client?.wrote, next: next.trim() });
+  const line = () => JSON.stringify({ code, message, retryable: error.retryable, write_sent: !!client?.wrote, next: next.trim() });
   while (Buffer.byteLength(line()) > 299 && message) {
     const body = [...message.replace(/…$/, '')];
     message = body.length > 4 ? body.slice(0, -4).join('') + '…' : '';
