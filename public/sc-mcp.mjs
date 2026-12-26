@@ -322,7 +322,14 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
         payload = JSON.parse(text);
       } catch {}
       const rpc = (m) => m && typeof m === 'object' && m.jsonrpc === '2.0' && (m.error || m.result !== undefined);
-      if (payload && (Array.isArray(payload) ? payload.every(rpc) : rpc(payload))) return emit(redactValue(payload), new Set());
+      const redactRpcMessage = (m) =>
+        Object.fromEntries(
+          Object.entries(m).map(([k, val]) =>
+            k === 'jsonrpc' || k === 'id' ? [k, val] : [sender.redactPayload(k), redactValue(val)],
+          ),
+        );
+      if (payload && (Array.isArray(payload) ? payload.every(rpc) : rpc(payload)))
+        return emit(Array.isArray(payload) ? payload.map(redactRpcMessage) : redactRpcMessage(payload), new Set());
       const hint = response.status === 401 ? ' (token rejected; ask your human for a fresh setup prompt)' : '';
       const code = typeof payload?.code === 'string' ? ' [' + sender.redact(payload.code) + ']' : '';
       const detail = payload && typeof payload.error === 'string' ? ': ' + sender.redact(payload.error) + code : '';

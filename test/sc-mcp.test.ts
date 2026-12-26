@@ -554,7 +554,7 @@ test('sc-mcp modern MCP 2026-07-28 handshake and tool call succeed against the r
       ],
     );
     assert.equal(result.code, 0, result.stderr);
-    const byId = (id: number) => result.out.find((m) => m.id === id);
+    const byId = (id: number | string) => result.out.find((m) => m.id === id);
     assert.deepEqual(byId(0).result.supportedVersions, ['2026-07-28']);
     assert.ok(Array.isArray(byId(1).result.tools) && byId(1).result.tools.length > 0);
     assert.equal(byId(2).result.isError, false);
@@ -620,21 +620,21 @@ test('sc-mcp rejects malformed or non-ASCII tokens before fetch and redacts echo
 
     // Echoed bearer token in a non-OK hub error (plain JSON or JSON-RPC) must be redacted from both stdout and stderr.
     const goodFile = tokenFile(secret);
-    const echoed = await run(['--url', server.url, '--token-file', goodFile], [rpc(2, 'echo_err'), rpc(3, 'big_rpc_err'), rpc(4, 'rpc_echo_err')]);
+    const echoed = await run(['--url', server.url, '--token-file', goodFile], [rpc(2, 'echo_err'), rpc(3, 'big_rpc_err'), rpc('sc_job_1' as unknown as number, 'rpc_echo_err')]);
     assert.equal(echoed.code, 0);
     assert.ok(!echoed.stdout.includes(secret), 'stdout must not echo bearer token');
     assert.ok(!echoed.stderr.includes(secret), 'stderr must not echo bearer token');
-    const byId = (id: number) => echoed.out.find((m) => m.id === id);
+    const byId = (id: number | string) => echoed.out.find((m) => m.id === id);
     assert.match(byId(2).error.message, /\[redacted\]/);
     // A valid JSON-RPC error larger than 500 bytes on a non-OK status passes through intact.
     assert.equal(byId(3).error.code, -32020);
     assert.equal(byId(3).error.message.length, 600);
     // A JSON-RPC error payload echoing the bearer token is redacted across message, nested values, and object keys.
-    assert.equal(byId(4).error.code, -32021);
-    assert.match(byId(4).error.message, /\[redacted\]/);
-    assert.match(byId(4).error.data.detail, /\[redacted\]/);
-    assert.ok(Object.keys(byId(4).error.data).some((k) => k.includes('[redacted]')));
-    assert.ok(Object.keys(byId(4).error.data).every((k) => !k.includes(secret)));
+    assert.equal(byId('sc_job_1').error.code, -32021);
+    assert.match(byId('sc_job_1').error.message, /\[redacted\]/);
+    assert.match(byId('sc_job_1').error.data.detail, /\[redacted\]/);
+    assert.ok(Object.keys(byId('sc_job_1').error.data).some((k) => k.includes('[redacted]')));
+    assert.ok(Object.keys(byId('sc_job_1').error.data).every((k) => !k.includes(secret)));
   } finally {
     await server.close();
   }
