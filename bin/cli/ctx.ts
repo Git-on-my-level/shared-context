@@ -194,7 +194,7 @@ function credentials() {
     throw new CliError('not_found', source.file ? (whyNoToken(source) as string).split(/ (?:Ask|Pass|Check) /)[0] : 'SHARED_CONTEXT_TOKEN is set but empty',
       other ? 'ctx doctor --workspace ' + other : 'ctx help doctor', { code: 'missing_token' });
   }
-  if (!isTokenWellFormed(secret) || /[^\x21-\x7e]/.test(secret))
+  if (!isTokenWellFormed(secret))
     throw new CliError('auth', 'The token from ' + source.source + ' is malformed. Store one sc_ token on one line', again('doctor'), { code: 'invalid_token_format' });
   return { url, source };
 }
@@ -334,7 +334,7 @@ async function commit() {
     if (prior) return print({ replayed: true, commit_id: prior.id, committed_at: prior.created_at });
   }
   const { circle: _c, source_actor: _s, untrusted_content: _u, ...result } = await hub.call<Json>('commit', {
-    circle, sql, message: title + suffix, expected_head: /^\d+$/.test(head) ? Number(head) : head === 'null' ? null : head,
+    circle, sql, message: title + suffix, expected_head: /^\d+$/.test(head) ? Number(head) : head.toLowerCase() === 'null' ? null : head,
     ...(has('dry-run') ? { dry_run: true } : {}),
   });
   print(compact({ ...result, truncated: result.truncated || undefined }));
@@ -479,7 +479,11 @@ function report(error: CliError) {
   let next = Buffer.byteLength(error.next) > 100 ? 'ctx help ' + (options.command ?? '') : error.next;
   if (next.includes('\n')) next = 'ctx help';
   const line = () => JSON.stringify({ code: error.code.slice(0, 40), message, retryable: error.retryable, write_sent: !!client?.wrote, next: next.trim() });
-  while (Buffer.byteLength(line()) > 299 && message) message = [...message.replace(/…$/, '')].slice(0, -4).join('') + '…';
+  while (Buffer.byteLength(line()) > 299 && message) {
+    const body = [...message.replace(/…$/, '')];
+    message = body.length > 4 ? body.slice(0, -4).join('') + '…' : '';
+  }
+  if (Buffer.byteLength(line()) > 299) next = 'ctx help';
   process.stderr.write(line() + '\n');
   process.exitCode = error.exit;
 }

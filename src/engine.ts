@@ -5,6 +5,7 @@ import {
   id as uuid,
   lockActiveCircle,
   requireActiveCircle,
+  savepoint,
   Problem,
   type Circle,
   type ExpectedHead,
@@ -74,8 +75,7 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
     (t) => (t.kind === 'table' || t.name === '_commits') && Number(t.approx_rows) <= EXACT_ROWS_LIMIT,
   );
   if (small.length) {
-    await q('SAVEPOINT describe_counts');
-    try {
+    await savepoint(q, 'describe_counts', async () => {
       await q("SET LOCAL statement_timeout = '1500ms'");
       const rows = await q<{ i: number; n: number }>(
         small
@@ -87,11 +87,7 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
           .join(' UNION ALL '),
       );
       for (const r of rows) small[Number(r.i)].approx_rows = Number(r.n);
-    } catch {
-      await q('ROLLBACK TO SAVEPOINT describe_counts');
-    } finally {
-      await q('RELEASE SAVEPOINT describe_counts');
-    }
+    }).catch(() => {});
   }
   for (const t of tables)
     if (t.name === '_commits') {
@@ -981,8 +977,7 @@ type RestoredItem = { id: string; kind: 'table' | 'column'; original_table: stri
 export async function restoreTrashItem(
   q: Query, c: Circle, p: Principal, trashId: string,
 ): Promise<{ commit: Written; restored: RestoredItem }> {
-  const initial = await gate(q, c, p, undefined, undefined, false);
-  check(initial.role === 'owner' || initial.role === 'editor', 403, 'Write access required');
+  await gate(q, c, p, undefined, undefined, false);
   await lockSchema(q, c.id);
   await lockActiveCircle(q, c.id);
   await gate(q, c, p, undefined, undefined, false);

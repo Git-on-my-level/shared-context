@@ -90,15 +90,22 @@ var BridgeError = class extends Error {
   }
 };
 function createSender({ url, source, fetchImpl = fetch, client: client2 = "sc-mcp" }) {
-  let token = source.value ?? null;
+  let token = null;
+  let previousToken = null;
   let sessionId = null;
   const loadToken = () => {
-    if (source.file) token = readTokenFile(source.file);
-    if (!token)
+    const next = source.file ? readTokenFile(source.file) : source.value ?? null;
+    if (!next)
       throw new BridgeError(
         -32001,
         source.file ? "No token found. " + whyNoToken(source) : "SHARED_CONTEXT_TOKEN is set but empty."
       );
+    if (!isTokenWellFormed(next))
+      throw new BridgeError(
+        -32001,
+        "The token from " + source.source + " is malformed. Store one token on one line."
+      );
+    token = next;
   };
   const machine = machineName();
   const post = (body, { headers, ...init } = {}) => fetchImpl(url, {
@@ -121,18 +128,26 @@ function createSender({ url, source, fetchImpl = fetch, client: client2 = "sc-mc
     let response = await post(body, init);
     if (response.status === 401 && source.file) {
       const before = token;
-      token = readTokenFile(source.file);
-      if (token && token !== before) {
+      const reloaded = readTokenFile(source.file);
+      if (reloaded && reloaded !== before && isTokenWellFormed(reloaded)) {
+        previousToken = before;
+        token = reloaded;
         await response.body?.cancel().catch(() => {
         });
         response = await post(body, init);
-      } else token = before;
+      }
     }
     sessionId = response.headers.get("mcp-session-id") || sessionId;
     if (response.status === 404) sessionId = null;
     return response;
   }
-  return { send, loadToken };
+  return {
+    send,
+    loadToken,
+    redact: (text) => redactForMessage(text, token, previousToken),
+    redactPayload: (text) => redactSecrets(text, token, previousToken),
+    redactExact: (text) => redactExactSecrets(text, token, previousToken)
+  };
 }
 async function* readEvents(body, onBadEvent) {
   const decoder = new TextDecoder();
@@ -183,6 +198,7 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
       write2(m);
     }
   };
+  const redactValue = (v) => typeof v === "string" ? sender.redactPayload(v) : Array.isArray(v) ? v.map(redactValue) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, val]) => [sender.redactPayload(k), redactValue(val)])) : v;
   async function forward(message, ids) {
     const headers = modernHeaders(message);
     const init = {
@@ -197,17 +213,25 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
     }
     const type = (response.headers.get("content-type") || "").toLowerCase();
     if (!response.ok) {
-      const text = (await response.text().catch(() => "")).slice(0, 500);
+      const text = await response.text().catch(() => "");
       let payload = null;
       try {
         payload = JSON.parse(text);
       } catch {
       }
-      const rpc = (m) => m && typeof m === "object" && m.jsonrpc === "2.0" && (m.error || m.result !== void 0);
-      if (payload && (Array.isArray(payload) ? payload.every(rpc) : rpc(payload))) return emit(payload, /* @__PURE__ */ new Set());
+      const rpc = (m) => m && typeof m === "object" && m.jsonrpc === "2.0" && (m.error || m.result !== void 0) && (m.id === void 0 || m.id === null || typeof m.id === "string" || typeof m.id === "number");
+      const redactRpcMessage = (m) => Object.fromEntries(
+        Object.entries(m).map(([k, val]) => {
+          if (k === "jsonrpc") return [k, val];
+          if (k === "id") return [k, typeof val === "string" ? sender.redactExact(val) : typeof val === "number" || val === null ? val : redactValue(val)];
+          return [sender.redactPayload(k), redactValue(val)];
+        })
+      );
+      if (payload && (Array.isArray(payload) ? payload.every(rpc) : rpc(payload)))
+        return emit(Array.isArray(payload) ? payload.map(redactRpcMessage) : redactRpcMessage(payload), /* @__PURE__ */ new Set());
       const hint = response.status === 401 ? " (token rejected; ask your human for a fresh setup prompt)" : "";
-      const code = typeof payload?.code === "string" ? " [" + payload.code + "]" : "";
-      const detail = payload && typeof payload.error === "string" ? ": " + payload.error + code : "";
+      const code = typeof payload?.code === "string" ? " [" + sender.redact(payload.code) + "]" : "";
+      const detail = payload && typeof payload.error === "string" ? ": " + sender.redact(payload.error) + code : "";
       log("HTTP " + response.status + " from " + url + detail);
       return fail(ids, -32e3, "Hub returned HTTP " + response.status + detail + hint);
     }
@@ -244,7 +268,7 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
       try {
         await forward(message, ids);
       } catch (error) {
-        const reason = error instanceof BridgeError ? error.message : "Could not reach " + url + ": " + (error?.cause?.code || error?.message || error);
+        const reason = error instanceof BridgeError ? error.message : "Could not reach " + url + ": " + sender.redact(error?.cause?.code || error?.message || String(error));
         log(reason);
         fail(ids, error instanceof BridgeError ? error.code : -32e3, reason);
       }
@@ -270,23 +294,25 @@ function describePermissions(path) {
   }
 }
 function isTokenWellFormed(token) {
-  if (typeof token !== "string" || token.length === 0 || token.length > 4096) return false;
-  for (let i = 0; i < token.length; i++) {
-    const code = token.charCodeAt(i);
-    if (code < 32 || code === 127) return false;
-  }
-  return true;
+  return typeof token === "string" && token.length > 0 && token.length <= 4096 && !/[^\x21-\x7e]/.test(token);
 }
-function redactForMessage(text, ...secrets) {
+function redactExactSecrets(text, ...secrets) {
   let out = typeof text === "string" ? text : String(text ?? "");
   for (const secret2 of secrets) {
     if (typeof secret2 !== "string" || !secret2) continue;
     const quoted = secret2.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     out = out.replace(new RegExp(quoted, "g"), "[redacted]");
   }
+  return out;
+}
+function redactSecrets(text, ...secrets) {
+  let out = redactExactSecrets(text, ...secrets);
   out = out.replace(/Bearer\s+\S+/gi, "Bearer [redacted]");
   out = out.replace(/\bscb?_[\w-]+/g, "[redacted]");
-  return out.slice(0, 160);
+  return out;
+}
+function redactForMessage(text, ...secrets) {
+  return redactSecrets(text, ...secrets).slice(0, 160);
 }
 async function verifyToken(url, token, { fetchImpl = fetch, client: client2 = "sc-mcp", timeoutMs: timeoutMs2 = 8e3 } = {}) {
   if (!isTokenWellFormed(token)) {
@@ -1492,7 +1518,7 @@ function credentials() {
       { code: "missing_token" }
     );
   }
-  if (!isTokenWellFormed(secret) || /[^\x21-\x7e]/.test(secret))
+  if (!isTokenWellFormed(secret))
     throw new CliError("auth", "The token from " + source.source + " is malformed. Store one sc_ token on one line", again("doctor"), { code: "invalid_token_format" });
   return { url, source };
 }
@@ -1629,7 +1655,7 @@ async function commit() {
     circle,
     sql,
     message: title + suffix,
-    expected_head: /^\d+$/.test(head) ? Number(head) : head === "null" ? null : head,
+    expected_head: /^\d+$/.test(head) ? Number(head) : head.toLowerCase() === "null" ? null : head,
     ...has("dry-run") ? { dry_run: true } : {}
   });
   print(compact({ ...result, truncated: result.truncated || void 0 }));
@@ -1777,7 +1803,11 @@ function report(error) {
   let next = Buffer.byteLength(error.next) > 100 ? "ctx help " + (options.command ?? "") : error.next;
   if (next.includes("\n")) next = "ctx help";
   const line = () => JSON.stringify({ code: error.code.slice(0, 40), message, retryable: error.retryable, write_sent: !!client?.wrote, next: next.trim() });
-  while (Buffer.byteLength(line()) > 299 && message) message = [...message.replace(/…$/, "")].slice(0, -4).join("") + "\u2026";
+  while (Buffer.byteLength(line()) > 299 && message) {
+    const body = [...message.replace(/…$/, "")];
+    message = body.length > 4 ? body.slice(0, -4).join("") + "\u2026" : "";
+  }
+  if (Buffer.byteLength(line()) > 299) next = "ctx help";
   process.stderr.write(line() + "\n");
   process.exitCode = error.exit;
 }

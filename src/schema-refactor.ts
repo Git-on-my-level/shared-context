@@ -1,4 +1,4 @@
-import { check, Problem, type Circle, type Database, type Query, type Store } from './model.ts';
+import { check, Problem, savepoint, type Circle, type Database, type Query, type Store } from './model.ts';
 import { isTrashName, trashPrefix, type Refactor } from './sql-guard.ts';
 
 export const identifier = (s: string) => '"' + s.replaceAll('"', '""') + '"';
@@ -176,17 +176,16 @@ async function repairWritableViewDependents(q: Query, schema: string, tables: st
     const definition = rebindMirror(view.definition, schema);
     if (definition === view.definition) continue;
     // Keep the same view OID, grants, comments and downstream dependencies.
-    await q('SAVEPOINT rebind_view');
     try {
-      await q(`CREATE OR REPLACE VIEW ${target} WITH (security_barrier=true) AS ${definition}`);
-      await validateViewDependencies(q, view.schema_name, view.name);
+      await savepoint(q, 'rebind_view', async () => {
+        await q(`CREATE OR REPLACE VIEW ${target} WITH (security_barrier=true) AS ${definition}`);
+        await validateViewDependencies(q, view.schema_name, view.name);
+      });
     } catch (error) {
-      await q('ROLLBACK TO SAVEPOINT rebind_view');
       if (!(error instanceof Problem) && !(error instanceof Error && 'code' in error &&
         typeof error.code === 'string' && /^(?:0A|42)/.test(error.code))) throw error;
       throw new Problem(409, 'An older view depends on the trash mirror. Replace the view or revoke and republish the projection.');
     }
-    await q('RELEASE SAVEPOINT rebind_view');
   }
 }
 
@@ -398,24 +397,23 @@ export async function purgeExpiredTrash(q: Query, c: Circle) {
   const purged: string[] = [];
   const blocked: string[] = [];
   for (const item of rows) {
-    await q('SAVEPOINT trash_purge');
     try {
-      if (item.kind === 'table') {
-        await q('DROP TABLE IF EXISTS ' + qualified(c.schema_name, item.trash_name));
-        await q(`UPDATE circle_trash SET purged_at=now() WHERE circle_id=$1 AND current_table=$2
-          AND kind='column' AND restored_at IS NULL AND purged_at IS NULL`, [c.id, item.trash_name]);
-      } else {
-        await q(`ALTER TABLE IF EXISTS ${qualified(c.schema_name, item.current_table)} DROP COLUMN IF EXISTS ${identifier(item.trash_name)}`);
-        await syncWritableView(q, c, item.current_table);
-      }
-      await q('UPDATE circle_trash SET purged_at=now() WHERE id=$1', [item.id]);
+      await savepoint(q, 'trash_purge', async () => {
+        if (item.kind === 'table') {
+          await q('DROP TABLE IF EXISTS ' + qualified(c.schema_name, item.trash_name));
+          await q(`UPDATE circle_trash SET purged_at=now() WHERE circle_id=$1 AND current_table=$2
+            AND kind='column' AND restored_at IS NULL AND purged_at IS NULL`, [c.id, item.trash_name]);
+        } else {
+          await q(`ALTER TABLE IF EXISTS ${qualified(c.schema_name, item.current_table)} DROP COLUMN IF EXISTS ${identifier(item.trash_name)}`);
+          await syncWritableView(q, c, item.current_table);
+        }
+        await q('UPDATE circle_trash SET purged_at=now() WHERE id=$1', [item.id]);
+      });
       purged.push(item.id);
     } catch (error) {
-      await q('ROLLBACK TO SAVEPOINT trash_purge');
       if (!(error instanceof Error) || !('code' in error) || error.code !== '2BP01') throw error;
       blocked.push(item.id);
     }
-    await q('RELEASE SAVEPOINT trash_purge');
   }
   return { purged, blocked };
 }

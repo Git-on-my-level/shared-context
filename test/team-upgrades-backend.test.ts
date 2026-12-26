@@ -999,3 +999,66 @@ test('/ddl caps the trash list at 100 even when the circle has more under the wi
     await pg.close();
   }
 });
+
+test('/ddl captures comment-prefixed DDL commits and appends ellipsis on UTF-8 byte clipping', { timeout: 60_000 }, async () => {
+  const { pg, database } = await openPglite();
+  try {
+    await seed(database, origin);
+    const f = appFixture(database);
+    f.env.ALLOWED_EMAILS = 'owner@dev.local';
+    const owner = f.api(await f.login('owner@dev.local'));
+    const { circle: family } = await owner('/circles/family');
+    const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
+    await f.call(token.token, 'commit', {
+      circle: 'family',
+      sql: '-- create notes table\nCREATE TABLE notes (id int PRIMARY KEY, body text)',
+      message: 'line comment ddl',
+    });
+    const multibyte = '界'.repeat(160); // 160 chars (< 400), 480 UTF-8 bytes (> 400)
+    await f.call(token.token, 'commit', {
+      circle: 'family',
+      sql: `/* block comment */ COMMENT ON TABLE notes IS '${multibyte}'`,
+      message: 'block comment multibyte ddl',
+    });
+    const feed = await owner('/circles/family/ddl');
+    const lineEntry = feed.ddl_commits.find((c: { message: string }) => c.message === 'line comment ddl');
+    const blockEntry = feed.ddl_commits.find((c: { message: string }) => c.message === 'block comment multibyte ddl');
+    assert.ok(lineEntry, 'line-comment prefixed CREATE TABLE appears on /ddl');
+    assert.ok(blockEntry, 'block-comment prefixed COMMENT ON appears on /ddl');
+    assert.ok(blockEntry.statements[0].endsWith('…'), 'UTF-8 byte-clipped DDL statement ends with ellipsis');
+  } finally {
+    await pg.close();
+  }
+});
+
+test('radar and circle summary hide soft-dropped __sc_trash_ tables in Postgres', { timeout: 60_000 }, async () => {
+  const { pg, database } = await openPglite();
+  try {
+    await seed(database, origin);
+    const f = appFixture(database);
+    f.env.ALLOWED_EMAILS = 'owner@dev.local';
+    const owner = f.api(await f.login('owner@dev.local'));
+    const { circle: family } = await owner('/circles/family');
+    const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
+    await f.call(token.token, 'commit', {
+      circle: 'family',
+      sql: "CREATE TABLE secret_notes (id int PRIMARY KEY, body text); INSERT INTO secret_notes VALUES (1, 'a'), (2, 'b')",
+      message: 'add secret_notes',
+    });
+    await f.call(token.token, 'commit', {
+      circle: 'family',
+      sql: 'DROP TABLE secret_notes',
+      message: 'soft-drop secret_notes',
+    });
+    const ws = (await owner('/workspaces')).workspaces[0];
+    const radar = await owner('/workspaces/' + ws.slug + '/radar');
+    const entry = radar.circles.find((c: { slug: string }) => c.slug === 'family');
+    assert.ok(entry.tables.every((t: { name: string }) => !t.name.startsWith('__sc_trash_')),
+      'radar excludes trashed tables: ' + JSON.stringify(entry.tables));
+    assert.equal(entry.rows, 0, 'radar does not count rows inside trashed tables');
+    const summary = await owner('/circles/family/summary');
+    assert.ok(summary.circle.tables.every((t: { name: string }) => !t.name.startsWith('__sc_trash_')));
+  } finally {
+    await pg.close();
+  }
+});

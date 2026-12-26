@@ -12,6 +12,7 @@ import {
   resolveCircle,
   requireActiveCircle,
   lockActiveCircle,
+  savepoint,
   Problem,
   type Circle,
   type ExpectedHead,
@@ -302,20 +303,14 @@ export async function context(
   ) {
     let registration: { done: Awaited<ReturnType<typeof write>>; register_note?: string };
     try {
-      await q('SAVEPOINT register_file');
-      try {
+      registration = await savepoint(q, 'register_file', async () => {
         await lockSchema(q, c.id);
         const { sql, ...notes } = registerSql(await filesColumns(q, c.schema_name), file, r);
         const done = await write(q, c, p, { circle: c.id, message: 'Register file ' + file.filename, sql, expected_head: commitControls.expected_head },
           commitControls.agent_label,
         );
-        await q('RELEASE SAVEPOINT register_file');
-        registration = { done, ...notes };
-      } catch (error) {
-        await q('ROLLBACK TO SAVEPOINT register_file').catch(() => undefined);
-        await q('RELEASE SAVEPOINT register_file').catch(() => undefined);
-        throw error;
-      }
+        return { done, ...notes };
+      });
     } catch (error) {
       const code = error instanceof Problem ? error.details.code : undefined;
       const { head, head_commit_id, commits_since } = error instanceof Problem ? error.details : {};

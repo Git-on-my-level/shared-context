@@ -554,11 +554,103 @@ test('sc-mcp modern MCP 2026-07-28 handshake and tool call succeed against the r
       ],
     );
     assert.equal(result.code, 0, result.stderr);
-    const byId = (id: number) => result.out.find((m) => m.id === id);
+    const byId = (id: number | string) => result.out.find((m) => m.id === id);
     assert.deepEqual(byId(0).result.supportedVersions, ['2026-07-28']);
     assert.ok(Array.isArray(byId(1).result.tools) && byId(1).result.tools.length > 0);
     assert.equal(byId(2).result.isError, false);
   } finally {
     await new Promise<void>((ok) => proxy.close(() => ok()));
+  }
+});
+
+test('sc-mcp rejects malformed or non-ASCII tokens before fetch and redacts echoed hub errors', async () => {
+  const secret = 'sc_bridge_secret_value_12345';
+  const server = await mock((seen, res) => {
+    if (seen.body.method === 'echo_err') {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Rejected ' + secret, code: 'bad_' + secret }));
+      return;
+    }
+    if (seen.body.method === 'big_rpc_err') {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: seen.body.id, error: { code: -32020, message: 'x'.repeat(600) } }));
+      return;
+    }
+    if (seen.body.method === 'rpc_obj_id_err') {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: { leaked: secret }, error: { code: -32023, message: 'err' } }));
+      return;
+    }
+    if (seen.body.method === 'rpc_token_id_err') {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify([{ jsonrpc: '2.0', id: secret, error: { code: -32022, message: 'err' } }]));
+      return;
+    }
+    if (seen.body.method === 'rpc_echo_err') {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: seen.body.id,
+        error: {
+          code: -32021,
+          message: 'bad token ' + secret,
+          data: { detail: 'echo ' + secret, ['key_' + secret]: 'nested ' + secret },
+        },
+      }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' }).end(ok(seen.body.id));
+  });
+  try {
+    // Multiline and non-ASCII (smart-quote) tokens must fail locally without hitting the network or leaking bytes.
+    for (const [label, raw] of [
+      ['multiline', 'sc_first_line\nsc_second_line'],
+      ['non-ascii', '“sc_smart_quoted_secret”'],
+    ] as const) {
+      const badFile = tokenFile(raw);
+      const res = await run(['--url', server.url, '--token-file', badFile], [rpc(1, 'ping')]);
+      assert.equal(res.code, 0);
+      assert.equal(res.out[0].error.code, -32001, label);
+      assert.match(res.out[0].error.message, /malformed/i, label);
+      assert.ok(!res.stdout.includes('sc_first_line') && !res.stdout.includes('sc_smart_quoted_secret'), label);
+      assert.ok(!res.stderr.includes('sc_first_line') && !res.stderr.includes('sc_smart_quoted_secret'), label);
+    }
+    assert.equal(server.seen.length, 0, 'malformed tokens never trigger HTTP requests');
+
+    // doctor also classifies non-ASCII token files as invalid_token_format without hitting fetch.
+    const docDir = mkdtempSync(join(tmpdir(), 'sc-mcp-doc-'));
+    const badDoc = join(docDir, 'smart.token');
+    writeFileSync(badDoc, '“sc_smart_quoted_secret”', { mode: 0o600 });
+    const doc = await run(['doctor', '--json', '--url', server.url, '--config-dir', docDir], []);
+    assert.equal(doc.code, 1);
+    const report = JSON.parse(doc.stdout);
+    assert.equal(report.workspaces[0].reason, 'invalid_token_format');
+    assert.ok(!doc.stdout.includes('sc_smart_quoted_secret') && !doc.stderr.includes('sc_smart_quoted_secret'));
+    assert.equal(server.seen.length, 0);
+
+    // Echoed bearer token in a non-OK hub error (plain JSON or JSON-RPC) must be redacted from both stdout and stderr.
+    const goodFile = tokenFile(secret);
+    const echoed = await run(['--url', server.url, '--token-file', goodFile], [rpc(2, 'echo_err'), rpc(3, 'big_rpc_err'), rpc('sc_job_1' as unknown as number, 'rpc_echo_err'), rpc(5, 'rpc_token_id_err'), rpc(6, 'rpc_obj_id_err')]);
+    assert.equal(echoed.code, 0);
+    assert.ok(!echoed.stdout.includes(secret), 'stdout must not echo bearer token');
+    assert.ok(!echoed.stderr.includes(secret), 'stderr must not echo bearer token');
+    const byId = (id: number | string) => echoed.out.find((m) => m.id === id);
+    assert.match(byId(2).error.message, /\[redacted\]/);
+    // A valid JSON-RPC error larger than 500 bytes on a non-OK status passes through intact.
+    assert.equal(byId(3).error.code, -32020);
+    assert.equal(byId(3).error.message.length, 600);
+    // A JSON-RPC error payload echoing the bearer token is redacted across message, nested values, and object keys.
+    assert.equal(byId('sc_job_1').error.code, -32021);
+    assert.match(byId('sc_job_1').error.message, /\[redacted\]/);
+    assert.match(byId('sc_job_1').error.data.detail, /\[redacted\]/);
+    assert.ok(Object.keys(byId('sc_job_1').error.data).some((k) => k.includes('[redacted]')));
+    assert.ok(Object.keys(byId('sc_job_1').error.data).every((k) => !k.includes(secret)));
+    // A hub returning the bearer token as a batch response ID has the ID redacted.
+    const tokenIdResp = echoed.out.find((m) => m.error?.code === -32022);
+    assert.equal(tokenIdResp.id, '[redacted]');
+    // A hub returning a non-scalar object id with the token fails the JSON-RPC guard and never leaks.
+    assert.equal(byId(6).error.code, -32000);
+  } finally {
+    await server.close();
   }
 });

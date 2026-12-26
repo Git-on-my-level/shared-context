@@ -25,10 +25,10 @@ export function postgres(open: () => SqlConnection): Database {
         await client.query('COMMIT');
         return result;
       } catch (error) {
-        await client.query('ROLLBACK');
+        await client.query('ROLLBACK').catch(() => {});
         throw error;
       } finally {
-        await client.end();
+        await client.end().catch(() => {});
       }
     },
   };

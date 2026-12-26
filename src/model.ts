@@ -136,6 +136,21 @@ export async function lockActiveCircle(q: Query, id: string) {
   if (row) requireActiveCircle(row.archived_at);
 }
 
+// Run one sub-operation inside a Postgres SAVEPOINT so an error rolls back cleanly without
+// aborting the surrounding transaction, and cleanup failures never mask the original error.
+export async function savepoint<T>(q: Query, name: string, fn: () => Promise<T>): Promise<T> {
+  await q('SAVEPOINT ' + name);
+  try {
+    const value = await fn();
+    await q('RELEASE SAVEPOINT ' + name);
+    return value;
+  } catch (error) {
+    await q('ROLLBACK TO SAVEPOINT ' + name).catch(() => {});
+    await q('RELEASE SAVEPOINT ' + name).catch(() => {});
+    throw error;
+  }
+}
+
 // Keep leading whitespace so guard diagnostics use the caller's character positions.
 const maxSql = 250_000;
 const sql = z.string().refine((value) => value.trim().length <= maxSql, 'SQL must be at most 250,000 characters');

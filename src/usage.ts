@@ -1,5 +1,5 @@
 import type { Ctx } from './auth.ts';
-import type { Principal, Store, User, Workspace } from './model.ts';
+import { savepoint, type Principal, type Store, type User, type Workspace } from './model.ts';
 import { primaryMembership } from './workspaces.ts';
 
 export type Activity = {
@@ -93,22 +93,16 @@ export function scheduleUsage(c: Ctx, p?: Principal) {
   }
 }
 
-async function relationSizes(db: Store, workspace: string) {
-  await db.query('SAVEPOINT storage_probe');
-  try {
+function relationSizes(db: Store, workspace: string) {
+  // PostgreSQL aborts the transaction on a missing/unsupported catalog function.
+  return savepoint(db.query, 'storage_probe', async () => {
     const rows = await db.query<{ id: string; bytes: number }>(
       `SELECT c.id,sum(pg_total_relation_size(t.oid))::float8 AS bytes
        FROM circles c JOIN pg_namespace n ON n.nspname=c.schema_name
        JOIN pg_class t ON t.relnamespace=n.oid AND t.relkind IN ('r','m','S')
        WHERE c.workspace_id=$1 GROUP BY c.id`, [workspace]);
     return new Map(rows.map(r => [r.id, r.bytes]));
-  } catch {
-    // PostgreSQL aborts the transaction on a missing/unsupported catalog function.
-    await db.query('ROLLBACK TO SAVEPOINT storage_probe');
-    return new Map<string, number>();
-  } finally {
-    await db.query('RELEASE SAVEPOINT storage_probe');
-  }
+  }).catch(() => new Map<string, number>());
 }
 
 const sums = `coalesce(sum(api_calls),0)::float8 AS api_calls,

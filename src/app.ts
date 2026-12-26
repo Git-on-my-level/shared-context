@@ -70,12 +70,12 @@ export function createApp(
     }
     if (token && !tokenRoutes.some((route) => route.method === method && route.path.test(path)))
       throw new Problem(403, tokenRouteMessage, { code: 'use_mcp_or_token_route' });
-    // A bare curl -X POST to the exchange sends no body and no Content-Type; any body it does send must be JSON.
-    const bareExchange = path === exchangePath && !c.req.header('content-type');
-    const emptyLifecycle = c.req.method === 'POST' &&
-      /^\/api\/circles\/[^/]+\/(archive|unarchive)$/.test(path) &&
-      !isJsonContentType(c.req.header('content-type')) && !(await c.req.text());
-    if (path.startsWith('/api/') && ['POST', 'PATCH'].includes(c.req.method) && !bareExchange && !emptyLifecycle)
+    // A bare curl -X POST to the exchange or archive lifecycle sends no body; any body it does send must be JSON.
+    const emptyPost = method === 'POST' && (
+      (path === exchangePath && !c.req.header('content-type')) ||
+      (/^\/api\/circles\/[^/]+\/(archive|unarchive)$/.test(path) && !isJsonContentType(c.req.header('content-type')))
+    ) && !(await c.req.text());
+    if (path.startsWith('/api/') && ['POST', 'PATCH'].includes(method) && !emptyPost)
       check(isJsonContentType(c.req.header('content-type')), 415, 'JSON required');
     const url = new URL(c.req.url);
     if (url.pathname.includes('%00') || [...url.searchParams].some(containsNul))
@@ -160,8 +160,8 @@ export function createApp(
   });
   // The ctx CLI and the stdio bridge are plain static files; serve them as JavaScript so one curl installs each.
   app.on('GET', ['/sc-mcp.mjs', '/ctx.mjs', '/ctx'], async (c) => {
-    const served = await c.env.ASSETS.fetch(c.req.path === '/ctx' ? new Request(new URL('/ctx.mjs', c.req.url)) : c.req.raw);
-    if (!served.ok) return c.json({ error: 'Not found' }, 404);
+    const served = await c.env.ASSETS.fetch(c.req.path === '/ctx' ? new Request(new URL('/ctx.mjs', c.req.url), c.req.raw) : c.req.raw);
+    if (!served.ok && served.status !== 304) return c.json({ error: 'Not found' }, 404);
     const response = staticAsset(served, 'text/javascript; charset=utf-8', 'public, max-age=300');
     response.headers.set('Content-Type', 'text/javascript; charset=utf-8');
     return response;
