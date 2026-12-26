@@ -145,7 +145,8 @@ function createSender({ url, source, fetchImpl = fetch, client: client2 = "sc-mc
     send,
     loadToken,
     redact: (text) => redactForMessage(text, token, previousToken),
-    redactPayload: (text) => redactSecrets(text, token, previousToken)
+    redactPayload: (text) => redactSecrets(text, token, previousToken),
+    redactExact: (text) => redactExactSecrets(text, token, previousToken)
   };
 }
 async function* readEvents(body, onBadEvent) {
@@ -220,9 +221,11 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
       }
       const rpc = (m) => m && typeof m === "object" && m.jsonrpc === "2.0" && (m.error || m.result !== void 0);
       const redactRpcMessage = (m) => Object.fromEntries(
-        Object.entries(m).map(
-          ([k, val]) => k === "jsonrpc" || k === "id" ? [k, val] : [sender.redactPayload(k), redactValue(val)]
-        )
+        Object.entries(m).map(([k, val]) => {
+          if (k === "jsonrpc") return [k, val];
+          if (k === "id") return [k, typeof val === "string" ? sender.redactExact(val) : val];
+          return [sender.redactPayload(k), redactValue(val)];
+        })
       );
       if (payload && (Array.isArray(payload) ? payload.every(rpc) : rpc(payload)))
         return emit(Array.isArray(payload) ? payload.map(redactRpcMessage) : redactRpcMessage(payload), /* @__PURE__ */ new Set());
@@ -293,13 +296,17 @@ function describePermissions(path) {
 function isTokenWellFormed(token) {
   return typeof token === "string" && token.length > 0 && token.length <= 4096 && !/[^\x21-\x7e]/.test(token);
 }
-function redactSecrets(text, ...secrets) {
+function redactExactSecrets(text, ...secrets) {
   let out = typeof text === "string" ? text : String(text ?? "");
   for (const secret2 of secrets) {
     if (typeof secret2 !== "string" || !secret2) continue;
     const quoted = secret2.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     out = out.replace(new RegExp(quoted, "g"), "[redacted]");
   }
+  return out;
+}
+function redactSecrets(text, ...secrets) {
+  let out = redactExactSecrets(text, ...secrets);
   out = out.replace(/Bearer\s+\S+/gi, "Bearer [redacted]");
   out = out.replace(/\bscb?_[\w-]+/g, "[redacted]");
   return out;

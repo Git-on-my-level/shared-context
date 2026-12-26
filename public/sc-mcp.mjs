@@ -225,6 +225,7 @@ export function createSender({ url, source, fetchImpl = fetch, client = 'sc-mcp'
     loadToken,
     redact: (text) => redactForMessage(text, token, previousToken),
     redactPayload: (text) => redactSecrets(text, token, previousToken),
+    redactExact: (text) => redactExactSecrets(text, token, previousToken),
   };
 }
 
@@ -324,9 +325,11 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
       const rpc = (m) => m && typeof m === 'object' && m.jsonrpc === '2.0' && (m.error || m.result !== undefined);
       const redactRpcMessage = (m) =>
         Object.fromEntries(
-          Object.entries(m).map(([k, val]) =>
-            k === 'jsonrpc' || k === 'id' ? [k, val] : [sender.redactPayload(k), redactValue(val)],
-          ),
+          Object.entries(m).map(([k, val]) => {
+            if (k === 'jsonrpc') return [k, val];
+            if (k === 'id') return [k, typeof val === 'string' ? sender.redactExact(val) : val];
+            return [sender.redactPayload(k), redactValue(val)];
+          }),
         );
       if (payload && (Array.isArray(payload) ? payload.every(rpc) : rpc(payload)))
         return emit(Array.isArray(payload) ? payload.map(redactRpcMessage) : redactRpcMessage(payload), new Set());
@@ -461,14 +464,20 @@ export function isTokenWellFormed(token) {
   return typeof token === 'string' && token.length > 0 && token.length <= 4096 && !/[^\x21-\x7e]/.test(token);
 }
 
-// Strip any leaked token text or Bearer/sc_ prefix from a string without truncating it.
-function redactSecrets(text, ...secrets) {
+// Strip exact secret token values without altering unrelated sc_* identifiers or truncating.
+function redactExactSecrets(text, ...secrets) {
   let out = typeof text === 'string' ? text : String(text ?? '');
   for (const secret of secrets) {
     if (typeof secret !== 'string' || !secret) continue;
     const quoted = secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     out = out.replace(new RegExp(quoted, 'g'), '[redacted]');
   }
+  return out;
+}
+
+// Strip any leaked token text or Bearer/sc_ prefix from a string without truncating it.
+function redactSecrets(text, ...secrets) {
+  let out = redactExactSecrets(text, ...secrets);
   // Also catch the forms that frequently appear in error text even when the raw secret is not here.
   out = out.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]');
   out = out.replace(/\bscb?_[\w-]+/g, '[redacted]');
