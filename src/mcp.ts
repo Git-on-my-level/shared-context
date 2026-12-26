@@ -9,7 +9,7 @@ import { bytes } from './crypto.ts';
 import { containsNul, nulInput, isJsonContentType } from './http.ts';
 import { context, fitSummary, type Hub } from './context.ts';
 import { discoverIndex } from './discover-index.ts';
-import { reaches as reachesForEvent, Problem, check, validationIssues, discover, query, commit, history, fileAction, projectionAction, changesInput, webhookAction, webhookInput } from './model.ts';
+import { reaches as reachesForEvent, Problem, check, validationIssues, adminInput, discover, query, commit, history, fileAction, projectionAction, changesInput, webhookAction, webhookInput } from './model.ts';
 import { scheduleWebhooks, type CommitEvent } from './webhooks.ts';
 import { sqlError } from './sql-errors.ts';
 import { proposalInput } from './proposals.ts';
@@ -133,6 +133,13 @@ const tools = [
     'Receive signed JSON summaries {event, circle, circle_id, head, commit_id, agent, summary, tables_touched, at} after commits and reverts. Read access is enough to register. Actions are list, create (url, optional tables_filter, ignore_self and auth_header) and delete (webhook_id, for the creating token or a circle owner or workspace admin with write scope). Create upserts by circle, user and normalized URL. Re-registration returns the same ID and a new signing secret, replaces the filters, re-enables delivery and attaches it to the calling token. Pass auth_header {name, value} to set or replace a static receiver header, omit it to keep the stored header, or pass null to clear it. If a server key rotation makes the stored header unreadable, re-register with an explicit auth_header {name, value} or null. Create and list show only has_auth_header and auth_header_name for this credential. Only new rows count toward the 20-per-circle limit. Use SQL identifiers for tables_filter. Missing tables produce warnings. ignore_self defaults to true and skips commits from the creating token. List reports paused: "creator token expired" for naturally expired creator tokens. Public HTTPS is required on port 443 or ports 1024 and above, excluding internal service ports 6379, 5432, 3306, 27017, 11211, 2375, 2379 and 9200. Headers include X-Shared-Context-Event, X-Shared-Context-Delivery (UUID) and X-Shared-Context-Signature (sha256=<hex HMAC-SHA256 of the raw body keyed with the secret>). Verify the signature before processing and deduplicate by delivery ID. Delivery is best effort with up to three attempts on transient failures within a shared 25-second delivery budget, using the same delivery ID and signature. Use changes to catch up after a gap. Delivery disables after 50 consecutive failures.',
     webhookAction,
     (h, s) => h.webhooks(s),
+  ),
+  tool(
+    'admin',
+    'Administer agents and circles', destructive,
+    'Requires an admin-scoped token (granted only by a workspace owner/admin or circle owner). Actions: mint_setup_code (mint a 10-minute single-use scb_ setup code for another agent with label, scopes ["read"] or ["read","write"] — never admin — and either workspace slug or circles array inside your reach), list_tokens (list active tokens you can administer), revoke_token (revoke a non-admin token_id inside your reach; admin tokens must be revoked by a human), set_circle_ddl (toggle allow_agent_ddl on an active circle inside your reach), archive_circle / unarchive_circle (archive or restore a circle inside your reach), and decide_proposal (approve or decline a pending proposal_id in a workspace you administer). Admin tokens never grant admin to other tokens and remain bounded by their owning human’s live permissions.',
+    adminInput,
+    (h, s) => h.admin(s),
   ),
 ];
 const modernVersion = '2026-07-28';
@@ -267,9 +274,14 @@ export function mcp(app: Hono<Bindings>) {
       const bodyVersion = typeof meta === 'object' && meta !== null && 'io.modelcontextprotocol/protocolVersion' in meta
         ? meta['io.modelcontextprotocol/protocolVersion'] : undefined;
       modern ||= request?.method === 'server/discover' || typeof bodyVersion === 'string' || (!!version && !versions.includes(version));
-      const readOnly = request?.method === 'events/poll' || request?.method === 'events/list' ||
-        request?.method === 'server/discover' || (request?.method === 'tools/call' && (request.params?.name === 'query' || request.params?.name === 'changes'));
       const args = request?.params?.arguments;
+      const readOnly = request?.method === 'events/poll' || request?.method === 'events/list' ||
+        request?.method === 'server/discover' ||
+        (request?.method === 'tools/call' && (
+          request.params?.name === 'query' ||
+          request.params?.name === 'changes' ||
+          (request.params?.name === 'admin' && typeof args === 'object' && args !== null && 'action' in args && args.action === 'list_tokens')
+        ));
       const makeWebhook = request?.method === 'tools/call' && request.params?.name === 'webhooks' &&
         typeof args === 'object' && args !== null && 'action' in args && args.action === 'create';
       const outbox: CommitEvent[] = [];
@@ -376,6 +388,7 @@ export function mcp(app: Hono<Bindings>) {
             const hub = await context(db, p, c.var.s3, c.var.usage, c.req.header('x-agent-label'), {
               sessionSecret: c.env.SESSION_SECRET,
               outbox, eventDelivery: !!c.var.eventTransport,
+              origin: originOf(c.env, c.req.url),
             });
             return t.call(id, hub, params.arguments ?? {});
           }

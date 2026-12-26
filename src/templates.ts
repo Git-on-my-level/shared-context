@@ -128,7 +128,7 @@ function pack(
     summary,
     tables: names('TABLE'),
     views: names('VIEW'),
-    allow_agent_ddl: name === 'blank',
+    allow_agent_ddl: true,
     description: name === 'blank' || name === 'starter' ? '' : [...conventions, ...notes].join('\n'),
     statements,
   };

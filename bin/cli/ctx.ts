@@ -431,7 +431,7 @@ async function sync() {
   print(has('all') ? report : summarize(report));
 }
 
-const destructive = new Set(['delete', 'revoke', 'revert', 'purge_trash']);
+const destructive = new Set(['delete', 'revoke', 'revert', 'purge_trash', 'revoke_token', 'archive_circle', 'decide_proposal']);
 async function call() {
   const tool = required(0, '<tool>');
   let text = options.values['json-body'];

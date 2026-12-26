@@ -25,8 +25,9 @@ import {
   tokenLabel,
 } from './model.ts';
 import type { Storage, StorageConfig } from './s3.ts';
+import type { EmailEnv } from './email.ts';
 
-export interface Env extends StorageConfig {
+export interface Env extends StorageConfig, EmailEnv {
   APP_ORIGIN: string;
   SESSION_SECRET: string;
   GOOGLE_CLIENT_ID: string;
@@ -133,12 +134,20 @@ export async function authorizeGrant(db: Store, p: Principal, input: TokenInput)
   );
   await lockMembership(db, p.user.email);
   const circles = await db.memberships(p);
+  const wantsAdmin = input.scopes.includes('admin');
   if (input.workspace_id) {
-    const member = await db.query(
-      'SELECT 1 FROM workspace_members WHERE workspace_id=$1 AND user_id=$2',
+    const member = await db.query<{ role: string }>(
+      'SELECT role FROM workspace_members WHERE workspace_id=$1 AND user_id=$2',
       [input.workspace_id, p.user.id],
     );
     check(member.length, 403, 'Workspace access required');
+    if (wantsAdmin) {
+      check(
+        member[0].role === 'owner' || member[0].role === 'admin',
+        403,
+        'Workspace owner or admin required to grant admin scope',
+      );
+    }
     return circles.filter((c) => c.workspace_id === input.workspace_id);
   }
   check(
@@ -146,7 +155,23 @@ export async function authorizeGrant(db: Store, p: Principal, input: TokenInput)
     403,
     'Circle access required',
   );
-  return circles.filter((c) => input.allowed_circle_ids.includes(c.id));
+  const granted = circles.filter((c) => input.allowed_circle_ids.includes(c.id));
+  if (wantsAdmin) {
+    const adminWs = new Set(
+      (
+        await db.query<{ workspace_id: string }>(
+          "SELECT workspace_id FROM workspace_members WHERE user_id=$1 AND role IN ('owner','admin')",
+          [p.user.id],
+        )
+      ).map((w) => w.workspace_id),
+    );
+    check(
+      granted.every((c) => c.role === 'owner' || adminWs.has(c.workspace_id)),
+      403,
+      'Circle owner or workspace admin required to grant admin scope',
+    );
+  }
+  return granted;
 }
 export async function issue(db: Store, p: Principal, input: TokenInput) {
   await authorizeGrant(db, p, input);
@@ -366,6 +391,7 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
   app.on(['GET', 'POST'], '/oauth/authorize', async (c) => {
     const req = authorize.parse(c.req.query());
     const grantScopes = scopes.parse(req.scope.split(' '));
+    check(!grantScopes.includes('admin'), 400, 'Admin scope cannot be granted via OAuth');
     const resource = c.env.APP_ORIGIN + '/mcp';
     check(!req.resource || req.resource === resource, 400, 'Invalid resource');
     const get = c.req.method === 'GET';

@@ -15,6 +15,7 @@ export const publicTools = [
   { name: 'projections', summary: 'List, create or revoke published, read-only cross-circle views with schema commits in both circles.' },
   { name: 'changes', summary: 'Pull commits oldest first with circle and since_head or up to 20 circles and since_heads. Reuse next_since_head or next_since_heads for the next poll.' },
   { name: 'webhooks', summary: 'List, register or delete signed HTTPS webhooks for circle commits and reverts. Register the same URL again to update the webhook, including its optional auth_header.' },
+  { name: 'admin', summary: 'Admin-scoped tokens only (granted by a workspace owner/admin or circle owner): mint single-use read/write setup codes for other agents, list or revoke non-admin tokens, toggle allow_agent_ddl, archive/unarchive circles, and decide pending workspace proposals.' },
 ] as const;
 
 export const agentRestRoutes = [

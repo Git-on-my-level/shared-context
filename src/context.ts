@@ -4,6 +4,7 @@ import { guidanceChangelog, guidanceReminder, guidanceVersion } from './guidance
 import { touchTables, type Activity } from './usage.ts';
 import { readTables } from './sql-guard.ts';
 import { assertNoSecrets } from './secret-guard.ts';
+import { runAdmin } from './admin-tool.ts';
 import { propose, type proposalInput } from './proposals.ts';
 import {
   check,
@@ -14,6 +15,7 @@ import {
   lockActiveCircle,
   savepoint,
   Problem,
+  type AdminAction,
   type Circle,
   type ExpectedHead,
   type Principal,
@@ -112,7 +114,7 @@ export async function listFiles(q: Store['query'], s3: Storage, c: Circle, input
 }
 
 // outbox collects committed changes; the caller delivers webhooks only after the transaction commits.
-type HubOptions = { sessionSecret?: string; outbox?: CommitEvent[]; eventDelivery?: boolean };
+type HubOptions = { sessionSecret?: string; outbox?: CommitEvent[]; eventDelivery?: boolean; origin?: string };
 const DISCOVER_BYTES = 64 * 1024;
 const paging = 'Pass tables_next_offset as tables_offset with the same circle, detail and tables filter.';
 const circleAdvice = 'Filter by circle to inspect one circle.';
@@ -250,7 +252,7 @@ export async function context(
   s3: Storage,
   usage: Activity,
   labelHeader?: string | null,
-  { sessionSecret = '', outbox = [], eventDelivery = false }: HubOptions = {},
+  { sessionSecret = '', outbox = [], eventDelivery = false, origin = '' }: HubOptions = {},
 ) {
   const q = db.query;
   const { agent } = p;
@@ -574,6 +576,9 @@ export async function context(
     },
     proposals(input: z.output<typeof proposalInput>) {
       return propose(db, p, input, usage, memberships);
+    },
+    admin(input: AdminAction) {
+      return runAdmin(db, p, input, usage, { origin, memberships });
     },
     files,
     projections,
