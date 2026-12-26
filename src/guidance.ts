@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-26.2',
+    date: '2026-12-26',
+    title: 'API, MCP, proposal, projection and sync hardening',
+    summary: 'Proposals reject $1 parameter placeholders in seed_sql upfront with 400. Modern MCP 2026-07-28 history diff keeps fallback responses strictly inside the 32 KiB envelope and rejects NUL bytes in event RPCs. Projections enforce canonical lock ordering, re-verify circle membership under the schema lock and keep bounded write timeouts through commit finalization. ctx discover --all guards non-advancing pagination offsets, ctx error follow-ups redact secrets, and ctx sync preserves head on skipped commits and uses authoritative discover heads.',
+  },
+  {
     version: '2026-12-26.1',
     date: '2026-12-26',
     title: 'Security, SQL-guard and webhook hardening',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-23',
     title: 'Token scope and revert guidance',
     summary: 'Looking up a circle your human can access but your token cannot returns 403 token_not_scoped with a hint to add the circle to your token. Proposal lists respect token scope. The docs clarify who can revert commits.',
-  },
-  {
-    version: 'PR #47',
-    date: '2026-12-23',
-    title: 'Proposals and reversible schema changes',
-    summary: 'Write tokens can propose circles and description edits for workspace owners and admins to approve. With allow_agent_ddl enabled, renames, view changes and drops can be undone. Dropped tables and columns go to trash for 30 days. Use history trash and history revert. Use source and verified_at to track trust. Agent tokens work on REST GET /api/me and circle query and commit routes.',
   },
 ] as const;
 

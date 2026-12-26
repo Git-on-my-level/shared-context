@@ -14,7 +14,9 @@ export function containsNul(value: unknown) {
   while (pending.length) {
     const item = pending.pop();
     if (typeof item === 'string' && item.includes('\0')) return true;
-    if (item !== null && typeof item === 'object') {
+    if (Array.isArray(item)) {
+      for (let i = 0; i < item.length; i++) pending.push(item[i]);
+    } else if (item !== null && typeof item === 'object') {
       for (const [key, child] of Object.entries(item)) {
         if (key.includes('\0')) return true;
         pending.push(child);

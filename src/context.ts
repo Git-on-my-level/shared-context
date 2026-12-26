@@ -637,6 +637,7 @@ export async function context(
       if (input.action === 'purge_trash') {
         requireActiveCircle(c.archived_at);
         check(agent.scopes.includes('write'), 403, 'Write scope required');
+        await q("SET LOCAL statement_timeout = '5000ms'");
         await lockSchema(q, c.id);
         await lockActiveCircle(q, c.id);
         const [access] = await q<{ allowed: boolean }>(

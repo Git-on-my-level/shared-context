@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import {
-  buildId, DEFAULT_URL, describePermissions, isTokenWellFormed, normalizeUrl, readTokenFile, redactForMessage,
+  buildId, DEFAULT_URL, describePermissions, isTokenWellFormed, normalizeUrl, readTokenFile, redactExactSecrets, redactForMessage,
   resolveToken, runBridge, verifyToken, VERSION, whyNoToken,
 } from '../sc-mcp.mjs';
 import { exportVault, importVault, previewVault } from '../md-sync/migration.ts';
@@ -285,7 +285,10 @@ async function discover() {
       columns: (t.columns ?? []).map((col) => col.name + (col.pk ? '*' : '') + ' ' + col.type),
       columns_total: t.columns_total, comment: clip(t.comment, 160),
     })));
-    next = c.tables_next_offset;
+    const prev: number = next ?? 0;
+    next = typeof c.tables_next_offset === 'number' && Number.isSafeInteger(c.tables_next_offset) && c.tables_next_offset > prev
+      ? c.tables_next_offset
+      : undefined;
   } while (has('all') && next !== undefined);
   const page = pageOf(tables);
   const end = cursor + page.length;
@@ -329,7 +332,7 @@ async function commit() {
   const sql = values.sql !== undefined && values.sql !== '-' ? values.sql : await input(values.file ?? '-', '--file');
   if (!sql.trim()) throw usage('The SQL is empty');
   const suffix = key ? ' [key:' + key + ']' : '';
-  const title = values.message ?? 'ctx commit: ' + (values.file && values.file !== '-' ? basename(values.file) : sql.trim().split('\n')[0]).slice(0, 100);
+  const title = values.message ?? 'ctx commit: ' + (values.file && values.file !== '-' ? basename(values.file) : sql.trim().split(/\r?\n/)[0]).slice(0, 100);
   if (title.length + suffix.length > 500) throw usage('--message is too long');
 
   const hub = connect();
@@ -487,10 +490,12 @@ function explain(error: unknown): CliError {
 /** One JSON line of at most 300 bytes. The message gives way first, then a long follow-up. */
 function report(error: CliError) {
   const redact = (text: string) => redactForMessage(client ? client.redact(text) : text, secret) as string;
+  const redactNext = (text: string) => (client ? client.redactExact(text) : redactExactSecrets(text, secret)) as string;
   const code = redact(error.code).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 40) || 'failed';
   let message = redact(error.message);
-  let next = Buffer.byteLength(error.next) > 100 ? 'ctx help ' + (options.command ?? '') : error.next;
-  if (next.includes('\n')) next = 'ctx help';
+  let next = redactNext(error.next);
+  if (Buffer.byteLength(next) > 100) next = 'ctx help ' + (options.command ?? '');
+  if (/[\x00-\x1f\x7f]/.test(next)) next = 'ctx help';
   const line = () => JSON.stringify({ code, message, retryable: error.retryable, write_sent: !!client?.wrote, next: next.trim() });
   while (Buffer.byteLength(line()) > 299 && message) {
     const body = [...message.replace(/…$/, '')];

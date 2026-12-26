@@ -32,11 +32,19 @@ export type Transport = {
   fetch: typeof fetch;
 };
 
-const readActions = new Set(['list', 'log', 'diff', 'blame', 'trash', 'get_download_url']);
+const readActions: Record<string, Set<string>> = {
+  history: new Set(['log', 'diff', 'blame', 'trash']),
+  files: new Set(['list', 'get_download_url']),
+  proposals: new Set(['list']),
+  projections: new Set(['list']),
+  webhooks: new Set(['list']),
+};
 const readTools = new Set(['discover', 'query', 'changes']);
 /** Whether a call can change hub state. Unknown tools count as writes. */
 export const isWrite = (tool: string, args: Json) =>
-  !readTools.has(tool) && !(tool === 'commit' && args.dry_run === true) && !readActions.has(String(args.action));
+  !readTools.has(tool) &&
+  !(tool === 'commit' && args.dry_run === true) &&
+  !(Object.hasOwn(readActions, tool) && readActions[tool].has(String(args.action)));
 
 const unsentCodes = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
 
@@ -101,6 +109,7 @@ export function createClient({ url, source, fetchImpl = fetch, timeoutMs = 60_00
     fetch: fetchImpl,
     get wrote() { return wrote; },
     redact: sender.redactPayload,
+    redactExact: sender.redactExact,
     async call<T>(name: string, args: Json) {
       await (initialized ??= initialize().catch((error) => { initialized = undefined; throw error; }));
       const write = isWrite(name, args);

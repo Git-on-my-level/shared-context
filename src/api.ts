@@ -337,7 +337,6 @@ async function buildExport(db: Store, p: Principal, member: Parameters<typeof re
     }
     used += jsonBytes(entry);
     out[table.name] = entry;
-    if (used >= totalBudget) { overallTruncated = true; break; }
   }
   return {
     format: 'shared-context-export/v1',
@@ -380,9 +379,7 @@ type DdlFeedInfo = { slug: string; workspace_slug: string; allow_agent_ddl: bool
 // batch like `-- restore trash x\nINSERT INTO ...` publish unsplit DML as DDL.
 function ddlStatementsOf(sqlText: string): string[] {
   if (!sqlText) return [];
-  let pieces: string[];
-  try { pieces = splitStatementTexts(sqlText); }
-  catch { pieces = [sqlText]; }
+  const pieces = splitStatementTexts(sqlText);
   const out: string[] = [];
   let hasRealStatement = false;
   for (const piece of pieces) {

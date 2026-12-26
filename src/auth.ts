@@ -6,6 +6,7 @@ import { lockMembership } from './offboard.ts';
 import { primaryWorkspace } from './workspaces.ts';
 import { z } from 'zod';
 import { base64, bytes, digest, hash, hmac, hmacKey, random, unbase64 } from './crypto.ts';
+import { isJsonContentType } from './http.ts';
 import {
   check,
   cleanText,
@@ -168,8 +169,10 @@ export async function issue(db: Store, p: Principal, input: TokenInput) {
 const escape = (s: string) =>
   s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 const redirect = z
-  .url()
+  .string()
   .max(2048)
+  .refine((s) => !/[\x00-\x1f\x7f]/.test(s))
+  .pipe(z.url())
   .refine((s) => {
     try {
       const u = new URL(s);
@@ -207,7 +210,11 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
   async function startGoogle(c: Ctx, invite?: string) {
     const state = random();
     const next = invite ? '/invite/' + encodeURIComponent(invite) : c.req.query('next') ?? '/';
-    check(invite || next === '/' || next.startsWith('/oauth/authorize?'), 400, 'Invalid return path');
+    check(
+      invite || next === '/' || (next.startsWith('/oauth/authorize?') && next.length <= 4600 && !/[\x00-\x1f\x7f]/.test(next)),
+      400,
+      'Invalid return path',
+    );
     const verifier = random();
     if (invite)
       setCookie(c, inviteCookie, await seal(c.env, inviteCookie, invite, 600), { ...options, maxAge: 600 });
@@ -258,11 +265,13 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
         redirect_uri: c.env.APP_ORIGIN + '/auth/google/callback',
       }),
     });
+    if (!token.ok) await token.body?.cancel().catch(() => {});
     check(token.ok, 401, 'Google login failed');
     const { access_token } = z.object({ access_token: z.string().min(1) }).parse(await token.json());
     const profile = await send('https://openidconnect.googleapis.com/v1/userinfo', {
       headers: { Authorization: 'Bearer ' + access_token },
     });
+    if (!profile.ok) await profile.body?.cancel().catch(() => {});
     check(profile.ok, 401, 'Google identity unavailable');
     const u = z
       .object({
@@ -329,6 +338,7 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
     });
   });
   app.post('/oauth/register', async (c) => {
+    check(isJsonContentType(c.req.header('content-type')), 415, 'JSON required');
     const input = z
       .object({
         client_name: tokenLabel.min(1).max(80).default('MCP client'),
@@ -409,7 +419,7 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
       to.searchParams.set('code', code);
       if (req.state !== undefined) to.searchParams.set('state', req.state);
       return c.redirect(to.toString(), 303);
-    });
+    }, get);
   });
   app.post('/oauth/token', async (c) => {
     const req = exchange.parse(await c.req.parseBody());

@@ -5,7 +5,7 @@ import { createServer, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startDevServer } from '../dev/server.ts';
-import { createClient, McpError, TransportError } from '../bin/cli/client.ts';
+import { createClient, isWrite, McpError, TransportError } from '../bin/cli/client.ts';
 import { bundleCtx, stampScMcp } from '../scripts/build-cli.mjs';
 import { issue } from '../src/auth.ts';
 import { tokenInput } from '../src/model.ts';
@@ -809,4 +809,54 @@ test('F1: ctx and createClient recursively redact rotated tokens echoed in detai
     assert.ok(err instanceof TransportError);
     return true;
   });
+});
+
+test('Pass 6 CLI hardening: non-advancing discover pagination terminates, error.next redacts secrets, isWrite scopes read actions, and CRLF SQL strips CR from default message', { timeout: 30_000 }, async () => {
+  // 1. isWrite scopes readActions to known tools so unknown tools and commit with action:'list' count as writes.
+  assert.equal(isWrite('unknown_tool', { action: 'list' }), true);
+  assert.equal(isWrite('commit', { action: 'list', sql: 'SELECT 1' }), true);
+  assert.equal(isWrite('commit', { dry_run: true, sql: 'SELECT 1' }), false);
+  assert.equal(isWrite('webhooks', { action: 'list' }), false);
+  assert.equal(isWrite('history', { action: 'log' }), false);
+  assert.equal(isWrite('files', { action: 'delete' }), true);
+
+  // 2. discover --all terminates even if the hub returns a non-advancing tables_next_offset.
+  let discoverHits = 0;
+  let lastCommitMessage = '';
+  const hub = await mockHub((name, args) => {
+    if (name === 'discover') {
+      discoverHits++;
+      return value({
+        circles: [{
+          workspace_slug: 'w', slug: 'c', description: '', head: 1, allow_agent_ddl: true,
+          permissions: { write: true }, tables: [], tables_total: 5,
+          tables_next_offset: args.tables_offset ?? 0, // stalls at current offset
+        }],
+      });
+    }
+    if (name === 'commit') {
+      lastCommitMessage = String(args.message ?? '');
+      return value({ commit_id: 'c1', head: 2 });
+    }
+    return value({ error: 'Not found', status: 404 }, true);
+  });
+  try {
+    const stalled = ok(await hub.run(['discover', 'c', '--all']));
+    assert.equal(discoverHits, 1, 'discover --all must stop when tables_next_offset does not advance');
+    assert.deepEqual(stalled.tables, []);
+
+    // 3. CRLF SQL strips \r from default auto-derived commit message.
+    ok(await hub.run(['commit', 'c', '-', '--expected-head', '1'], { stdin: 'INSERT INTO t VALUES (1)\r\nINSERT INTO t VALUES (2)\r\n' }));
+    assert.equal(lastCommitMessage, 'ctx commit: INSERT INTO t VALUES (1)');
+    assert.ok(!lastCommitMessage.includes('\r'));
+
+    // 4. Secrets passed in circle / CLI args are redacted in stderr error.next as well as message.
+    const fakeHubTok = 'sc_' + 'aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5kL7nP9r';
+    const leaked = await hub.run(['query', fakeHubTok, 'SELECT 1']);
+    const err = failed(leaked, 3, 'not_found');
+    assert.ok(!leaked.stderr.includes(fakeHubTok), 'stderr must not leak hub token in next: ' + leaked.stderr);
+    assert.ok(!err.next.includes(fakeHubTok));
+  } finally {
+    await hub.close();
+  }
 });

@@ -50,9 +50,11 @@ export function validateProjectionSql(sql: string) {
   return guarded;
 }
 
-async function lockProjectionCircles(q: Query, source: string, target: string) {
+async function lockProjectionCircles(q: Query, source: string, target: string, beforeArchive?: () => Promise<void>) {
   const ids = [source, target].sort();
   for (const id of ids) await lockSchema(q, id);
+  if (beforeArchive) await beforeArchive();
+  for (const id of ids) await lockActiveCircle(q, id);
   // Prevent deletion while allowing ordinary writes to advance their heads during view DDL.
   // FOR SHARE would conflict with a concurrent write's head move before we finish our DDL.
   const rows = await q('SELECT id FROM circles WHERE id IN ($1,$2) ORDER BY id FOR KEY SHARE', ids);
@@ -95,13 +97,20 @@ export async function createProjection(
 
   const ordered = await lockProjectionCircles(q, source.id, target.id);
 
-  for (const id of ordered) await lockActiveCircle(q, id);
-
-  const [lockedTarget] = await q<{ allow_agent_ddl: boolean }>(
-    'SELECT allow_agent_ddl FROM circles WHERE id=$1',
-    [target.id],
+  const [lockedTarget] = await q<{ allow_agent_ddl: boolean; target_role: string | null; has_source: boolean }>(
+    `SELECT c.allow_agent_ddl,
+       (SELECT m.role FROM circle_members m JOIN workspace_members wm
+          ON wm.workspace_id=c.workspace_id AND wm.user_id=m.user_id
+        WHERE m.circle_id=c.id AND m.user_id=$2) AS target_role,
+       EXISTS (SELECT 1 FROM circle_members m JOIN workspace_members wm
+          ON wm.workspace_id=c.workspace_id AND wm.user_id=m.user_id
+        WHERE m.circle_id=$3 AND m.user_id=$2) AS has_source
+     FROM circles c WHERE c.id=$1`,
+    [target.id, p.user.id, source.id],
   );
-  if (p.agent && lockedTarget && !lockedTarget.allow_agent_ddl) {
+  check(lockedTarget?.has_source, 404, 'Circle not found');
+  check(lockedTarget.target_role === 'owner' || lockedTarget.target_role === 'editor', 403, 'Write access to target circle required');
+  if (p.agent && !lockedTarget.allow_agent_ddl) {
     throw new Problem(
       403,
       'Schema changes are locked in the target circle (allow_agent_ddl is off). ' +
@@ -138,7 +147,9 @@ export async function createProjection(
   await q('SET LOCAL search_path = ' + quote('r_' + source.schema_name));
   await q('EXPLAIN (COSTS OFF) ' + guarded);
   await q('RESET ROLE');
-  await q('RESET statement_timeout');
+  await q("SELECT set_config('app.read_ids',$1,true)", ['']);
+  // Keep a bounded write timeout armed through view creation and FOR NO KEY UPDATE commit finalization.
+  await q("SET LOCAL statement_timeout = '5000ms'");
 
   // Create the security_barrier view owned by the runtime login, resolving unqualified
   // table/view references strictly against source.schema_name.
@@ -198,10 +209,11 @@ export async function createProjection(
 
 export async function revokeProjection(q: Query, proj: ProjectionDetailRow, p: Principal, attribution?: string) {
   assertNoSecrets(p.agent?.label, attribution);
-  const ordered = await lockProjectionCircles(q, proj.source_circle_id, proj.target_circle_id);
-  const [existing] = await q('SELECT id FROM circle_projections WHERE id=$1', [proj.id]);
-  check(existing, 404, 'Projection not found');
-  for (const id of ordered) await lockActiveCircle(q, id);
+  const ordered = await lockProjectionCircles(q, proj.source_circle_id, proj.target_circle_id, async () => {
+    const [existing] = await q('SELECT id FROM circle_projections WHERE id=$1', [proj.id]);
+    check(existing, 404, 'Projection not found');
+  });
+  await q("SET LOCAL statement_timeout = '5000ms'");
   await protectProjectionSource(q, proj.target_schema, proj.view_name);
   await q(`DROP VIEW IF EXISTS ${quote('r_' + proj.target_schema)}.${quote(proj.view_name)} CASCADE`);
   await q(`DROP VIEW IF EXISTS ${quote(proj.target_schema)}.${quote(proj.view_name)} CASCADE`);
