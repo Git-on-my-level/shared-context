@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-26.1',
+    date: '2026-12-26',
+    title: 'Security, SQL-guard and webhook hardening',
+    summary: 'Webhooks reject credential-shaped tables_filter names with 400 secret_rejected (including valid SQL identifiers) and redact any legacy stored values in list and warning output. SQL commits reject CREATE TABLE ... (LIKE ...) and schema-qualified functions or casts, and projections reject SQL write keywords (update, delete, insert, returning) as view_name. sc-mcp and ctx refuse HTTP redirects and retain all rotated tokens for redaction.',
+  },
+  {
     version: '2026-12-25.2',
     date: '2026-12-25',
     title: 'ctx command-line client',

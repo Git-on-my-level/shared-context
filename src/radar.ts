@@ -167,8 +167,8 @@ async function radar(db: Store, scope: RadarScope) {
   const data = new Set(circles.filter((c) => c.role).map((c) => c.id));
   const dataIds = [...data];
 
-  const tables = await catalog(db, circles.map((c) => c.schema_name));
   await db.query("SET LOCAL statement_timeout = '3000ms'");
+  const tables = ids.length ? await catalog(db, circles.map((c) => c.schema_name)) : [];
   const commitStats = ids.length
     ? await db.query<Record<string, unknown>>(
         `SELECT circle_id,count(*)::float8 AS commits_total,max(created_at) AS last_commit_at,

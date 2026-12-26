@@ -27,7 +27,7 @@ export async function sweepExpiredPendingFiles(q: Query, s3: Storage, circleId: 
 // Which of these file ids appear in the circle's own files table. null means the circle has no usable files table.
 export async function registeredIds(q: Query, schema: string, ids: string[]): Promise<Set<string> | null> {
   if (!ids.length) return new Set();
-  return probe(q, 'registered_files', async () => {
+  return timedProbe(q, 'registered_files', async () => {
     const rows = await q<{ id: string }>(
       'SELECT file_id::text AS id FROM ' + quote(schema) + '.files WHERE file_id::text=ANY($1::text[])',
       [ids],
@@ -103,6 +103,14 @@ export function registerSql(columns: FileColumn[], file: { id: string; filename:
 // Run a cheap probe in a savepoint; any failure (missing table, timeout) yields null instead of failing the request.
 const probe = <T>(q: Query, name: string, fn: () => Promise<T>): Promise<T | null> =>
   savepoint(q, name, fn).catch(() => null);
+// Bound user-schema probes with a 1500ms statement_timeout and reset on success so it never leaks into later queries.
+const timedProbe = <T>(q: Query, name: string, fn: () => Promise<T>): Promise<T | null> =>
+  probe(q, name, async () => {
+    await q("SELECT set_config('statement_timeout','1500ms',true)");
+    const value = await fn();
+    await q('RESET statement_timeout');
+    return value;
+  });
 type StaleReason = 'no_v_stale_queue' | 'unavailable';
 // stale_reason is present only when stale_count is null: no_v_stale_queue when the circle has no v_stale_queue view,
 // unavailable when the view exists but counting it failed or timed out.
@@ -118,13 +126,12 @@ export async function freshness(q: Query, c: Circle, tables: { name: string; kin
       )
     : null;
   const stale = has('v_stale_queue', 'view')
-    ? await probe(q, 'fresh_stale', async () => {
-        await q("SELECT set_config('statement_timeout','1500ms',true)");
-        return Number((await q<{ n: number }>('SELECT count(*)::int AS n FROM ' + schema + '.v_stale_queue'))[0].n);
-      })
+    ? await timedProbe(q, 'fresh_stale', async () =>
+        Number((await q<{ n: number }>('SELECT count(*)::int AS n FROM ' + schema + '.v_stale_queue'))[0].n),
+      )
     : null;
   const unregistered = has('files', 'table')
-    ? await probe(q, 'fresh_files', async () =>
+    ? await timedProbe(q, 'fresh_files', async () =>
         Number(
           (
             await q<{ n: number }>(
