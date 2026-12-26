@@ -32,9 +32,9 @@ import {
 } from './model.ts';
 import { fileKey, gone, HASH_MAX_BYTES, ttl, type Storage } from './s3.ts';
 import { filesColumns, freshness, registeredIds, registerSql, sweepExpiredPendingFiles } from './files.ts';
-import { listTrash, purgeExpiredTrash } from './schema-refactor.ts';
-import { describe, diff, lockSchema, log, read, write, SUMMARY_TABLES } from './engine.ts';
-import { createProjection, boundProjections, formatProjection, revokeProjection, type ProjectionDetailRow } from './projections.ts';
+import { listTrash, lockSchema, purgeExpiredTrash } from './schema-refactor.ts';
+import { describe, diff, log, read, write, SUMMARY_TABLES } from './engine.ts';
+import { createProjection, boundProjections, formatProjection, projectionDetailSql, revokeProjection, type ProjectionDetailRow } from './projections.ts';
 import {
   changes,
   createdBy,
@@ -43,7 +43,6 @@ import {
   formatWebhook,
   getWebhook,
   listWebhooks,
-  type ChangesInput,
   queueCommitWebhooks,
   multiChanges,
   type CommitEvent,
@@ -112,7 +111,7 @@ export async function listFiles(q: Store['query'], s3: Storage, c: Circle, input
 }
 
 // outbox collects committed changes; the caller delivers webhooks only after the transaction commits.
-export type HubOptions = { sessionSecret?: string; outbox?: CommitEvent[]; eventDelivery?: boolean };
+type HubOptions = { sessionSecret?: string; outbox?: CommitEvent[]; eventDelivery?: boolean };
 const DISCOVER_BYTES = 64 * 1024;
 const paging = 'Pass tables_next_offset as tables_offset with the same circle, detail and tables filter.';
 const circleAdvice = 'Filter by circle to inspect one circle.';
@@ -483,14 +482,7 @@ export async function context(
       const scopeIds = scope.map((c) => c.id);
       const accessible = new Map(circles.map((c) => [c.id, c]));
       const rows = await q<ProjectionDetailRow>(
-        `SELECT p.id,p.source_circle_id,p.target_circle_id,p.view_name,p.select_sql,
-          p.created_by_email,p.created_by_token_id,p.created_at,
-          (SELECT label FROM agent_tokens WHERE id=p.created_by_token_id) AS created_by_agent,
-          s.slug AS source_slug,s.name AS source_name,s.schema_name AS source_schema,s.workspace_id AS source_workspace_id,
-          t.slug AS target_slug,t.name AS target_name,t.schema_name AS target_schema,t.workspace_id AS target_workspace_id
-         FROM circle_projections p
-         JOIN circles s ON s.id=p.source_circle_id
-         JOIN circles t ON t.id=p.target_circle_id
+        `${projectionDetailSql}
          WHERE p.source_circle_id=ANY($1::uuid[]) OR p.target_circle_id=ANY($1::uuid[])
          ORDER BY p.created_at DESC,p.id`,
         [scopeIds],
@@ -525,15 +517,7 @@ export async function context(
       return { projection, untrusted_content: true };
     }
     const [row] = await q<ProjectionDetailRow>(
-      `SELECT p.id,p.source_circle_id,p.target_circle_id,p.view_name,p.select_sql,
-        p.created_by_email,p.created_by_token_id,p.created_at,
-        (SELECT label FROM agent_tokens WHERE id=p.created_by_token_id) AS created_by_agent,
-        s.slug AS source_slug,s.name AS source_name,s.schema_name AS source_schema,s.workspace_id AS source_workspace_id,
-        t.slug AS target_slug,t.name AS target_name,t.schema_name AS target_schema,t.workspace_id AS target_workspace_id
-       FROM circle_projections p
-       JOIN circles s ON s.id=p.source_circle_id
-       JOIN circles t ON t.id=p.target_circle_id
-       WHERE p.id=$1`,
+      `${projectionDetailSql} WHERE p.id=$1`,
       [input.projection_id],
     );
     const proj = found(row);

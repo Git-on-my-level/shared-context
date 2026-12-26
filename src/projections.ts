@@ -2,14 +2,13 @@ import { clipText, jsonBytes, LIST_BYTES, takeWithin } from './bounds.ts';
 import { lockActiveCircle, check, Problem, type Circle, type Principal, type Query } from './model.ts';
 import { assertNoSecrets } from './secret-guard.ts';
 import { guardQuery, hasSelectWildcard } from './sql-guard.ts';
-import { protectProjectionSource, validateViewDependencies } from './schema-refactor.ts';
-import { lockSchema, recordMetaCommit } from './engine.ts';
+import { identifier as quote, lockSchema, protectProjectionSource, validateViewDependencies } from './schema-refactor.ts';
+import { recordMetaCommit } from './engine.ts';
 
-const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"';
 const shared = 'shared_context_sql_exec';
 const viewIdent = /^[a-z][a-z0-9_]{0,62}$/;
 
-export type ProjectionRow = {
+type ProjectionRow = {
   id: string;
   source_circle_id: string;
   target_circle_id: string;
@@ -31,6 +30,16 @@ export type ProjectionDetailRow = ProjectionRow & {
   target_schema: string;
   target_workspace_id: string;
 };
+
+export const projectionDetailSql =
+  `SELECT p.id,p.source_circle_id,p.target_circle_id,p.view_name,p.select_sql,
+    p.created_by_email,p.created_by_token_id,p.created_at,
+    (SELECT label FROM agent_tokens WHERE id=p.created_by_token_id) AS created_by_agent,
+    s.slug AS source_slug,s.name AS source_name,s.schema_name AS source_schema,s.workspace_id AS source_workspace_id,
+    t.slug AS target_slug,t.name AS target_name,t.schema_name AS target_schema,t.workspace_id AS target_workspace_id
+   FROM circle_projections p
+   JOIN circles s ON s.id=p.source_circle_id
+   JOIN circles t ON t.id=p.target_circle_id`;
 
 export function validateProjectionSql(sql: string) {
   // Guard with an empty alias map so NO cross-schema or catalog references can pass.

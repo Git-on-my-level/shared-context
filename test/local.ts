@@ -59,7 +59,7 @@ export function migrateTokenSeen(sql: DatabaseSync) {
 }
 
 // Execute 006's table and indexes, translating only PostgreSQL syntax. Safe to repeat like the real file.
-export function migrateProjections(sql: DatabaseSync) {
+function migrateProjections(sql: DatabaseSync) {
   sql.exec(readFileSync('migrations/006_projections.sql', 'utf8')
     .replace(/SET LOCAL .*;/, '')
     .replace(/REVOKE ALL .*;/g, '')
@@ -95,14 +95,14 @@ export function migrateWebhooks(sql: DatabaseSync) {
 }
 
 // Execute 008's table, translating only PostgreSQL syntax. Safe to repeat like the real file.
-export function migrateTableActivity(sql: DatabaseSync) {
+function migrateTableActivity(sql: DatabaseSync) {
   sql.exec(readFileSync('migrations/008_table_activity.sql', 'utf8')
     .replace(/SET LOCAL .*;/, '')
     .replace(/REVOKE ALL .*;/g, '')
     .replaceAll(/REFERENCES \w+/g, '$& (id)'));
 }
 
-export function migrateProposalsTrash(sql: DatabaseSync) {
+function migrateProposalsTrash(sql: DatabaseSync) {
   const added = sql.prepare("SELECT 1 FROM pragma_table_info('commits') WHERE name='schema_changes'").get();
   sql.exec(readFileSync('migrations/014_proposals_trash.sql', 'utf8').split('-- The gateway drops')[0]
     .replace(/SET LOCAL .*;/, '')

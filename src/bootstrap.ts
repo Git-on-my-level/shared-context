@@ -7,7 +7,7 @@ import { Problem, check, checkAgentLabel, cleanText, id as uuid, labelMax, reach
 // Single-use setup codes. A human mints a 10-minute scb_ code; an agent's
 // machine exchanges it once for a real sc_ bearer token, so the long-lived
 // secret never appears in a copied prompt or chat transcript.
-export const BOOTSTRAP_TTL_SECONDS = 600;
+const BOOTSTRAP_TTL_SECONDS = 600;
 export const exchangePath = '/api/tokens/exchange';
 const pattern = /^scb_[\w-]{43}$/;
 

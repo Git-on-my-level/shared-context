@@ -2,7 +2,7 @@
 // The injected transport must resolve every connection to a validated public address,
 // pin that address, preserve TLS hostname verification, and reject redirects.
 import { z } from 'zod';
-import { bytes, hash, hmac, random } from './crypto.ts';
+import { hash, hmac, random } from './crypto.ts';
 import { check, Problem, reaches, type Principal, type Store, type Database } from './model.ts';
 import { openSecret, sealSecret, webhookUrl, type Deliver } from './webhooks.ts';
 import { encodeEvent, eventOccurrence, type EventProfile, callbackErrorCode } from './mcp-event-core.ts';
@@ -26,7 +26,7 @@ function secretBytes(secret:string) {
   check(decoded.length>=24&&decoded.length<=64&&btoa(String.fromCharCode(...decoded)).replace(/=+$/,'')===encoded.replace(/=+$/,''),400,'Invalid webhook secret');
   return decoded;
 }
-export async function eventHeaders(secret:string,id:string,messageId:string,body:string) {
+async function eventHeaders(secret:string,id:string,messageId:string,body:string) {
   const timestamp=String(Math.floor(Date.now()/1000));
   const sig=await hmac(secretBytes(secret),messageId+'.'+timestamp+'.'+body);
   return {'Content-Type':'application/json','webhook-id':messageId,'webhook-timestamp':timestamp,'webhook-signature':'v1,'+btoa(String.fromCharCode(...sig)),'X-MCP-Subscription-Id':id};

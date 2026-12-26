@@ -3,6 +3,7 @@ import { human, type Bindings, type Ctx } from './auth.ts';
 import { scheduleUsage } from './usage.ts';
 import { workspace } from './workspaces.ts';
 import { circleKey, found, resolveCircle, slug, type Principal, type Store } from './model.ts';
+import { identifier as quote } from './schema-refactor.ts';
 
 // High-level, read-only "disk usage tree" for humans: footprint, momentum and
 // freshness per circle and table. Never returns row contents. Table names,
@@ -37,7 +38,6 @@ type CatalogRow = {
 };
 type Counts = { n: number; tracked: number | null; stale: number | null; active: number | null };
 
-const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"';
 const time = (v: unknown) => (v == null ? null : new Date(v as string).getTime() || null);
 const iso = (v: unknown) => (time(v) == null ? null : new Date(time(v)!).toISOString());
 const n = (v: unknown) => Number(v ?? 0) || 0;
@@ -149,7 +149,7 @@ async function counts(db: Store, schema: string, tables: CatalogRow[]) {
   );
 }
 
-export type RadarScope = {
+type RadarScope = {
   user: Principal['user'];
   workspaceId?: string;
   circleId?: string;
@@ -157,7 +157,7 @@ export type RadarScope = {
   includeArchived?: boolean;
 };
 
-export async function radar(db: Store, scope: RadarScope) {
+async function radar(db: Store, scope: RadarScope) {
   const now = Date.now();
   const recent = new Date(now - RECENT_DAYS * DAY).toISOString();
   const month = new Date(now - TREND_DAYS * DAY).toISOString();

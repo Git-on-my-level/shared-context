@@ -15,11 +15,10 @@ import {
 } from './model.ts';
 import { assertNoSecrets } from './secret-guard.ts';
 import { guardCommit, guardQuery, hasSchemaStatements, readTables } from './sql-guard.ts';
-import { applyRefactor, checkLegacyViews, lockSchema, purgeExpiredTrash, relation, syncAddedColumns, validateViewDependencies, type SchemaChange } from './schema-refactor.ts';
+import { applyRefactor, checkLegacyViews, identifier as quote, lockSchema, purgeExpiredTrash, relation, syncAddedColumns, validateViewDependencies, type SchemaChange } from './schema-refactor.ts';
 import { sqlError } from './sql-errors.ts';
 import type { z } from 'zod';
 
-const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"';
 const shared = 'shared_context_sql_exec';
 const summary =
   'id,parent_commit_id,author_email,author_agent_label,author_token_id,message,tables_touched,row_changes_count,truncated,reverts_commit_id,created_at';
@@ -765,23 +764,7 @@ export async function write(
     tablesTouched: [...new Set(statements.map((s) => s.table))],
     attribution,
   });
-  await q(
-    "SELECT set_config('app.circle_id',$1,true),set_config('app.commit_id',$2,true),set_config('app.commit_change_count','0',true)",
-    [c.id, id],
-  );
-  await identify(q, p);
-  await q("SET LOCAL statement_timeout = '5000ms'");
-  const schema = quote(c.schema_name);
-  // Uncommitted GRANTs are invisible to concurrent sessions. On failure the
-  // whole transaction (including the GRANT) is rolled back.
-  if (c.shared_executor) await q(`GRANT USAGE,CREATE ON SCHEMA ${schema} TO ${shared}`);
-  let active: 'raw' | 'visible' | undefined;
-  const executeAs = async (mode: typeof active) => {
-    if (mode === active) return;
-    if (active) await leave(q);
-    if (mode) await enter(q, c.shared_executor ? shared : c.role_name, c.schema_name, mode === 'visible');
-    active = mode;
-  };
+  const { schema, executeAs } = await beginExecution(q, c, p, id);
   const schemaChanges: SchemaMetadata = { operations: [], other_ddl: statements.some(s => s.ddl && !s.refactor) };
   if (!reverting && statements.some(s => s.refactor) && !dryRun) await purgeExpiredTrash(q, c);
   let rowsLeft = RETURNING_ROWS,
@@ -971,6 +954,27 @@ export async function recordMetaCommit(q: Query, circleId: string, p: Principal,
   return advanceHead(q, circleId, id, head_commit_id);
 }
 
+async function beginExecution(q: Query, c: Circle, p: Principal, commitId: string) {
+  await q(
+    "SELECT set_config('app.circle_id',$1,true),set_config('app.commit_id',$2,true),set_config('app.commit_change_count','0',true)",
+    [c.id, commitId],
+  );
+  await identify(q, p);
+  await q("SET LOCAL statement_timeout = '5000ms'");
+  const schema = quote(c.schema_name);
+  // Uncommitted GRANTs are invisible to concurrent sessions. On failure the
+  // whole transaction (including the GRANT) is rolled back.
+  if (c.shared_executor) await q(`GRANT USAGE,CREATE ON SCHEMA ${schema} TO ${shared}`);
+  let active: 'raw' | 'visible' | undefined;
+  const executeAs = async (mode: typeof active) => {
+    if (mode === active) return;
+    if (active) await leave(q);
+    if (mode) await enter(q, c.shared_executor ? shared : c.role_name, c.schema_name, mode === 'visible');
+    active = mode;
+  };
+  return { schema, executeAs };
+}
+
 type RestoredItem = { id: string; kind: 'table' | 'column'; original_table: string; original_column: string | null };
 // Restore one circle_trash item as a dedicated audited commit, reusing applyRefactor's checks and
 // serialization so it behaves exactly like a history revert of the original drop.
@@ -1004,21 +1008,7 @@ export async function restoreTrashItem(
     sqlText: '-- restore trash ' + trashId,
     tablesTouched: [item.kind === 'table' ? item.original_table : item.current_table],
   });
-  await q(
-    "SELECT set_config('app.circle_id',$1,true),set_config('app.commit_id',$2,true),set_config('app.commit_change_count','0',true)",
-    [c.id, commitId],
-  );
-  await identify(q, p);
-  await q("SET LOCAL statement_timeout = '5000ms'");
-  const schema = quote(c.schema_name);
-  if (c.shared_executor) await q(`GRANT USAGE,CREATE ON SCHEMA ${schema} TO ${shared}`);
-  let active: 'raw' | 'visible' | undefined;
-  const executeAs = async (mode: typeof active) => {
-    if (mode === active) return;
-    if (active) await leave(q);
-    if (mode) await enter(q, c.shared_executor ? shared : c.role_name, c.schema_name, mode === 'visible');
-    active = mode;
-  };
+  const { schema, executeAs } = await beginExecution(q, c, p, commitId);
   const change = await applyRefactor(q, c, async (sql: string) => {
     await executeAs('raw');
     await q(sql);
@@ -1056,4 +1046,3 @@ function revertConflict(table: string, pk: string) {
     pk: parseExact(pk),
   });
 }
-export { lockSchema } from './schema-refactor.ts';

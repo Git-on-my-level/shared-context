@@ -16,7 +16,7 @@ test('signed sessions reject expiry, tampering, malformed input and cross-purpos
   assert.equal((await api('/me')).user.id, f.user.id);
   const make = (seconds: number, purpose = '__Host-sc') =>
     '__Host-sc=' + signed(f.env.SESSION_SECRET, purpose, f.user.id, seconds);
-  for (const [label, cookie] of [
+  for (const [, cookie] of [
     ['expired', make(-1)],
     ['wrong purpose', make(3600, '__Host-sc-login')],
     ['extra segment', make(3600) + '.extra'],

@@ -211,7 +211,7 @@ export function createSender({ url, source, fetchImpl = fetch, client = 'sc-mcp'
     return response;
   }
 
-  return { send, loadToken, get token() { return token; } };
+  return { send, loadToken };
 }
 
 /** Yield each JSON payload of an SSE body. Stopping early cancels the stream. */

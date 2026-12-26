@@ -210,7 +210,6 @@ function toast(text, tone = '') {
   toastEl.className = 'toast ' + tone;
   toastEl.replaceChildren(tone === 'error' ? icon('alert') : icon('check'), h('span', null, text));
   toastEl.hidden = false;
-  toastEl.classList.remove('leaving');
   toastTimer = setTimeout(() => (toastEl.hidden = true), tone === 'error' ? 6000 : 3200);
 }
 function fail(e) {
@@ -1306,7 +1305,6 @@ async function viewCircle(seq, r) {
         archived,
         onReloaded: async () => {
           await refreshMe();
-          state.wsCirclesFor = null;
           await fetchWsCircles(true).catch(() => {});
         },
       });
@@ -2141,9 +2139,6 @@ const FRESH = {
 const TREND = {
   up: ['↑', 'Growing'],
   down: ['↓', 'Slowing'],
-  flat: ['→', 'Steady'],
-  new: ['✦', 'New'],
-  idle: ['·', 'Idle'],
 };
 const timeFmt = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
 function relTime(value) {

@@ -501,7 +501,6 @@ test('1-click Restore disables during flight, refreshes on success, inline error
   assert.ok(reloadCount >= 2, 'panel reloaded after restore');
 
   // Second attempt that fails with 409 keeps the error inline.
-  const [, second] = panel.querySelectorAll('.restore-btn');
   const api2 = async (_path: string, method = 'GET') => {
     if (method === 'POST') { const e: any = new Error('Conflict'); e.status = 409; throw e; }
     return sampleDdl;

@@ -31,7 +31,7 @@ export interface Storage {
   sha256(key: string): Promise<string | null>;
 }
 // What a HEAD on the stored object showed, so a failed finalize can say exactly what differed.
-export type Verification = {
+type Verification = {
   ok: boolean;
   reason: 'ok' | 'missing' | 'denied' | 'storage_error' | 'redirect' | 'size_mismatch' | 'mime_mismatch';
   status: number;

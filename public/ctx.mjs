@@ -132,9 +132,7 @@ function createSender({ url, source, fetchImpl = fetch, client: client2 = "sc-mc
     if (response.status === 404) sessionId = null;
     return response;
   }
-  return { send, loadToken, get token() {
-    return token;
-  } };
+  return { send, loadToken };
 }
 async function* readEvents(body, onBadEvent) {
   const decoder = new TextDecoder();
@@ -456,9 +454,6 @@ function createClient({ url, source, fetchImpl = fetch, timeoutMs: timeoutMs2 = 
   }
   return {
     fetch: fetchImpl,
-    get token() {
-      return sender.token;
-    },
     get wrote() {
       return wrote;
     },
