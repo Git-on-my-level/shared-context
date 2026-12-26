@@ -666,11 +666,11 @@ export function api(app: Hono<Bindings>) {
     route(async (c, db, p) => {
       const { sql, params, max_cell_bytes } = circleQuery.parse(await c.req.json());
       // The whole serialized response must fit inside LIST_BYTES (32 KiB). Allow for the keys the
-      // route adds on top of read()'s own rows/row_count/truncated/truncated_by/returned so two
+      // route adds on top of read()'s own rows/truncated/truncated_by/returned/matched_at_least so two
       // large cells totaling just under 32 KiB cannot push the final JSON over the envelope.
       const maxCount = RETURNING_ROWS + 1;
       const envelopeOverhead = jsonBytes({ untrusted_content: true,
-        rows: [], row_count: maxCount, truncated: true, truncated_by: 'bytes', returned: RETURNING_ROWS, matched_at_least: maxCount });
+        rows: [], truncated: true, truncated_by: 'bytes', returned: RETURNING_ROWS, matched_at_least: maxCount });
       const byteBudget = Math.max(2, LIST_BYTES - envelopeOverhead);
       return { ...await read(db.query, p, [await readableCircle(c, db, p)], false, sql, params, max_cell_bytes,
         { byteBudget }), untrusted_content: true };

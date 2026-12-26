@@ -893,11 +893,27 @@ test('Pass 7 bridge hardening: parseArgs prototype safety, normalizeUrl credenti
     assert.match(res.stderr, /Unknown option/);
   }
 
-  // 2. normalizeUrl rejects credentials in URLs and redacts hub tokens in invalid URL errors.
-  assert.throws(
-    () => normalizeUrl('https://user:supersecret@hub.test/mcp'),
-    /credentials in the URL are not allowed/,
-  );
+  // 2. normalizeUrl rejects credentials in URLs (including non-HTTP(S) and malformed URLs) and redacts tokens in invalid URL errors.
+  for (const credUrl of [
+    'https://user:supersecret@hub.test/mcp',
+    'ftp://alice:supersecret@hub.test/mcp',
+  ]) {
+    assert.throws(
+      () => normalizeUrl(credUrl),
+      (err: unknown) => err instanceof Error && /credentials in the URL are not allowed/.test(err.message) &&
+        !err.message.includes('supersecret') && !err.message.includes('alice'),
+    );
+  }
+  for (const malformedCred of [
+    'https://alice:supersecret@bad:99999/mcp',
+    'ftp://user:p@ssword@bad host/mcp',
+  ]) {
+    assert.throws(
+      () => normalizeUrl(malformedCred),
+      (err: unknown) => err instanceof Error && /Invalid MCP URL/.test(err.message) &&
+        !err.message.includes('supersecret') && !err.message.includes('p@ssword') && !err.message.includes('alice'),
+    );
+  }
   const leaked = 'sc_' + 'aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3hJ5kL7nP9r';
   assert.throws(
     () => normalizeUrl('ftp://' + leaked + '.invalid'),
@@ -927,16 +943,37 @@ test('Pass 7 bridge hardening: parseArgs prototype safety, normalizeUrl credenti
   assert.equal(check.error, 'response_too_large');
   assert.equal(canceled, true);
 
-  // 4. readEvents rejects an unterminated SSE message exceeding maxBufferBytes.
-  const endlessSse = new ReadableStream({
+  // 4. readEvents enforces UTF-8 byte limits on terminated blocks and EOF tails before JSON.parse, and cancels the stream.
+  const multibyte = '€'.repeat(400); // 400 JS chars, 1200 UTF-8 bytes (> 1024)
+  for (const suffix of ['\n\n', '']) {
+    let sseCanceled = false;
+    let badEventCalls = 0;
+    const sse = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(`data: {"text":"${multibyte}"}${suffix}`));
+        controller.enqueue(new TextEncoder().encode('data: {"after":true}\n\n'));
+      },
+      cancel() { sseCanceled = true; },
+    });
+    await assert.rejects(async () => {
+      for await (const _ of readEvents(sse, () => { badEventCalls++; }, 1024)) {
+        // should reject before yielding or parsing
+      }
+    }, /Event stream message exceeded/);
+    assert.equal(badEventCalls, 0);
+    assert.equal(sseCanceled, true, 'stream must cancel on oversize SSE block (suffix=' + JSON.stringify(suffix) + ')');
+  }
+
+  // Multi-byte UTF-8 split across chunks still parses cleanly when under maxBufferBytes.
+  const splitPayload = new TextEncoder().encode('data: {"ok":"café €"}\n\n');
+  const splitSse = new ReadableStream({
     start(controller) {
-      controller.enqueue(new TextEncoder().encode('data: ' + 'x'.repeat(2048)));
+      controller.enqueue(splitPayload.subarray(0, 17));
+      controller.enqueue(splitPayload.subarray(17));
       controller.close();
     },
   });
-  await assert.rejects(async () => {
-    for await (const _ of readEvents(endlessSse, () => {}, 1024)) {
-      // should reject before yielding
-    }
-  }, /Event stream message exceeded/);
+  const parsed: unknown[] = [];
+  for await (const ev of readEvents(splitSse, () => { throw Error('unexpected bad event'); }, 1024)) parsed.push(ev);
+  assert.deepEqual(parsed, [{ ok: 'café €' }]);
 });

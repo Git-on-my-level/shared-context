@@ -91,16 +91,19 @@ function parseArgs(argv) {
 
 /** Accept an origin or a full /mcp URL; always return the /mcp endpoint. */
 export function normalizeUrl(input) {
+  const raw = String(input).trim();
   let url;
   try {
-    url = new URL(String(input).trim());
+    url = new URL(raw);
   } catch {
     // Use the same diagnostic for malformed URLs and unsupported protocols.
   }
-  if (url?.protocol !== 'http:' && url?.protocol !== 'https:')
-    throw new Error('Invalid MCP URL: ' + redactForMessage(input) + '. Use an HTTP(S) URL such as https://hub.example/mcp.');
-  if (url.username || url.password)
+  if (url?.username || url?.password)
     throw new Error('Invalid MCP URL: credentials in the URL are not allowed. Pass tokens via --token-file, --workspace or SHARED_CONTEXT_TOKEN.');
+  if (url?.protocol !== 'http:' && url?.protocol !== 'https:') {
+    const scrubbed = raw.replace(/((?:[a-z][a-z0-9+.-]*:)?[\\/]{2})[^/?#]*@/gi, '$1[redacted]@');
+    throw new Error('Invalid MCP URL: ' + redactForMessage(scrubbed) + '. Use an HTTP(S) URL such as https://hub.example/mcp.');
+  }
   url.hash = '';
   url.search = '';
   const path = url.pathname.replace(/\/+$/, '');
@@ -290,10 +293,27 @@ export async function readBoundedText(response, maxBytes) {
   }
 }
 
-/** Yield each JSON payload of an SSE body. Stopping early cancels the stream. */
+function findSseSeparator(buf, limit) {
+  let pos = 0;
+  while (pos < buf.length) {
+    const i = buf.indexOf(0x0a, pos);
+    if (i === -1) return null;
+    const start = i > 0 && buf[i - 1] === 0x0d ? i - 1 : i;
+    if (start > limit) return null;
+    if (i + 1 < buf.length && buf[i + 1] === 0x0a) return { start, end: i + 2 };
+    if (i + 2 < buf.length && buf[i + 1] === 0x0d && buf[i + 2] === 0x0a) return { start, end: i + 3 };
+    pos = i + 1;
+  }
+  return null;
+}
+
+/** Yield each JSON payload of an SSE body. Bounds each SSE block in UTF-8 bytes and cancels the stream on error or early stop. */
 export async function* readEvents(body, onBadEvent, maxBufferBytes = MAX_RESPONSE_BYTES) {
-  const decoder = new TextDecoder();
-  let buffer = '';
+  const tooLarge = () => {
+    const err = new Error('Event stream message exceeded ' + maxBufferBytes + ' bytes');
+    err.code = 'RESPONSE_TOO_LARGE';
+    return err;
+  };
   const parse = (block) => {
     const data = block
       .split(/\r?\n/)
@@ -308,18 +328,35 @@ export async function* readEvents(body, onBadEvent, maxBufferBytes = MAX_RESPONS
       return [];
     }
   };
-  for await (const chunk of body) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let m;
-    while ((m = /\r?\n\r?\n/.exec(buffer))) {
-      const block = buffer.slice(0, m.index);
-      buffer = buffer.slice(m.index + m[0].length);
-      yield* parse(block);
+  const reader = body.getReader();
+  let buf = Buffer.alloc(0);
+  let finished = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        finished = true;
+        break;
+      }
+      const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+      let sep;
+      while ((sep = findSseSeparator(buf, maxBufferBytes))) {
+        const block = buf.subarray(0, sep.start).toString('utf8');
+        buf = buf.subarray(sep.end);
+        yield* parse(block);
+      }
+      if (buf.length > maxBufferBytes) throw tooLarge();
     }
-    if (buffer.length > maxBufferBytes) throw new Error('Event stream message exceeded ' + maxBufferBytes + ' bytes');
+    if (buf.length > maxBufferBytes) throw tooLarge();
+    if (buf.length) {
+      const tail = buf.toString('utf8');
+      if (tail.trim()) yield* parse(tail);
+    }
+  } finally {
+    if (!finished) await reader.cancel().catch(() => {});
+    else reader.releaseLock();
   }
-  buffer += decoder.decode();
-  if (buffer.trim()) yield* parse(buffer);
 }
 
 const isHeaderValue = (value) => typeof value === 'string' && value.length > 0 && !/[\x00-\x1f\x7f]/.test(value);

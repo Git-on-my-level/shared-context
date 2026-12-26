@@ -877,13 +877,19 @@ test('Pass 7 CLI hardening: prototype-named flag values work, credential URLs fa
     ok(await hub.run(['commit', 'c', '-m', 'constructor', '--sql', 'INSERT INTO t VALUES (1)', '--expected-head', '1']));
     assert.equal(lastMessage, 'constructor');
 
-    // 2. Credential-bearing --url fails eagerly in parse() (even when another flag like --expected-head is missing)
+    // 2. Credential-bearing --url fails eagerly in parse() (including non-HTTP(S) and malformed URLs)
     // and never leaks the credentials into error.message or error.next.
-    const credUrl = 'https://alice:hunter2secret@hub.test/mcp';
-    const badUrl = await run(['commit', 'c', '--sql', 'SELECT 1', '--url', credUrl]);
-    const err = failed(badUrl, 2, 'usage');
-    assert.match(err.message, /credentials in the URL are not allowed/);
-    assert.ok(!badUrl.stderr.includes('hunter2secret'), 'stderr leaked URL credentials: ' + badUrl.stderr);
+    for (const credUrl of [
+      'https://alice:hunter2secret@hub.test/mcp',
+      'ftp://alice:hunter2secret@hub.test/mcp',
+      'https://alice:hunter2secret@bad:99999/mcp',
+    ]) {
+      const badUrl = await run(['commit', 'c', '--sql', 'SELECT 1', '--url', credUrl]);
+      const err = failed(badUrl, 2, 'usage');
+      assert.match(err.message, /Invalid MCP URL/);
+      assert.ok(!badUrl.stderr.includes('hunter2secret'), 'stderr leaked URL credentials: ' + badUrl.stderr);
+      assert.ok(!badUrl.stderr.includes('alice'), 'stderr leaked URL username: ' + badUrl.stderr);
+    }
 
     // 3. Stdin larger than 4 MiB exits 2 without buffering unboundedly or hitting the hub.
     const bigStdin = 'a'.repeat(4 * 1024 * 1024 + 1024);
