@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
+import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MAX_ERROR_BYTES, normalizeUrl, readBoundedText, readEvents, verifyToken } from '../bin/sc-mcp.mjs';
@@ -52,7 +53,7 @@ async function mock(handler: Handler) {
 }
 
 // Run the bridge as a real child process, feeding stdin lines and collecting stdout/stderr.
-async function run(args: string[], lines: string[], env: Record<string, string> = {}, opts: { delayMs?: number; between?: () => void } = {}) {
+async function run(args: string[], lines: string[], env: Record<string, string> = {}, opts: { sequential?: boolean; between?: () => void } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'sc-mcp-home-'));
   const child = spawn(process.execPath, [script, ...args], {
     env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home, ...env.HOME_OVERRIDE ? { HOME: env.HOME_OVERRIDE } : {}, ...env },
@@ -63,9 +64,11 @@ async function run(args: string[], lines: string[], env: Record<string, string> 
   child.stdout.on('data', (d) => (stdout += d));
   child.stderr.on('data', (d) => (stderr += d));
   const done = new Promise<number | null>((ok) => child.on('close', ok));
+  // Rotations depend on the preceding request completing, including its 401 retry.
+  const replies = opts.sequential ? createInterface({ input: child.stdout })[Symbol.asyncIterator]() : null;
   for (const line of lines) {
     child.stdin.write(line + '\n');
-    if (opts.delayMs) await new Promise((ok) => setTimeout(ok, opts.delayMs));
+    if (replies) assert.ok(!(await replies.next()).done, 'bridge exited before replying');
     opts.between?.();
   }
   child.stdin.end();
@@ -277,7 +280,7 @@ test('a rotated token file is picked up mid-session on a 401, then reused withou
   });
   try {
     const result = await run(['--url', server.url, '--token-file', file], [rpc(1, 'ping'), rpc(2, 'ping'), rpc(3, 'ping')], {}, {
-      delayMs: 300,
+      sequential: true,
       between: () => {
         if (!rotated) {
           rotated = true;
@@ -693,6 +696,7 @@ test('sc-mcp refuses HTTP redirects and redacts tokens across multiple 401 rotat
   const tokB = 'rot-tok-A-stage2';
   const tokC = 'rot-tok-A-stage2-final';
   let redirectFollowed = false;
+  const attempts: string[] = [];
   const dir = mkdtempSync(join(tmpdir(), 'sc-mcp-rot-'));
   const file = join(dir, 'team.token');
   writeFileSync(file, tokA + '\n', { mode: 0o600 });
@@ -711,6 +715,7 @@ test('sc-mcp refuses HTTP redirects and redacts tokens across multiple 401 rotat
     }
     const body = JSON.parse(text);
     const auth = req.headers.authorization;
+    attempts.push(body.method + ' ' + auth);
     if (body.method === 'redir') {
       res.writeHead(302, { location: '/elsewhere' }).end();
       return;
@@ -730,10 +735,12 @@ test('sc-mcp refuses HTTP redirects and redacts tokens across multiple 401 rotat
         res.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'rotate2' }));
         return;
       }
-      res.writeHead(403, { 'content-type': 'application/json' }).end(JSON.stringify({
-        error: `echo ${tokA} ${tokB} ${tokC}`,
-        code: `code_${tokC}`,
-      }));
+      // Split the final token across writes. The bridge must redact the complete error.
+      const payload = JSON.stringify({ error: `echo ${tokA} ${tokB} ${tokC}`, code: `code_${tokC}` });
+      const split = payload.indexOf('-final');
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.write(payload.slice(0, split));
+      setImmediate(() => res.end(payload.slice(split)));
       return;
     }
     res.writeHead(200, { 'content-type': 'application/json' }).end(ok(body.id));
@@ -741,12 +748,17 @@ test('sc-mcp refuses HTTP redirects and redacts tokens across multiple 401 rotat
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
   const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`;
   try {
-    const res = await run(['--url', url, '--token-file', file], [rpc(1, 'step1'), rpc(2, 'step2'), rpc(3, 'redir')], {}, { delayMs: 150 });
+    const res = await run(['--url', url, '--token-file', file], [rpc(1, 'step1'), rpc(2, 'step2'), rpc(3, 'redir')], {}, { sequential: true });
     assert.equal(res.code, 0);
     const byId = (id: number) => res.out.find((m) => m.id === id);
+    assert.deepEqual(attempts, [
+      'step1 Bearer ' + tokA, 'step1 Bearer ' + tokB,
+      'step2 Bearer ' + tokB, 'step2 Bearer ' + tokC, 'redir Bearer ' + tokC,
+    ]);
     assert.ok(byId(1)?.result);
     assert.equal(byId(2)?.error?.code, -32000);
     assert.equal(byId(3)?.error?.code, -32000);
+    assert.match(byId(2).error.message, /echo \[redacted\] \[redacted\] \[redacted\]/);
     for (const secret of [tokA, tokB, tokC, '-stage2', '-final']) {
       assert.ok(!res.stdout.includes(secret), `stdout leaked ${secret}: ${res.stdout}`);
       assert.ok(!res.stderr.includes(secret), `stderr leaked ${secret}: ${res.stderr}`);
