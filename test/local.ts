@@ -390,7 +390,8 @@ export function local(legacy = false) {
     if (s.startsWith('SELECT n.nspname AS schema_name')) return radarCatalog(params[0] as string[]);
     if (s.includes('pg_total_relation_size')) return [];
     if (s.startsWith('SELECT t.relname')) {
-      return (params[0] as string[]).flatMap(target => {
+      const targets = Array.isArray(params[0]) ? (params[0] as string[]) : [String(params[0])];
+      return targets.flatMap(target => {
         const views = sql.prepare("SELECT name,sql AS definition FROM " + target + ".sqlite_schema WHERE type='view'").all();
         return [
           ...instrument(target).map((t) => ({ schema_name: target, ...t, kind: 'table' })),
