@@ -30,9 +30,10 @@ psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/014_proposa
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/015_mcp_events.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/016_webhook_auth_header.sql
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/017_admin_agent_scope.sql
+psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/018_default_workspace_names.sql
 ```
 
-Migration 016 adds nullable fields for sealed webhook auth headers and can run directly after 014. Migration 017 relaxes the `scopes` CHECK constraint on `agent_tokens` and `bootstrap_tokens` to allow the opt-in `admin` scope (requiring `read` and `write`). Apply both before deploying this Worker. Production skips 015 until native MCP push has a self-hosted relay or a verified egress adapter that validates and pins destination IPs.
+Migration 016 adds nullable fields for sealed webhook auth headers and can run directly after 014. Migration 017 relaxes the `scopes` CHECK constraint on `agent_tokens` and `bootstrap_tokens` to allow the opt-in `admin` scope (requiring `read` and `write`). Apply both before deploying this Worker. Migration 018 changes data only and can run before or after the deploy. It renames auto-created workspaces still called `Personal` to `<name>’s workspace` and leaves custom names and every slug alone. Production skips 015 until native MCP push has a self-hosted relay or a verified egress adapter that validates and pins destination IPs.
 
 Migration 003 is re-runnable. It adds `circles.allow_agent_ddl` (existing circles keep `true`), the `bootstrap_tokens` table and a radar index. Migration 004 is additive and re-runnable: it adds nullable `agent_tokens.workspace_id` for workspace-wide tokens. Migration 007 is additive and re-runnable: it numbers each circle's commits (`commits.seq`, the `head` used by `changes`, backfilled in commit order and assigned by a trigger for commits from an older Worker) and adds the `circle_webhooks` table. Apply it before deploying the Worker that uses it. Migration 011 is additive and re-runnable. It adds durable commit attribution by token ID and stores reusable pending rotation codes in the private bootstrap table. Migration 013 adds the session epoch used to revoke browser sessions on logout. Migration 014 adds circle proposals, schema revert metadata and 30-day trash. It also updates the read mirrors to hide trashed columns. Apply both before deploying the Worker.
 
@@ -57,7 +58,7 @@ Migration 015 creates the native MCP event subscription store (additive, re-runn
 
 1. Use Node 22.13+ and install dependencies with `npm install`. Copy `.dev.vars.example` to `.dev.vars` for local secrets.
 2. Set `DATABASE_URL`, a random `SESSION_SECRET` of at least 32 characters, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Register `${APP_ORIGIN}/auth/google/callback` with Google. Set `APP_ORIGIN` without a trailing slash. The local default is `http://localhost:8787`.
-3. Signups are open: any verified Google account can sign in. A new user gets a `Personal` workspace unless they already belong to one or are following an invite. `ALLOWED_EMAILS` no longer has any effect and can be left unset.
+3. Signups are open: any verified Google account can sign in. A new user gets a workspace named `<name>’s workspace` unless they already belong to one or are following an invite. `ALLOWED_EMAILS` no longer has any effect and can be left unset.
 4. Configure a private Neon S3 bucket. Set `S3_ENDPOINT` to its HTTPS endpoint before the bucket path, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`. The Worker signs path-style PUT, HEAD and GET requests.
 5. Run `npm run dev`. For production, set `APP_ORIGIN` in the Cloudflare dashboard (it is deliberately absent from `wrangler.toml`, which also sets `keep_vars = true`, so a plain `wrangler deploy` cannot overwrite it) and store sensitive values with `wrangler secret put`. Keep local credentials and signed URLs private.
 

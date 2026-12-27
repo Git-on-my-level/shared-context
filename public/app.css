@@ -155,6 +155,11 @@ h3 {
 }
 a {
   color: var(--accent-text);
+  text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
+  text-underline-offset: 3px;
+}
+a:hover {
+  text-decoration-color: currentColor;
 }
 small {
   font-size: 12.5px;
@@ -483,7 +488,7 @@ input[type='checkbox']:checked {
   opacity: 0.6;
   cursor: default;
 }
-.segmented label:hover {
+.segmented input:not(:disabled) + label:hover {
   background: var(--hover);
   color: var(--ink);
 }
@@ -642,6 +647,9 @@ details.inactive > summary:hover,
   font-weight: 650;
   letter-spacing: -0.01em;
   min-height: 44px;
+}
+.gate-brand:hover {
+  color: var(--accent-text);
 }
 .gate-card {
   width: 100%;
@@ -935,6 +943,27 @@ details.inactive > summary:hover,
   box-shadow: inset 0 0 0 1px var(--line-strong);
   color: var(--muted);
 }
+/* A pill that acts is a real button and reacts like one. Plain pills never change on hover. */
+button.pill {
+  gap: 0;
+  min-height: 0;
+  border: 0;
+  position: relative;
+}
+button.pill:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+}
+button.pill:active:not(:disabled) {
+  background: var(--pressed);
+  filter: none;
+}
+/* A finger-sized target around a 20px pill. */
+button.pill::after {
+  content: '';
+  position: absolute;
+  inset: -12px 0;
+}
 .pill.warn,
 .pill.warning {
   background: var(--warn-soft);
@@ -953,6 +982,8 @@ details.inactive > summary:hover,
 }
 .sidebar {
   position: sticky;
+  /* The workspace menu is wider than the sidebar and must stay above the page. */
+  z-index: 20;
   top: 0;
   height: 100dvh;
   display: flex;
@@ -1015,7 +1046,7 @@ details.inactive > summary:hover,
   z-index: 30;
   top: calc(100% + 4px);
   left: 0;
-  width: max(100%, 280px);
+  width: max(100%, 320px);
   max-height: min(70dvh, 520px);
   overflow: auto;
   background: var(--raised);
@@ -1053,6 +1084,48 @@ details.inactive > summary:hover,
   font-weight: 500;
   padding: 6px 8px;
   text-align: left;
+}
+/* A workspace and its rename button: two separate targets side by side. */
+.menu-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.menu-row > .menu-item {
+  flex: 1;
+  min-width: 0;
+}
+.menu-item > .count {
+  margin-left: auto;
+}
+/* Secondary page actions behind one quiet button. */
+.more {
+  position: relative;
+}
+button.more-button {
+  position: relative;
+  width: var(--control);
+  padding: 0;
+}
+.more-button .ic {
+  stroke-width: 2.25;
+}
+.more-button.has-trash::after {
+  content: '';
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--bg);
+  border-radius: 50%;
+  background: var(--accent);
+  box-sizing: content-box;
+}
+.more > .menu {
+  left: auto;
+  right: 0;
+  width: 232px;
 }
 .menu-item:hover:not(:disabled),
 .menu-item:focus-visible {
@@ -1222,7 +1295,8 @@ details.inactive > summary:hover,
   flex: none;
 }
 .page-actions > .button + .button,
-.page-actions > button + button {
+.page-actions > button + button,
+.page-actions > button + .more {
   margin-left: -8px;
 }
 .check-inline {
@@ -1234,6 +1308,9 @@ details.inactive > summary:hover,
   font-size: var(--control-font);
   font-weight: 500;
   cursor: pointer;
+}
+.check-inline:hover {
+  color: var(--ink);
 }
 .meta-line {
   display: inline-flex;
@@ -1418,7 +1495,7 @@ details.inactive > summary:hover,
   color: var(--muted);
 }
 
-/* rows (members, invites, tokens) */
+/* rows (members, invites, tokens). Rows without an action of their own never react to hover. */
 .rows {
   list-style: none;
   margin: 0;
@@ -1438,9 +1515,6 @@ details.inactive > summary:hover,
 }
 .rows > .row + .row {
   border-top: 1px solid var(--line);
-}
-.row:hover {
-  background: color-mix(in srgb, var(--hover) 55%, transparent);
 }
 .row.dim .who {
   opacity: 0.65;
@@ -1787,8 +1861,11 @@ table.data .num {
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
-table.data tbody tr:hover {
-  background: color-mix(in srgb, var(--hover) 55%, transparent);
+.row-link {
+  cursor: pointer;
+}
+.row-link:hover {
+  background: var(--hover);
 }
 .cell-link {
   display: flex;
@@ -1799,7 +1876,7 @@ table.data tbody tr:hover {
   min-width: 0;
   max-width: 220px;
 }
-.cell-link:hover span:last-child {
+.row-link:hover .cell-link span:last-child {
   text-decoration: underline;
 }
 .cell-bar {
@@ -2302,8 +2379,6 @@ dialog::backdrop {
     grid-template-columns: minmax(0, 1fr);
   }
   .sidebar {
-    position: sticky;
-    z-index: 20;
     height: auto;
     flex-direction: column;
     padding: 8px 12px 0;
@@ -2378,6 +2453,13 @@ dialog::backdrop {
   .page-actions:has(.check-inline) {
     flex: 1 1 100%;
     justify-content: space-between;
+  }
+  /* The More button sits at the right edge, so its menu always opens on screen. */
+  .page-actions:has(.more) {
+    flex: 1 1 100%;
+  }
+  .page-actions > button + .more {
+    margin-left: auto;
   }
 
   .card {
@@ -3063,14 +3145,13 @@ summary.tree-row:focus-visible {
 /* ---------- circle: schema lock and read-only table viewer ---------- */
 .schema-lock {
   display: inline-flex;
-  align-items: center;
-  gap: 8px;
 }
-.schema-status {
-  display: inline-flex;
+.schema-lock:empty {
+  display: none;
 }
-/* The name is a real button; its hit area covers the whole row. */
-.tree-children .tree-row.child {
+/* The name is a real button; its ::after makes the whole row its hit area. */
+.tree-children .tree-row.child,
+.cross-search-row {
   position: relative;
 }
 .row-open {
@@ -3093,6 +3174,11 @@ summary.tree-row:focus-visible {
 button.row-open:hover:not(:disabled) {
   background: none;
 }
+/* Never put a filter or transform on this button: either one becomes the containing block for ::after,
+   so on mouse down the hit area would shrink to the name and a click elsewhere on the row would miss. */
+button.row-open:active:not(:disabled) {
+  filter: none;
+}
 .row-open:focus-visible {
   outline: none;
 }
@@ -3112,8 +3198,13 @@ button.row-open:hover:not(:disabled) {
   color: var(--accent-text);
 }
 .tree-row.child:has(.row-open:hover),
-.tree-row.child:has(.row-open[aria-expanded='true']) {
+.tree-row.child:has(.row-open[aria-expanded='true']),
+.cross-search-row:has(.row-open:hover) {
   background: var(--hover);
+}
+.tree-row.child:has(.row-open:active),
+.cross-search-row:has(.row-open:active) {
+  background: var(--pressed);
 }
 .view-row .tree-name {
   grid-column: 2;
@@ -3215,12 +3306,6 @@ button.row-open:hover:not(:disabled) {
   margin-right: 4px;
 }
 
-.schema-trash-toggle.on,
-.schema-trash-toggle[aria-pressed='true'] {
-  background: var(--accent-soft);
-  color: var(--accent-text);
-  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
-}
 .schema-trash-badge:not([hidden]) {
   background: var(--warn-soft);
   color: var(--warn);

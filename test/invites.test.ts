@@ -110,10 +110,12 @@ test('email-bound preview is public, minimal and hash-only in storage and lists'
   assert.ok(!listed.includes(i.token) && !listed.includes(digest) && !listed.includes('token_hash'));
   const preview = await json(await f.request('/api' + i.api));
   assert.deepEqual(preview, {
-    workspace_name: 'Personal', workspace_slug: f.circle.workspace_slug, workspace_role: 'admin',
+    workspace_name: 'alice’s workspace', workspace_slug: f.circle.workspace_slug, workspace_role: 'admin',
+    invited_by: 'alice',
     circle_names: ['Family'], email_bound: true, state: 'active',
   });
   assert.deepEqual(await f.a(i.api), preview);
+  assert.doesNotMatch(JSON.stringify(preview), /@|example\.test/, 'the public preview never carries an address');
   for (const token of ['bad', 'z'.repeat(43)]) {
     await json(await f.request('/api/invites/' + token), 404);
     await f.assertJoinRedirect('/invite/' + token);
@@ -239,7 +241,7 @@ test('all chosen circles must still belong to the inviting workspace at redempti
 
 test('preview and accept identify the workspace by slug even when names collide', async () => {
   const f = await invitations();
-  const { workspace } = await f.a('/workspaces', 'POST', { name: 'Personal', slug: 'personal-two' }, 201);
+  const { workspace } = await f.a('/workspaces', 'POST', { name: 'alice’s workspace', slug: 'personal-two' }, 201);
   const first = await f.create();
   const second = await f.a('/workspaces/personal-two/invites', 'POST', {}, 201);
   const token = second.url.split('/').pop();

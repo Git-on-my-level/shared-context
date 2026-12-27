@@ -86,7 +86,7 @@ test('last signed-in workspace owner survives deletion, demotion and pending own
   assert.equal((await b(path)).members.length, 1);
 });
 
-test('pending circle members sign in without an extra Personal workspace', async () => {
+test('pending circle members sign in without an extra default workspace', async () => {
   const f = fixture();
   const a = f.api(await f.login());
   await a('/circles', 'POST', { name: 'Shared' }, 201);

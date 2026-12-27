@@ -1,5 +1,5 @@
 import { hash, random } from './crypto.ts';
-import { lockActiveCircle, lockCircleArchive, check, found, inviteInput, type Store, type User, type Workspace } from './model.ts';
+import { lockActiveCircle, lockCircleArchive, check, found, inviteInput, personName, type Store, type User, type Workspace } from './model.ts';
 import type { z } from 'zod';
 import { lockMembership } from './offboard.ts';
 
@@ -71,14 +71,17 @@ async function lookup(db: Store, token: string, lock = false) {
 
 export async function preview(db: Store, token: string) {
   const i = await lookup(db, token);
-  const [w] = await db.query<{ name: string; slug: string }>(
-    'SELECT name,slug FROM workspaces WHERE id=$1', [i.workspace_id]);
+  const [w] = await db.query<{ name: string; slug: string } & Pick<User, 'display_name' | 'email'>>(
+    `SELECT w.name,w.slug,u.display_name,u.email FROM workspaces w JOIN users u ON u.id=$2 WHERE w.id=$1`,
+    [i.workspace_id, i.created_by]);
   return {
     workspace_id: i.workspace_id,
     workspace_name: found(w).name,
     // Lets a client open exactly this workspace after joining instead of matching by name.
     workspace_slug: w.slug,
     workspace_role: i.workspace_role,
+    // Public, so this is a display name and never the inviter's full address.
+    invited_by: personName(w),
     circle_names: (await circles(db, i.workspace_id, i.circle_ids)).map(c => c.name),
     state: state(i),
     email_bound: i.email !== null,

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
 import { fixture, setup, origin, json } from './fixture.ts';
 
-test('any verified Google account signs up and owns one Personal workspace', async () => {
+test('any verified Google account signs up and owns one workspace named after them', async () => {
   const f = fixture();
   for (const allowed of ['someone@example.test', '', undefined]) {
     f.env.ALLOWED_EMAILS = allowed;
@@ -11,7 +11,7 @@ test('any verified Google account signs up and owns one Personal workspace', asy
     for (let visit = 0; visit < 2; visit++) {
       const stranger = f.api(await f.login(email));
       const { workspaces } = await stranger('/workspaces');
-      assert.deepEqual(workspaces.map((w: { name: string; role: string }) => [w.name, w.role]), [['Personal', 'owner']]);
+      assert.deepEqual(workspaces.map((w: { name: string; role: string }) => [w.name, w.role]), [[email.split('@')[0] + '’s workspace', 'owner']]);
       assert.deepEqual((await stranger('/circles')).circles, []);
     }
   }
@@ -90,7 +90,7 @@ test('OAuth registration, consent, PKCE S256 binding, one-time exchange and revo
   // The consent page keeps its own narrower CSP; the global HTML wrapper must not replace it.
   assert.match(consent.headers.get('content-security-policy')!, /^default-src 'none'; .*form-action 'self' https:\/\/client.test$/);
   const html = await consent.text();
-  assert.match(html, /Personal \/ Family/);
+  assert.match(html, /alice’s workspace \/ Family/);
   assert.match(html, /Another team \/ Family/);
   const post = (circle_id: string) =>
     request(path, {
