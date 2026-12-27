@@ -83,6 +83,8 @@ export type Workspace = {
   storage_limit_bytes: number;
   monthly_ops_limit: number;
   circles_count: number;
+  // Who shares this workspace with the caller. Null when it is the caller's own.
+  owner_name: string | null;
 };
 export const circleKey = z.string().min(1).max(127)
   .describe('Circle slug, workspace/slug, or id from discover.');
@@ -590,4 +592,9 @@ export function cleanText(raw: unknown, max = labelMax) {
     .trim()
     .slice(0, max)
     .trim();
+}
+// A name to show other people. Accounts without a Google name store their email as the display name,
+// so everything from the first @ is dropped and a full address never reaches another person.
+export function personName(user: Pick<User, 'display_name' | 'email'>) {
+  return cleanText(user.display_name).split('@')[0].trim() || user.email.split('@')[0];
 }

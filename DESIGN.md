@@ -12,7 +12,7 @@ Workspace membership is required for all circle access. Circles own their data a
 
 Removing a workspace member atomically removes their circle grants there, revokes their workspace tokens and pending invites, and deletes their webhooks there. Removing a circle member deletes their webhooks on that circle. Both operations prune the relevant circle grants from their tokens and revoke any circle token with an empty grant. Revoking a token deletes the webhooks created with it. Projections belong to circles and survive these operations.
 
-`POST /api/circles` accepts `workspace_slug` and defaults to the sole workspace for a user with one membership. With multiple memberships, pass `workspace_slug` or use `POST /api/workspaces/:slug/circles`. Bootstrap login and unscoped creation provision a personal workspace if none exists.
+`POST /api/circles` accepts `workspace_slug` and defaults to the sole workspace for a user with one membership. With multiple memberships, pass `workspace_slug` or use `POST /api/workspaces/:slug/circles`. Bootstrap login and unscoped creation provision a workspace named `<display name>’s workspace` if none exists. Only its name can change. A workspace slug is permanent, so links, `workspace/circle` references and connected agents survive every rename.
 
 `GET /invite/:token` serves the same SPA shell for every token without looking up the invite, setting cookies or redeeming it. The UI can fetch the public preview from `GET /api/invites/:token` and check sign-in separately through `GET /api/me`.
 
@@ -20,14 +20,16 @@ Removing a workspace member atomically removes their circle grants there, revoke
 
 The callback checks the email and revalidates under a row lock. Account creation, linking, grants and the use increment commit together. A weaker grant preserves existing permissions. Only the SHA-256 hash persists in `invites`. Creation returns `{invite, url}` once. Omit `email` for a shareable link. Invites default to a seven-day expiry. Email-bound invites and invites granting circle ownership or workspace ownership or admin access default to one use, and other invites default to unlimited uses. Explicit `max_uses` and `expires_in_days` override the defaults. An explicit null removes the corresponding limit.
 
+Two display fields say whose a workspace is. `owner_name` is the creator while they still own it, otherwise the longest-standing signed-in owner. It is null when that person is the caller. `invited_by` on the public preview names whoever created the invite. Both drop everything from the first `@`, so neither exposes a full email address.
+
 | Route | Methods |
 | --- | --- |
-| `/api/workspaces` | GET list with roles and counts, POST create |
+| `/api/workspaces` | GET list with roles, counts and `owner_name`, POST create |
 | `/api/workspaces/:slug` | PATCH name |
 | `/api/workspaces/:slug/members` | GET roster, POST email and role, PATCH role or DELETE by email in body or path |
 | `/api/workspaces/:slug/invites` | GET list, POST create with optional circle_ids, workspace_role and circle_role |
 | `/api/workspaces/:slug/invites/:id` | DELETE revoke |
-| `/api/invites/:token` | GET public preview with workspace name and slug, workspace role, state and email-bound flag |
+| `/api/invites/:token` | GET public preview with workspace name and slug, `invited_by`, circle names, workspace role, state and email-bound flag |
 | `/api/invites/:token/accept` | POST redeem with session, returns the workspace slug |
 | `/api/workspaces/:slug/circles` | GET visible circles, POST create |
 | `/api/workspaces/:slug/usage` | GET plan, storage, activity and breakdowns |

@@ -66,6 +66,7 @@ function append(node, children) {
 function icon(name, cls = 'ic') {
   const paths = {
     plus: 'M8 3.5v9M3.5 8h9',
+    archive: 'M2.5 3.5h11v3h-11zM3.5 6.5v6h9v-6M6.5 9h3',
     check: 'm3.5 8.5 3 3 6-7',
     copy: 'M5.5 5.5V3.5h7v7h-2M3.5 5.5h7v7h-7z',
     link: 'M7 9a2.5 2.5 0 0 0 3.5 0l2-2A2.5 2.5 0 0 0 9 3.5l-.7.7M9 7a2.5 2.5 0 0 0-3.5 0l-2 2A2.5 2.5 0 0 0 7 12.5l.7-.7',
@@ -84,6 +85,7 @@ function icon(name, cls = 'ic') {
     edit: 'M3.5 12.5h2l7-7-2-2-7 7zM9.5 4.5l2 2',
     alert: 'M8 2.5 14 13H2zM8 6.5v3M8 11.2v.1',
     grid: 'M3 3h4v4H3zM9 3h4v4H9zM3 9h4v4H3zM9 9h4v4H9z',
+    more: 'M3.5 8h.01M8 8h.01M12.5 8h.01',
     radar: 'M2.5 2.5h11v11h-11zM2.5 8.5h6v5M8.5 2.5v11M8.5 6h5',
   };
   return svg('svg', { class: cls, viewBox: '0 0 16 16', 'aria-hidden': 'true' }, svg('path', { d: paths[name] }));
@@ -103,6 +105,13 @@ function hue(text) {
 }
 function avatar(text, cls = '') {
   return h('span', { class: 'avatar ' + hue(text) + ' ' + cls, 'aria-hidden': 'true' }, initials(text));
+}
+// Colored by slug, which never changes, so a rename keeps the color and same-named workspaces differ.
+function wsAvatar(ws, cls = '') {
+  return h('span', { class: 'ws-avatar ' + cls + ' ' + hue(ws.slug), 'aria-hidden': 'true' }, initials(ws.name));
+}
+function wsLine(ws) {
+  return (ws.owner_name === null ? 'Yours' : 'Shared by ' + ws.owner_name) + ' · ' + plural(ws.circles_count, 'circle');
 }
 function pill(text, tone = '') {
   return h('span', { class: 'pill ' + tone }, text);
@@ -284,12 +293,12 @@ function copyButton(label, getValue, { primary = false, cls = '', announce = 'Co
 
 // A compact "Copy link" button that copies location.href. On a clipboard-blocked environment the
 // caller's fallbackSlot is filled with a selectable copy field; the live region announces either
-// outcome to assistive tech. Matches the existing secondary-sm button style.
-function copyLinkButton({ cls = '', label = 'Copy link', fallbackSlot } = {}) {
+// outcome to assistive tech.
+function copyLinkButton({ cls = 'sm', label = 'Copy link', fallbackSlot } = {}) {
   const live = h('span', { class: 'sr-only', role: 'status', 'aria-live': 'polite' });
   const b = h(
     'button',
-    { type: 'button', class: ['secondary', 'sm', 'copy-link-btn', cls].filter(Boolean).join(' ') },
+    { type: 'button', class: 'secondary copy-link-btn ' + cls },
     icon('link'),
     h('span', null, label),
     live,
@@ -339,18 +348,11 @@ function parseAttachmentFilename(disposition) {
   const simple = /filename="?([^";]+)"?/i.exec(disposition);
   return simple ? simple[1].trim() : null;
 }
-// Download the current circle as a JSON attachment. Uses the authenticated fetch so redirects to
+// Menu item that downloads the current circle as a JSON attachment. Uses the authenticated fetch so redirects to
 // sign-in do not navigate the app away: on an error the message goes to the caller's errorSlot or
 // a toast, and the button re-enables.
 function exportJsonButton(circle, { errorSlot, fetchImpl = fetch, createObjectUrl, revokeObjectUrl } = {}) {
-  const live = h('span', { class: 'sr-only', role: 'status', 'aria-live': 'polite' });
-  const b = h(
-    'button',
-    { type: 'button', class: 'secondary sm export-json-btn' },
-    icon('share'),
-    h('span', null, 'Export JSON'),
-    live,
-  );
+  const b = h('button', { type: 'button', role: 'menuitem', class: 'menu-item export-json-btn' }, icon('share'), h('span', null, 'Export JSON'));
   const make = createObjectUrl || ((blob) => URL.createObjectURL(blob));
   const revoke = revokeObjectUrl || ((url) => URL.revokeObjectURL(url));
   b.onclick = async () => {
@@ -376,7 +378,7 @@ function exportJsonButton(circle, { errorSlot, fetchImpl = fetch, createObjectUr
       document.body.append(anchor);
       anchor.click();
       anchor.remove();
-      live.textContent = 'Downloaded ' + filename;
+      toast('Downloaded ' + filename);
     } catch (e) {
       const message = e?.message || 'Could not export this circle';
       if (errorSlot) {
@@ -385,7 +387,6 @@ function exportJsonButton(circle, { errorSlot, fetchImpl = fetch, createObjectUr
       } else {
         toast(message, 'error');
       }
-      live.textContent = message;
     } finally {
       b.disabled = false;
       b.removeAttribute('aria-busy');
@@ -397,10 +398,10 @@ function exportJsonButton(circle, { errorSlot, fetchImpl = fetch, createObjectUr
 // Schema & trash panel for a circle: lists restorable trash items (table/column drops kept for
 // 30 days) and recent DDL commits. The 1-click Restore button appears only for owners/editors on
 // an unarchived circle; a successful restore refreshes the panel and notifies the parent view.
-function schemaTrashPanel(circle, { canWrite, archived = false, onReloaded, api: apiFn = api, preloaded = null } = {}) {
+function schemaTrashPanel(circle, { canWrite, archived = false, onReloaded, onClose, api: apiFn = api, preloaded = null } = {}) {
   const body = h('div', { class: 'schema-trash-body' }, skeleton(3, 'flat'));
   const panel = h('section', { class: 'card flush schema-trash' },
-    cardHead('Schema & trash', { pad: true, sub: 'Recent schema changes and items you can restore within 30 days.' }),
+    cardHead('Schema & trash', { pad: true, sub: 'Recent schema changes and items you can restore within 30 days.', actions: onClose ? [h('button', { type: 'button', class: 'icon-button sm', 'aria-label': 'Close Schema & Trash', onclick: onClose }, icon('x'))] : null }),
     body,
   );
   async function load(preloadedPromise) {
@@ -585,8 +586,9 @@ function renderSearchResults(results, data, { viewer } = {}) {
   for (const m of matches) {
     const openBtn = h(
       'button',
-      { type: 'button', class: 'link cross-search-open', dataset: { table: m.table || '' } },
+      { type: 'button', class: 'row-open cross-search-open', dataset: { table: m.table || '' } },
       h('span', { class: 'mono', title: m.table || '' }, m.table || ''),
+      icon('arrow', 'ic flip'),
     );
     openBtn.onclick = () => {
       if (viewer && viewer.open && m.table) viewer.open(m.table);
@@ -882,11 +884,11 @@ const NAV = [
 
 function renderChrome() {
   const ws = state.ws;
-  const wsAvatar = $('#ws-avatar');
-  wsAvatar.className = 'ws-avatar ' + hue(ws?.name || '');
-  wsAvatar.textContent = initials(ws?.name || '+');
+  const badge = $('#ws-avatar');
+  badge.className = 'ws-avatar ' + hue(ws?.slug || '');
+  badge.textContent = initials(ws?.name || '+');
   $('#ws-name').textContent = ws?.name || 'No workspace';
-  $('#ws-role').textContent = ws ? WS_ROLES[ws.role] + ' · ' + plural(ws.circles_count, 'circle') : 'Create one to start';
+  $('#ws-role').textContent = ws ? wsLine(ws) : 'Create one to start';
   $('#ws-button').title = ws?.name || '';
   const nav = $('#nav');
   const { view } = parseHash();
@@ -938,11 +940,59 @@ function renderSideCircles() {
   box.replaceChildren(head, list);
 }
 
+// Arrow keys for a menu. Each row is [item, ...extras]: Up and Down move between rows, Left and Right
+// between an item and its extras. Esc and Tab close the menu and return focus to its button.
+function menuKeys(rows, close) {
+  return (e) => {
+    const i = Math.max(0, rows.findIndex((row) => row.includes(document.activeElement)));
+    const at = Math.max(0, rows[i].indexOf(document.activeElement));
+    if (e.key === 'ArrowDown') rows[(i + 1) % rows.length][0].focus();
+    else if (e.key === 'ArrowUp') rows[(i - 1 + rows.length) % rows.length][0].focus();
+    else if (e.key === 'ArrowRight') rows[i][Math.min(at + 1, rows[i].length - 1)].focus();
+    else if (e.key === 'ArrowLeft') rows[i][Math.max(at - 1, 0)].focus();
+    else if (e.key === 'Home') rows[0][0].focus();
+    else if (e.key === 'End') rows.at(-1)[0].focus();
+    else if (e.key === 'Escape' || e.key === 'Tab') close(true);
+    else return;
+    e.preventDefault();
+  };
+}
+// Secondary actions behind one quiet button. Items are menu-item buttons, or null for a divider.
+function moreMenu(label, items) {
+  const button = h('button', { type: 'button', class: 'secondary more-button', 'aria-label': label, title: label, 'aria-haspopup': 'menu', 'aria-expanded': 'false' }, icon('more'));
+  const menu = h('div', { class: 'menu', role: 'menu', 'aria-label': label, hidden: true }, items.map((item) => item || h('hr')));
+  const root = h('div', { class: 'more' }, button, menu);
+  const outside = (e) => !root.contains(e.target) && close(false);
+  function close(refocus) {
+    menu.hidden = true;
+    button.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('pointerdown', outside);
+    if (refocus) button.focus();
+  }
+  const rows = items.filter(Boolean).map((item) => [item]);
+  const open = () => {
+    menu.hidden = false;
+    button.setAttribute('aria-expanded', 'true');
+    document.addEventListener('pointerdown', outside);
+    rows[0][0].focus();
+  };
+  button.onclick = () => (menu.hidden ? open() : close(true));
+  button.onkeydown = (e) => {
+    if (e.key !== 'ArrowDown' || !menu.hidden) return;
+    e.preventDefault();
+    open();
+  };
+  menu.onkeydown = menuKeys(rows, close);
+  // Close first, so an item that opens a dialog returns focus to the button afterwards.
+  menu.addEventListener('click', (e) => e.target.closest('.menu-item') && close(true), true);
+  return { root, button };
+}
+
 // Workspace switcher menu (Linear-style): roving focus with arrow keys, Esc returns focus.
 const wsButton = $('#ws-button');
 const wsMenu = $('#ws-menu');
 function openMenu() {
-  const items = [];
+  const rows = [];
   wsMenu.replaceChildren();
   wsMenu.append(h('div', { class: 'menu-label' }, 'Workspaces'));
   for (const w of state.workspaces) {
@@ -950,16 +1000,23 @@ function openMenu() {
     const item = h(
       'button',
       { type: 'button', role: 'menuitemradio', 'aria-checked': String(active), class: 'menu-item', title: w.name },
-      h('span', { class: 'ws-avatar xs ' + hue(w.name), 'aria-hidden': 'true' }, initials(w.name)),
-      h('span', { class: 'menu-text' }, h('span', { class: 'truncate' }, w.name), h('small', null, WS_ROLES[w.role] + ' · ' + plural(w.circles_count, 'circle'))),
+      wsAvatar(w, 'xs'),
+      h('span', { class: 'menu-text' }, h('span', { class: 'truncate' }, w.name), h('small', { class: 'truncate', title: wsLine(w) }, wsLine(w))),
       active ? icon('check', 'ic check') : h('span', { class: 'ic' }),
     );
     item.onclick = () => {
       closeMenu(false);
       setWorkspace(w);
     };
-    items.push(item);
-    wsMenu.append(item);
+    const row = [item];
+    if (w.role !== 'member') {
+      row.push(h('button', { type: 'button', role: 'menuitem', class: 'icon-button sm', 'aria-label': 'Rename ' + w.name, title: 'Rename', onclick: () => {
+        closeMenu(true);
+        renameWorkspace(w);
+      } }, icon('edit')));
+    }
+    rows.push(row);
+    wsMenu.append(h('div', { class: 'menu-row', role: 'none' }, row));
   }
   wsMenu.append(h('hr'));
   const create = h('button', { type: 'button', role: 'menuitem', class: 'menu-item' }, icon('plus'), h('span', null, 'New workspace'));
@@ -967,36 +1024,17 @@ function openMenu() {
     closeMenu(false);
     newWorkspace();
   };
-  items.push(create);
+  rows.push([create]);
   wsMenu.append(create);
-  if (isAdmin()) {
-    const rename = h('button', { type: 'button', role: 'menuitem', class: 'menu-item' }, icon('edit'), h('span', null, 'Rename workspace'));
-    rename.onclick = () => {
-      closeMenu(false);
-      renameWorkspace();
-    };
-    items.push(rename);
-    wsMenu.append(rename);
-  }
   wsMenu.append(h('hr'));
   const out = h('button', { type: 'button', role: 'menuitem', class: 'menu-item' }, avatar(state.user.email, 'xs'), h('span', { class: 'menu-text' }, h('span', null, 'Sign out'), h('small', { class: 'truncate' }, state.user.email)));
   out.onclick = () => signOut();
-  items.push(out);
+  rows.push([out]);
   wsMenu.append(out);
   wsMenu.hidden = false;
   wsButton.setAttribute('aria-expanded', 'true');
-  (items.find((i) => i.getAttribute('aria-checked') === 'true') || items[0]).focus();
-  wsMenu.onkeydown = (e) => {
-    const i = items.indexOf(document.activeElement);
-    if (e.key === 'ArrowDown') items[(i + 1) % items.length].focus();
-    else if (e.key === 'ArrowUp') items[(i - 1 + items.length) % items.length].focus();
-    else if (e.key === 'Home') items[0].focus();
-    else if (e.key === 'End') items.at(-1).focus();
-    else if (e.key === 'Escape') closeMenu(true);
-    else if (e.key === 'Tab') closeMenu(false);
-    else return;
-    e.preventDefault();
-  };
+  (rows.find(([item]) => item.getAttribute('aria-checked') === 'true') || rows[0])[0].focus();
+  wsMenu.onkeydown = menuKeys(rows, closeMenu);
 }
 function closeMenu(refocus) {
   if (wsMenu.hidden) return;
@@ -1058,21 +1096,25 @@ function newWorkspace() {
   });
 }
 
-function renameWorkspace() {
-  const ws = state.ws;
+function renameWorkspace(ws) {
   const name = input('name', { required: true, maxlength: 80, value: ws.name, autofocus: true });
   openModal({
     title: 'Rename workspace',
-    body: field('Workspace name', name),
+    body: field('Workspace name', name, 'Links and connected agents keep working.'),
     footer: footer('Cancel', 'Save'),
     size: 'sm',
     onSubmit: async (data) => {
-      await api('workspaces/' + enc(ws.slug), 'PATCH', { name: data.get('name').trim() });
-      await loadWorkspaces();
-      state.ws = state.workspaces.find((w) => w.id === ws.id) || state.ws;
+      const next = data.get('name').trim();
+      const changed = next !== ws.name;
+      if (changed) {
+        await api('workspaces/' + enc(ws.slug), 'PATCH', { name: next });
+        await loadWorkspaces();
+        state.ws = state.workspaces.find((w) => w.id === state.ws.id) || state.ws;
+      }
       modalBusy = false;
       closeModal();
-      renderChrome();
+      if (!changed) return;
+      toast('Renamed to ' + next);
       route();
     },
   });
@@ -1237,7 +1279,7 @@ async function editCircle(circle) {
   const desc = h('textarea', { name: 'description', maxlength: 4000, rows: 3, placeholder: 'e.g. Recipes, the weekly meal plan and the shopping list.' });
   desc.value = circle?.description || '';
   body.push(field('Purpose (optional)', desc, 'A sentence or two. Agents read it to decide what belongs here.'));
-  if (!circle) body.unshift(h('div', { class: 'context-chip' }, h('span', { class: 'ws-avatar xs ' + hue(state.ws.name), 'aria-hidden': 'true' }, initials(state.ws.name)), h('span', { class: 'truncate' }, 'In ' + state.ws.name)));
+  if (!circle) body.unshift(h('div', { class: 'context-chip' }, wsAvatar(state.ws, 'xs'), h('span', { class: 'truncate' }, 'In ' + state.ws.name)));
   openModal({
     title: circle ? 'Circle settings' : 'New circle',
     size: circle ? '' : 'md',
@@ -1292,17 +1334,27 @@ async function viewCircle(seq, r) {
     : null;
   const actions = [];
   if (c.role) actions.push(copyLinkButton({ cls: 'header-copy', fallbackSlot: copyLinkFallback }));
-  if (c.role) actions.push(exportJsonButton(c, { errorSlot: exportErrSlot }));
   if (manage && !archived) actions.push(h('button', { type: 'button', class: 'secondary', onclick: () => editCircle(c) }, icon('edit'), 'Settings'));
   let panelOpen = c.role && r.params?.get('panel') === 'ddl';
-  let ddlToggle = null;
-  let ddlBadge = null;
+  const setPanel = (open) => {
+    panelOpen = open;
+    updateHashParams({ panel: panelOpen ? 'ddl' : null });
+    renderPanel();
+  };
+  // Everything beyond Copy link and Settings lives in one More menu.
+  const menuItem = (label, iconName, onclick, ...extra) => h('button', { type: 'button', role: 'menuitem', class: 'menu-item', onclick }, icon(iconName), h('span', null, label), extra);
+  const lock = schemaLock(c, manage && !archived);
+  const items = [];
   const renderPanel = () => {
     if (!c.role) return;
     if (panelOpen) {
       const stp = schemaTrashPanel(c, {
         canWrite,
         archived,
+        onClose: () => {
+          setPanel(false);
+          more.button.focus();
+        },
         onReloaded: async () => {
           await refreshMe();
           await fetchWsCircles(true).catch(() => {});
@@ -1312,39 +1364,32 @@ async function viewCircle(seq, r) {
     } else {
       panelSlot.replaceChildren();
     }
-    if (ddlToggle) {
-      ddlToggle.setAttribute('aria-pressed', String(panelOpen));
-      ddlToggle.classList.toggle('on', panelOpen);
-    }
   };
   if (c.role) {
-    ddlBadge = h('span', { class: 'count schema-trash-badge', hidden: true });
-    ddlToggle = h(
-      'button',
-      { type: 'button', class: 'secondary schema-trash-toggle', 'aria-pressed': String(panelOpen) },
-      icon('lock'),
-      h('span', null, 'Schema & Trash'),
-      ddlBadge,
-    );
-    ddlToggle.onclick = () => {
-      panelOpen = !panelOpen;
-      updateHashParams({ panel: panelOpen ? 'ddl' : null });
-      renderPanel();
-    };
-    actions.push(ddlToggle);
+    const count = h('span', { class: 'count schema-trash-badge', hidden: true });
+    items.push(menuItem('Schema & Trash', 'trash', () => {
+      setPanel(true);
+      panelSlot.querySelector('button').focus();
+      panelSlot.scrollIntoView({ block: 'nearest' });
+    }, count));
     api('circles/' + enc(c.id || c.slug) + '/ddl')
       .then((data) => {
-        if (!ddlBadge?.isConnected) return;
         const n = Array.isArray(data?.trash) ? data.trash.length : 0;
         if (!n) return;
-        ddlBadge.hidden = false;
-        ddlBadge.textContent = nf.format(n);
+        count.hidden = false;
+        count.textContent = nf.format(n);
+        more.button.classList.add('has-trash');
+        more.button.title = 'More actions · ' + plural(n, 'item') + ' in trash';
+        more.button.setAttribute('aria-label', more.button.title);
       })
       .catch(() => {});
+    items.push(exportJsonButton(c, { errorSlot: exportErrSlot }));
   }
+  if (lock.item) items.push(lock.item);
   if (manage) {
     const label = archived ? 'Unarchive circle' : 'Archive circle';
-    actions.push(btn(label, () => openModal({
+    if (items.length) items.push(null);
+    items.push(menuItem(label, 'archive', () => openModal({
       title: label,
       body: [h('p', null, archived ? 'Restore writes and show this circle in default listings.' : 'Keep this circle readable and pause writes.')],
       footer: footer('Cancel', label),
@@ -1355,11 +1400,13 @@ async function viewCircle(seq, r) {
         closeModal();
         route();
       },
-    }), 'secondary'));
+    })));
   }
+  const more = moreMenu('More actions', items);
+  actions.push(more.root);
   const head = page(c.name, {
     eyebrow: back,
-    subtitle: h('span', { class: 'meta-line' }, h('span', { class: 'mono' }, c.slug), c.archived_at ? pill('Archived', 'outline') : null, c.role ? pill(CIRCLE_ROLES[c.role], c.role === 'owner' ? 'accent' : '') : pill('Workspace admin', 'outline'), schemaLock(c, manage && !c.archived_at)),
+    subtitle: h('span', { class: 'meta-line' }, h('span', { class: 'mono' }, c.slug), c.archived_at ? pill('Archived', 'outline') : null, c.role ? pill(CIRCLE_ROLES[c.role], c.role === 'owner' ? 'accent' : '') : pill('Workspace admin', 'outline'), lock.badge),
     actions,
   });
   // The purpose is one or two sentences, so it reads as the page's lede rather than a card.
@@ -1422,34 +1469,36 @@ async function viewCircle(seq, r) {
   membersCard.querySelector('.skeleton').replaceWith(list);
 }
 
-// Whether agents may change this circle's tables, with a one-click switch for people who manage it.
+// Agents can add tables by default, so the header says something only when the schema is locked.
+// People who manage the circle get a menu item, and the badge itself offers to unlock.
 function schemaLock(circle, canToggle) {
-  const root = h('span', { class: 'schema-lock' });
-  const status = h('span', { class: 'schema-status', role: 'status' });
-  const toggle = canToggle ? btn('', null, 'secondary sm') : null;
-  const paint = () => {
-    const open = circle.allow_agent_ddl;
-    const chip = pill(open ? 'Agents can add tables' : 'Schema locked', 'outline');
-    if (!open) chip.prepend(icon('lock'));
-    status.replaceChildren(chip);
-    if (toggle) toggle.textContent = open ? 'Lock schema' : 'Unlock schema';
+  const badge = h('span', { class: 'schema-lock' });
+  const label = h('span');
+  const save = async (open) => {
+    const { circle: saved } = await api('circles/' + enc(circle.id), 'PATCH', { allow_agent_ddl: open });
+    circle.allow_agent_ddl = saved.allow_agent_ddl;
+    paint();
+    toast(saved.allow_agent_ddl ? 'Schema unlocked. Agents can add tables.' : 'Schema locked');
   };
-  if (toggle)
-    toggle.onclick = async () => {
-      toggle.disabled = true;
-      try {
-        const { circle: saved } = await api('circles/' + enc(circle.id), 'PATCH', { allow_agent_ddl: !circle.allow_agent_ddl });
-        circle.allow_agent_ddl = saved.allow_agent_ddl;
-        paint();
-      } catch (e) {
-        fail(e);
-      } finally {
-        toggle.disabled = false;
-      }
-    };
+  const item = canToggle
+    ? h('button', { type: 'button', role: 'menuitem', class: 'menu-item', onclick: () => save(!circle.allow_agent_ddl).catch(fail) }, icon('lock'), label)
+    : null;
+  const unlock = () =>
+    confirmModal({
+      title: 'Unlock schema?',
+      text: 'Agents with write access can add and change tables in ' + circle.name + '.',
+      action: 'Unlock schema',
+      danger: false,
+      work: () => save(true),
+    });
+  const paint = () => {
+    label.textContent = circle.allow_agent_ddl ? 'Lock schema' : 'Unlock schema';
+    if (circle.allow_agent_ddl) badge.replaceChildren();
+    else if (canToggle) badge.replaceChildren(h('button', { type: 'button', class: 'pill outline', title: 'Unlock schema', onclick: unlock }, icon('lock'), 'Schema locked'));
+    else badge.replaceChildren(h('span', { class: 'pill outline', title: 'Agents can’t change tables here' }, icon('lock'), 'Schema locked'));
+  };
   paint();
-  append(root, [status, toggle]);
-  return root;
+  return { badge, item };
 }
 
 function loadCircleProjections(circle, slot, seq) {
@@ -1595,7 +1644,7 @@ function addCircleMember(circle) {
   role.onchange = () => (hint.textContent = CIRCLE_ROLE_HINT[role.value]);
   openModal({
     title: 'Add to ' + circle.name,
-    body: [field('Google account email', email, 'They get access the next time they sign in.'), field('Role', role, hint)],
+    body: [field('Google account email', email, 'They get access the next time they sign in.'), field('Role', role, hint), h('p', { class: 'note' }, 'They also join ' + state.ws.name + ', but see only circles they’re added to.')],
     footer: footer('Cancel', 'Add member'),
     onSubmit: async (data) => {
       await api('circles/' + enc(circle.id) + '/members', 'POST', Object.fromEntries(data));
@@ -1860,7 +1909,7 @@ async function inviteModal(preset = {}) {
   openModal({
     title: 'Invite people',
     size: 'md',
-    body: [h('div', { class: 'context-chip' }, h('span', { class: 'ws-avatar xs ' + hue(ws.name), 'aria-hidden': 'true' }, initials(ws.name)), h('span', { class: 'truncate' }, ws.name)), seg, emailField, field('Workspace role', wsRole, wsHint), circleBlock, limits],
+    body: [h('div', { class: 'context-chip' }, wsAvatar(ws, 'xs'), h('span', { class: 'truncate' }, ws.name)), seg, emailField, field('Workspace role', wsRole, wsHint), circleBlock, limits],
     footer: [btn('Cancel', () => closeModal(), 'secondary'), submit],
     onSubmit: async (data) => {
       const emailMode = data.get('mode') === 'email';
@@ -2073,13 +2122,18 @@ function inlineBar(value, max, label) {
   if (label) s.append(svg('title', {}, label));
   return s;
 }
-function table(columns, rows, caption) {
+// rowLink marks a table whose first cell links somewhere; a click anywhere on the row follows that link.
+function table(columns, rows, caption, { rowLink = false } = {}) {
   const t = h('table', { class: 'data' }, h('caption', { class: 'sr-only' }, caption));
   const thead = h('thead', null, h('tr', null, columns.map((c) => h('th', { scope: 'col', class: c.num ? 'num' : '' }, c.label))));
   const tbody = h('tbody');
-  for (const r of rows) tbody.append(h('tr', null, columns.map((c, i) => (i === 0 ? h('th', { scope: 'row' }, c.cell(r)) : h('td', { class: c.num ? 'num' : '' }, c.cell(r))))));
+  for (const r of rows) tbody.append(h('tr', { class: rowLink ? 'row-link' : null, onclick: rowLink ? followRowLink : null }, columns.map((c, i) => (i === 0 ? h('th', { scope: 'row' }, c.cell(r)) : h('td', { class: c.num ? 'num' : '' }, c.cell(r))))));
   t.append(thead, tbody);
   return h('div', { class: 'table-wrap', tabindex: '0', role: 'region', 'aria-label': caption }, t);
+}
+function followRowLink(e) {
+  // The link handles its own clicks, and dragging to select text is not a click on the row.
+  if (!e.target.closest('a') && getSelection().isCollapsed) e.currentTarget.querySelector('a').click();
 }
 function circleTable(u) {
   const rows = [...u.by_circle].sort((a, b) => b.storage_bytes - a.storage_bytes || b.api_calls + b.mcp_calls - a.api_calls - a.mcp_calls);
@@ -2102,6 +2156,7 @@ function circleTable(u) {
       ],
       rows,
       'Storage and 30-day activity by circle',
+      { rowLink: true },
     ),
   );
   return section;
@@ -2527,7 +2582,7 @@ function relationViewer(circle, { onOpen, onClose } = {}) {
     const range = h('span', { class: 'muted small', role: 'status' });
     const previous = btn('Previous', null, 'secondary sm', { disabled: true });
     const next = btn('Next', null, 'secondary sm', { disabled: true });
-    const viewerCopy = copyLinkButton({ cls: 'viewer-copy' });
+    const viewerCopy = copyLinkButton({ cls: 'sm viewer-copy' });
     const panel = h(
       'section',
       { class: 'viewer', tabindex: '-1', 'aria-label': 'Rows in ' + name },
@@ -2567,7 +2622,9 @@ function relationViewer(circle, { onOpen, onClose } = {}) {
     load([0]).then(() => panel.isConnected && panel.scrollIntoView({ block: 'nearest' }));
     onOpen?.(name);
   }
-  return { slot, open, close, current: () => openName };
+  // Rows are disclosures: a second click on the open one closes it.
+  const toggle = (name) => (name === openName ? close(name) : open(name));
+  return { slot, open, toggle, close, current: () => openName };
 }
 /* Circle drill-down: the same abstract shapes for one circle. */
 function stat(label, value, tone = '') {
@@ -2591,7 +2648,7 @@ function circleShapeCard(c, viewer, { openOnLoad } = {}) {
         stat('Commits this week', num(s.commits_7d)),
         stat('Overdue for review', num(overdue), overdue ? 'warn' : ''),
       );
-      card.querySelector('.skeleton').replaceWith(h('div', { class: 'shape-body' }, stats, s.activity ? h('div', { class: 'rw-head' }, rwLegend(s.activity)) : null, circleChildren(s, sharedViewer.open), sharedViewer.slot, h('h3', { class: 'section-label' }, 'Recent commits'), pulseList(pulse, false)));
+      card.querySelector('.skeleton').replaceWith(h('div', { class: 'shape-body' }, stats, s.activity ? h('div', { class: 'rw-head' }, rwLegend(s.activity)) : null, circleChildren(s, sharedViewer.toggle), sharedViewer.slot, h('h3', { class: 'section-label' }, 'Recent commits'), pulseList(pulse, false)));
       if (openOnLoad && sharedViewer.current?.() !== openOnLoad) sharedViewer.open(openOnLoad);
     })
     .catch((e) => card.isConnected && card.querySelector('.skeleton')?.replaceWith(h('p', { class: 'muted pad-block' }, e.message)));
@@ -3152,6 +3209,16 @@ function mintToken() {
 
 /* ---------- invite landing (/invite/:token) ---------- */
 
+// An invite to one circle is about that circle; otherwise it is about the workspace.
+const inviteTarget = (preview) => (preview.circle_names.length === 1 ? preview.circle_names[0] : preview.workspace_name);
+function inviteHero(preview) {
+  const single = preview.circle_names.length === 1;
+  return h('div', { class: 'invite-hero' },
+    wsAvatar({ slug: preview.workspace_slug, name: preview.workspace_name }, 'xl'),
+    h('p', { class: 'eyebrow' }, preview.invited_by + (single ? ' invited you to' : ' invited you to join')),
+    h('h1', null, inviteTarget(preview)),
+    single ? h('p', { class: 'lede' }, 'in ' + preview.workspace_name) : null);
+}
 async function renderInvite(token) {
   const root = $('#invite');
   showOnly('invite');
@@ -3169,10 +3236,10 @@ async function renderInvite(token) {
     return inviteState(card, 'error', { message: e.message, retry: () => renderInvite(token) });
   }
   if (preview.state !== 'active') return inviteState(card, preview.state, { preview, me });
-  document.title = 'Join ' + preview.workspace_name + ' · Shared Context';
+  document.title = 'Join ' + inviteTarget(preview) + ' · Shared Context';
   const parts = [
-    h('div', { class: 'invite-hero' }, h('span', { class: 'ws-avatar xl ' + hue(preview.workspace_name), 'aria-hidden': 'true' }, initials(preview.workspace_name)), h('p', { class: 'eyebrow' }, 'You’re invited to join'), h('h1', null, preview.workspace_name)),
-    h('ul', { class: 'invite-facts' }, h('li', null, h('span', null, 'Role'), h('strong', null, WS_ROLES[preview.workspace_role])), preview.circle_names.length ? h('li', null, h('span', null, preview.circle_names.length === 1 ? 'Circle' : 'Circles'), h('span', { class: 'chips' }, preview.circle_names.map((n) => h('span', { class: 'chip', title: n }, n)))) : null),
+    inviteHero(preview),
+    h('ul', { class: 'invite-facts' }, h('li', null, h('span', null, 'Role'), h('strong', null, WS_ROLES[preview.workspace_role])), preview.circle_names.length > 1 ? h('li', null, h('span', null, 'Circles'), h('span', { class: 'chips' }, preview.circle_names.map((n) => h('span', { class: 'chip', title: n }, n)))) : null),
   ];
   if (preview.email_bound) parts.push(h('p', { class: 'note center' }, icon('lock'), 'This invite works with one specific Google account.'));
   const actions = h('div', { class: 'invite-actions' });

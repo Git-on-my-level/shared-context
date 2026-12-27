@@ -316,7 +316,7 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
       }
       const account = await db.login(
         { email, display_name: u.name || email, avatar_url: u.picture ?? null });
-      // Pending memberships are linked by login, so only someone with no workspace gets a Personal one.
+      // Pending memberships are linked by login, so only someone with no workspace gets a default one.
       if (!invite) await primaryWorkspace(db, account);
       return account;
     });

@@ -1,4 +1,4 @@
-import { Problem, check, found, slug, type Store, type User, type Workspace } from './model.ts';
+import { Problem, check, found, personName, slug, type Store, type User, type Workspace } from './model.ts';
 
 export function makeSlug(name: string, fallback: string) {
   return slug.parse(
@@ -39,19 +39,29 @@ export async function primaryMembership(db: Store, user: User) {
   return row;
 }
 
-export function workspaces(db: Store, user: User, key?: string) {
-  return db.query<Workspace>(
+export async function workspaces(db: Store, user: User, key?: string): Promise<Workspace[]> {
+  // The owner shown to others is the creator while they still own it, else the longest-standing signed-in owner.
+  const rows = await db.query<Omit<Workspace, 'owner_name'> & { owner_display: string | null; owner_email: string }>(
     `SELECT w.id,w.slug,w.name,w.plan,w.storage_limit_bytes::float8 AS storage_limit_bytes,
       w.monthly_ops_limit::float8 AS monthly_ops_limit,m.role,
       (SELECT count(*)::int FROM circles c WHERE c.workspace_id=w.id AND c.archived_at IS NULL
         AND (m.role IN ('owner','admin') OR EXISTS (
           SELECT 1 FROM circle_members cm WHERE cm.circle_id=c.id AND cm.user_id=m.user_id
-        ))) circles_count
+        ))) circles_count,
+      o.display_name AS owner_display,o.email AS owner_email
     FROM workspaces w JOIN workspace_members m ON m.workspace_id=w.id
+    LEFT JOIN users o ON o.id<>m.user_id AND o.id=(
+      SELECT s.user_id FROM workspace_members s JOIN workspaces sw ON sw.id=s.workspace_id
+      WHERE s.workspace_id=w.id AND s.role='owner' AND s.user_id IS NOT NULL
+      ORDER BY CASE WHEN s.user_id=sw.created_by THEN 0 ELSE 1 END,s.created_at,s.email LIMIT 1)
     WHERE m.user_id=$1 AND ($2::text IS NULL OR w.slug=$2)
     ${priority}`,
     [user.id, key ?? null],
   );
+  return rows.map(({ owner_display, owner_email, ...w }) => ({
+    ...w,
+    owner_name: owner_display === null ? null : personName({ display_name: owner_display, email: owner_email }),
+  }));
 }
 
 export async function workspace(db: Store, user: User, key: string, manage = true) {
@@ -74,8 +84,11 @@ export async function createWorkspace(db: Store, user: User, name: string, key?:
   return found((await workspaces(db, user, handle))[0]);
 }
 
+// 60 characters of name plus the suffix always fit the 80-character limit. Migration 018 uses the same rule.
+const defaultName = (user: User) => personName(user).slice(0, 60).trim() + '’s workspace';
+
 export async function primaryWorkspace(db: Store, user: User) {
   await db.query('SELECT id FROM users WHERE id=$1 FOR UPDATE', [user.id]);
   return (await primaryMembership(db, user)) ??
-    createWorkspace(db, user, 'Personal', 'personal-' + crypto.randomUUID());
+    createWorkspace(db, user, defaultName(user), 'personal-' + crypto.randomUUID());
 }
