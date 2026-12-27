@@ -27,6 +27,17 @@ async function rawMcp(
   });
 }
 
+test('MCP startup responses stay within their UTF-8 byte budgets', async () => {
+  const f = await setup();
+  for (const [method, budget] of [['initialize', 1200], ['tools/list', 13500]] as const) {
+    const response = await f.rpc(f.token.token, method);
+    const body = await response.text();
+    assert.ok(JSON.parse(body).result, method);
+    const bytes = Buffer.byteLength(body);
+    assert.ok(bytes <= budget, method + ' used ' + bytes + ' bytes (budget ' + budget + ')');
+  }
+});
+
 test('Streamable HTTP lifecycle negotiates versions, accepts notifications and advertises only tools', async () => {
   const f = await setup();
   const init = await json(

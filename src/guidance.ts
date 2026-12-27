@@ -1,9 +1,15 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-27.1',
+    date: '2026-12-27',
+    title: 'Compact MCP guidance',
+    summary: 'Initialize and discover show the latest three guidance titles. Discover keeps version, date and summary for each entry. See /agents.md for full release notes and tool recipes. Tool inputs are unchanged.',
+  },
+  {
     version: '2026-12-26.4',
     date: '2026-12-26',
-    title: 'Admin agent scope, automatic email invites, and unlocked DDL by default',
+    title: 'Admin scope, invite emails and DDL defaults',
     summary: 'Workspace owners/admins and circle owners can grant an opt-in admin scope (["read","write","admin"]) to trusted agents. Admin-scoped tokens unlock the admin tool to mint 10-minute read/write setup codes for other agents (never admin), list/revoke non-admin tokens, toggle allow_agent_ddl, archive/unarchive circles, and approve/decline workspace proposals. New circles start with allow_agent_ddl unlocked (locking is opt-in), and email-bound workspace invites send transactional invite emails automatically when Email Sending is configured.',
   },
   {
@@ -54,15 +60,10 @@ const entries = [
     title: 'Webhook delivery deadline and header validation',
     summary: 'Webhook attempts share a 25-second delivery budget. Auth headers reject reserved Content-Encoding and Expect names and values with leading or trailing whitespace. If a stored header becomes unreadable after key rotation, re-register with an explicit auth_header or null.',
   },
-  {
-    version: '2026-12-23.2',
-    date: '2026-12-23',
-    title: 'Webhook authentication and retries',
-    summary: 'Signed circle webhooks can send an optional sealed auth_header such as Authorization. Transient delivery failures get up to three attempts with the same delivery ID. The agent guide shows how to poll from scheduled runs or receive a signed webhook.',
-  },
 ] as const;
 
 export const guidanceChangelog = entries.map(({ version, date, summary }) => ({ version, date, summary }));
+export const compactChangelog = guidanceChangelog.slice(0, 3);
 export const guidanceVersion = entries[0].version;
 
 export function guidanceReminder(origin?: string) {

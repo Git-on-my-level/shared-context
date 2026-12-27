@@ -87,7 +87,7 @@ export type Workspace = {
   owner_name: string | null;
 };
 export const circleKey = z.string().min(1).max(127)
-  .describe('Circle slug, workspace/slug, or id from discover.');
+  .describe('slug, workspace/slug or id');
 const selector = { circle: circleKey.optional() };
 export const circleNotFound = 'Circle not found or inaccessible. Use the circle slug, workspace/slug, or id from discover.';
 export function foundCircle<T>(value: T | undefined): T {
@@ -193,11 +193,11 @@ export type ExpectedHead = z.infer<typeof expectedHead>;
 export const commit = z.strictObject({
   ...selector,
   message: z.string().trim().min(1).max(500).describe('Required commit message'),
-  sql: sql.optional().describe('SQL batch. Supply either sql or statements.'),
-  params: sqlParams.describe('Values for a single-statement sql'),
+  sql: sql.optional().describe('Batch or use statements'),
+  params: sqlParams.describe('Single statement only'),
   statements: z.array(z.strictObject({ sql, params: sqlParams })).min(1).max(250)
     .refine((list) => list.reduce((n, s) => n + s.sql.trim().length, 0) <= maxSql, 'SQL must be at most 250,000 characters in total')
-    .optional().describe('Use instead of sql and params to bind params per statement. Each entry holds one SQL statement.'),
+    .optional().describe('One statement per entry instead of sql and params'),
   expected_head: expectedHead.optional(),
   agent_label: z.string().max(200).optional(),
   dry_run: z.boolean().optional(),
