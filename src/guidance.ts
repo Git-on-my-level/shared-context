@@ -63,7 +63,7 @@ const entries = [
 ] as const;
 
 export const guidanceChangelog = entries.map(({ version, date, summary }) => ({ version, date, summary }));
-export const compactChangelog = entries.slice(0, 3).map(({ version, date, title }) => ({ version, date, summary: title }));
+export const compactChangelog = guidanceChangelog.slice(0, 3);
 export const guidanceVersion = entries[0].version;
 
 export function guidanceReminder(origin?: string) {
@@ -73,7 +73,7 @@ export function guidanceReminder(origin?: string) {
 
 export function renderGuidance(origin?: string, { compact = false } = {}) {
   const changes = compact
-    ? compactChangelog.map(({ version, summary }) => '- ' + version + ' — ' + summary)
+    ? entries.slice(0, 3).map(({ version, title }) => '- ' + version + ' — ' + title)
     : guidanceChangelog.map(({ version, date, summary }) => '- ' + version + ' (' + date + ') — ' + summary);
   return [
     'guidance_version: ' + guidanceVersion,

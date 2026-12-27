@@ -21,21 +21,18 @@ test('public docs, MCP initialize and MCP and REST discover publish the same cur
   assert.equal(guidanceChangelog[0].version, guidanceVersion);
   const dates = guidanceChangelog.map(({ date }) => date);
   assert.deepEqual(dates, dates.toSorted().reverse());
-  const compact = discover.result.structuredContent.guidance_changelog as { version: string; date: string; summary: string }[];
-  assert.deepEqual(compact.map(({ version, date }) => ({ version, date })),
-    guidanceChangelog.slice(0, 3).map(({ version, date }) => ({ version, date })));
-  const titles = compact.map(({ version, summary }) => '- ' + version + ' — ' + summary).join('\n');
+  const expectedRecent = guidanceChangelog.slice(0, 3);
   for (const response of [discover.result.structuredContent, JSON.parse(discoverJson.result.content[0].text), rest, session]) {
     assert.equal(response.guidance_version, guidanceVersion);
-    assert.deepEqual(response.guidance_changelog, compact);
+    assert.deepEqual(response.guidance_changelog, expectedRecent);
     assert.ok(response.guidance.endsWith(relativeReminder));
   }
   const indexText: string = discover.result.content[0].text;
   assert.deepEqual(indexText.match(/^guidance_version: .+$/gm), ['guidance_version: ' + guidanceVersion]);
   assert.ok(indexText.split('\n').includes(relativeReminder));
-  assert.equal(changelogEntries(indexText), titles);
-  const indexEntries = [...(changelogEntries(indexText) ?? '').matchAll(/^- (.+) — (.+)$/gm)];
-  assert.deepEqual(indexEntries.map(([, version]) => version), guidanceChangelog.slice(0, 3).map(({ version }) => version));
+  const titles = changelogEntries(indexText);
+  const indexEntries = [...(titles ?? '').matchAll(/^- (.+) — (.+)$/gm)];
+  assert.deepEqual(indexEntries.map(([, version]) => version), expectedRecent.map(({ version }) => version));
   assert.ok(indexEntries.every(([line]) => Buffer.byteLength(line) <= 100));
   assert.match(indexText, /guidance_changelog.*structuredContent.*format "json"/);
   assert.ok(Buffer.byteLength(JSON.stringify(discover)) <= 32 * 1024);
