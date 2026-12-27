@@ -95,20 +95,21 @@ function seenBy(c: Ctx, clientInfo?: unknown): Seen {
   const version = cleanText(info.version, 20);
   return { host: host || undefined, client: name ? (version ? name + ' ' + version : name) : undefined };
 }
-export async function bearer(c: Ctx, db: Store, clientInfo?: unknown, lockCreator = false): Promise<Principal> {
+export async function bearer(c: Ctx, db: Store, clientInfo?: unknown, lockToken = false): Promise<Principal> {
   const value = agentBearer(c);
   const invalid = 'Invalid or expired bearer token';
   check(value, 401, invalid);
   const digest = await hash(value);
-  // Webhook creation must take the membership lock before authenticate updates the token row.
-  if (lockCreator) {
+  // Take the membership lock before the token lock for subscriptions and grant changes.
+  if (lockToken) {
     const [creator] = await db.query<{ email: string }>(
       'SELECT u.email FROM agent_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=$1',
       [digest],
     );
     if (creator) await lockMembership(db, creator.email);
   }
-  const agent = await db.authenticate(digest, seenBy(c, clientInfo));
+  const seen = seenBy(c, clientInfo);
+  const agent = await db.authenticate(digest, seen, lockToken);
   if (!agent || agent.revoked_at || (agent.expires_at && !(Date.parse(agent.expires_at) > Date.now()))) {
     const [dead] = agent ? [{ code: agent.revoked_at ? 'token_revoked' : 'token_expired' }] : await db.query<{ code: string | null }>(
       `SELECT CASE WHEN revoked_at IS NOT NULL THEN 'token_revoked'
@@ -122,7 +123,10 @@ export async function bearer(c: Ctx, db: Store, clientInfo?: unknown, lockCreato
   const account = await db.user(agent.user_id);
   check(account, 401, 'User unavailable');
   const { session_epoch: _, ...user } = account;
-  return { user, agent };
+  // Origin preflight authenticates before the request's usage object exists.
+  const { seen_due, ...token } = agent;
+  if (c.var.usage) c.var.usage.seen = seen_due ? { hash: digest, ...seen } : undefined;
+  return { user, agent: token };
 }
 // Shared by bearer tokens and bootstrap codes: a human may only delegate live circle access.
 export async function authorizeGrant(db: Store, p: Principal, input: TokenInput) {

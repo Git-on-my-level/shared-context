@@ -275,15 +275,23 @@ export function mcp(app: Hono<Bindings>) {
         ? meta['io.modelcontextprotocol/protocolVersion'] : undefined;
       modern ||= request?.method === 'server/discover' || typeof bodyVersion === 'string' || (!!version && !versions.includes(version));
       const args = request?.params?.arguments;
+      const name = request?.params?.name;
+      const action = typeof args === 'object' && args !== null && 'action' in args ? args.action : undefined;
       const readOnly = request?.method === 'events/poll' || request?.method === 'events/list' ||
-        request?.method === 'server/discover' ||
+        request?.method === 'server/discover' || request?.method === 'initialize' ||
+        request?.method === 'ping' || request?.method === 'tools/list' ||
         (request?.method === 'tools/call' && (
-          request.params?.name === 'query' ||
-          request.params?.name === 'changes' ||
-          (request.params?.name === 'admin' && typeof args === 'object' && args !== null && 'action' in args && args.action === 'list_tokens')
+          name === 'query' || name === 'changes' || name === 'discover' ||
+          (name === 'admin' && action === 'list_tokens') ||
+          (name === 'history' && (action === 'log' || action === 'diff' || action === 'blame' || action === 'trash')) ||
+          // files.list sweeps expired pending uploads.
+          (name === 'files' && action === 'get_download_url') ||
+          ((name === 'proposals' || name === 'projections' || name === 'webhooks') && action === 'list')
         ));
       const makeWebhook = request?.method === 'tools/call' && request.params?.name === 'webhooks' &&
         typeof args === 'object' && args !== null && 'action' in args && args.action === 'create';
+      const lockToken = makeWebhook || request?.method === 'events/subscribe' ||
+        (request?.method === 'tools/call' && name === 'admin' && !readOnly);
       const outbox: CommitEvent[] = [];
       const refreshCircles: string[]=[];
       // The draft and final webhook profiles have different delivery IDs and error codes.
@@ -297,7 +305,7 @@ export function mcp(app: Hono<Bindings>) {
         outbox.length = 0;
         refreshCircles.length = 0;
         const p = await bearer(c, db, request?.method === 'initialize' ? request.params?.clientInfo :
-          modern && typeof meta === 'object' && meta !== null && 'io.modelcontextprotocol/clientInfo' in meta ? meta['io.modelcontextprotocol/clientInfo'] : undefined, makeWebhook || request?.method==='events/subscribe');
+          modern && typeof meta === 'object' && meta !== null && 'io.modelcontextprotocol/clientInfo' in meta ? meta['io.modelcontextprotocol/clientInfo'] : undefined, lockToken);
         principal = p;
         if (body === undefined) return failure(null, -32700, 'Parse error');
         if (!request)
@@ -396,7 +404,7 @@ export function mcp(app: Hono<Bindings>) {
             return failure(id, -32601, 'Method not found');
         }
       }, readOnly);
-      scheduleUsage(c, principal);
+      await scheduleUsage(c, principal);
       // Only after the transaction committed, and never on the response path.
       scheduleWebhooks(c, outbox);
       if(c.var.eventTransport&&refreshCircles.length){

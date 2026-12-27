@@ -373,6 +373,7 @@ export function local(legacy = false) {
       sql.exec(`ATTACH DATABASE ':memory:' AS "${params[1]}"`);
       return [];
     }
+    if (s.startsWith("SELECT pg_catalog.set_config('search_path'")) return [];
     if (s.startsWith('SELECT set_config')) {
       if (s.includes('commit_id')) [cid, revision] = params as string[];
       for (const [i, [, name]] of [...s.matchAll(/set_config\('([\w.]+)',\$\d/g)].entries())
@@ -482,6 +483,7 @@ export function local(legacy = false) {
       // Array overlap (a && $n::text[]) over JSON-encoded arrays.
       .replaceAll(/(\w+) && (\$\d+)::text\[\]/g, 'EXISTS (SELECT 1 FROM json_each($1) a JOIN json_each($2) b ON a.value=b.value)')
       .replaceAll(/=ANY\((\$\d+)::\w+\[\]\)/g, ' IN (SELECT value FROM json_each($1))')
+      .replaceAll("now() - interval '5 minutes'", "strftime('%Y-%m-%dT%H:%M:%fZ',now(),'-5 minutes')")
       .replaceAll(/DEFAULT now \( \)/gi, 'DEFAULT (now())')
       .replaceAll(/DEFAULT (current_setting \( '[\w.]+' (?:, \w+ )?\))/gi, 'DEFAULT ($1)')
       .replaceAll("nextval('public.sc_commit_seq_tmp')", "NULL")

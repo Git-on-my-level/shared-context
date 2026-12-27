@@ -1,4 +1,4 @@
-import type { Database, Store, Query, User, Token, Circle, Code, ClientInfo } from './model.ts';
+import type { Database, Store, Query, User, Token, Circle, Code, ClientInfo, Seen } from './model.ts';
 export interface SqlConnection {
   connect(): Promise<unknown>;
   query(sql: string, params?: unknown[]): Promise<{ rows: Record<string, unknown>[]; rowCount?: number | null }>;
@@ -7,17 +7,23 @@ export interface SqlConnection {
 
 // Client is request-local. Interactive transactions keep authorization, locks,
 // snapshots, metadata and batch writes on one connection until commit.
-export function postgres(open: () => SqlConnection): Database {
+export function postgres(open: () => SqlConnection, { simpleQuery = false } = {}): Database {
   return {
     async transaction(fn, readOnly = false) {
       const client = open();
       let began = false;
       try {
         await client.connect();
-        await client.query(readOnly ? 'BEGIN TRANSACTION READ ONLY' : 'BEGIN');
-        began = true;
-        await client.query('SET LOCAL search_path = public');
-        await client.query('SET LOCAL standard_conforming_strings = on');
+        const begin = readOnly ? 'BEGIN TRANSACTION READ ONLY' : 'BEGIN';
+        if (simpleQuery) {
+          // Neon sends parameterless text via the simple protocol. Ignore the array of command results.
+          began = true; // A later SET could fail after BEGIN succeeded.
+          await client.query(begin + '; SET LOCAL search_path = public; SET LOCAL standard_conforming_strings = on');
+        } else {
+          await client.query(begin);
+          began = true;
+          await client.query("SELECT pg_catalog.set_config('search_path','public',true), pg_catalog.set_config('standard_conforming_strings','on',true)");
+        }
         const query: Query = async <T>(sql: string, params?: unknown[], count?: (rowCount: number) => void) => {
           const result = await client.query(sql, params);
           count?.(result.rowCount ?? 0);
@@ -38,6 +44,21 @@ export function postgres(open: () => SqlConnection): Database {
 
 const tokenFields =
   'id,user_id,label,token_prefix,allowed_circle_ids,workspace_id,scopes,expires_at,revoked_at,last_used_at,last_host,last_client,created_at';
+const liveToken = 'token_hash=$1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>now())';
+const seenDue = `(last_used_at IS NULL OR last_used_at < now() - interval '5 minutes'
+  OR ($2::text IS NOT NULL AND last_host IS DISTINCT FROM $2)
+  OR ($3::text IS NOT NULL AND last_client IS DISTINCT FROM $3))`;
+
+// Recheck the same credential and debounce under the update lock, including after a rotation.
+export async function recordTokenSeen(query: Query, hash: string, seen: Seen) {
+  const [token] = await query<Token>(
+    `UPDATE agent_tokens SET last_used_at=now(),last_host=COALESCE($2,last_host),last_client=COALESCE($3,last_client)
+     WHERE ${liveToken} AND ${seenDue} RETURNING ${tokenFields}`,
+    [hash, seen.host ?? null, seen.client ?? null],
+  );
+  return token;
+}
+
 function store(query: Query, readOnly: boolean): Store {
   async function one<T>(sql: string, params: unknown[]): Promise<T | undefined> {
     return (await query<T>(sql, params))[0];
@@ -64,15 +85,21 @@ function store(query: Query, readOnly: boolean): Store {
       return user;
     },
     user: (id) => one<User & { session_epoch: number }>('SELECT id,email,display_name,avatar_url,session_epoch FROM users WHERE id=$1', [id]),
-    authenticate: (hash, seen) =>
-      one<Token>(
-        readOnly
-          ? `SELECT ${tokenFields} FROM agent_tokens
-      WHERE token_hash=$1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>now())`
-          : `UPDATE agent_tokens SET last_used_at=now(),last_host=COALESCE($2,last_host),last_client=COALESCE($3,last_client)
-      WHERE token_hash=$1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>now()) RETURNING ${tokenFields}`,
-        readOnly ? [hash] : [hash, seen?.host ?? null, seen?.client ?? null],
-      ),
+    async authenticate(hash, seen = {}, lockToken = false) {
+      if (!lockToken || readOnly) {
+        // Decide against the database clock in the ordinary lookup. Hot calls need no UPDATE.
+        const row = await one<Token & { seen_due: boolean }>(
+          `SELECT ${tokenFields},${seenDue} AS seen_due FROM agent_tokens WHERE ${liveToken}`,
+          [hash, seen.host ?? null, seen.client ?? null],
+        );
+        if (!row || readOnly || !row.seen_due) return row;
+      }
+      const updated = await recordTokenSeen(query, hash, seen);
+      if (updated) return updated;
+      // Another request may have refreshed, revoked or rotated the token while we waited.
+      // Subscriptions and admin mutations still serialize with revocation on a skipped update.
+      return one<Token>(`SELECT ${tokenFields} FROM agent_tokens WHERE ${liveToken}${lockToken ? ' FOR UPDATE' : ''}`, [hash]);
+    },
     async register(c) {
       await query('INSERT INTO oauth_clients(id,name,redirect_uris) VALUES($1,$2,$3)', [
         c.id,
