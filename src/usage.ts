@@ -1,11 +1,13 @@
 import type { Ctx } from './auth.ts';
-import { savepoint, type Principal, type Store, type User, type Workspace } from './model.ts';
+import { savepoint, type Principal, type Seen, type Store, type User, type Workspace } from './model.ts';
+import { recordTokenSeen } from './postgres.ts';
 import { primaryMembership } from './workspaces.ts';
 
 export type Activity = {
   workspace_id?: string;
   circle_id?: string;
   tokenCircles?: string[];
+  seen?: Seen & { hash: string };
   commits?: number;
   bytes_uploaded?: number;
   // Reads vs. writes per circle table for the radar, keyed by circle_id + '\0' + table.
@@ -26,15 +28,20 @@ export function touchTables(event: Activity, circle_id: string, names: Iterable<
   }
 }
 
-async function recordTables(db: Store, event: Activity, day: string) {
-  for (const t of event.tables?.values() ?? [])
-    await db.query(
-      `INSERT INTO table_activity_daily(day,circle_id,table_name,reads,writes) VALUES($1,$2,$3,$4,$5)
-       ON CONFLICT(circle_id,day,table_name) DO UPDATE SET
-         reads=table_activity_daily.reads+excluded.reads,
-         writes=table_activity_daily.writes+excluded.writes`,
-      [day, t.circle_id, t.table_name, t.reads, t.writes],
-    );
+async function recordTables(db: Store, tables: NonNullable<Activity['tables']>, day: string) {
+  const params: unknown[] = [day];
+  const values = Array.from(tables.values(), t => {
+    const i = params.length;
+    params.push(t.circle_id, t.table_name, t.reads, t.writes);
+    return `($1,$${i + 1},$${i + 2},$${i + 3},$${i + 4})`;
+  });
+  await db.query(
+    `INSERT INTO table_activity_daily(day,circle_id,table_name,reads,writes) VALUES ${values.join(',')}
+     ON CONFLICT(circle_id,day,table_name) DO UPDATE SET
+       reads=table_activity_daily.reads+excluded.reads,
+       writes=table_activity_daily.writes+excluded.writes`,
+    params,
+  );
 }
 
 async function record(db: Store, p: Principal | undefined, event: Activity, day: string) {
@@ -76,20 +83,26 @@ async function record(db: Store, p: Principal | undefined, event: Activity, day:
 export function scheduleUsage(c: Ctx, p?: Principal) {
   const day = new Date().toISOString().slice(0, 10);
   const event = c.var.usage;
+  const { seen, tables } = event;
   const task = Promise.resolve()
-    .then(() => c.var.db.transaction(db => record(db, p, event, day)))
+    .then(() => c.var.db.transaction(async db => {
+      // No savepoint needed when usage is the only operation.
+      if (!tables?.size && !seen) return record(db, p, event, day);
+      await savepoint(db.query, 'record_usage', () => record(db, p, event, day))
+        .catch(() => console.warn('Usage recording failed'));
+      if (tables?.size)
+        await savepoint(db.query, 'record_tables', () => recordTables(db, tables, day))
+          .catch(() => console.warn('Table activity recording failed'));
+      if (seen)
+        await savepoint(db.query, 'record_seen', () => recordTokenSeen(db.query, seen.hash, seen))
+          .catch(() => console.warn('Token activity recording failed'));
+    }))
     .catch(() => console.warn('Usage recording failed'));
-  // A separate transaction, so radar telemetry can never roll back usage (or the reverse).
-  const tables = event.tables?.size
-    ? Promise.resolve()
-        .then(() => c.var.db.transaction(db => recordTables(db, event, day)))
-        .catch(() => console.warn('Table activity recording failed'))
-    : undefined;
   try {
     c.executionCtx.waitUntil(task);
-    if (tables) c.executionCtx.waitUntil(tables);
   } catch {
-    // Hono can also run without a Worker execution context.
+    // Direct Hono callers have no Worker lifetime to drain deferred token updates.
+    if (seen) return task;
   }
 }
 
