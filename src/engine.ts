@@ -6,6 +6,7 @@ import {
   lockActiveCircle,
   requireActiveCircle,
   savepoint,
+  timedProbe,
   Problem,
   type Circle,
   type ExpectedHead,
@@ -40,28 +41,47 @@ type Described = {
   comment: string | null;
   projection_source_id: string | null;
 };
+// Summary needs only the presence of a visible column. Keep the full catalog's
+// exclusion of relations with no visible columns without building their JSON.
+export async function describeCatalog(q: Query, circles: Circle[], detail: 'summary' | 'full', names?: string[]) {
+  const grouped = new Map<string, Described[]>();
+  if (!circles.length) return grouped;
+  const full = detail === 'full';
+  const visible = "a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped AND left(lower(a.attname),11)<>'__sc_trash_'";
+  const rows = await q<Described & { schema_name: string }>(
+    `SELECT t.relname AS name,CASE t.relkind WHEN 'v' THEN 'view' ELSE 'table' END AS kind,
+    n.nspname AS schema_name,obj_description(t.oid,'pg_class') AS comment,cp.source_circle_id AS projection_source_id,
+    ${full ? `CASE WHEN t.relkind='v' AND t.relname<>'_commits' AND cp.id IS NULL THEN pg_get_viewdef(t.oid,true) END AS definition,` : ''}
+    greatest(0,t.reltuples,coalesce(s.n_live_tup,0))::bigint::float8 AS approx_rows
+    ${full ? `,json_agg(json_strip_nulls(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),
+      'nullable',NOT a.attnotnull,'pk',coalesce(a.attnum=ANY(p.conkey),false),
+      'comment',col_description(t.oid,a.attnum))) ORDER BY a.attnum) AS columns` : ''}
+    FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
+    JOIN public.circles c ON c.schema_name=n.nspname
+    ${full ? `JOIN pg_attribute a ON ${visible}
+    LEFT JOIN pg_constraint p ON p.conrelid=t.oid AND p.contype='p'` : ''}
+    LEFT JOIN pg_stat_user_tables s ON s.relid=t.oid
+    LEFT JOIN public.circle_projections cp ON cp.target_circle_id=c.id AND cp.view_name=t.relname
+    WHERE n.nspname=ANY($1::text[]) AND t.relkind IN ('r','v') AND left(lower(t.relname),11)<>'__sc_trash_'
+      AND ($2::text[] IS NULL OR t.relname=ANY($2::text[]))
+    ${full ? 'GROUP BY n.nspname,t.oid,t.relname,t.relkind,t.reltuples,s.n_live_tup,cp.id'
+      : `AND EXISTS (SELECT 1 FROM pg_attribute a WHERE ${visible})`}
+    ORDER BY n.nspname,t.relname`,
+    [circles.map(c => c.schema_name), names ? [...names, 'files', 'v_stale_queue'] : null],
+  );
+  for (const { schema_name, ...table } of rows) {
+    if (!grouped.has(schema_name)) grouped.set(schema_name, []);
+    grouped.get(schema_name)!.push(table);
+  }
+  return grouped;
+}
+
 // Summary gives names, kinds, row counts and comment previews. Full adds columns,
 // view definitions, longer comments and the five latest commits.
 export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' = 'full', names?: string[], offset = 0,
-  readable: ReadonlyMap<string, Circle> = new Map(),
+  readable: ReadonlyMap<string, Circle> = new Map(), prefetched?: Described[], run = timedProbe,
 ) {
-  const catalog = await q<Described>(
-    `SELECT t.relname AS name,CASE t.relkind WHEN 'v' THEN 'view' ELSE 'table' END AS kind,
-    obj_description(t.oid,'pg_class') AS comment, cp.source_circle_id AS projection_source_id,
-    CASE WHEN t.relkind='v' AND t.relname<>'_commits' AND cp.id IS NULL THEN pg_get_viewdef(t.oid,true) END AS definition,
-    greatest(0,t.reltuples,coalesce(max(s.n_live_tup),0))::bigint::float8 AS approx_rows,
-    json_agg(json_strip_nulls(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),
-      'nullable',NOT a.attnotnull,'pk',coalesce(a.attnum=ANY(p.conkey),false),
-      'comment',col_description(t.oid,a.attnum))) ORDER BY a.attnum) AS columns
-    FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
-    JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped AND left(lower(a.attname),11)<>'__sc_trash_'
-    LEFT JOIN pg_constraint p ON p.conrelid=t.oid AND p.contype='p'
-    LEFT JOIN pg_stat_user_tables s ON s.relid=t.oid
-    LEFT JOIN public.circle_projections cp ON cp.target_circle_id=$2 AND cp.view_name=t.relname
-    WHERE n.nspname=$1 AND t.relkind IN ('r','v') AND left(lower(t.relname),11)<>'__sc_trash_' AND ($3::text[] IS NULL OR t.relname=ANY($3::text[]))
-    GROUP BY t.oid,t.relname,t.relkind,t.reltuples,cp.id ORDER BY t.relname`,
-    [c.schema_name, c.id, names ? [...names, 'files', 'v_stale_queue'] : null],
-  );
+  const catalog = prefetched ?? (await describeCatalog(q, [c], detail, names)).get(c.schema_name) ?? [];
   const freshnessTables = catalog.filter(t => t.name === 'files' || t.name === 'v_stale_queue');
   const matches = names ? catalog.filter(t => names.includes(t.name)) : catalog;
   const tables_total = matches.length;
@@ -75,8 +95,7 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
     (t) => (t.kind === 'table' || t.name === '_commits') && Number(t.approx_rows) <= EXACT_ROWS_LIMIT,
   );
   if (small.length) {
-    await savepoint(q, 'describe_counts', async () => {
-      await q("SET LOCAL statement_timeout = '1500ms'");
+    await run(q, 'describe_counts', async () => {
       const rows = await q<{ i: number; n: number }>(
         small
           .map(
@@ -87,8 +106,7 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
           .join(' UNION ALL '),
       );
       for (const r of rows) small[Number(r.i)].approx_rows = Number(r.n);
-      await q('RESET statement_timeout');
-    }).catch(() => {});
+    });
   }
   for (const t of tables)
     if (t.name === '_commits') {

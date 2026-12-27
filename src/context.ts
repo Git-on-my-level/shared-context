@@ -14,6 +14,7 @@ import {
   requireActiveCircle,
   lockActiveCircle,
   savepoint,
+  timedProbe,
   Problem,
   type AdminAction,
   type Circle,
@@ -34,9 +35,9 @@ import {
   type commit,
 } from './model.ts';
 import { fileKey, gone, HASH_MAX_BYTES, ttl, type Storage } from './s3.ts';
-import { filesColumns, freshness, registeredIds, registerSql, sweepExpiredPendingFiles } from './files.ts';
+import { filesColumns, filesColumnsBySchema, freshness, registeredIds, registerSql, sweepExpiredPendingFiles } from './files.ts';
 import { listTrash, lockSchema, purgeExpiredTrash } from './schema-refactor.ts';
-import { describe, diff, log, read, write, SUMMARY_TABLES } from './engine.ts';
+import { describe, describeCatalog, diff, log, read, write, SUMMARY_TABLES } from './engine.ts';
 import { createProjection, boundProjections, formatProjection, projectionDetailSql, revokeProjection, type ProjectionDetailRow } from './projections.ts';
 import {
   changes,
@@ -55,7 +56,7 @@ import type { WebhookAction } from './model.ts';
 import type { z } from 'zod';
 
 export function visible(c: Circle, agent?: Principal['agent']) {
-  const { schema_name, role_name, shared_executor, workspace_id, head, ...info } = c;
+  const { schema_name, role_name, shared_executor, workspace_id, head, head_created_at, ...info } = c;
   return {
     ...info,
     permissions: {
@@ -161,15 +162,22 @@ export async function discoverCircles(
   readable = circles, caller?: DiscoverCaller,
 ) {
   const readableById = new Map(readable.map((c) => [c.id, c]));
-  async function describeCircle(c: Circle) {
-    const { tables, freshnessTables, truncated: clipped, ...schema } = await describe(q, c, detail, names, tablesOffset, readableById);
+  const catalog = await describeCatalog(q, circles, detail, names);
+  const schemas = [...catalog].filter(([, tables]) => tables.some(t => t.name === 'files' && t.kind === 'table'))
+    .map(([schema]) => schema);
+  const columns = schemas.length
+    ? await savepoint(q, 'discover_columns', () => filesColumnsBySchema(q, schemas)).catch(() => null)
+    : null;
+  async function describeCircle(c: Circle, run = timedProbe) {
+    const { tables, freshnessTables, truncated: clipped, ...schema } =
+      await describe(q, c, detail, names, tablesOffset, readableById, catalog.get(c.schema_name) ?? [], run);
     const entry = {
       ...visible(c, agent),
       ...(detail === 'summary' ? { description: previewText(c.description, 300) } : {}),
       head: Number(c.head),
       ...slimProvenance(c),
       ...schema,
-      freshness: await freshness(q, c, freshnessTables),
+      freshness: await freshness(q, c, freshnessTables, columns?.get(c.schema_name) ?? null, run),
       tables: [] as (typeof tables)[number][],
       tables_next_offset: undefined as number | undefined,
     };
@@ -195,11 +203,26 @@ export async function discoverCircles(
   const clipping = 'When present, columns_total gives the full column count.';
   const hintText = (parts: string[]) => parts.filter(Boolean).join(' ');
   if (detail === 'summary') {
-    for (const c of circles) {
-      const { entry, tables } = await describeCircle(c);
-      entry.tables = tables.slice(0, SUMMARY_TABLES);
-      if (entry.tables.length < tables.length) entry.tables_next_offset = tablesOffset + entry.tables.length;
-      result.push(entry);
+    // Only read-only probes run in this section. ROLLBACK TO keeps the
+    // savepoint usable for the next probe and earlier results stay in JS.
+    const probe: typeof timedProbe = async (q, _name, fn) => {
+      try {
+        return await fn();
+      } catch {
+        await q('ROLLBACK TO SAVEPOINT discover_circle');
+        return null;
+      }
+    };
+    if (circles.length) await q("SET LOCAL statement_timeout = '1500ms'");
+    try {
+      for (const c of circles) {
+        const { entry, tables } = await savepoint(q, 'discover_circle', () => describeCircle(c, probe));
+        entry.tables = tables.slice(0, SUMMARY_TABLES);
+        if (entry.tables.length < tables.length) entry.tables_next_offset = tablesOffset + entry.tables.length;
+        result.push(entry);
+      }
+    } finally {
+      if (circles.length) await q('RESET statement_timeout');
     }
     const more = result.some((entry) => entry.tables_next_offset !== undefined);
     const summary: typeof response & { truncated?: boolean; hint?: string } =

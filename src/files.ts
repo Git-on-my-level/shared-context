@@ -1,4 +1,4 @@
-import { Problem, savepoint, type Circle, type Query, type Register } from './model.ts';
+import { Problem, savepoint, timedProbe, type Circle, type Query, type Register } from './model.ts';
 import { clipText } from './bounds.ts';
 import { identifier as quote } from './schema-refactor.ts';
 import type { Storage } from './s3.ts';
@@ -38,9 +38,15 @@ export async function registeredIds(q: Query, schema: string, ids: string[]): Pr
 
 const literal = (s: string) => "'" + s.replaceAll("'", "''") + "'";
 type FileColumn = { name: string; type: string; required: boolean; unique_key: boolean; generated: boolean };
-export function filesColumns(q: Query, schema: string) {
-  return q<FileColumn>(
-    `SELECT a.attname AS name,format_type(a.atttypid,a.atttypmod) AS type,
+export async function filesColumns(q: Query, schema: string) {
+  return (await filesColumnsBySchema(q, [schema])).get(schema) ?? [];
+}
+
+export async function filesColumnsBySchema(q: Query, schemas: string[]) {
+  const grouped = new Map<string, FileColumn[]>();
+  if (!schemas.length) return grouped;
+  const rows = await q<FileColumn & { schema_name: string }>(
+    `SELECT a.attname AS name,format_type(a.atttypid,a.atttypmod) AS type,n.nspname AS schema_name,
       a.attnotnull AND NOT a.atthasdef AND a.attidentity='' AND a.attgenerated='' AS required,
       a.attgenerated<>'' OR a.attidentity='a' AS generated,
       EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid=t.oid AND i.indisunique
@@ -48,11 +54,16 @@ export function filesColumns(q: Query, schema: string) {
         AND i.indnkeyatts=1 AND i.indkey[0]=a.attnum) AS unique_key
     FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
     JOIN pg_attribute a ON a.attrelid=t.oid
-    WHERE n.nspname=$1 AND t.relname='files' AND t.relkind='r' AND a.attnum>0 AND NOT a.attisdropped
+    WHERE n.nspname=ANY($1::text[]) AND t.relname='files' AND t.relkind='r' AND a.attnum>0 AND NOT a.attisdropped
       AND left(lower(a.attname),11)<>'__sc_trash_'
-    ORDER BY a.attnum`,
-    [schema],
+    ORDER BY n.nspname,a.attnum`,
+    [schemas],
   );
+  for (const { schema_name, ...column } of rows) {
+    if (!grouped.has(schema_name)) grouped.set(schema_name, []);
+    grouped.get(schema_name)!.push(column);
+  }
+  return grouped;
 }
 
 function registrationProblems(columns: FileColumn[], supplied: Set<string>) {
@@ -104,35 +115,29 @@ export function registerSql(columns: FileColumn[], file: { id: string; filename:
 // Run a cheap probe in a savepoint; any failure (missing table, timeout) yields null instead of failing the request.
 const probe = <T>(q: Query, name: string, fn: () => Promise<T>): Promise<T | null> =>
   savepoint(q, name, fn).catch(() => null);
-// Bound user-schema probes with a 1500ms statement_timeout and reset on success so it never leaks into later queries.
-const timedProbe = <T>(q: Query, name: string, fn: () => Promise<T>): Promise<T | null> =>
-  probe(q, name, async () => {
-    await q("SELECT set_config('statement_timeout','1500ms',true)");
-    const value = await fn();
-    await q('RESET statement_timeout');
-    return value;
-  });
 type StaleReason = 'no_v_stale_queue' | 'unavailable';
 // stale_reason is present only when stale_count is null: no_v_stale_queue when the circle has no v_stale_queue view,
 // unavailable when the view exists but counting it failed or timed out.
 type Freshness = { last_commit_at: string | null; stale_count: number | null; stale_reason?: StaleReason; unregistered_files_count: number | null; files_table_issue?: string };
 // What is growing versus stale, in three numbers per circle. Each is null when it cannot be known cheaply:
 // stale_count needs a v_stale_queue view, unregistered_files_count needs a files table.
-export async function freshness(q: Query, c: Circle, tables: { name: string; kind: string }[]): Promise<Freshness> {
+export async function freshness(
+  q: Query, c: Circle, tables: { name: string; kind: string }[], columns?: FileColumn[] | null, run = timedProbe,
+): Promise<Freshness> {
   const schema = quote(c.schema_name);
   const has = (name: string, kind: string) => tables.some((t) => t.name === name && t.kind === kind);
-  const last = c.head_commit_id
+  const last = c.head_created_at !== undefined ? c.head_created_at : c.head_commit_id
     ? await probe(q, 'fresh_commit', async () =>
         (await q<{ at: string | Date }>('SELECT created_at AS at FROM commits WHERE id=$1', [c.head_commit_id]))[0]?.at ?? null,
       )
     : null;
   const stale = has('v_stale_queue', 'view')
-    ? await timedProbe(q, 'fresh_stale', async () =>
+    ? await run(q, 'fresh_stale', async () =>
         Number((await q<{ n: number }>('SELECT count(*)::int AS n FROM ' + schema + '.v_stale_queue'))[0].n),
       )
     : null;
   const unregistered = has('files', 'table')
-    ? await timedProbe(q, 'fresh_files', async () =>
+    ? await run(q, 'fresh_files', async () =>
         Number(
           (
             await q<{ n: number }>(
@@ -145,20 +150,22 @@ export async function freshness(q: Query, c: Circle, tables: { name: string; kin
       )
     : null;
   const stale_reason: StaleReason | undefined = stale !== null ? undefined : has('v_stale_queue', 'view') ? 'unavailable' : 'no_v_stale_queue';
-  const problems = has('files', 'table') ? await probe(q, 'fresh_files_columns', async () => {
-    const columns = await filesColumns(q, c.schema_name);
+  if (columns === undefined && has('files', 'table'))
+    columns = await probe(q, 'fresh_files_columns', () => filesColumns(q, c.schema_name));
+  let problems: string[] = [];
+  if (columns) {
     const supplied = new Set(['file_id']);
     if (!columns.some((col) => col.name === 'title' && col.generated)) supplied.add('title');
     for (const col of columns)
       if (!col.generated && (col.name === 'mime_type' || (col.required && ['tags', 'owned_by', 'notes'].includes(col.name))))
         supplied.add(col.name);
-    return registrationProblems(columns, supplied);
-  }) : null;
+    problems = registrationProblems(columns, supplied);
+  }
   return {
     last_commit_at: last ? new Date(last).toISOString() : null,
     stale_count: stale,
     ...(stale_reason ? { stale_reason } : {}),
     unregistered_files_count: unregistered,
-    ...(problems?.length ? { files_table_issue: clipText(problems.join('; '), 160) } : {}),
+    ...(problems.length ? { files_table_issue: clipText(problems.join('; '), 160) } : {}),
   };
 }
