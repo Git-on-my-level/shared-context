@@ -86,19 +86,27 @@ function store(query: Query, readOnly: boolean): Store {
     },
     user: (id) => one<User & { session_epoch: number }>('SELECT id,email,display_name,avatar_url,session_epoch FROM users WHERE id=$1', [id]),
     async authenticate(hash, seen = {}, lockToken = false) {
-      if (!lockToken || readOnly) {
+      if (readOnly) {
         // Decide against the database clock in the ordinary lookup. Hot calls need no UPDATE.
-        const row = await one<Token & { seen_due: boolean }>(
+        return one<Token & { seen_due: boolean }>(
           `SELECT ${tokenFields},${seenDue} AS seen_due FROM agent_tokens WHERE ${liveToken}`,
           [hash, seen.host ?? null, seen.client ?? null],
         );
-        if (!row || readOnly || !row.seen_due) return row;
+      }
+      if (!lockToken) {
+        // Hold FOR SHARE through every mutating transaction so concurrent revocation or regrant
+        // waits until commit, without serializing parallel commits or writing WAL on hot tokens.
+        // Stale last_used_at updates defer to scheduleUsage so FOR SHARE never upgrades in-txn.
+        return one<Token & { seen_due: boolean }>(
+          `SELECT ${tokenFields},${seenDue} AS seen_due FROM agent_tokens WHERE ${liveToken} FOR SHARE`,
+          [hash, seen.host ?? null, seen.client ?? null],
+        );
       }
       const updated = await recordTokenSeen(query, hash, seen);
       if (updated) return updated;
       // Another request may have refreshed, revoked or rotated the token while we waited.
       // Subscriptions and admin mutations still serialize with revocation on a skipped update.
-      return one<Token>(`SELECT ${tokenFields} FROM agent_tokens WHERE ${liveToken}${lockToken ? ' FOR UPDATE' : ''}`, [hash]);
+      return one<Token>(`SELECT ${tokenFields} FROM agent_tokens WHERE ${liveToken} FOR UPDATE`, [hash]);
     },
     async register(c) {
       await query('INSERT INTO oauth_clients(id,name,redirect_uris) VALUES($1,$2,$3)', [

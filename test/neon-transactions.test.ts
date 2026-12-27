@@ -66,6 +66,7 @@ test('one background transaction batches table counters and skips hot token upda
   f.calls.length = 0;
   await f.commit('INSERT INTO a VALUES (1)');
   assert.ok(!f.calls.some(s => s.startsWith('UPDATE agent_tokens SET last_used_at')));
+  assert.ok(f.calls.some(s => s.includes('FROM agent_tokens WHERE token_hash=$1') && s.endsWith('FOR SHARE')));
   await f.run('webhooks', { action: 'create', url: 'https://hooks.example.com/seen' });
   assert.ok(f.calls.some(s => s.includes('FROM agent_tokens WHERE token_hash=$1') && s.endsWith('FOR UPDATE')));
 });
