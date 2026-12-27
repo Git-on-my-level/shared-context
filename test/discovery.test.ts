@@ -94,8 +94,8 @@ test('mcp.json is machine readable and lists exactly the tools the MCP server ex
   assert.equal(meta.stdio_bridge.url, origin + '/sc-mcp.mjs');
   assert.equal(meta.cli.url, origin + '/ctx.mjs');
   const live = await (await f.rpc(f.token.token, 'tools/list')).json();
-  const names = (live.result.tools as { name: string }[]).map((t) => t.name).sort();
-  assert.deepEqual(meta.tools.map((t: { name: string }) => t.name).sort(), names);
+  const tools = live.result.tools as { name: string; description: string }[];
+  assert.deepEqual(meta.tools, tools.map(({ name, description }) => ({ name, description })));
 });
 
 test('discovery origin follows APP_ORIGIN, then the request origin', async () => {

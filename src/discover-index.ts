@@ -83,8 +83,8 @@ export function discoverIndex(v: DiscoverValue) {
   }
   out.push(
     full
-      ? 'Column types, view SQL definitions, longer comments, recent commits and guidance_changelog are in structuredContent (or use format "json" for text). Names ending in * are primary keys.'
-      : 'For schema and recent commits, pass circle or detail "full". Get the full result and guidance_changelog via structuredContent or format "json".',
+      ? '* = primary key. Types, views, comments, commits and guidance_changelog in structuredContent or format "json".'
+      : 'Schema/commits: pass circle or detail "full". Data and guidance_changelog: structuredContent or format "json".',
   );
   if (v.hint) out.push(v.hint);
   return out.join('\n');

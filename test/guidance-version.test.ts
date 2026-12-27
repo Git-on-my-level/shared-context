@@ -17,18 +17,23 @@ test('public docs, MCP initialize and MCP and REST discover publish the same cur
   const changelogEntries = (text: string) => text.match(/^Recent guidance changes\n((?:- .+(?:\n|$))+)/m)?.[1].trimEnd();
 
   assert.match(guidanceVersion, /^\d{4}-\d{2}-\d{2}\.\d+$/);
-  assert.ok(guidanceChangelog.length > 1 && guidanceChangelog.length <= 10);
+  assert.equal(guidanceChangelog.length, 10);
   assert.equal(guidanceChangelog[0].version, guidanceVersion);
   const dates = guidanceChangelog.map(({ date }) => date);
   assert.deepEqual(dates, dates.toSorted().reverse());
+  const compact = discover.result.structuredContent.guidance_changelog as { version: string; date: string; summary: string }[];
+  assert.deepEqual(compact.map(({ version, date }) => ({ version, date })),
+    guidanceChangelog.slice(0, 3).map(({ version, date }) => ({ version, date })));
+  const titles = compact.map(({ version, summary }) => '- ' + version + ' — ' + summary).join('\n');
   for (const response of [discover.result.structuredContent, JSON.parse(discoverJson.result.content[0].text), rest, session]) {
     assert.equal(response.guidance_version, guidanceVersion);
-    assert.deepEqual(response.guidance_changelog, guidanceChangelog);
+    assert.deepEqual(response.guidance_changelog, compact);
     assert.ok(response.guidance.endsWith(relativeReminder));
   }
   const indexText: string = discover.result.content[0].text;
   assert.deepEqual(indexText.match(/^guidance_version: .+$/gm), ['guidance_version: ' + guidanceVersion]);
   assert.ok(indexText.split('\n').includes(relativeReminder));
+  assert.equal(changelogEntries(indexText), titles);
   const indexEntries = [...(changelogEntries(indexText) ?? '').matchAll(/^- (.+) — (.+)$/gm)];
   assert.deepEqual(indexEntries.map(([, version]) => version), guidanceChangelog.slice(0, 3).map(({ version }) => version));
   assert.ok(indexEntries.every(([line]) => Buffer.byteLength(line) <= 100));
@@ -40,9 +45,10 @@ test('public docs, MCP initialize and MCP and REST discover publish the same cur
     assert.equal(response.status, 200, path);
     return response.text();
   }));
+  assert.equal(changelogEntries(init.result.instructions), titles);
+  for (const doc of docs) assert.equal(changelogEntries(doc), changelog.join('\n'));
   for (const text of [...docs, init.result.instructions as string]) {
     assert.deepEqual(text.match(/^guidance_version: .+$/gm), ['guidance_version: ' + guidanceVersion]);
     assert.ok(text.split('\n').includes(absoluteReminder));
-    assert.equal(changelogEntries(text), changelog.join('\n'));
   }
 });
