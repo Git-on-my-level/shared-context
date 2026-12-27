@@ -2,14 +2,39 @@
 -- Touches only workspaces still called "Personal" under their generated slug. Slugs never change.
 SET LOCAL search_path = public;
 
+WITH cleaned AS (
+  SELECT
+    u.id,
+    btrim(
+      left(
+        btrim(
+          split_part(
+            btrim(
+              regexp_replace(
+                regexp_replace(
+                  regexp_replace(normalize(u.display_name, NFKC), E'[[:cntrl:][:space:]\u2066-\u2069]+', ' ', 'g'),
+                  '[<>"`]', '', 'g'
+                ),
+                '\s+', ' ', 'g'
+              )
+            ),
+            '@',
+            1
+          )
+        ),
+        60
+      )
+    ) AS base_name
+  FROM users u
+)
 UPDATE workspaces w
-SET name = left(btrim(split_part(u.display_name, '@', 1)), 60) || '’s workspace'
-FROM users u
-WHERE u.id = w.created_by
+SET name = c.base_name || '’s workspace'
+FROM cleaned c
+WHERE c.id = w.created_by
   AND w.name = 'Personal'
   AND w.slug ~ '^personal-[0-9a-f-]{36}$'
-  AND btrim(split_part(u.display_name, '@', 1)) <> ''
+  AND c.base_name <> ''
   AND EXISTS (
     SELECT 1 FROM workspace_members m
-    WHERE m.workspace_id = w.id AND m.user_id = u.id AND m.role = 'owner'
+    WHERE m.workspace_id = w.id AND m.user_id = c.id AND m.role = 'owner'
   );

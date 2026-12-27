@@ -98,6 +98,8 @@ test('migration 018 renames only untouched default workspaces and is re-runnable
       (await pg.query<{ id: string }>('INSERT INTO users(email,display_name) VALUES($1,$2) RETURNING id', [email, name])).rows[0].id;
     const grace = await user('grace@example.test', 'Grace Hopper');
     const mail = await user('mail@example.test', ' mail@example.test ');
+    const fullwidth = await user('ada@example.test', 'ada＠example.test');
+    const dirty = await user('dirty@example.test', ' <Bob>\u2066\t"B"@example.test ');
     const blank = await user('blank@example.test', '  ');
     const long = await user('long@example.test', 'y'.repeat(100));
     const expected: Record<string, string> = {};
@@ -108,6 +110,8 @@ test('migration 018 renames only untouched default workspaces and is re-runnable
     };
     await add(grace, 'Grace Hopper’s workspace');
     await add(mail, 'mail’s workspace');
+    await add(fullwidth, 'ada’s workspace');
+    await add(dirty, 'Bob B’s workspace');
     await add(long, 'y'.repeat(60) + '’s workspace');
     await add(grace, 'Family HQ', { name: 'Family HQ' });
     await add(grace, 'Personal', { slug: 'personal-two' });

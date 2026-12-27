@@ -1480,9 +1480,6 @@ function schemaLock(circle, canToggle) {
     paint();
     toast(saved.allow_agent_ddl ? 'Schema unlocked. Agents can add tables.' : 'Schema locked');
   };
-  const item = canToggle
-    ? h('button', { type: 'button', role: 'menuitem', class: 'menu-item', onclick: () => save(!circle.allow_agent_ddl).catch(fail) }, icon('lock'), label)
-    : null;
   const unlock = () =>
     confirmModal({
       title: 'Unlock schema?',
@@ -1491,6 +1488,9 @@ function schemaLock(circle, canToggle) {
       danger: false,
       work: () => save(true),
     });
+  const item = canToggle
+    ? h('button', { type: 'button', role: 'menuitem', class: 'menu-item', onclick: () => (circle.allow_agent_ddl ? save(false).catch(fail) : unlock()) }, icon('lock'), label)
+    : null;
   const paint = () => {
     label.textContent = circle.allow_agent_ddl ? 'Lock schema' : 'Unlock schema';
     if (circle.allow_agent_ddl) badge.replaceChildren();

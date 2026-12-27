@@ -141,6 +141,11 @@ test('the schema badge appears only while locked and offers to unlock only to ma
   assert.deepEqual([badge.text(), item!.text()], ['', 'Lock schema']);
   await item!.onclick!();
   assert.deepEqual([badge.text(), item!.text()], ['Schema locked', 'Unlock schema']);
+  confirm = undefined;
+  await item!.onclick!();
+  assert.equal(patches.length, 1, 'the More menu also asks before unlocking');
+  assert.ok(confirm, 'More menu Unlock schema opens confirmation modal');
+  confirm = undefined;
   badge.find((e) => e.tag === 'button')!.onclick!();
   assert.equal(patches.length, 1, 'the badge asks before unlocking');
   await confirm!.work();
