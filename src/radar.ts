@@ -148,6 +148,16 @@ type RadarScope = {
   includeArchived?: boolean;
 };
 
+function groupBy<T>(rows: T[], key: (row: T) => string) {
+  const groups = new Map<string, T[]>();
+  for (const row of rows) {
+    const id = key(row);
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id)!.push(row);
+  }
+  return groups;
+}
+
 async function radar(db: Store, scope: RadarScope) {
   const now = Date.now();
   const recent = new Date(now - RECENT_DAYS * DAY).toISOString();
@@ -165,9 +175,8 @@ async function radar(db: Store, scope: RadarScope) {
   );
   const ids = circles.map((c) => c.id);
   const data = new Set(circles.filter((c) => c.role).map((c) => c.id));
-  const dataIds = [...data];
 
-  await db.query("SET LOCAL statement_timeout = '3000ms'");
+  if (ids.length) await db.query("SET LOCAL statement_timeout = '3000ms'");
   const tables = ids.length ? await catalog(db, circles.map((c) => c.schema_name)) : [];
   const commitStats = ids.length
     ? await db.query<Record<string, unknown>>(
@@ -180,6 +189,9 @@ async function radar(db: Store, scope: RadarScope) {
         [ids, recent, month],
       )
     : [];
+  // Skip history lookups for circles without commits, keeping detail scoped to direct members.
+  const statsByCircle = new Map(commitStats.map(row => [String(row.circle_id), row]));
+  const dataIds = [...data].filter(id => statsByCircle.has(id));
   const tableStats = dataIds.length
     ? await db.query<Record<string, unknown>>(
         `SELECT circle_id,table_name,max(created_at) AS last_write_at,
@@ -189,7 +201,7 @@ async function radar(db: Store, scope: RadarScope) {
         [dataIds, recent, month],
       )
     : [];
-  const people = dataIds.length
+  const people = dataIds.some(id => n(statsByCircle.get(id)?.commits_30d) > 0)
     ? await db.query<Record<string, unknown>>(
         `SELECT circle_id,author_email,coalesce(author_agent_label,'') AS agent_label,
           count(*)::float8 AS commits,max(created_at) AS last_at
@@ -240,18 +252,22 @@ async function radar(db: Store, scope: RadarScope) {
       )
     : [];
 
+  const filesByCircle = groupBy(files, row => String(row.circle_id));
+  const peopleByCircle = groupBy(people, row => String(row.circle_id));
+  const tablesBySchema = groupBy(tables, row => row.schema_name);
+  const writesByTable = new Map(tableStats.map(row => [row.circle_id + '\0' + row.table_name, row]));
   const build = async (c: CircleRow) => {
     const full = data.has(c.id);
-    const own = tables.filter((t) => t.schema_name === c.schema_name).slice(0, MAX_TABLES);
+    const all = tablesBySchema.get(c.schema_name) ?? [];
+    const own = all.slice(0, MAX_TABLES);
     const exact = await counts(db, c.schema_name, own);
     // Only names that exist in the catalog count, so CTE aliases or dropped tables never show.
-    const circleActivity = tables
-      .filter((t) => t.schema_name === c.schema_name)
+    const circleActivity = all
       .reduce((sum, t) => addActivity(sum, activity.get(c.id + '\0' + t.name) ?? emptyActivity()), emptyActivity());
-    const stats = commitStats.find((s) => s.circle_id === c.id) ?? {};
+    const stats = statsByCircle.get(c.id) ?? {};
     const kinds = new Map<string, { kind: string; count: number; bytes: number }>();
     let fileLast: number | null = null;
-    for (const f of files.filter((f) => f.circle_id === c.id)) {
+    for (const f of filesByCircle.get(c.id) ?? []) {
       const kind = fileKind(String(f.mime_type));
       const k = kinds.get(kind) ?? { kind, count: 0, bytes: 0 };
       k.count += n(f.n);
@@ -265,7 +281,7 @@ async function radar(db: Store, scope: RadarScope) {
     const last = Math.max(lastCommit ?? 0, fileLast ?? 0) || null;
     const detail = own.map((t) => {
       const count = exact.get(t.name);
-      const changes = tableStats.find((s) => s.circle_id === c.id && s.table_name === t.name) ?? {};
+      const changes = writesByTable.get(c.id + '\0' + t.name) ?? {};
       const rowsCount = t.kind === 'view' ? null : (count?.n ?? Math.round(n(t.approx_rows)));
       const lastWrite = time(changes.last_write_at);
       return {
@@ -322,8 +338,7 @@ async function radar(db: Store, scope: RadarScope) {
         : null,
       tables: full ? detail.sort((a, b) => b.bytes - a.bytes || (b.rows ?? 0) - (a.rows ?? 0)) : null,
       contributors: full
-        ? people
-            .filter((x) => x.circle_id === c.id)
+        ? (peopleByCircle.get(c.id) ?? [])
             .slice(0, 3)
             .map((x) => ({
               author_email: x.author_email,

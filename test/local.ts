@@ -364,10 +364,12 @@ export function local(legacy = false) {
       });
     }
     if (s.startsWith('SELECT a.attname AS name,format_type')) {
-      return sql.prepare(`PRAGMA "${params[0]}".table_info(files)`).all().map((col, _, cols) => ({
-        name: col.name, type: String(col.type).toLowerCase(), required: !!col.notnull && col.dflt_value === null,
-        unique_key: !!col.pk && cols.filter((c) => c.pk).length === 1, generated: false,
-      }));
+      return (params[0] as string[]).flatMap(schema_name =>
+        sql.prepare(`PRAGMA "${schema_name}".table_info(files)`).all().map((col, _, cols) => ({
+          schema_name, name: col.name, type: String(col.type).toLowerCase(),
+          required: !!col.notnull && col.dflt_value === null,
+          unique_key: !!col.pk && cols.filter((c) => c.pk).length === 1, generated: false,
+        })));
     }
     if (s.startsWith('SELECT public.sc_provision')) {
       sql.exec(`ATTACH DATABASE ':memory:' AS "${params[1]}"`);
@@ -388,13 +390,15 @@ export function local(legacy = false) {
     if (s.startsWith('SELECT n.nspname AS schema_name')) return radarCatalog(params[0] as string[]);
     if (s.includes('pg_total_relation_size')) return [];
     if (s.startsWith('SELECT t.relname')) {
-      const target = String(params[0]);
-      const views = sql.prepare("SELECT name,sql AS definition FROM " + target + ".sqlite_schema WHERE type='view'").all();
-      return [
-        ...instrument(target).map((t) => ({ ...t, kind: 'table' })),
-        ...views.map(({ name, definition }) => ({ name, kind: 'view',
-          definition: String(definition).replace(/^.*?\sAS\s/is, ''), columns: [] })),
-      ];
+      const targets = Array.isArray(params[0]) ? (params[0] as string[]) : [String(params[0])];
+      return targets.flatMap(target => {
+        const views = sql.prepare("SELECT name,sql AS definition FROM " + target + ".sqlite_schema WHERE type='view'").all();
+        return [
+          ...instrument(target).map((t) => ({ schema_name: target, ...t, kind: 'table' })),
+          ...views.map(({ name, definition }) => ({ schema_name: target, name, kind: 'view',
+            definition: String(definition).replace(/^.*?\sAS\s/is, ''), columns: [] })),
+        ];
+      });
     }
     // SQLite has no data-modifying WITH. Execute the inner statement and mirror boundRows.
     const returning = s.startsWith('WITH sc_returning AS (');

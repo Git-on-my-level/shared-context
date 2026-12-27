@@ -176,3 +176,15 @@ test('radar respects workspace and circle access', async () => {
   const anonymous = await f.request('/api' + path + '/radar');
   assert.equal(anonymous.status, 401);
 });
+
+test('radar skips history queries for a circle with no commits', async () => {
+  const f = fixture();
+  const a = f.api(await f.login());
+  await a('/circles', 'POST', { name: 'Blank', slug: 'blank', template: 'blank' }, 201);
+  const start = f.calls.length;
+  const report = await a('/circles/blank/summary');
+  assert.equal(report.circle.commits_total, 0);
+  assert.deepEqual(report.circle.contributors, []);
+  assert.deepEqual(report.pulse, []);
+  assert.doesNotMatch(f.calls.slice(start).join('\n'), /FROM commit_changes|GROUP BY circle_id,author_email|ORDER BY created_at DESC LIMIT/);
+});

@@ -153,6 +153,15 @@ export async function savepoint<T>(q: Query, name: string, fn: () => Promise<T>)
   }
 }
 
+// Bound user-schema probes with a 1500ms statement_timeout and reset on success so it never leaks into later queries.
+export const timedProbe = <T>(q: Query, name: string, fn: () => Promise<T>): Promise<T | null> =>
+  savepoint(q, name, async () => {
+    await q("SELECT set_config('statement_timeout','1500ms',true)");
+    const value = await fn();
+    await q('RESET statement_timeout');
+    return value;
+  }).catch(() => null);
+
 // Keep leading whitespace so guard diagnostics use the caller's character positions.
 const maxSql = 250_000;
 const sql = z.string().refine((value) => value.trim().length <= maxSql, 'SQL must be at most 250,000 characters');
@@ -497,6 +506,7 @@ export type Circle = {
   role: z.infer<typeof role>;
   head: number | string;
   head_commit_id: string | null;
+  head_created_at?: string | Date | null;
   members_count: number;
   schema_name: string;
   role_name: string;
