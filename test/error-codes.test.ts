@@ -8,7 +8,7 @@ test('failed commits carry a stable code: head_conflict vs constraint_violation,
   const t = await f.a('/tokens', 'POST', { label: 'W', scopes: ['read', 'write'], allowed_circle_ids: [f.circle.id] }, 201);
   const circle = f.circle.slug;
   const first = await f.call(t.token, 'commit', {
-    circle, expected_head: null, message: 'Seed',
+    circle, expected_head: f.circle.head_commit_id, message: 'Seed',
     sql: "CREATE TABLE probe(id int primary key, body text); INSERT INTO probe VALUES(1,'a')",
   });
 

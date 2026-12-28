@@ -11,7 +11,7 @@ export const toolDescriptions = {
   query: 'One read-only SELECT with $1 params. Use slug.table across circles (hyphens become underscores). Page within 500 rows/32 KiB (max_cell_bytes defaults to 8192).',
   commit: 'Atomic SQL (50 statements excluding COMMENT ON, 250 total) with expected_head for dependent writes only. dry_run rolls back. DDL requires allow_agent_ddl.',
   history: 'Diff or revert by commit_id, blame by table and pk. Revert restores trash within 30 days.',
-  proposals: 'Writers suggest circles or description edits for workspace owner/admin approval. Approved circles start with DDL off.',
+  proposals: 'Propose circles (template optional) or description edits.',
   files: 'request_upload (filename, mime_type, size_bytes up to 25 MiB), PUT exact bytes to upload_url forwarding the returned headers object verbatim, then finalize_upload (file_id, optional register and sha256). Allowed MIME types include text/csv (text/html is not allowed). Action list pages by offset and Action delete keeps SQL rows unless unregister is true.',
   projections: 'Publish a read-only SELECT within a workspace. Requires source read and target write with allow_agent_ddl.',
   changes: 'Poll with since_head or since_heads by circle. Reuse next_since_head or next_since_heads.',
@@ -22,6 +22,7 @@ export const publicTools = Object.entries(toolDescriptions).map(([name, summary]
 
 export const agentRestRoutes = [
   ['GET', '/api/me', 'Valid agent token or signed-in person'],
+  ['GET', '/api/circle-templates', 'Valid agent token or signed-in person'],
   ['GET', '/api/discover', 'Read-scoped token or signed-in person'],
   ['POST', '/api/circles/:slug/query', 'Circle readers'],
   ['POST', '/api/circles/:slug/commit', 'Write-scoped token with circle write access'],
@@ -226,10 +227,23 @@ function agentsMd(origin: string) {
     '',
     '`freshness` includes `last_commit_at`, `stale_count` (null with `stale_reason` if unavailable) and `unregistered_files_count` (ready uploads missing from the files table, or null).',
     '',
+    '### Circle templates',
+
+    '- `starter` (default) provides only the files table.',
+    '- `knowledge` keeps a living reference of items and decisions.',
+    '- `message-board` supports ephemeral asynchronous coordination.',
+    '- `ledger` records rules, policies and decisions in an append-only history.',
+
+    'Call `GET /api/circle-templates` with a bearer token for each template’s `statements` and joined `sql`. To add a template to an existing circle with `allow_agent_ddl: true`, copy its `sql`, remove the `CREATE TABLE files` statement because `files` already exists, then submit the rest with `commit`.',
+
+    'For a new circle, call `proposals` with `action: "propose_circle"` and pass `template` instead of copying SQL. On approval, extra `seed_sql` runs after the template and must not recreate its tables.',
+
+    'Posting to a message board does not wake anyone. Pair `v_inbox` with webhooks or poll `events/poll` or `GET /api/circles/:slug/changes` to wake agents.',
+
     '### Proposals',
     '',
     circleManagement,
-    'Write scope and workspace access required. For `propose_circle`, pass name, description, optional seed_sql and workspace slug if ambiguous. For `propose_description`, pass an accessible circle and description. Filter `list` by workspace or status (default pending), page by limit and offset.',
+    'Write scope and workspace access required. For `propose_circle`, pass name, description, optional template and seed_sql, and workspace slug if ambiguous. For `propose_description`, pass an accessible circle and description. Filter `list` by workspace or status (default pending), page by limit and offset.',
     '',
     '### Admin',
     '',

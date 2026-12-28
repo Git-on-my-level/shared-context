@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-28.2',
+    date: '2026-12-28',
+    title: 'Circle templates and proposals',
+    summary: 'GET /api/circle-templates accepts bearer tokens and returns statements and sql for starter, knowledge, message-board and ledger. Template SQL starts with CREATE TABLE files. Remove that statement for an existing circle. For a new circle, pass template to proposals action propose_circle and omit template tables from seed_sql. Approved circles start with DDL locked.',
+  },
+  {
     version: '2026-12-28.1',
     date: '2026-12-28',
     title: 'CLI & bridge auto-update',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-24',
     title: 'Parameterized multi-statement commits',
     summary: 'Commit accepts statements [{sql, params}, ...] to bind params per statement in one atomic commit. Discover summaries list up to 30 tables per circle. Integers beyond 9007199254740991 return as exact strings. In sc-mcp, --workspace now beats token environment variables.',
-  },
-  {
-    version: '2026-12-24.1',
-    date: '2026-12-24',
-    title: 'Credentials are rejected on write',
-    summary: 'Commit, revert, files, proposals and projections reject API keys, access tokens and private keys in SQL, params, messages, descriptions, labels, filenames and register fields with 400 secret_rejected. The error names the matched rule only and nothing is written. Store a reference to your secret store instead.',
   },
 ] as const;
 

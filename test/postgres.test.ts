@@ -94,12 +94,12 @@ test('MCP discovery, handshake, query plan, statement boundaries and limits', as
   assert.equal((await run('discover')).detail, 'summary');
   assert.equal(summary.commits, undefined, 'summary leaves out recent commits');
   assert.equal(summary.tables[0].columns, undefined, 'summary leaves out column schemas');
-  assert.equal(summary.tables[0].name, 'contacts');
+  assert.deepEqual(summary.tables.map((t: { name: string }) => t.name).sort(), ['contacts', 'files']);
   assert.equal(summary.head_commit_id !== undefined, true);
   assert.equal(typeof summary.allow_agent_ddl, 'boolean');
   const circle = (await run('discover', { detail: 'full' })).circles[0];
   assert.equal(circle.tables[0].columns[0].pk, true);
-  assert.equal(circle.commits.length, 1);
+  assert.equal(circle.commits.length, 2);
   assert.ok(!circle.role_name);
   const named = await run('discover', { circle: circle.slug });
   assert.equal(named.detail, 'full', 'naming a circle defaults to full');
@@ -109,14 +109,14 @@ test('MCP discovery, handshake, query plan, statement boundaries and limits', as
   assert.equal((await json(bad)).error.code, -32602);
 });
 test('DDL and DML are atomic, PK required, stale expected_head reports the locked head', async () => {
-  const { run, commit, calls } = await setup();
+  const { run, commit, calls, circle } = await setup();
   const failure = await commit('CREATE TABLE no_key(name text)', 'Missing key', 400);
   assert.match(failure.error, /PRIMARY KEY/);
   assert.equal(calls.at(-1), 'ROLLBACK');
-  assert.deepEqual((await run('discover')).circles[0].tables, []);
+  assert.deepEqual((await run('discover')).circles[0].tables.map((t: { name: string }) => t.name), ['files']);
   const first = await run('commit', {
     sql: 'CREATE TABLE t(id int primary key)',
-    expected_head: null,
+    expected_head: circle.head_commit_id,
     message: 'Setup',
   });
   await run('history', { action: 'revert', commit_id: first.commit_id }, 409);
@@ -131,7 +131,7 @@ test('DDL and DML are atomic, PK required, stale expected_head reports the locke
   await commit('INSERT INTO t VALUES (2); INSERT INTO t VALUES (1)', 'Duplicate', 409);
   assert.deepEqual((await run('query', { sql: 'SELECT * FROM t' })).rows, [{ id: 1 }]);
   const history = await run('history', { action: 'log' });
-  assert.equal(history.commits.length, 2);
+  assert.equal(history.commits.length, 3);
   assert.equal(history.commits[0].id, second.commit_id);
 });
 test('column diffs, PK blame, author, reverse-order undo and conflicting edits', async () => {
@@ -229,7 +229,7 @@ test('bulk history retains 500 rows and counts the rest; queries truncate; incom
 });
 test('multi-circle joins require all memberships and token grants, writes stay single-circle', async () => {
   const { a, run, commit, call, circle, calls } = await setup();
-  const other = (await a('/circles', 'POST', { name: 'Japan Trip', template: 'blank' }, 201)).circle;
+  const other = (await a('/circles', 'POST', { name: 'Japan Trip', template: 'starter' }, 201)).circle;
   const { token } = await a(
     '/tokens',
     'POST',

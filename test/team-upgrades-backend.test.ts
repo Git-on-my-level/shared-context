@@ -405,12 +405,12 @@ test('export rejects a bearer token asking for any circle outside its scope', { 
     // Two sibling circles in the same workspace. A token scoped to one must not export the other.
     const { circle: family } = await owner('/circles/family');
     const { circle: sibling } = await owner('/workspaces/' + family.workspace_slug + '/circles', 'POST',
-      { name: 'Sibling', slug: 'sibling', template: 'blank' }, 201);
+      { name: 'Sibling', slug: 'sibling', template: 'starter' }, 201);
     // A second workspace with its own circle. The same user owns both, so a write-wide access
     // path would resolve its circle too without a scope filter.
     const { workspace: other } = await owner('/workspaces', 'POST', { name: 'Other' }, 201);
     const { circle: isolated } = await owner('/workspaces/' + other.slug + '/circles', 'POST',
-      { name: 'Isolated', slug: 'isolated', template: 'blank' }, 201);
+      { name: 'Isolated', slug: 'isolated', template: 'starter' }, 201);
     const scoped = await owner('/tokens', 'POST',
       { label: 's', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
     // Baseline: the scoped read token DOES get its own circle.

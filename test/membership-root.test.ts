@@ -56,7 +56,7 @@ test('workspace roots gate stale circle grants and preserve admin reach, direct 
     const bob = f.api(await f.login(bobEmail));
     const { workspace } = await owner('/workspaces', 'POST', { name: 'Team' }, 201);
     const path = '/workspaces/team';
-    const createCircle = (name: string) => owner(path + '/circles', 'POST', { name, template: 'blank' }, 201);
+    const createCircle = (name: string) => owner(path + '/circles', 'POST', { name, template: 'starter' }, 201);
     const { circle } = await createCircle('Shared');
     await createCircle('Hidden');
     const circlePath = '/circles/shared';
@@ -128,7 +128,7 @@ test('after each ordering of workspace removal, circle removal and token revocat
       const { workspace: away } = await owner('/workspaces', 'POST', { name: 'Away ' + index }, 201);
       const homePath = '/workspaces/' + home.slug;
       const addCircle = async (workspace: string, name: string) =>
-        (await owner('/workspaces/' + workspace + '/circles', 'POST', { name: name + ' ' + index, template: 'blank' }, 201)).circle;
+        (await owner('/workspaces/' + workspace + '/circles', 'POST', { name: name + ' ' + index, template: 'starter' }, 201)).circle;
       const inside = await addCircle(home.slug, 'Inside');
       const outside = await addCircle(away.slug, 'Outside');
       const retained = await addCircle(away.slug, 'Retained');

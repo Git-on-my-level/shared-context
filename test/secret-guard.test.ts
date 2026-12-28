@@ -155,7 +155,6 @@ test('commit accepts safe text in SQL, params and messages', async () => {
 test('files rejects credentials in filenames and register fields and stays usable after a rejection', async () => {
   const { pg, f } = await open();
   try {
-    await f.commit('CREATE TABLE files(file_id uuid PRIMARY KEY, title text, tags text, owned_by text, notes text)');
     const upload = { action: 'request_upload', mime_type: 'text/plain', size_bytes: 5 };
     for (const [rule, secret] of secrets)
       await rejected(f, rule, secret, 'files', { ...upload, filename: 'backup_' + secret + '.txt' });
@@ -189,7 +188,6 @@ test('files rejects credentials in filenames and register fields and stays usabl
 test('registration rejects a credential in a filename stored before the guard existed', async () => {
   const { pg, f } = await open();
   try {
-    await f.commit('CREATE TABLE files(file_id uuid PRIMARY KEY, title text)');
     const { file_id } = await f.run('files', { action: 'request_upload', filename: 'a.txt', mime_type: 'text/plain', size_bytes: 5 });
     const [rule, secret] = secrets[0];
     await pg.query('UPDATE public.files SET filename=$1 WHERE id=$2', [secret, file_id]);
@@ -205,7 +203,6 @@ const github = 'ghp' + '_' + body;
 test('a hub token is rejected in labels and tags that are clipped to 40 characters', async () => {
   const { pg, f } = await open();
   try {
-    await f.commit('CREATE TABLE files(file_id uuid PRIMARY KEY, title text, tags text)');
     const commit = { message: 'Label', sql: 'SELECT 1' };
     await rejected(f, 'shared_context_token', hub, 'commit', { ...commit, agent_label: hub });
     await rejected(f, 'shared_context_token', hub, 'commit', commit, { 'x-agent-label': hub });
@@ -219,9 +216,8 @@ test('a hub token is rejected in labels and tags that are clipped to 40 characte
 test('unregistering a file rejects credentials in the label and the stored filename', async () => {
   const { pg, f } = await open();
   try {
-    await f.commit('CREATE TABLE files(file_id uuid PRIMARY KEY, title text)');
     const { file_id } = await f.run('files', { action: 'request_upload', filename: 'a.txt', mime_type: 'text/plain', size_bytes: 5 });
-    const { head } = await f.commit(`INSERT INTO files VALUES ('${file_id}','a')`);
+    const { head } = await f.commit(`INSERT INTO files(file_id,title) VALUES ('${file_id}','a')`);
     const remove = { action: 'delete', file_id, unregister: true };
     for (const [rule, secret] of [['github_token', github], ['shared_context_token', hub]] as const)
       await rejected(f, rule, secret, 'files', remove, { 'x-agent-label': secret });
@@ -290,7 +286,7 @@ test('proposals reject credentials in every stored field', async () => {
 test('projections reject credentials on create and revoke', async () => {
   const { pg, f } = await open();
   try {
-    const { circle } = await f.a('/circles', 'POST', { name: 'Work', slug: 'work', template: 'blank' }, 201);
+    const { circle } = await f.a('/circles', 'POST', { name: 'Work', slug: 'work', template: 'starter' }, 201);
     await f.a('/tokens/' + f.token.id, 'PATCH', { allowed_circle_ids: [f.circle.id, circle.id], workspace_id: null, scopes: ['read', 'write'] });
     await f.run('commit', { circle: 'family', message: 'Add notes', sql: 'CREATE TABLE notes(id int PRIMARY KEY, body text)' });
     const create = { action: 'create', source_circle: 'family', target_circle: 'work', view_name: 'shared_notes', select_sql: 'SELECT id FROM notes' };
@@ -352,12 +348,12 @@ test('validation errors redact credentials sent as field names', async () => {
 test('stored token label containing a credential is rejected on commit, revert, delete and projections', async () => {
   const { pg, f } = await open();
   try {
-    const { circle } = await f.a('/circles', 'POST', { name: 'Work', slug: 'work', template: 'blank' }, 201);
+    const { circle } = await f.a('/circles', 'POST', { name: 'Work', slug: 'work', template: 'starter' }, 201);
     await f.a('/tokens/' + f.token.id, 'PATCH', { allowed_circle_ids: [f.circle.id, circle.id], workspace_id: null, scopes: ['read', 'write'] });
-    await f.run('commit', { circle: 'family', message: 'Init', sql: 'CREATE TABLE notes(id int PRIMARY KEY); CREATE TABLE files(file_id uuid PRIMARY KEY, title text); INSERT INTO notes VALUES (1)' });
+    await f.run('commit', { circle: 'family', message: 'Init', sql: 'CREATE TABLE notes(id int PRIMARY KEY); INSERT INTO notes VALUES (1)' });
     const { commit_id } = await f.run('commit', { circle: 'family', message: 'Add 2', sql: 'INSERT INTO notes VALUES (2)' });
     const { file_id } = await f.run('files', { circle: 'family', action: 'request_upload', filename: 'a.txt', mime_type: 'text/plain', size_bytes: 5 });
-    const { head } = await f.run('commit', { circle: 'family', message: 'Reg', sql: `INSERT INTO files VALUES ('${file_id}','a')` });
+    const { head } = await f.run('commit', { circle: 'family', message: 'Reg', sql: `INSERT INTO files(file_id,title) VALUES ('${file_id}','a')` });
     const { projection } = await f.run('projections', {
       action: 'create', source_circle: 'family', target_circle: 'work', view_name: 'v1', select_sql: 'SELECT id FROM notes',
     });

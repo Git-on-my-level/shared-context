@@ -90,7 +90,7 @@ test('PGlite runs full-text indexing and search, soft column names and array par
   try {
     const f = appFixture(database);
     const api = f.api(await f.login());
-    const { circle } = await api('/circles', 'POST', { name: 'Search', template: 'blank' }, 201);
+    const { circle } = await api('/circles', 'POST', { name: 'Search', template: 'starter' }, 201);
     const { token } = await api('/tokens', 'POST', {
       label: 'Search', scopes: ['read', 'write'], allowed_circle_ids: [circle.id],
     }, 201);

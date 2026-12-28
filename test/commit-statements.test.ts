@@ -37,7 +37,7 @@ test('statements bind their own params and land in one commit with one head bump
   assert.equal(done.row_changes_count, 3);
   assert.deepEqual(done.tables_touched, ['items']);
   assert.deepEqual(await f.rows(), [{ id: 1, note: "it's; -- fine" }, { id: 2, note: 'TWO' }, { id: 3, note: 'three' }]);
-  assert.equal((await f.run('history', { action: 'log' })).commits.length, 2);
+  assert.equal((await f.run('history', { action: 'log' })).commits.length, 3);
 
   // As with single-statement params, the audit keeps the placeholders and never the bound values.
   const diff = await f.run('history', { action: 'diff', commit_id: done.commit_id });

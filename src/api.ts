@@ -19,7 +19,7 @@ import { browse } from './browse.ts';
 import { provisionCircle } from './circles.ts';
 import { decideProposal, listProposals, proposalInput, propose } from './proposals.ts';
 import { createProjection, boundProjections, formatProjection, projectionDetailSql, revokeProjection, type ProjectionDetailRow } from './projections.ts';
-import { seedSql, templateList, templateName, templates } from './templates.ts';
+import { templateList, templateName, templateSeed, templates } from './templates.ts';
 import { z } from 'zod';
 import {
   commit, discover, changesInput, validChangesSelection, circleInput, circleKey, reaches, resolveCircle, lockActiveCircle, savepoint, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
@@ -98,10 +98,7 @@ async function createCircle(c: Ctx, db: Store, p: Principal) {
     target = memberships[0]?.slug ?? (await primaryWorkspace(db, p.user)).slug;
   }
   const w = await workspace(db, p.user, slug.parse(target));
-  const seeds = template.statements.length ? [{
-    message: template.name === 'starter' ? 'Add the built-in files table' : `Start from the ${template.label} template`,
-    sql: seedSql(template),
-  }] : [];
+  const seeds = [templateSeed(template)];
   const created = await provisionCircle(db, p, w.id, {
     ...input, description: input.description || template.description,
     allow_agent_ddl: input.allow_agent_ddl ?? template.allow_agent_ddl,
@@ -860,7 +857,8 @@ export function api(app: Hono<Bindings>) {
     return { circle: found((await listCircles(db, p, undefined, true, true)).find(entry => entry.id === id)) };
   }));
   app.post('/api/circles', route(createCircle, 201));
-  app.get('/api/circle-templates', route(async () => ({ templates: templateList() })));
+  const circleTemplates = async () => ({ templates: templateList() });
+  app.get('/api/circle-templates', either(viaToken(circleTemplates), route(circleTemplates)));
   for (const action of ['archive', 'unarchive']) {
     app.post('/api/circles/:slug/' + action, route(async (c, db, p) => {
       const { id } = await circle(c, db, p, true, true);

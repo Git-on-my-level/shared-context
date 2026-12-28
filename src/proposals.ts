@@ -4,13 +4,13 @@ import { provisionCircle } from './circles.ts';
 import { check, circleInput, circleKey, found, lockActiveCircle, reaches, resolveCircle, slug, type Circle, type Principal, type Store } from './model.ts';
 import { assertNoSecrets } from './secret-guard.ts';
 import { guardCommit, hasParameters } from './sql-guard.ts';
-import { seedSql, templates } from './templates.ts';
+import { templateName, templateSeed, templates } from './templates.ts';
 import type { Activity } from './usage.ts';
 import { makeSlug, workspace, workspaces } from './workspaces.ts';
 
 const status = z.enum(['pending', 'approved', 'declined']);
 const fields = {
-  propose_circle: ['workspace', 'name', 'description', 'seed_sql'],
+  propose_circle: ['workspace', 'name', 'description', 'template', 'seed_sql'],
   propose_description: ['circle', 'description'],
   list: ['workspace', 'status', 'limit', 'offset'],
 };
@@ -20,6 +20,7 @@ export const proposalInput = z.strictObject({
   circle: circleKey.optional(),
   name: circleInput.shape.name.optional(),
   description: z.string().max(4000).optional(),
+  template: templateName.optional(),
   seed_sql: z.string().trim().min(1).max(250_000).optional(),
   status: status.optional(),
   limit: z.int().min(1).max(100).optional(),
@@ -35,18 +36,27 @@ export const proposalInput = z.strictObject({
     if (v[key] === undefined) ctx.addIssue({ code: 'custom', path: [key], message: 'Required' });
 });
 
+// Keep the template in the first line of seed_sql, leaving starter proposals unchanged.
+const marker = '-- shared-context-template: ';
+function parseSeed(stored: string | null) {
+  const match = /^-- shared-context-template: ([^\n]+)\n/.exec(stored ?? '');
+  const template = templateName.safeParse(match?.[1]).data ?? 'starter';
+  return { template, sql: stored?.slice(match?.[0].length ?? 0) || null, markerLength: match?.[0].length ?? 0 };
+}
+
 const seedPreviewChars = 1024;
+const markerLimit = 64;
 export async function listProposals(
   db: Store, userId: string, workspaceIds: string[], adminIds: string[], circleIds: string[],
   filter: z.infer<typeof status> = 'pending', limit = 50, offset = 0,
 ) {
   if (!workspaceIds.length) return { proposals: [], untrusted_content: true };
-  const rows = await db.query(
+  const rows = await db.query<{ kind: string; seed_preview: string | null; seed_length: number | null; can_review: boolean }>(
     `SELECT p.id,p.workspace_id,w.slug AS workspace_slug,p.kind,p.circle_id,
       c.name AS circle_name,c.slug AS circle_slug,p.name,p.slug,p.description,
-      p.seed_sql IS NOT NULL AS has_seed_sql,
-      CASE WHEN p.workspace_id=ANY($5::uuid[]) THEN substr(p.seed_sql,1,${seedPreviewChars}) END AS seed_sql,
-      CASE WHEN p.workspace_id=ANY($5::uuid[]) THEN length(p.seed_sql)>${seedPreviewChars} END AS seed_sql_truncated,
+      p.workspace_id=ANY($5::uuid[]) AS can_review, length(p.seed_sql) AS seed_length,
+      CASE WHEN p.workspace_id=ANY($5::uuid[]) THEN substr(p.seed_sql,1,${seedPreviewChars + markerLimit})
+        WHEN substr(p.seed_sql,1,${marker.length})='${marker}' THEN substr(p.seed_sql,1,${markerLimit}) END AS seed_preview,
       p.status,p.proposed_by_user_id,p.proposed_by_token_id,
       p.proposed_by_label,p.decided_by_user_id,p.decided_at,p.created_circle_id,p.created_at
      FROM circle_proposals p JOIN workspaces w ON w.id=p.workspace_id
@@ -59,7 +69,17 @@ export async function listProposals(
      ORDER BY p.created_at,p.id LIMIT $3 OFFSET $4`,
     [workspaceIds, filter, limit + 1, offset, adminIds, circleIds, userId],
   );
-  const { kept, truncated } = takeWithin(rows.slice(0, limit), LIST_BYTES - 512);
+  const previews = rows.slice(0, limit).map(({ seed_preview, seed_length, can_review, ...row }) => {
+    const { template, sql, markerLength } = parseSeed(seed_preview);
+    const length = (seed_length ?? 0) - markerLength;
+    return {
+      ...row, template: row.kind === 'create_circle' ? template : null,
+      has_seed_sql: length > 0,
+      seed_sql: can_review && sql ? Array.from(sql).slice(0, seedPreviewChars).join('') : null,
+      seed_sql_truncated: can_review && length ? length > seedPreviewChars : null,
+    };
+  });
+  const { kept, truncated } = takeWithin(previews, LIST_BYTES - 512);
   return {
     proposals: kept, untrusted_content: true,
     ...(truncated || rows.length > limit ? { next_offset: offset + kept.length } : {}),
@@ -96,16 +116,20 @@ export async function propose(db: Store, p: Principal, input: z.output<typeof pr
   const id = crypto.randomUUID();
   const handle = input.name ? makeSlug(input.name, 'circle-' + id.slice(0, 8)) : null;
   if (input.seed_sql) {
+    check(!input.seed_sql.startsWith(marker), 400, 'Use the template field instead of a template marker in seed_sql');
     for (const step of guardCommit(input.seed_sql))
       check(!hasParameters(step.sql), 400, 'Proposal seed_sql cannot use $1 parameters; use literal values');
   }
+  const storedSeed = input.template && input.template !== 'starter'
+    ? marker + input.template + '\n' + (input.seed_sql ?? '') : input.seed_sql ?? null;
+  check(!storedSeed || storedSeed.length <= 250_000, 400, 'Proposal seed_sql including the template marker exceeds 250000 characters');
   const [proposal] = await db.query(
     `INSERT INTO circle_proposals(id,workspace_id,kind,circle_id,name,slug,description,seed_sql,
       proposed_by_user_id,proposed_by_token_id,proposed_by_label)
      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
      RETURNING id,workspace_id,kind,circle_id,name,slug,description,status,created_at`,
     [id, target.id, circle ? 'edit_description' : 'create_circle', circle?.id ?? null,
-      input.name ?? null, handle, input.description, input.seed_sql ?? null,
+      input.name ?? null, handle, input.description, storedSeed,
       p.user.id, agent?.id ?? null, agent?.label ?? p.user.display_name],
   );
   return { proposal, untrusted_content: true };
@@ -127,8 +151,9 @@ export async function decideProposal(db: Store, p: Principal, id: string, action
   if (action === 'approve') assertNoSecrets(proposal.name, proposal.description, proposal.seed_sql);
   let created: string | null = null;
   if (action === 'approve' && proposal.kind === 'create_circle') {
-    const seeds = [{ sql: seedSql(templates.starter), message: 'Add the built-in files table' }];
-    if (proposal.seed_sql) seeds.push({ sql: proposal.seed_sql, message: 'Seed from approved circle proposal' });
+    const { template, sql } = parseSeed(proposal.seed_sql);
+    const seeds = [templateSeed(templates[template])];
+    if (sql) seeds.push({ sql, message: 'Seed from approved circle proposal' });
     // Provisioning a newly approved circle runs as the approving human's authority so initial
     // table seeding succeeds even when an admin-scoped agent approves a proposal.
     const circle = await provisionCircle(db, { user: p.user }, w.id, { ...proposal, explicitSlug: false, allow_agent_ddl: false }, seeds);

@@ -2491,6 +2491,7 @@ function proposalCard({ proposals, next_offset }, seq) {
     list.append(h('li', { class: 'proposal-row' },
       h('div', { class: 'proposal-copy' },
         h('h3', null, proposal.kind === 'create_circle' ? 'Create ' + proposal.name : 'Edit description for ' + proposal.circle_name),
+        proposal.template && h('p', null, 'Template ' + proposal.template),
         h('p', { class: 'proposal-description' }, proposal.description || 'Empty description'),
         h('small', null, proposal.proposed_by_label || 'Workspace member'),
         proposal.seed_sql && h('details', null,

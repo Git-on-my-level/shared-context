@@ -133,7 +133,7 @@ test('radar counts a DDL-only commit as activity even though it changes no rows'
   const ws = (await f.a('/workspaces')).workspaces[0];
   const [c] = (await f.a('/workspaces/' + ws.slug + '/radar')).circles;
   // writes_* are row changes by design; commits_* and freshness carry schema-only activity.
-  assert.equal(c.commits_7d, 1);
+  assert.equal(c.commits_7d, 2);
   assert.equal(c.rows_written_7d, 0);
   assert.equal(c.freshness, 'active');
   assert.equal(c.trend, 'new');
@@ -202,9 +202,8 @@ test('postgres transaction preserves original errors and committed results when 
 test('lock acquisition follows canonical order (sc_schema -> circle_archive -> row locks) across files, trash, projections and webhooks', async () => {
   const f = await setup();
   await f.commit(
-    'CREATE TABLE files (file_id uuid PRIMARY KEY, title text NOT NULL, mime_type text, tags text, owned_by text, notes text); ' +
     'CREATE TABLE notes (id int PRIMARY KEY, body text)',
-    'Create files and notes tables',
+    'Create notes table',
   );
 
   const schemaLock = (s: string) => s.includes("hashtext('sc_schema:'");
@@ -328,9 +327,8 @@ test('canonical lock order holds on real Postgres across files, trash restore, p
   try {
     const f = await setupAgent(appFixture(spyDb));
     await f.commit(
-      'CREATE TABLE files (file_id uuid PRIMARY KEY, title text NOT NULL, mime_type text, tags text, owned_by text, notes text); ' +
       'CREATE TABLE notes (id int PRIMARY KEY, body text)',
-      'Create files and notes tables',
+      'Create notes table',
     );
     const trace = async <T>(fn: () => Promise<T>) => {
       const start = recorded.length;
@@ -371,7 +369,7 @@ test('canonical lock order holds on real Postgres across files, trash restore, p
     assert.ok(rs >= 0 && ra > rs && rr > ra, `trash restore PG order: schema=${rs}, archive=${ra}, row=${rr}`);
 
     // projections create & revoke on real Postgres: all lockSchema before all lockActiveCircle.
-    const { circle: target } = await f.a('/circles', 'POST', { name: 'Target', slug: 'target', template: 'blank' }, 201);
+    const { circle: target } = await f.a('/circles', 'POST', { name: 'Target', slug: 'target', template: 'starter' }, 201);
     const bothToken = await f.a('/tokens', 'POST', { label: 'Both', scopes: ['read', 'write'], allowed_circle_ids: [f.circle.id, target.id] }, 201);
     const pub = await trace(() => f.call(bothToken.token, 'projections', {
       action: 'create', source_circle: 'family', target_circle: 'target', view_name: 'v_notes', select_sql: 'SELECT id FROM notes',
@@ -436,7 +434,6 @@ test('Pass 5 core audit: postgres connect cleanup, timeout/session resets, legac
     const f = await setupAgent(appFixture(spyDb));
     await f.commit(
       'CREATE TABLE items (id int PRIMARY KEY, body text); ' +
-      'CREATE TABLE files (file_id uuid PRIMARY KEY, title text NOT NULL); ' +
       'CREATE VIEW v_stale_queue AS SELECT id FROM items; ' +
       "INSERT INTO items VALUES (1, 'hello')",
       'Seed items',
@@ -625,7 +622,7 @@ test('Pass 6 hardening: auth control-char/JSON guards, proposal $1 rejection, MC
     assert.equal(authGet.calls[0]?.sql, 'TX_RO');
 
     // Projection create & revoke: sc_schema -> circle_archive -> FOR KEY SHARE, clears app.read_ids, keeps 5000ms timeout through FOR NO KEY UPDATE.
-    const { circle: target } = await p.a('/circles', 'POST', { name: 'Target', slug: 'target', template: 'blank' }, 201);
+    const { circle: target } = await p.a('/circles', 'POST', { name: 'Target', slug: 'target', template: 'starter' }, 201);
     const bothToken = await p.a('/tokens', 'POST', { label: 'Both', scopes: ['read', 'write'], allowed_circle_ids: [p.circle.id, target.id] }, 201);
     const pub = await trace(() => p.call(bothToken.token, 'projections', {
       action: 'create', source_circle: 'family', target_circle: 'target', view_name: 'v_items', select_sql: 'SELECT id FROM items',
@@ -774,7 +771,7 @@ test('Pass 7 hardening: bounds, prototype safety, unread stream cancel, timeout-
 
     // createProjection & revokeProjection arm 5000ms timeout before lockSchema,
     // and revokeProjection re-verifies owner/admin role under the lock.
-    const { circle: target } = await p.a('/circles', 'POST', { name: 'Target', slug: 'target', template: 'blank' }, 201);
+    const { circle: target } = await p.a('/circles', 'POST', { name: 'Target', slug: 'target', template: 'starter' }, 201);
     const bothToken = await p.a('/tokens', 'POST', { label: 'Both', scopes: ['read', 'write'], allowed_circle_ids: [p.circle.id, target.id] }, 201);
     const pub = await trace(() => p.call(bothToken.token, 'projections', {
       action: 'create', source_circle: 'family', target_circle: 'target', view_name: 'v_items', select_sql: 'SELECT id FROM items',
@@ -804,7 +801,7 @@ test('Pass 7 hardening: bounds, prototype safety, unread stream cancel, timeout-
     assert.equal(approveDenied.code, 'secret_rejected');
 
     // filesColumns excludes soft-dropped __sc_trash_* columns and sweepExpiredPendingFiles uses FOR UPDATE SKIP LOCKED.
-    await p.commit('CREATE TABLE files (file_id uuid PRIMARY KEY, title text NOT NULL, old_col text)', 'Create files');
+    await p.commit('ALTER TABLE files ADD COLUMN old_col text', 'Create files');
     const schemaName = (await pg.query<{ schema_name: string }>('SELECT schema_name FROM circles WHERE id=$1', [p.circle.id])).rows[0].schema_name;
     await pg.query(`ALTER TABLE "${schemaName}".files RENAME COLUMN old_col TO __sc_trash_1234567890abcdef`);
     const cols = await database.transaction((db) => filesColumns(db.query, schemaName), true);

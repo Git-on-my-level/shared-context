@@ -86,7 +86,7 @@ test('rotate preserves a workspace-wide read and write token and concurrent requ
     const fixture = appFixture(database);
     const cookie = await fixture.login();
     const f = { ...fixture, cookie, a: fixture.api(cookie) };
-    await f.a('/circles', 'POST', { name: 'Family', template: 'blank' }, 201);
+    await f.a('/circles', 'POST', { name: 'Family', template: 'starter' }, 201);
     const [{ workspace_id: ws }] = (await pg.query<{ workspace_id: string }>('SELECT workspace_id FROM circles')).rows;
 
     const made = await f.a('/tokens', 'POST', { label: 'Everywhere', scopes: ['read', 'write'], allowed_circle_ids: [], workspace_id: ws }, 201);

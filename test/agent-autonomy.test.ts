@@ -367,7 +367,7 @@ test('PostgreSQL views survive trash refactors, and older mirror dependencies ar
   const { database, pg } = await openPglite();
   try {
     const f = await setupAgent(appFixture(database));
-    const { circle: target } = await f.a('/circles', 'POST', { name: 'Target', template: 'blank' }, 201);
+    const { circle: target } = await f.a('/circles', 'POST', { name: 'Target', template: 'starter' }, 201);
     const { token } = await f.a('/tokens', 'POST', {
       label: 'Publisher', scopes: ['read', 'write'], allowed_circle_ids: [f.circle.id, target.id],
     }, 201);

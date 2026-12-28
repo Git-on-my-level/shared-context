@@ -13,15 +13,14 @@ test('three-circle discovery batches metadata and isolates failing probes', asyn
     const f = await setupAgent(appFixture(database));
     const circles = [f.circle];
     for (const slug of ['garden', 'home'])
-      circles.push((await f.a('/circles', 'POST', { name: slug, slug, template: 'blank' }, 201)).circle);
+      circles.push((await f.a('/circles', 'POST', { name: slug, slug, template: 'starter' }, 201)).circle);
     const { token } = await f.a('/tokens', 'POST', {
       label: 'All', scopes: ['read', 'write'], allowed_circle_ids: circles.map(c => c.id),
     }, 201);
     for (const c of circles) {
       await f.call(token, 'commit', {
         circle: c.slug, message: 'Seed',
-        sql: 'CREATE TABLE files (file_id uuid PRIMARY KEY, title text NOT NULL); ' +
-          'CREATE VIEW v_stale_queue AS SELECT 1 AS n',
+        sql: 'CREATE VIEW v_stale_queue AS SELECT 1 AS n',
       });
       await pg.query(`INSERT INTO files(circle_id,s3_key,filename,mime_type,uploaded_by,status)
         VALUES($1,$2,'a.png','image/png','test','ready')`, [c.id, c.slug]);
@@ -74,7 +73,7 @@ test('three-circle discovery batches metadata and isolates failing probes', asyn
           assert.deepEqual(view, { name: 'v_stale_queue', kind: 'view', approx_rows: null });
         } else {
           assert.equal(c.commits[0].created_at, c.freshness.last_commit_at);
-          assert.equal(files.columns.length, i === 1 ? 3 : 2);
+          assert.equal(files.columns.length, i === 1 ? 8 : 7);
           assert.deepEqual(files.columns[0], { name: 'file_id', type: 'uuid', pk: true, nullable: false });
           assert.match(view.definition, /SELECT 1 AS n/);
           assert.deepEqual(Object.keys(view).sort(), ['approx_rows', 'columns', 'comment', 'definition', 'kind', 'name']);
@@ -100,7 +99,9 @@ test('standalone describe and freshness distinguish absent and null head timesta
     const known = await read(member.head_created_at);
     assert.ok(known.last_commit_at);
     assert.equal((await read(null)).last_commit_at, null);
-    assert.equal(f.calls.length, start);
+    // Each read probes the files count (5 calls) and columns (3 calls).
+    assert.equal(f.calls.length - start, 2 * (5 + 3));
+    assert.ok(!f.calls.slice(start).includes('SAVEPOINT fresh_commit'));
     assert.deepEqual(await read(undefined), known);
     assert.ok(f.calls.slice(start).includes('SAVEPOINT fresh_commit'));
   }, true);

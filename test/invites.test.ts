@@ -255,7 +255,7 @@ test('preview and accept identify the workspace by slug even when names collide'
 
 test('redeeming an invite skips archived grants and applies the workspace and active circle grants', async () => {
   const f = await invitations();
-  const { circle: active } = await f.a('/circles', 'POST', { name: 'Active', template: 'blank' }, 201);
+  const { circle: active } = await f.a('/circles', 'POST', { name: 'Active', template: 'starter' }, 201);
   const i = await f.create({ circle_ids: [f.circle.id, active.id], max_uses: 1 });
   await f.a('/circles/' + f.circle.id + '/archive', 'POST');
   const join = f.api(await f.login('bob@example.test'));

@@ -25,8 +25,8 @@ async function world() {
   const f = fixture();
   const a = f.api(await f.login());
   const ws = (await a('/workspaces')).workspaces[0];
-  const notes = (await a('/circles', 'POST', { name: 'Notes', slug: 'notes', template: 'core' }, 201)).circle;
-  const archive = (await a('/circles', 'POST', { name: 'Archive', slug: 'archive', template: 'blank' }, 201)).circle;
+  const notes = (await a('/circles', 'POST', { name: 'Notes', slug: 'notes', template: 'knowledge' }, 201)).circle;
+  const archive = (await a('/circles', 'POST', { name: 'Archive', slug: 'archive', template: 'starter' }, 201)).circle;
   const token = await a('/tokens', 'POST',
     { label: 'Agent', scopes: ['read', 'write'], allowed_circle_ids: [notes.id, archive.id] }, 201);
   const run = (name: string, args: object, status = 200) => f.call(token.token, name, args, status);
@@ -34,8 +34,7 @@ async function world() {
     circle: 'notes',
     message: 'Capture three facts',
     sql: `INSERT INTO items (slug,kind,title,body,review_by) VALUES
-      ('a','fact','A','x','${ago(3)}'), ('b','fact','B','x','${ago(-3)}'), ('c','fact','C','x',NULL);
-      INSERT INTO handoffs (id,objective,verified_state,review_by) VALUES ('h1','Ship','Tests pass','${ago(1)}')`,
+      ('a','fact','A','x','${ago(3)}'), ('b','fact','B','x','${ago(-3)}'), ('c','fact','C','x',NULL)`,
   });
   await run('commit', { circle: 'notes', message: 'Retire b', sql: "UPDATE items SET status='archived' WHERE slug='b'" });
   const upload = await run('files', { action: 'request_upload', circle: 'notes', ...file });
@@ -66,14 +65,13 @@ test('radar reports footprint, row counts, staleness, momentum and pulse per cir
   assert.equal(tables.items.rows, 3);
   assert.equal(tables.items.rows_exact, true);
   assert.equal(tables.items.bytes, size(3));
-  assert.equal(tables.handoffs.rows, 1);
   assert.equal(tables.decisions.rows, 0);
   assert.equal(tables.v_stale_queue.kind, 'view');
   assert.equal(tables.v_stale_queue.rows, null);
-  assert.equal(n.tables_count, 4);
+  assert.equal(n.tables_count, 3);
   assert.equal(n.views_count, 2);
-  assert.equal(n.rows, 4);
-  assert.equal(n.postgres_bytes, size(3) + size(1) + 2 * size(0));
+  assert.equal(n.rows, 3);
+  assert.equal(n.postgres_bytes, size(3) + 2 * size(0));
   assert.equal(n.s3_bytes, file.size_bytes);
   assert.equal(n.bytes, n.postgres_bytes + file.size_bytes);
   assert.deepEqual(n.files, { count: 1, bytes: file.size_bytes, kinds: [{ kind: 'images', count: 1, bytes: file.size_bytes }] });
@@ -81,9 +79,8 @@ test('radar reports footprint, row counts, staleness, momentum and pulse per cir
 
   // Freshness: active rows with an overdue review_by are stale; archived rows are not counted.
   assert.deepEqual(tables.items.review, { tracked: 1, stale: 1, active: 2 });
-  assert.deepEqual(tables.handoffs.review, { tracked: 1, stale: 1, active: null });
   assert.equal(tables.decisions.review, null);
-  assert.deepEqual(n.review, { tracked: 2, stale: 2 });
+  assert.deepEqual(n.review, { tracked: 1, stale: 1 });
   assert.equal(tables.items.freshness, 'active');
   assert.equal(tables.decisions.freshness, 'empty');
   assert.equal(n.freshness, 'active');
@@ -91,14 +88,14 @@ test('radar reports footprint, row counts, staleness, momentum and pulse per cir
   assert.equal(old.trend, 'idle');
   assert.equal(n.trend, 'new');
 
-  // Momentum: the seed commit plus two agent commits; four inserts and one update.
+  // Momentum: the seed commit plus two agent commits; three inserts and one update.
   assert.equal(n.commits_total, 3);
   assert.equal(n.commits_7d, 3);
-  assert.equal(n.rows_written_7d, 5);
+  assert.equal(n.rows_written_7d, 4);
   assert.equal(tables.items.table_writes_7d, 4);
   assert.equal(old.commits_7d, 0);
   assert.equal(old.commits_30d, 0);
-  assert.equal(old.commits_total, 1);
+  assert.equal(old.commits_total, 2);
   assert.equal(old.rows, 2);
   assert.equal(old.tables[0].freshness, 'stale');
   assert.equal(old.allow_agent_ddl, true);
@@ -109,7 +106,7 @@ test('radar reports footprint, row counts, staleness, momentum and pulse per cir
 
   // Pulse: newest first across circles, abstract commit metadata only.
   assert.deepEqual(r.pulse.slice(0, 3).map((p: { message: string }) => p.message),
-    ['Retire b', 'Capture three facts', 'Start from the Core template']);
+    ['Retire b', 'Capture three facts', 'Start from the Knowledge template']);
   assert.equal(r.pulse[0].agent_label, 'Agent');
   assert.equal(r.pulse[0].circle_slug, 'notes');
   assert.equal(r.pulse.at(-1).message, 'Old ledger');
@@ -117,15 +114,15 @@ test('radar reports footprint, row counts, staleness, momentum and pulse per cir
 
   assert.equal(r.totals.circles, 2);
   assert.equal(r.totals.bytes, n.bytes + old.bytes);
-  assert.equal(r.totals.rows, 6);
+  assert.equal(r.totals.rows, 5);
   assert.equal(r.totals.files, 1);
-  assert.equal(r.totals.stale_rows, 2);
+  assert.equal(r.totals.stale_rows, 1);
   assert.deepEqual(r.totals.freshness, { active: 1, quiet: 0, stale: 1, empty: 0 });
 
   const s = await a('/circles/notes/summary');
   assert.equal(s.circle.id, notes.id);
   assert.equal(s.circle.head_commit_id, (await a('/circles')).circles.find((c: { id: string }) => c.id === notes.id).head_commit_id);
-  assert.equal(s.circle.rows, 4);
+  assert.equal(s.circle.rows, 3);
   assert.equal(s.pulse.length, 3);
   assert.ok(s.pulse.every((p: { circle_slug: string }) => p.circle_slug === 'notes'));
   assert.ok(archive.id);
@@ -165,7 +162,7 @@ test('radar respects workspace and circle access', async () => {
     assert.equal(c.contributors, null);
     assert.equal(c.files.kinds, null);
   }
-  assert.equal(admin.circles[0].rows, 4);
+  assert.equal(admin.circles[0].rows, 3);
   assert.deepEqual(admin.pulse, []);
   await carol('/circles/notes/summary', 'GET', undefined, 404);
 
@@ -180,9 +177,12 @@ test('radar respects workspace and circle access', async () => {
 test('radar skips history queries for a circle with no commits', async () => {
   const f = fixture();
   const a = f.api(await f.login());
-  await a('/circles', 'POST', { name: 'Blank', slug: 'blank', template: 'blank' }, 201);
+  // Simulate an older circle that predates automatic seeding.
+  const { circle } = await a('/circles', 'POST', { name: 'Empty', slug: 'empty' }, 201);
+  f.sql.exec(`UPDATE circles SET head_commit_id=NULL WHERE id='${circle.id}';
+    DELETE FROM commits WHERE circle_id='${circle.id}'`);
   const start = f.calls.length;
-  const report = await a('/circles/blank/summary');
+  const report = await a('/circles/empty/summary');
   assert.equal(report.circle.commits_total, 0);
   assert.deepEqual(report.circle.contributors, []);
   assert.deepEqual(report.pulse, []);

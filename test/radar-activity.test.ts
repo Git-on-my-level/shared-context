@@ -35,7 +35,7 @@ test('lean buckets traffic as read-heavy, write-heavy, mixed or idle', async () 
 
 async function world() {
   const f = await setup();
-  const { circle: work } = await f.a('/circles', 'POST', { name: 'Work', slug: 'work', template: 'blank' }, 201);
+  const { circle: work } = await f.a('/circles', 'POST', { name: 'Work', slug: 'work', template: 'starter' }, 201);
   const token = await f.a('/tokens', 'POST',
     { label: 'Both', scopes: ['read', 'write'], allowed_circle_ids: [f.circle.id, work.id] }, 201);
   const both = (name: string, args: object, status = 200) => f.call(token.token, name, args, status);

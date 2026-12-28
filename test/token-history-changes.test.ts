@@ -44,7 +44,7 @@ test('history records agent tokens, including reverts, and preserves attribution
 
 test('multi-circle changes pages independently and uses the supplied identifiers as cursor keys', async () => {
   const f = await setup();
-  const { circle } = await f.a('/circles', 'POST', { name: 'Work', template: 'blank' }, 201);
+  const { circle } = await f.a('/circles', 'POST', { name: 'Work', template: 'starter' }, 201);
   const token = await f.a('/tokens', 'POST', {
     label: 'Poller', scopes: ['read', 'write'], allowed_circle_ids: [f.circle.id, circle.id],
   }, 201);
@@ -53,13 +53,13 @@ test('multi-circle changes pages independently and uses the supplied identifiers
     await run('commit', { circle: key, sql: 'CREATE TABLE items(id int PRIMARY KEY)', message: 'Create items' });
     await run('commit', { circle: key, sql: 'INSERT INTO items VALUES (1)', message: 'Insert item' });
   }
-  const input = { circles: ['family', circle.id, 'family'], since_heads: { family: 1 }, limit: 1 };
+  const input = { circles: ['family', circle.id, 'family'], since_heads: { family: 2, [circle.id]: 1 }, limit: 1 };
   const first = await run('changes', input);
-  assert.deepEqual(first.next_since_heads, { family: 2, [circle.id]: 1 });
+  assert.deepEqual(first.next_since_heads, { family: 3, [circle.id]: 2 });
   const [family, work] = first.circles;
   assert.equal(first.circles.length, 2);
-  assert.deepEqual([family.circle, family.head, family.changes[0].head, family.has_more], ['family', 2, 2, false]);
-  assert.deepEqual([work.circle, work.head, work.changes[0].head, work.has_more], [circle.id, 2, 1, true]);
+  assert.deepEqual([family.circle, family.head, family.changes[0].head, family.has_more], ['family', 3, 3, false]);
+  assert.deepEqual([work.circle, work.head, work.changes[0].head, work.has_more], [circle.id, 3, 2, true]);
   assert.deepEqual(await f.a('/changes', 'POST', input), first);
   assert.deepEqual(await json(await f.request('/api/changes', {
     method: 'POST',
@@ -67,14 +67,14 @@ test('multi-circle changes pages independently and uses the supplied identifiers
     body: JSON.stringify(input),
   })), first);
   const next = await run('changes', { circles: input.circles, since_heads: first.next_since_heads });
-  assert.deepEqual(next.next_since_heads, { family: 2, [circle.id]: 2 });
+  assert.deepEqual(next.next_since_heads, { family: 3, [circle.id]: 3 });
   assert.deepEqual(next.circles[0].changes, []);
-  assert.equal(next.circles[1].changes[0].head, 2);
+  assert.equal(next.circles[1].changes[0].head, 3);
 
-  const single = await run('changes', { circle: 'family', since_head: 1 });
+  const single = await run('changes', { circle: 'family', since_head: 2 });
   assert.deepEqual(single, {
-    circle: 'family', circle_id: f.circle.id, current_head: 2, since_head: 1,
-    has_more: false, next_since_head: 2, commits: family.changes, head: 2, changes: family.changes, untrusted_content: true,
+    circle: 'family', circle_id: f.circle.id, current_head: 3, since_head: 2,
+    has_more: false, next_since_head: 3, commits: family.changes, head: 3, changes: family.changes, untrusted_content: true,
   });
   assert.equal((await f.run('changes', { circles: ['family', 'work'] }, 403)).code, 'token_not_scoped');
   await run('changes', { circles: ['family', 'missing'] }, 404);
@@ -100,14 +100,14 @@ test('multi-circle changes canonicalizes aliases and rejects invalid or conflict
     (input: object, status = 200) => f.a('/changes', 'POST', input, status),
   ]) {
     for (const alias of ['family', f.circle.id]) {
-      const page = await call({ circles: [handle, 'family', f.circle.id], since_heads: { [alias]: 1 } });
+      const page = await call({ circles: [handle, 'family', f.circle.id], since_heads: { [alias]: 2 } });
       assert.equal(page.circles.length, 1);
-      assert.equal(page.circles[0].changes[0].head, 2);
-      assert.deepEqual(page.next_since_heads, { [handle]: 2 });
+      assert.equal(page.circles[0].changes[0].head, 3);
+      assert.deepEqual(page.next_since_heads, { [handle]: 3 });
     }
     const future = await call({ circles: [handle], since_heads: { [handle]: 99 } }, 400);
     assert.ok(future.error.includes(handle));
-    assert.match(future.error, /current_head: 2/);
+    assert.match(future.error, /current_head: 3/);
     assert.match((await call({ circles: [handle], since_heads: { missing: 1 } }, 400)).error, /does not resolve/);
     assert.match((await call({ circles: [handle], since_heads: { family: 1, [f.circle.id]: 2 } }, 400)).error, /Conflicting/);
   }
