@@ -373,7 +373,7 @@ test('Worker serves /sc-mcp.mjs as JavaScript, identical to bin/sc-mcp.mjs, and 
   const response = await f.request('/sc-mcp.mjs');
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('content-type'), 'text/javascript; charset=utf-8');
-  assert.equal(response.headers.get('cache-control'), 'public, max-age=300');
+  assert.equal(response.headers.get('cache-control'), 'public, no-cache');
   assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
   const body = await response.text();
   assert.equal(body, bin);

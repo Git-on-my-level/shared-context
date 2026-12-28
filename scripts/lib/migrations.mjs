@@ -330,6 +330,9 @@ export function lintMigration(migration) {
   return issues;
 }
 
+export const DEFAULT_NEON_PROJECT_NAME = 'shared-context';
+export const DEFAULT_NEON_DATABASE_NAME = 'shared_context';
+
 export function isPooledNeonUrl(urlString) {
   try {
     const parsed = new URL(urlString);
@@ -346,4 +349,23 @@ export function isNeonUrl(urlString) {
   } catch {
     return false;
   }
+}
+
+/**
+ * Resolves the Neon project ID matching projectName from `neonctl projects list -o json` output.
+ */
+export function findNeonProjectId(projectsJson, projectName = DEFAULT_NEON_PROJECT_NAME) {
+  const parsed = typeof projectsJson === 'string' ? JSON.parse(projectsJson) : projectsJson;
+  const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.projects) ? parsed.projects : [];
+  const matches = list.filter((p) => p && p.name === projectName && typeof p.id === 'string');
+  if (matches.length === 1) return matches[0].id;
+  if (matches.length > 1) {
+    throw new Error(
+      `Multiple Neon projects named "${projectName}" (${matches.map((m) => m.id).join(', ')}). Pass NEON_PROJECT_ID or --project-id.`,
+    );
+  }
+  const available = list.map((p) => `${p.name} (${p.id})`).join(', ') || 'none';
+  throw new Error(
+    `No Neon project named "${projectName}" found (available: ${available}). Pass NEON_PROJECT_ID or --project-id.`,
+  );
 }

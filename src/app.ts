@@ -178,7 +178,7 @@ export function createApp(
       void served.body?.cancel().catch(() => {});
       return c.json({ error: 'Not found' }, 404);
     }
-    const response = staticAsset(served, 'text/javascript; charset=utf-8', 'public, max-age=300');
+    const response = staticAsset(served, 'text/javascript; charset=utf-8', 'public, no-cache');
     response.headers.set('Content-Type', 'text/javascript; charset=utf-8');
     response.headers.set('X-Shared-Context-Cli-Build', cliBuildHeader);
     response.headers.set(

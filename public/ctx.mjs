@@ -632,6 +632,9 @@ function inspectInstall(scriptPath = fileURLToPath(import.meta.url)) {
     return { path: scriptPath, realPath, build: "unknown", sha256: null, managed: false, unmanagedReason: "unreadable" };
   }
   const build = sha2562.slice(0, 12);
+  if (/(?:^|[\\/])hostctl(?:[\\/]config-source|-config)(?:[\\/]|$)/.test(realPath)) {
+    return { path: scriptPath, realPath, build, sha256: sha2562, managed: false, unmanagedReason: "hostctl_managed" };
+  }
   if (!realPath.endsWith(".mjs")) {
     return { path: scriptPath, realPath, build, sha256: sha2562, managed: false, unmanagedReason: "unsupported_install_layout" };
   }
@@ -704,8 +707,8 @@ function acquireUpdateLock(lockPath) {
     }
   }
 }
-async function fetchCliManifest(hubOrigin, tool, { fetchImpl = fetch, timeoutMs: timeoutMs2 = 1e4 } = {}) {
-  const manifestUrl = hubOrigin + "/.well-known/mcp.json";
+async function fetchCliManifest(hubOrigin, tool, { fetchImpl = fetch, timeoutMs: timeoutMs2 = 1e4, cacheBust = "" } = {}) {
+  const manifestUrl = hubOrigin + "/.well-known/mcp.json" + (cacheBust ? "?b=" + encodeURIComponent(cacheBust) : "");
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs2);
   try {
@@ -824,6 +827,10 @@ async function runUpdateNow({
   check = false,
   scheduled = false,
   serverTrigger = false,
+  expectedBuild = (
+    /** @type {string | undefined} */
+    void 0
+  ),
   fetchImpl = fetch
 } = {}) {
   const hubOrigin = hubOriginFromUrl(url || env.SHARED_CONTEXT_URL || DEFAULT_URL);
@@ -832,8 +839,9 @@ async function runUpdateNow({
   const todayUtc = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   const prevState = readUpdateState(tool, { configDir, home });
+  const cacheBust = expectedBuild && VALID_BUILD_RE.test(expectedBuild) ? expectedBuild : "";
   if (check) {
-    const manifest = await fetchCliManifest(hubOrigin, tool, { fetchImpl });
+    const manifest = await fetchCliManifest(hubOrigin, tool, { fetchImpl, cacheBust });
     return {
       tool,
       checked: true,
@@ -875,7 +883,7 @@ async function runUpdateNow({
   let tmpPath = null;
   let backupPath = null;
   try {
-    const manifest = await fetchCliManifest(hubOrigin, tool, { fetchImpl });
+    const manifest = await fetchCliManifest(hubOrigin, tool, { fetchImpl, cacheBust });
     if (install.sha256 === manifest.sha256) {
       const nextState2 = {
         ...baseState,
@@ -899,7 +907,9 @@ async function runUpdateNow({
     const timer = setTimeout(() => controller.abort(), 15e3);
     let bodyText;
     try {
-      const response = await fetchImpl(manifest.url, {
+      const downloadUrl = new URL(manifest.url);
+      downloadUrl.searchParams.set("b", manifest.build);
+      const response = await fetchImpl(downloadUrl.toString(), {
         method: "GET",
         redirect: "error",
         headers: { Accept: "text/javascript, */*", "Cache-Control": "no-cache", "User-Agent": tool + "/" + VERSION },
@@ -1082,7 +1092,7 @@ function maybeScheduleAutoUpdate({
     "update",
     "now",
     "--scheduled",
-    ...trigger === "server_build" ? ["--server-trigger"] : [],
+    ...trigger === "server_build" ? ["--server-trigger", ...advertised ? ["--expected-build", advertised] : []] : [],
     "--url",
     hubOrigin
   ];
@@ -2024,7 +2034,8 @@ var flags = {
   namespace: { value: "name", help: "stable name for this vault" },
   check: { help: "check the hub for a newer build without installing" },
   scheduled: { help: "internal background update worker flag" },
-  "server-trigger": { help: "internal server-build trigger flag" }
+  "server-trigger": { help: "internal server-build trigger flag" },
+  "expected-build": { value: "build", help: "internal cache-busting build ID" }
 };
 var globalFlags = ["workspace", "token-file", "url", "timeout", "json", "text", "help"];
 var commands = {
@@ -2096,7 +2107,7 @@ var commands = {
   update: {
     args: "<status|now|policy> [auto|notify|off]",
     max: 2,
-    flags: ["check", "scheduled", "server-trigger"],
+    flags: ["check", "scheduled", "server-trigger", "expected-build"],
     summary: "Inspect or control automatic CLI updates from the hub",
     example: "ctx update status",
     notes: "Policy defaults to auto on managed installs (notify or off via `ctx update policy` or SHARED_CONTEXT_AUTO_UPDATE)."
@@ -2626,7 +2637,8 @@ async function update() {
         scriptPath,
         check: has("check"),
         scheduled: has("scheduled"),
-        serverTrigger: has("server-trigger")
+        serverTrigger: has("server-trigger"),
+        expectedBuild: options.values["expected-build"]
       });
       return print(result);
     } catch (error) {

@@ -26,6 +26,7 @@ export const flags: Record<string, Flag> = {
   check: { help: 'check the hub for a newer build without installing' },
   scheduled: { help: 'internal background update worker flag' },
   'server-trigger': { help: 'internal server-build trigger flag' },
+  'expected-build': { value: 'build', help: 'internal cache-busting build ID' },
 };
 export const globalFlags = ['workspace', 'token-file', 'url', 'timeout', 'json', 'text', 'help'];
 
@@ -89,7 +90,7 @@ export const commands: Record<string, Command> = {
     notes: 'Prints the tool’s raw result.',
   },
   update: {
-    args: '<status|now|policy> [auto|notify|off]', max: 2, flags: ['check', 'scheduled', 'server-trigger'],
+    args: '<status|now|policy> [auto|notify|off]', max: 2, flags: ['check', 'scheduled', 'server-trigger', 'expected-build'],
     summary: 'Inspect or control automatic CLI updates from the hub',
     example: 'ctx update status',
     notes: 'Policy defaults to auto on managed installs (notify or off via `ctx update policy` or SHARED_CONTEXT_AUTO_UPDATE).',
