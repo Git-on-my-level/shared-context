@@ -2,30 +2,15 @@
 // PGlite is real Postgres compiled to WASM with a single connection, so transactions from
 // concurrent requests are serialized behind a mutex instead of a pool.
 import { PGlite, types } from '@electric-sql/pglite';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { applyMigrationsWithClient, listMigrations } from '../scripts/lib/migrations.mjs';
 import { postgres, type SqlConnection } from '../src/postgres.ts';
 import type { Database } from '../src/model.ts';
 
-const root = fileURLToPath(new URL('..', import.meta.url));
-export const migrations = ['001_init.sql', '002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql', '004_workspace_tokens.sql', '005_token_seen.sql', '006_projections.sql', '007_webhooks.sql', '008_table_activity.sql', '009_concurrent_commit_seq.sql', '010_membership_root.sql', '011_token_history_rotation.sql', '012_workspace_slugs_archive.sql', '013_session_epoch.sql', '014_proposals_trash.sql', '015_mcp_events.sql', '016_webhook_auth_header.sql', '017_admin_agent_scope.sql', '018_default_workspace_names.sql'];
+export const migrations = listMigrations().map((m) => m.filename);
 
-/** Applies the real migration files unmodified, each in one transaction like `psql -1`. */
+/** Applies the real migration files unmodified through the shared migration tracker. */
 async function migrate(pg: PGlite) {
-  const applied: string[] = [];
-  const [{ fresh }] = (await pg.query<{ fresh: boolean }>(
-    "SELECT to_regclass('public.users') IS NULL AS fresh",
-  )).rows;
-  for (const file of migrations) {
-    // 001 is a one-time baseline; 002 is written to be re-applied safely.
-    if (file.startsWith('001') && !fresh) continue;
-    const sql = readFileSync(root + 'migrations/' + file, 'utf8');
-    await pg.exec('BEGIN;\n' + sql + '\nCOMMIT;').catch(async (error) => {
-      await pg.exec('ROLLBACK').catch(() => {});
-      throw Object.assign(error, { message: file + ': ' + error.message });
-    });
-    applied.push(file);
-  }
+  const { applied } = await applyMigrationsWithClient(pg, { includeDeferred: true });
   return applied;
 }
 

@@ -35,6 +35,7 @@ export interface Env extends StorageConfig, EmailEnv {
   ALLOWED_EMAILS?: string;
   ASSETS: { fetch: (r: Request) => Promise<Response> };
   DATABASE_URL: string;
+  CF_VERSION_METADATA?: { id: string; tag?: string; timestamp?: string };
 }
 // deliver is the fetch used for outbound webhooks, injectable so tests never reach the internet.
 export type Bindings = {

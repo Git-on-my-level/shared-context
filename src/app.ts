@@ -151,11 +151,19 @@ export function createApp(
   });
   // Liveness plus a database round trip for uptime monitors. Never echoes the underlying error.
   app.get('/api/health', async (c) => {
+    const meta = c.env.CF_VERSION_METADATA;
+    const version = meta?.id
+      ? {
+          version: meta.id,
+          ...(meta.tag ? { version_tag: meta.tag } : {}),
+          ...(meta.timestamp ? { version_timestamp: meta.timestamp } : {}),
+        }
+      : {};
     try {
       await c.var.db.transaction((db) => db.query('SELECT 1 AS ok'), true);
-      return c.json({ ok: true, db: 'ok' });
+      return c.json({ ok: true, db: 'ok', ...version });
     } catch {
-      return c.json({ ok: false, db: 'error' }, 503);
+      return c.json({ ok: false, db: 'error', ...version }, 503);
     }
   });
   // The ctx CLI and the stdio bridge are plain static files; serve them as JavaScript so one curl installs each.
