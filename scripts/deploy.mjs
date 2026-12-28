@@ -17,8 +17,8 @@ export function parseArgs(argv) {
     migrate: false,
     message: '',
     origin: process.env.APP_ORIGIN || '',
-    verifyAttempts: 8,
-    verifyIntervalMs: 1500,
+    verifyAttempts: 30,
+    verifyIntervalMs: 2000,
     help: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -105,8 +105,8 @@ function runCapture(cmd, cmdArgs) {
 }
 
 export async function verifyLiveHealth(origin, expectedVersionId, {
-  attempts = 8,
-  intervalMs = 1500,
+  attempts = 30,
+  intervalMs = 2000,
   fetchImpl = fetch,
 } = {}) {
   const url = origin.replace(/\/+$/, '') + '/api/health';
