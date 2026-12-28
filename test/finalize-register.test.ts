@@ -156,6 +156,7 @@ test('discover reports freshness per circle in structuredContent and the text in
   assert.match(first.freshness.last_commit_at, /^\d{4}-\d\d-\d\dT[\d:.]+Z$/);
   const missing = (await blank.run('discover')).circles[0].freshness;
   assert.ok(missing.last_commit_at);
+  assert.equal(missing.stale_count, null);
   assert.equal(missing.stale_reason, 'no_v_stale_queue');
   assert.equal(missing.unregistered_files_count, null);
   const head = first.head_commit_id;

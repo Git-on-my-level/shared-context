@@ -43,7 +43,7 @@ function tool<T extends z.ZodType, R>(
 const tools = [
   tool(
     'discover',
-    'Discover circles', readOnly,
+    'Discover', readOnly,
     discover,
     (h, s) => h.discover(s.circle, s.detail, s.include_archived, s.tables, s.tables_offset),
     (id, value, args) => {
@@ -59,21 +59,21 @@ const tools = [
   ),
   tool(
     'query',
-    'Query circle data', readOnly,
+    'Query', readOnly,
     query,
     (h, s) => h.query(s),
     page,
   ),
   tool(
     'commit',
-    'Commit SQL changes', { ...mutation, destructiveHint: false },
+    'Commit', { ...mutation, destructiveHint: false },
     commit,
     (h, s) => h.commit(s),
     fitCommit,
   ),
   tool(
     'history',
-    'Inspect or revert history', destructive,
+    'History', destructive,
     history,
     (h, s, id) => {
       const envelope = diffReply(id, null);
@@ -90,37 +90,37 @@ const tools = [
   ),
   tool(
     'proposals',
-    'Propose circle changes', mutation,
+    'Proposals', mutation,
     proposalInput,
     (h, s) => h.proposals(s),
   ),
   tool(
     'files',
-    'Manage files', destructive,
+    'Files', destructive,
     fileAction,
     (h, s) => h.files(s),
   ),
   tool(
     'projections',
-    'Manage projections', mutation,
+    'Projections', mutation,
     projectionAction,
     (h, s) => h.projections(s),
   ),
   tool(
     'changes',
-    'Read change feed', readOnly,
+    'Changes', readOnly,
     changesInput,
     (h, s) => h.changes(s),
   ),
   tool(
     'webhooks',
-    'Manage webhooks', destructive,
+    'Webhooks', destructive,
     webhookAction,
     (h, s) => h.webhooks(s),
   ),
   tool(
     'admin',
-    'Administer agents and circles', destructive,
+    'Admin', destructive,
     adminInput,
     (h, s) => h.admin(s),
   ),

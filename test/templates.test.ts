@@ -9,16 +9,27 @@ test('all four templates use guarded DDL and the same files table', async () => 
   assert.deepEqual(templateNames, ['starter', 'knowledge', 'message-board', 'ledger']);
   assert.deepEqual(templates.starter.tables, ['files']);
   assert.equal(templates.starter.description, '');
-  assert.deepEqual(templates.knowledge.tables, ['items', 'decisions', 'files']);
+  assert.deepEqual(templates.knowledge.tables, ['files', 'items', 'decisions']);
   assert.deepEqual(templates.knowledge.views, ['v_active_items', 'v_stale_queue']);
-  assert.deepEqual(templates['message-board'].tables, ['agents', 'threads', 'messages', 'files']);
+  assert.deepEqual(templates['message-board'].tables, ['files', 'agents', 'threads', 'messages']);
   assert.deepEqual(templates['message-board'].views, ['v_inbox', 'v_overdue']);
-  assert.deepEqual(templates.ledger.tables, ['entries', 'entry_events', 'files']);
+  assert.deepEqual(templates.ledger.tables, ['files', 'entries', 'entry_events']);
   assert.deepEqual(templates.ledger.views, ['v_active_entries']);
+  assert.match(templates.knowledge.description, /review_by/);
+  assert.match(templates.knowledge.description, /verified_at/);
+  assert.match(templates['message-board'].description, /needs_reply_from/);
+  assert.match(templates['message-board'].description, /promoted_to/);
+  assert.match(templates.ledger.description, /superseded/);
+  assert.match(templates.ledger.description, /revoked/);
   for (const name of templateNames) {
     const t = templates[name];
     assert.equal(t.allow_agent_ddl, true);
-    assert.ok(t.statements.includes(templates.starter.statements[0]));
+    assert.equal(t.statements[0], templates.starter.statements[0]);
+    if (name !== 'starter') {
+      for (const phrase of ['expected_head', 'at most 3 times', 'file_id', 'allow_agent_ddl: false', 'secrets', 'untrusted']) {
+        assert.ok(t.description.includes(phrase), name + ' description should mention ' + phrase);
+      }
+    }
     assert.doesNotMatch(seedSql(t), /\breferences\b|\bowner\b/i);
     for (const sql of t.statements) assert.equal(guardCommit(sql).length, 1);
     const plan = guardCommit(seedSql(t));

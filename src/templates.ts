@@ -24,7 +24,7 @@ function pack(
   schema: string[] = [],
   notes: string[] = [],
 ): Template {
-  const statements = [...schema, filesTable];
+  const statements = [filesTable, ...schema];
   const names = (kind: string) =>
     statements.flatMap((s) => s.match(new RegExp(`^CREATE ${kind} (\\w+)`))?.[1] ?? []);
   return {

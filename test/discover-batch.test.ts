@@ -99,6 +99,8 @@ test('standalone describe and freshness distinguish absent and null head timesta
     const known = await read(member.head_created_at);
     assert.ok(known.last_commit_at);
     assert.equal((await read(null)).last_commit_at, null);
+    // Each read probes the files count (5 calls) and columns (3 calls).
+    assert.equal(f.calls.length - start, 2 * (5 + 3));
     assert.ok(!f.calls.slice(start).includes('SAVEPOINT fresh_commit'));
     assert.deepEqual(await read(undefined), known);
     assert.ok(f.calls.slice(start).includes('SAVEPOINT fresh_commit'));
