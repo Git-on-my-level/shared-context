@@ -12,7 +12,7 @@ import {
   planMigrations,
   wrapMigrationSql,
 } from '../scripts/lib/migrations.mjs';
-import { validateDirectUrl } from '../scripts/migrate.mjs';
+import { selectBackupBranchesToPrune, validateDirectUrl } from '../scripts/migrate.mjs';
 import { parseWranglerDeployOutput, verifyLiveHealth } from '../scripts/deploy.mjs';
 import { createApp } from '../src/app.ts';
 import { fixture, origin } from './fixture.ts';
@@ -242,6 +242,23 @@ test('GET /api/health includes Cloudflare version metadata when bound and preser
     version_tag: 'v1.1.0',
     version_timestamp: '2026-12-28T19:00:00Z',
   });
+});
+
+test('selectBackupBranchesToPrune only prunes oldest unprotected pre-migrate-* branches', async () => {
+  const branches = [
+    { id: '1', name: 'production', default: true, protected: true, created_at: '2026-12-16T00:00:00Z' },
+    { id: '2', name: 'backup-pre-018-2026-12-26', default: false, protected: false, created_at: '2026-12-27T02:00:00Z' },
+    { id: '3', name: 'pre-migrate-20261228T010000Z', default: false, protected: false, created_at: '2026-12-28T01:00:00Z' },
+    { id: '4', name: 'pre-migrate-20261228T020000Z', default: false, protected: false, created_at: '2026-12-28T02:00:00Z' },
+    { id: '5', name: 'pre-migrate-20261228T030000Z', default: false, protected: false, created_at: '2026-12-28T03:00:00Z' },
+    { id: '6', name: 'pre-migrate-20261228T040000Z', default: false, protected: true, created_at: '2026-12-28T04:00:00Z' },
+  ];
+  // keepBackups=3 leaves room for 1 new branch => retain at most 2 existing unprotected pre-migrate-* branches.
+  assert.deepEqual(
+    selectBackupBranchesToPrune(branches, 3).map((b: { name: string }) => b.name),
+    ['pre-migrate-20261228T010000Z'],
+  );
+  assert.deepEqual(selectBackupBranchesToPrune(branches, 5), []);
 });
 
 test('wrangler.toml configures version_metadata binding alongside keep_vars and observability', async () => {
