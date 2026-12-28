@@ -516,6 +516,7 @@ async function update() {
         check: has('check'),
         scheduled: has('scheduled'),
         serverTrigger: has('server-trigger'),
+        expectedBuild: options.values['expected-build'],
       });
       return print(result);
     } catch (error) {

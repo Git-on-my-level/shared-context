@@ -82,7 +82,13 @@ function parseArgs(argv) {
     out.updateArgs = [];
     argv = argv.slice(1);
   }
-  const names = { '--url': 'url', '--token-file': 'tokenFile', '--workspace': 'workspace', '--config-dir': 'configDir' };
+  const names = {
+    '--url': 'url',
+    '--token-file': 'tokenFile',
+    '--workspace': 'workspace',
+    '--config-dir': 'configDir',
+    '--expected-build': 'expectedBuild',
+  };
   const bools = {
     '--json': 'json',
     '--offline': 'offline',
@@ -940,6 +946,9 @@ export function inspectInstall(scriptPath = fileURLToPath(import.meta.url)) {
     return { path: scriptPath, realPath, build: 'unknown', sha256: null, managed: false, unmanagedReason: 'unreadable' };
   }
   const build = sha256.slice(0, 12);
+  if (/(?:^|[\\/])hostctl(?:[\\/]config-source|-config)(?:[\\/]|$)/.test(realPath)) {
+    return { path: scriptPath, realPath, build, sha256, managed: false, unmanagedReason: 'hostctl_managed' };
+  }
   if (!realPath.endsWith('.mjs')) {
     return { path: scriptPath, realPath, build, sha256, managed: false, unmanagedReason: 'unsupported_install_layout' };
   }
@@ -1008,8 +1017,8 @@ function acquireUpdateLock(lockPath) {
   }
 }
 
-async function fetchCliManifest(hubOrigin, tool, { fetchImpl = fetch, timeoutMs = 10_000 } = {}) {
-  const manifestUrl = hubOrigin + '/.well-known/mcp.json';
+async function fetchCliManifest(hubOrigin, tool, { fetchImpl = fetch, timeoutMs = 10_000, cacheBust = '' } = {}) {
+  const manifestUrl = hubOrigin + '/.well-known/mcp.json' + (cacheBust ? '?b=' + encodeURIComponent(cacheBust) : '');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -1116,6 +1125,7 @@ export async function runUpdateNow({
   check = false,
   scheduled = false,
   serverTrigger = false,
+  expectedBuild = /** @type {string | undefined} */ (undefined),
   fetchImpl = fetch,
 } = {}) {
   const hubOrigin = hubOriginFromUrl(url || env.SHARED_CONTEXT_URL || DEFAULT_URL);
@@ -1124,9 +1134,10 @@ export async function runUpdateNow({
   const todayUtc = new Date().toISOString().slice(0, 10);
   const nowIso = new Date().toISOString();
   const prevState = readUpdateState(tool, { configDir, home });
+  const cacheBust = expectedBuild && VALID_BUILD_RE.test(expectedBuild) ? expectedBuild : '';
 
   if (check) {
-    const manifest = await fetchCliManifest(hubOrigin, tool, { fetchImpl });
+    const manifest = await fetchCliManifest(hubOrigin, tool, { fetchImpl, cacheBust });
     return {
       tool,
       checked: true,
@@ -1172,7 +1183,7 @@ export async function runUpdateNow({
   let tmpPath = null;
   let backupPath = null;
   try {
-    const manifest = await fetchCliManifest(hubOrigin, tool, { fetchImpl });
+    const manifest = await fetchCliManifest(hubOrigin, tool, { fetchImpl, cacheBust });
     if (install.sha256 === manifest.sha256) {
       const nextState = {
         ...baseState,
@@ -1197,7 +1208,9 @@ export async function runUpdateNow({
     const timer = setTimeout(() => controller.abort(), 15_000);
     let bodyText;
     try {
-      const response = await fetchImpl(manifest.url, {
+      const downloadUrl = new URL(manifest.url);
+      downloadUrl.searchParams.set('b', manifest.build);
+      const response = await fetchImpl(downloadUrl.toString(), {
         method: 'GET',
         redirect: 'error',
         headers: { Accept: 'text/javascript, */*', 'Cache-Control': 'no-cache', 'User-Agent': tool + '/' + VERSION },
@@ -1371,7 +1384,7 @@ export function maybeScheduleAutoUpdate({
     'update',
     'now',
     '--scheduled',
-    ...(trigger === 'server_build' ? ['--server-trigger'] : []),
+    ...(trigger === 'server_build' ? ['--server-trigger', ...(advertised ? ['--expected-build', advertised] : [])] : []),
     '--url',
     hubOrigin,
   ];
@@ -1426,6 +1439,7 @@ async function runScMcpUpdate(args, { home = homedir(), env = process.env, stdou
       check: !!args.check,
       scheduled: !!args.scheduled,
       serverTrigger: !!args.serverTrigger,
+      expectedBuild: args.expectedBuild,
     });
     if (args.json) stdout.write(JSON.stringify(result) + '\n');
     else if (result.checked) {

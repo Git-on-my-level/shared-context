@@ -11,6 +11,7 @@ export function parseArgs(argv) {
   const args = {
     dryRun: false,
     allowDirty: false,
+    allowBranch: false,
     skipChecks: false,
     skipMigrationCheck: false,
     migrate: false,
@@ -25,6 +26,7 @@ export function parseArgs(argv) {
     if (arg === '--help' || arg === '-h') args.help = true;
     else if (arg === '--dry-run') args.dryRun = true;
     else if (arg === '--allow-dirty') args.allowDirty = true;
+    else if (arg === '--allow-branch') args.allowBranch = true;
     else if (arg === '--skip-checks') args.skipChecks = true;
     else if (arg === '--skip-migration-check') args.skipMigrationCheck = true;
     else if (arg === '--migrate') args.migrate = true;
@@ -35,6 +37,22 @@ export function parseArgs(argv) {
     else throw new Error(`Unknown flag: ${arg}`);
   }
   return args;
+}
+
+export function checkDeployGitState({ branch, headSha, originMainSha, dirty, allowDirty = false, allowBranch = false }) {
+  if (dirty && !allowDirty) {
+    throw new Error('Working tree has uncommitted changes. Commit or stash first, or pass --allow-dirty.');
+  }
+  if (!allowBranch) {
+    if (branch !== 'main') {
+      throw new Error(`Refusing to deploy branch "${branch}": deploy from "main" synced with origin/main (or pass --allow-branch).`);
+    }
+    if (!originMainSha || headSha !== originMainSha) {
+      throw new Error(
+        `Refusing to deploy: HEAD (${headSha.slice(0, 7)}) does not match origin/main (${(originMainSha || 'missing').slice(0, 7)}). Pull or push first, or pass --allow-branch.`,
+      );
+    }
+  }
 }
 
 export function parseWranglerDeployOutput(output) {
@@ -56,8 +74,9 @@ function usage() {
     '  --message <text>         Custom Cloudflare deployment message (defaults to "<sha>: <subject>")',
     '  --origin <url>           Origin to verify /api/health against (default: APP_ORIGIN or https://ctx.scalingforever.com)',
     '  --allow-dirty            Allow deploying with uncommitted working-tree changes',
+    '  --allow-branch           Allow deploying from a non-main branch or unpushed/stale HEAD',
     '  --skip-checks            Skip typecheck, test, and dry-run build gates',
-    '  --skip-migration-check   Proceed even when DATABASE_URL_UNPOOLED is unset',
+    '  --skip-migration-check   Skip database migration verification (not recommended)',
   ].join('\n');
 }
 
@@ -123,13 +142,24 @@ async function main() {
     return;
   }
 
-  // 1. Git state & identity
+  // 1. Git state & identity (require clean main synced with origin/main unless explicitly overridden)
   const status = runCapture('git', ['status', '--porcelain']);
-  if (status && !args.allowDirty) {
-    throw new Error('Working tree has uncommitted changes. Commit or stash first, or pass --allow-dirty.');
-  }
-  const sha = runCapture('git', ['rev-parse', '--short', 'HEAD']);
   const branch = runCapture('git', ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const headFull = runCapture('git', ['rev-parse', 'HEAD']);
+  let originMainFull = '';
+  if (!args.allowBranch) {
+    runCapture('git', ['fetch', 'origin', 'main']);
+    originMainFull = runCapture('git', ['rev-parse', 'origin/main']);
+  }
+  checkDeployGitState({
+    branch,
+    headSha: headFull,
+    originMainSha: originMainFull,
+    dirty: Boolean(status),
+    allowDirty: args.allowDirty,
+    allowBranch: args.allowBranch,
+  });
+  const sha = headFull.slice(0, 7);
   const subject = runCapture('git', ['log', '-1', '--pretty=%s']);
   const message = args.message || `${sha} (${branch}): ${subject}`.slice(0, 120);
   console.log(`Target commit: ${sha} on ${branch}`);
@@ -142,22 +172,15 @@ async function main() {
     runInherited('npm', ['run', 'build'], 'Wrangler dry-run build');
   }
 
-  // 3. Database migration gate
-  if (process.env.DATABASE_URL_UNPOOLED) {
-    if (args.migrate) {
-      const migrateArgs = ['scripts/migrate.mjs', 'apply'];
-      if (args.dryRun) migrateArgs.push('--dry-run');
-      runInherited('node', migrateArgs, args.dryRun ? 'Migration apply (dry-run)' : 'Apply pending migrations');
-    } else {
-      runInherited('node', ['scripts/migrate.mjs', 'status', '--check'], 'Verify database migrations are current');
-    }
-  } else if (!args.skipMigrationCheck) {
-    throw new Error(
-      'DATABASE_URL_UNPOOLED is not set, so pending migrations cannot be verified. ' +
-        'Export DATABASE_URL_UNPOOLED (and optionally pass --migrate) or pass --skip-migration-check if this deploy has no schema changes.',
-    );
-  } else {
+  // 3. Database migration gate (migrate.mjs auto-resolves Neon via neonctl when DATABASE_URL_UNPOOLED is unset)
+  if (args.skipMigrationCheck) {
     console.log('\n==> Skipping migration check (--skip-migration-check)');
+  } else if (args.migrate) {
+    const migrateArgs = ['scripts/migrate.mjs', 'apply'];
+    if (args.dryRun) migrateArgs.push('--dry-run');
+    runInherited('node', migrateArgs, args.dryRun ? 'Migration apply (dry-run)' : 'Apply pending migrations');
+  } else {
+    runInherited('node', ['scripts/migrate.mjs', 'status', '--check'], 'Verify database migrations are current');
   }
 
   if (args.dryRun) {

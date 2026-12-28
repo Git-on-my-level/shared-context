@@ -6,7 +6,10 @@
 import { spawnSync } from 'node:child_process';
 import {
   buildLegacyProbeSql,
+  DEFAULT_NEON_DATABASE_NAME,
+  DEFAULT_NEON_PROJECT_NAME,
   ENSURE_SCHEMA_MIGRATIONS_SQL,
+  findNeonProjectId,
   isNeonUrl,
   isPooledNeonUrl,
   listMigrations,
@@ -25,9 +28,12 @@ function parseArgs(argv) {
     noBackup: false,
     backupDays: 14,
     keepBackups: 3,
+    maxBranches: 10,
     lockTimeout: '5s',
     statementTimeout: '60s',
     projectId: process.env.NEON_PROJECT_ID || '',
+    projectName: process.env.NEON_PROJECT_NAME || DEFAULT_NEON_PROJECT_NAME,
+    databaseName: process.env.NEON_DATABASE_NAME || DEFAULT_NEON_DATABASE_NAME,
     url: process.env.DATABASE_URL_UNPOOLED || '',
     help: false,
   };
@@ -42,10 +48,13 @@ function parseArgs(argv) {
     else if (arg === '--no-backup') args.noBackup = true;
     else if (arg.startsWith('--backup-days=')) args.backupDays = Number(arg.split('=')[1]);
     else if (arg.startsWith('--keep-backups=')) args.keepBackups = Number(arg.split('=')[1]);
+    else if (arg.startsWith('--max-branches=')) args.maxBranches = Number(arg.split('=')[1]);
     else if (arg.startsWith('--lock-timeout=')) args.lockTimeout = arg.split('=')[1];
     else if (arg.startsWith('--statement-timeout=')) args.statementTimeout = arg.split('=')[1];
     else if (arg.startsWith('--project-id=')) args.projectId = arg.split('=')[1];
     else if (arg === '--project-id') args.projectId = argv[++i] ?? '';
+    else if (arg.startsWith('--database-name=')) args.databaseName = arg.split('=')[1];
+    else if (arg === '--database-name') args.databaseName = argv[++i] ?? '';
     else if (arg.startsWith('--url=')) args.url = arg.split('=')[1];
     else if (arg === '--url') args.url = argv[++i] ?? '';
     else if (arg.startsWith('-')) throw new Error(`Unknown flag: ${arg}`);
@@ -61,6 +70,9 @@ function parseArgs(argv) {
   }
   if (!Number.isInteger(args.keepBackups) || args.keepBackups < 1 || args.keepBackups > 20) {
     throw new Error('--keep-backups must be an integer between 1 and 20');
+  }
+  if (!Number.isInteger(args.maxBranches) || args.maxBranches < 2 || args.maxBranches > 100) {
+    throw new Error('--max-branches must be an integer between 2 and 100');
   }
   return args;
 }
@@ -80,10 +92,12 @@ function usage() {
     '  --no-backup           Skip neonctl backup branch creation (for non-Neon or already-backed-up DBs)',
     '  --backup-days=<n>     Expiration in days for Neon backup branch (default: 14)',
     '  --keep-backups=<n>    Max pre-migrate-* backup branches to retain (default: 3)',
+    '  --max-branches=<n>    Branch quota ceiling before pruning oldest backup-* branches (default: 10)',
     '  --lock-timeout=<dur>  Postgres lock_timeout per migration (default: 5s)',
     '  --statement-timeout=<dur>  Postgres statement_timeout per migration (default: 60s)',
-    '  --project-id=<id>     Neon project ID (defaults to NEON_PROJECT_ID or .neon)',
-    '  --url=<connstr>       Direct Postgres URL (defaults to DATABASE_URL_UNPOOLED)',
+    '  --project-id=<id>     Neon project ID (auto-resolved from project "shared-context" via neonctl)',
+    '  --database-name=<db>  Neon database name when resolving via neonctl (default: shared_context)',
+    '  --url=<connstr>       Direct Postgres URL (defaults to DATABASE_URL_UNPOOLED, else resolved via neonctl)',
     '  --json                Emit compact JSON output',
   ].join('\n');
 }
@@ -104,23 +118,99 @@ function runPsql(url, sql, { tuples = false } = {}) {
 }
 
 const PRE_MIGRATE_BRANCH_RE = /^pre-migrate-\d{8}T\d{6}Z$/;
+const LEGACY_BACKUP_BRANCH_RE = /^backup-/;
 
-export function selectBackupBranchesToPrune(branches, keepBackups = 3) {
-  const candidates = branches
-    .filter(
-      (b) =>
-        b &&
-        typeof b.name === 'string' &&
-        PRE_MIGRATE_BRANCH_RE.test(b.name) &&
-        !b.default &&
-        !b.protected,
-    )
-    .sort((a, b) => String(a.created_at || a.name).localeCompare(String(b.created_at || b.name)));
-  const maxExisting = Math.max(0, keepBackups - 1);
-  return candidates.length > maxExisting ? candidates.slice(0, candidates.length - maxExisting) : [];
+export function selectBackupBranchesToPrune(
+  branches,
+  options = /** @type {number | { keepBackups?: number; maxTotalBranches?: number }} */ (3),
+) {
+  const { keepBackups = 3, maxTotalBranches = 10 } =
+    typeof options === 'number' ? { keepBackups: options } : options;
+  const byAge = (a, b) => String(a.created_at || a.name).localeCompare(String(b.created_at || b.name));
+  const preMigrate = branches
+    .filter((b) => b && typeof b.name === 'string' && PRE_MIGRATE_BRANCH_RE.test(b.name) && !b.default && !b.protected)
+    .sort(byAge);
+  const maxExistingPre = Math.max(0, keepBackups - 1);
+  const pruned = preMigrate.length > maxExistingPre ? preMigrate.slice(0, preMigrate.length - maxExistingPre) : [];
+  const prunedSet = new Set(pruned.map((b) => b.id || b.name));
+
+  // If total branches still leave no room for the new backup branch (e.g. legacy manual `backup-*`
+  // branches filling a 10-branch Free-tier cap), prune the oldest unprotected `backup-*` branches first,
+  // then oldest remaining unprotected `pre-migrate-*` branches, until total < maxTotalBranches.
+  let remainingCount = branches.length - pruned.length;
+  if (remainingCount >= maxTotalBranches) {
+    const legacyBackups = branches
+      .filter(
+        (b) =>
+          b &&
+          typeof b.name === 'string' &&
+          LEGACY_BACKUP_BRANCH_RE.test(b.name) &&
+          !b.default &&
+          !b.protected &&
+          !prunedSet.has(b.id || b.name),
+      )
+      .sort(byAge);
+    for (const branch of legacyBackups) {
+      if (remainingCount < maxTotalBranches) break;
+      pruned.push(branch);
+      prunedSet.add(branch.id || branch.name);
+      remainingCount--;
+    }
+    if (remainingCount >= maxTotalBranches) {
+      const remainingPre = preMigrate.filter((b) => !prunedSet.has(b.id || b.name));
+      for (const branch of remainingPre) {
+        if (remainingCount < maxTotalBranches) break;
+        pruned.push(branch);
+        prunedSet.add(branch.id || branch.name);
+        remainingCount--;
+      }
+    }
+  }
+  return pruned;
 }
 
-function pruneOldBackupBranches({ projectId, keepBackups }) {
+export function resolveNeonProjectId({ projectId = '', projectName = DEFAULT_NEON_PROJECT_NAME } = {}) {
+  if (projectId) return projectId;
+  const res = spawnSync('neonctl', ['projects', 'list', '-o', 'json'], { encoding: 'utf8' });
+  if (res.error) {
+    throw new Error(`neonctl is not available (${res.error.message}). Export DATABASE_URL_UNPOOLED or install/authenticate neonctl.`);
+  }
+  if (res.status !== 0) {
+    throw new Error(`neonctl projects list failed: ${(res.stderr || res.stdout || `exit ${res.status}`).trim()}`);
+  }
+  return findNeonProjectId(res.stdout, projectName);
+}
+
+export function resolveDirectDatabaseTarget({
+  url = '',
+  projectId = '',
+  projectName = DEFAULT_NEON_PROJECT_NAME,
+  databaseName = DEFAULT_NEON_DATABASE_NAME,
+} = {}) {
+  if (url) {
+    validateDirectUrl(url);
+    return { url, projectId, source: 'explicit' };
+  }
+  const resolvedProjectId = resolveNeonProjectId({ projectId, projectName });
+  const res = spawnSync(
+    'neonctl',
+    ['connection-string', '--project-id', resolvedProjectId, '--database-name', databaseName],
+    { encoding: 'utf8' },
+  );
+  if (res.error) {
+    throw new Error(`Failed to invoke neonctl connection-string: ${res.error.message}`);
+  }
+  if (res.status !== 0) {
+    throw new Error(
+      `neonctl connection-string failed for project ${resolvedProjectId} / db ${databaseName}: ${(res.stderr || res.stdout || `exit ${res.status}`).trim()}`,
+    );
+  }
+  const resolvedUrl = res.stdout.trim();
+  validateDirectUrl(resolvedUrl);
+  return { url: resolvedUrl, projectId: resolvedProjectId, databaseName, source: 'neonctl' };
+}
+
+function pruneOldBackupBranches({ projectId, keepBackups, maxTotalBranches }) {
   const listArgs = ['branches', 'list', '-o', 'json'];
   if (projectId) listArgs.push('--project-id', projectId);
   const res = spawnSync('neonctl', listArgs, { encoding: 'utf8' });
@@ -132,7 +222,7 @@ function pruneOldBackupBranches({ projectId, keepBackups }) {
   } catch {
     return [];
   }
-  const toDelete = selectBackupBranchesToPrune(branches, keepBackups);
+  const toDelete = selectBackupBranchesToPrune(branches, { keepBackups, maxTotalBranches });
   const pruned = [];
   for (const branch of toDelete) {
     const delArgs = ['branches', 'delete', branch.id || branch.name];
@@ -143,8 +233,9 @@ function pruneOldBackupBranches({ projectId, keepBackups }) {
   return pruned;
 }
 
-function createNeonBackupBranch({ projectId, backupDays, keepBackups }) {
-  pruneOldBackupBranches({ projectId, keepBackups });
+function createNeonBackupBranch({ projectId, projectName, backupDays, keepBackups, maxTotalBranches }) {
+  const resolvedProjectId = resolveNeonProjectId({ projectId, projectName });
+  const pruned = pruneOldBackupBranches({ projectId: resolvedProjectId, keepBackups, maxTotalBranches });
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
   const branchName = `pre-migrate-${stamp}`;
   const expiresAt = new Date(Date.now() + backupDays * 86_400_000).toISOString().replace(/\.\d+Z$/, 'Z');
@@ -157,10 +248,11 @@ function createNeonBackupBranch({ projectId, backupDays, keepBackups }) {
     '--no-secrets',
     '--expires-at',
     expiresAt,
+    '--project-id',
+    resolvedProjectId,
     '-o',
     'json',
   ];
-  if (projectId) cliArgs.push('--project-id', projectId);
 
   const res = spawnSync('neonctl', cliArgs, { encoding: 'utf8' });
   if (res.error) {
@@ -180,9 +272,10 @@ function createNeonBackupBranch({ projectId, backupDays, keepBackups }) {
       name: branch.name ?? branchName,
       id: branch.id ?? null,
       expires_at: branch.expires_at ?? expiresAt,
+      pruned,
     };
   } catch {
-    return { name: branchName, id: null, expires_at: expiresAt };
+    return { name: branchName, id: null, expires_at: expiresAt, pruned };
   }
 }
 
@@ -229,6 +322,9 @@ function emit(payload, { json }) {
     return;
   }
   if (payload.backup) {
+    if (payload.backup.pruned?.length) {
+      console.log(`Pruned old Neon backup branch(es): ${payload.backup.pruned.join(', ')}`);
+    }
     console.log(`Neon backup branch: ${payload.backup.name} (expires ${payload.backup.expires_at})`);
   }
   if (payload.bootstrapped_tracker) {
@@ -274,7 +370,14 @@ async function main() {
     console.log(usage());
     return;
   }
-  validateDirectUrl(args.url);
+  const target = resolveDirectDatabaseTarget({
+    url: args.url,
+    projectId: args.projectId,
+    projectName: args.projectName,
+    databaseName: args.databaseName,
+  });
+  args.url = target.url;
+  args.projectId = target.projectId || args.projectId;
 
   const migrations = listMigrations();
   const state = inspectDatabase(args.url, migrations);
@@ -352,8 +455,10 @@ async function main() {
   if (!args.noBackup && isNeonUrl(args.url)) {
     backup = createNeonBackupBranch({
       projectId: args.projectId,
+      projectName: args.projectName,
       backupDays: args.backupDays,
       keepBackups: args.keepBackups,
+      maxTotalBranches: args.maxBranches,
     });
   } else if (args.noBackup && isNeonUrl(args.url) && !args.json) {
     console.warn('Warning: skipping Neon backup branch (--no-backup).');

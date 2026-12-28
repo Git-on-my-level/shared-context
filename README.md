@@ -8,12 +8,9 @@ The Cloudflare Worker serves a small control plane and a Streamable HTTP JSON-RP
 
 Use a **fresh dedicated database** for a new installation (migration `001_init.sql` tightens `public` schema privileges). Use the same trusted login for migrations and Worker transactions, and keep its credentials out of agent configuration.
 
-Migrations are tracked in `public.schema_migrations` and applied via `npm run migrate` using the direct (unpooled) Neon connection string (`DATABASE_URL_UNPOOLED`). Before mutating a Neon database, `npm run migrate -- apply` automatically creates an expiring, zero-compute backup branch via `neonctl` (`--no-compute --no-secrets --expires-at`), wraps each migration in a transaction with `lock_timeout = '5s'`, and holds deferred migrations (`015_mcp_events.sql` while native MCP push is deferred). On an existing pre-tracker database it probes real schema markers once to seed `schema_migrations` idempotently.
+Migrations are tracked in `public.schema_migrations` and applied via `npm run migrate`. When `DATABASE_URL_UNPOOLED` is unset, `npm run migrate` automatically resolves the direct connection string for Neon project `shared-context` / database `shared_context` via `neonctl`. Before mutating a Neon database, `npm run migrate -- apply` auto-prunes old backup branches if needed, creates an expiring zero-compute backup branch via `neonctl` (`--no-compute --no-secrets --expires-at`), wraps each migration in a transaction with `lock_timeout = '5s'`, and holds deferred migrations (`015_mcp_events.sql` while native MCP push is deferred). On an existing pre-tracker database it probes real schema markers once to seed `schema_migrations` idempotently.
 
 ```sh
-# Optional rollback-only smoke test on a fresh database with CREATEROLE:
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -f test/pg-smoke.sql
-
 # Inspect migration state (read-only):
 npm run migrate -- status
 
@@ -21,7 +18,7 @@ npm run migrate -- status
 npm run migrate -- apply
 ```
 
-Set `NEON_PROJECT_ID` (or link `.neon` / authenticate `neonctl`) so `neonctl` can create the backup branch. Pass `--no-backup` only when targeting a non-Neon Postgres instance. Pass `--include-deferred` only in local/test environments exercising migration `015_mcp_events.sql`.
+Sign in once with `neonctl auth` (or set `NEON_API_KEY` + `NEON_PROJECT_ID`, or `DATABASE_URL_UNPOOLED`). Pass `--no-backup` only when targeting a non-Neon Postgres instance. Pass `--include-deferred` only in local/test environments exercising migration `015_mcp_events.sql`.
 
 Use the database owner (typically `neondb_owner`) with schema creation and role creation privileges for independent circle roles. The migration creates `shared_context_sql_exec` for cross-circle reads. Each new circle gets its own non-login role when the Worker login can create it and grant membership.
 

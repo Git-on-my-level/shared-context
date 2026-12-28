@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { cliBuildHeader, cliManifest } from '../src/cli-manifest.ts';
-import { parseServerCliBuild } from '../bin/sc-mcp.mjs';
+import { inspectInstall, parseServerCliBuild } from '../bin/sc-mcp.mjs';
 import { origin, setup } from './fixture.ts';
 import { test } from './runner.ts';
 
@@ -51,8 +51,10 @@ async function startUpdateHub(opts: {
   const requests: string[] = [];
 
   const server = createServer(async (req, res) => {
-    const url = req.url ?? '/';
-    requests.push(url);
+    const rawUrl = req.url ?? '/';
+    requests.push(rawUrl);
+    const parsedReq = new URL(rawUrl, 'http://127.0.0.1');
+    const url = parsedReq.pathname;
     const addr = server.address() as { port: number };
     const hubOrigin = `http://127.0.0.1:${addr.port}`;
 
@@ -192,8 +194,10 @@ test('hub publishes CLI SHA-256 digests in /.well-known/mcp.json and X-Shared-Co
 
   const ctxDownload = await f.request('/ctx.mjs');
   assert.equal(ctxDownload.headers.get('x-shared-context-cli-sha256'), cliManifest.ctx.sha256);
+  assert.equal(ctxDownload.headers.get('cache-control'), 'public, no-cache');
   const scMcpDownload = await f.request('/sc-mcp.mjs');
   assert.equal(scMcpDownload.headers.get('x-shared-context-cli-sha256'), cliManifest.scMcp.sha256);
+  assert.equal(scMcpDownload.headers.get('cache-control'), 'public, no-cache');
 
   assert.deepEqual(parseServerCliBuild(cliBuildHeader), {
     ctx: cliManifest.ctx.build,
@@ -222,6 +226,15 @@ test('repo checkouts report unmanaged (repo_checkout) and refuse in-place update
     const refused = await runBin(join(root, 'bin', 'ctx'), ['update', 'now'], { home });
     assert.equal(refused.code, 4);
     assert.equal(JSON.parse(refused.stderr).code, 'repo_checkout');
+
+    // hostctl-managed checkouts report hostctl_managed explicitly.
+    const hostctlDir = join(home, 'hostctl', 'config-source', 'checkout', 'shared', 'shared-context');
+    mkdirSync(hostctlDir, { recursive: true });
+    const hostctlCtx = join(hostctlDir, 'ctx');
+    copyFileSync(ctxDist, hostctlCtx);
+    const hostctlInfo = inspectInstall(hostctlCtx);
+    assert.equal(hostctlInfo.managed, false);
+    assert.equal(hostctlInfo.unmanagedReason, 'hostctl_managed');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -363,6 +376,14 @@ test('invocation-triggered background auto-update runs detached for managed ctx 
         !existsSync(join(inst.configDir, 'update-ctx.lock')),
     );
     assert.equal(ctxUpdated, true, 'detached worker should update managed ctx.mjs and release lock');
+    assert.ok(
+      hub.requests.some((r) => r === `/.well-known/mcp.json?b=${hub.ctxSha.slice(0, 12)}`),
+      'server-triggered manifest fetch should bust edge cache with ?b=<build>',
+    );
+    assert.ok(
+      hub.requests.some((r) => r === `/ctx.mjs?b=${hub.ctxSha.slice(0, 12)}`),
+      'download fetch should bust edge cache with ?b=<build>',
+    );
 
     // Managed sc-mcp bridge also triggers detached background update on successful /mcp reply without disrupting stdio.
     const bridgeRun = await runBin(

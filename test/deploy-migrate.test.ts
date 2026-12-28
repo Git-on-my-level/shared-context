@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import {
   applyMigrationsWithClient,
   DEFERRED_MIGRATIONS,
+  findNeonProjectId,
   isNeonUrl,
   isPooledNeonUrl,
   lintMigration,
@@ -13,7 +14,7 @@ import {
   wrapMigrationSql,
 } from '../scripts/lib/migrations.mjs';
 import { selectBackupBranchesToPrune, validateDirectUrl } from '../scripts/migrate.mjs';
-import { parseWranglerDeployOutput, verifyLiveHealth } from '../scripts/deploy.mjs';
+import { checkDeployGitState, parseWranglerDeployOutput, verifyLiveHealth } from '../scripts/deploy.mjs';
 import { createApp } from '../src/app.ts';
 import { fixture, origin } from './fixture.ts';
 import { test } from './runner.ts';
@@ -244,7 +245,7 @@ test('GET /api/health includes Cloudflare version metadata when bound and preser
   });
 });
 
-test('selectBackupBranchesToPrune only prunes oldest unprotected pre-migrate-* branches', async () => {
+test('selectBackupBranchesToPrune prunes oldest pre-migrate-* and legacy backup-* when near branch cap', async () => {
   const branches = [
     { id: '1', name: 'production', default: true, protected: true, created_at: '2026-12-16T00:00:00Z' },
     { id: '2', name: 'backup-pre-018-2026-12-26', default: false, protected: false, created_at: '2026-12-27T02:00:00Z' },
@@ -259,6 +260,59 @@ test('selectBackupBranchesToPrune only prunes oldest unprotected pre-migrate-* b
     ['pre-migrate-20261228T010000Z'],
   );
   assert.deepEqual(selectBackupBranchesToPrune(branches, 5), []);
+
+  // When total branches hit maxTotalBranches=10 because of legacy manual `backup-*` branches,
+  // oldest unprotected `backup-*` branches are pruned to keep headroom while leaving default/protected intact.
+  const atQuota = [
+    { id: 'p', name: 'production', default: true, protected: false, created_at: '2026-12-16T00:00:00Z' },
+    { id: 'b1', name: 'backup-old-1', default: false, protected: false, created_at: '2026-12-22T01:00:00Z' },
+    { id: 'b2', name: 'backup-old-2', default: false, protected: false, created_at: '2026-12-23T01:00:00Z' },
+    { id: 'b3', name: 'backup-old-3', default: false, protected: false, created_at: '2026-12-24T01:00:00Z' },
+    { id: 'b4', name: 'backup-old-4', default: false, protected: false, created_at: '2026-12-25T01:00:00Z' },
+    { id: 'b5', name: 'backup-old-5', default: false, protected: false, created_at: '2026-12-26T01:00:00Z' },
+    { id: 'b6', name: 'backup-old-6', default: false, protected: false, created_at: '2026-12-27T01:00:00Z' },
+    { id: 'b7', name: 'backup-old-7', default: false, protected: false, created_at: '2026-12-27T02:00:00Z' },
+    { id: 'm1', name: 'pre-migrate-20261228T010000Z', default: false, protected: false, created_at: '2026-12-28T01:00:00Z' },
+    { id: 'm2', name: 'pre-migrate-20261228T020000Z', default: false, protected: false, created_at: '2026-12-28T02:00:00Z' },
+  ];
+  assert.deepEqual(
+    selectBackupBranchesToPrune(atQuota, { keepBackups: 3, maxTotalBranches: 10 }).map((b: { name: string }) => b.name),
+    ['backup-old-1'],
+  );
+});
+
+test('findNeonProjectId resolves unique shared-context project and checkDeployGitState enforces main sync', async () => {
+  assert.equal(
+    findNeonProjectId([
+      { id: 'dry-boat-98872106', name: 'zhc' },
+      { id: 'dry-lab-87321982', name: 'shared-context' },
+    ]),
+    'dry-lab-87321982',
+  );
+  assert.throws(() => findNeonProjectId([{ id: 'x', name: 'other' }]), /No Neon project named "shared-context"/);
+  assert.throws(
+    () =>
+      findNeonProjectId([
+        { id: 'a', name: 'shared-context' },
+        { id: 'b', name: 'shared-context' },
+      ]),
+    /Multiple Neon projects/,
+  );
+
+  assert.doesNotThrow(() =>
+    checkDeployGitState({ branch: 'main', headSha: 'abc1234', originMainSha: 'abc1234', dirty: false }),
+  );
+  assert.throws(
+    () => checkDeployGitState({ branch: 'feat/x', headSha: 'abc1234', originMainSha: 'abc1234', dirty: false }),
+    /Refusing to deploy branch "feat\/x"/,
+  );
+  assert.throws(
+    () => checkDeployGitState({ branch: 'main', headSha: 'abc1234', originMainSha: 'def5678', dirty: false }),
+    /does not match origin\/main/,
+  );
+  assert.doesNotThrow(() =>
+    checkDeployGitState({ branch: 'feat/x', headSha: 'abc1234', originMainSha: 'def5678', dirty: false, allowBranch: true }),
+  );
 });
 
 test('wrangler.toml configures version_metadata binding alongside keep_vars and observability', async () => {
