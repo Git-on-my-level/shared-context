@@ -5,7 +5,7 @@ import { setup, file, json } from './fixture.ts';
 
 test('token circle allowlist is enforced even when the same user belongs to both circles', async () => {
   const f = await setup();
-  const work = (await f.a('/circles', 'POST', { name: 'Work', slug: 'work', template: 'blank' }, 201)).circle;
+  const work = (await f.a('/circles', 'POST', { name: 'Work', slug: 'work', template: 'starter' }, 201)).circle;
   assert.deepEqual(
     (await f.run('discover')).circles.map((circle: { slug: string }) => circle.slug),
     ['family'],
@@ -129,7 +129,7 @@ test('different users and their tokens cannot enumerate or mutate rows, revision
   await f.run('files', { action: 'finalize_upload', file_id: aliceUpload.file_id });
 
   const bobApi = f.api(await f.login('bob@example.test'));
-  const bobCircle = (await bobApi('/circles', 'POST', { name: 'Bob', slug: 'bob-circle', template: 'blank' }, 201)).circle;
+  const bobCircle = (await bobApi('/circles', 'POST', { name: 'Bob', slug: 'bob-circle', template: 'starter' }, 201)).circle;
   const bobToken = await bobApi(
     '/tokens',
     'POST',

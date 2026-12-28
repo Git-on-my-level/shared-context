@@ -144,7 +144,7 @@ test('cross-circle read-only projection: live updates, isolation, discover, mult
     const target = circles.find((c: { slug: string }) => c.slug === 'japan-trip');
 
     // Create a third circle for multi-circle query testing
-    const { circle: third } = await owner('/circles', 'POST', { name: 'Notes', slug: 'notes', template: 'blank' }, 201);
+    const { circle: third } = await owner('/circles', 'POST', { name: 'Notes', slug: 'notes', template: 'starter' }, 201);
 
     // Mint an owner agent token reaching both source and target
     const ownerTok = await owner('/tokens', 'POST', {
@@ -167,7 +167,7 @@ test('cross-circle read-only projection: live updates, isolation, discover, mult
     // Seed third circle for multi-circle join test
     await ownerAgent.call('commit', {
       circle: 'notes',
-      expected_head: null,
+      expected_head: third.head_commit_id,
       message: 'Seed tags',
       sql: `CREATE TABLE tags (contact_id int PRIMARY KEY, label text NOT NULL);
             INSERT INTO tags VALUES (1, 'vip'), (3, 'core')`,
@@ -488,15 +488,15 @@ test('projection permissions: allow_agent_ddl, unauthorized users, revoke from t
     }
 
     // Recreate projection and test deleting source circle cleans up views without Postgres dependency errors
-    const { circle: tempSource } = await owner('/circles', 'POST', { name: 'Temp Source', slug: 'temp-src', template: 'blank' }, 201);
-    const { circle: tempTarget } = await owner('/circles', 'POST', { name: 'Temp Target', slug: 'temp-tgt', template: 'blank' }, 201);
+    const { circle: tempSource } = await owner('/circles', 'POST', { name: 'Temp Source', slug: 'temp-src', template: 'starter' }, 201);
+    const { circle: tempTarget } = await owner('/circles', 'POST', { name: 'Temp Target', slug: 'temp-tgt', template: 'starter' }, 201);
     const tempTok = await owner('/tokens', 'POST', {
       label: 'Temp agent', scopes: ['read', 'write'], allowed_circle_ids: [tempSource.id, tempTarget.id],
     }, 201);
     const tempAgent = { call: dev.call.bind(null, tempTok.token) };
     await tempAgent.call('commit', {
       circle: 'temp-src',
-      expected_head: null,
+      expected_head: tempSource.head_commit_id,
       message: 'Seed',
       sql: "CREATE TABLE docs (id int PRIMARY KEY, body text); INSERT INTO docs VALUES (1, 'hello')",
     });

@@ -187,7 +187,7 @@ test('tools/call round-trips row writes, search queries, history and reversible 
     message: 'Create entries',
     sql: "CREATE TABLE entries(id int primary key, title text, body text); INSERT INTO entries VALUES (1,'alpha','shared launch notes'),(2,'beta','private errands')",
   });
-  assert.equal(first.parent_commit_id, null);
+  assert.equal(first.parent_commit_id, f.circle.head_commit_id);
 
   const search = await f.run('query', {
     sql: "SELECT id,title FROM entries WHERE lower(body || ' ' || title) LIKE '%' || lower($1) || '%' ORDER BY id",
@@ -206,7 +206,7 @@ test('tools/call round-trips row writes, search queries, history and reversible 
   const log = await f.run('history', { action: 'log', limit: 10 });
   assert.deepEqual(
     log.commits.map((commit: { id: string }) => commit.id),
-    [edit.commit_id, first.commit_id],
+    [edit.commit_id, first.commit_id, f.circle.head_commit_id],
   );
   const diff = await f.run('history', { action: 'diff', commit_id: edit.commit_id });
   assert.equal(diff.commit.id, edit.commit_id);

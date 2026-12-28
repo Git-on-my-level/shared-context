@@ -60,7 +60,7 @@ test('human readers can fetch REST commit diffs and other sessions cannot', asyn
 test('single-circle changes counts commas in both arrays at the maximum page limit', async () => {
   const f = await setup();
   await f.commit('CREATE TABLE items(id int PRIMARY KEY)', 'Schema');
-  for (let i = 1; i < 100; i++) await f.commit('INSERT INTO items VALUES (' + i + ')', 'Row');
+  for (let i = 1; i < 99; i++) await f.commit('INSERT INTO items VALUES (' + i + ')', 'Row');
   const path = '/circles/family/changes';
   const baseline = await f.a(path + '?limit=50');
   assert.equal(baseline.commits.length, 50);

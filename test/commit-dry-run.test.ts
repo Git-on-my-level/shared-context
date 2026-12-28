@@ -34,7 +34,7 @@ test('commit dry run executes DDL and row writes and rolls back the entire batch
     assert.equal(await count(), audited);
     assert.equal(f.deliveries.length, 0);
     assert.equal((await f.run('discover')).circles[0].head, initial.head);
-    assert.equal((await f.run('history', { action: 'log' })).commits.length, 1);
+    assert.equal((await f.run('history', { action: 'log' })).commits.length, 2);
     assert.equal(BigInt(await temporarySequence()), BigInt(before) - 1n);
     const next = await f.commit('INSERT INTO items VALUES (3)');
     assert.equal(next.head, initial.head + 1);

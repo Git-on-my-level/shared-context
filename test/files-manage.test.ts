@@ -112,6 +112,8 @@ test('REST and MCP page byte-bounded file lists past 200 matching uploads', asyn
 
 test('files list gives registered null when the circle has no files table', async () => {
   const t = await setup();
+  const row = t.sql.prepare('SELECT schema_name FROM circles WHERE id=?').get(t.circle.id);
+  t.sql.exec(`DROP TABLE "${row!.schema_name}".files`);
   await t.run('files', { action: 'request_upload', ...file });
   const list = await t.run('files', { action: 'list', status: 'all' });
   assert.equal(list.total, 1);

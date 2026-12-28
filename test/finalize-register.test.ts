@@ -22,7 +22,14 @@ async function circles() {
     s.contents.set(key, bytes);
     return { id: up.file_id as string, bytes };
   };
-  return { ...s, mk, put };
+  // Older circles may have no files table. The guarded API protects it from drops.
+  const withoutFiles = async () => {
+    const circle = await mk('legacy', 'starter');
+    const row = s.sql.prepare('SELECT schema_name FROM circles WHERE id=?').get(circle.circle.id);
+    s.sql.exec(`DROP TABLE "${row!.schema_name}".files`);
+    return circle;
+  };
+  return { ...s, mk, put, withoutFiles };
 }
 const sha = async (b: Uint8Array<ArrayBuffer>) =>
   Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', b)), (n) => n.toString(16).padStart(2, '0')).join('');
@@ -75,7 +82,7 @@ test('register {} uses the filename as title; omitting register keeps the old re
 
 test('a failed registration still finalizes the upload and says why', async () => {
   const t = await circles();
-  const blank = await t.mk('blank', 'blank');
+  const blank = await t.withoutFiles();
   const { id } = await t.put(blank);
   const done = await blank.run('files', { action: 'finalize_upload', file_id: id, register: { title: 'x' } });
   assert.equal(done.status, 'ready');
@@ -139,7 +146,7 @@ test('sha256 is not accepted for files above the hashing cap', async () => {
 test('discover reports freshness per circle in structuredContent and the text index', async () => {
   const t = await circles();
   const docs = await t.mk('docs', 'starter');
-  const blank = await t.mk('blank', 'blank');
+  const blank = await t.withoutFiles();
   const { id } = await t.put(docs);
   await docs.run('files', { action: 'finalize_upload', file_id: id });
   const first = (await docs.run('discover')).circles[0];
@@ -147,8 +154,10 @@ test('discover reports freshness per circle in structuredContent and the text in
   assert.equal(first.freshness.stale_reason, 'no_v_stale_queue');
   assert.equal(first.freshness.unregistered_files_count, 1);
   assert.match(first.freshness.last_commit_at, /^\d{4}-\d\d-\d\dT[\d:.]+Z$/);
-  // The blank circle has no commits, no files table and no stale view.
-  assert.deepEqual((await blank.run('discover')).circles[0].freshness, { last_commit_at: null, stale_count: null, stale_reason: 'no_v_stale_queue', unregistered_files_count: null });
+  const missing = (await blank.run('discover')).circles[0].freshness;
+  assert.ok(missing.last_commit_at);
+  assert.equal(missing.stale_reason, 'no_v_stale_queue');
+  assert.equal(missing.unregistered_files_count, null);
   const head = first.head_commit_id;
   await t.a('/circles/' + docs.circle.id, 'PATCH', { allow_agent_ddl: true });
   await docs.run('commit', {
@@ -162,7 +171,7 @@ test('discover reports freshness per circle in structuredContent and the text in
   const rpc = await (await t.rpc(docs.rw.token, 'tools/call', { name: 'discover', arguments: {} })).json();
   assert.match(rpc.result.content[0].text, /\n {2}freshness: last_commit=\d{4}-\d\d-\d\dT\d\d:\d\dZ stale=2 unregistered_files=0\n/);
   const text = (await (await t.rpc(blank.rw.token, 'tools/call', { name: 'discover', arguments: {} })).json()).result.content[0].text;
-  assert.match(text, /freshness: last_commit=none stale=n\/a \(no v_stale_queue\) unregistered_files=n\/a/);
+  assert.match(text, /freshness: last_commit=\S+ stale=n\/a \(no v_stale_queue\) unregistered_files=n\/a/);
   const withView = (await (await t.rpc(docs.rw.token, 'tools/call', { name: 'discover', arguments: {} })).json()).result.content[0].text;
   assert.doesNotMatch(withView, /no v_stale_queue/);
 });
@@ -196,7 +205,7 @@ test('register honors expected_head and agent_label like commit, and a head conf
 test('legacy finalize reports whether the file is already registered; bad arguments name the field', async () => {
   const t = await circles();
   const docs = await t.mk('docs', 'starter');
-  const blank = await t.mk('blank', 'blank');
+  const blank = await t.withoutFiles();
   const a = await t.put(docs);
   assert.equal((await docs.run('files', { action: 'finalize_upload', file_id: a.id })).registered, false);
   const b = await t.put(blank);
@@ -212,12 +221,17 @@ test('registration adapts to hand-made files tables and reports all preflight pr
   const { pg, database } = await openPglite();
   try {
     const f = await setupAgent(appFixture(database));
+    const removeFiles = async (id: string) => {
+      const [row] = (await pg.query<{ schema_name: string }>('SELECT schema_name FROM circles WHERE id=$1', [id])).rows;
+      await pg.exec(`DROP TABLE "${row.schema_name}".files CASCADE`);
+    };
     const custom = async (slug: string, sql: string) => {
-      const { circle } = await f.a('/circles', 'POST', { name: slug, slug, template: 'blank' }, 201);
+      const { circle } = await f.a('/circles', 'POST', { name: slug, slug, template: 'starter' }, 201);
       const token = await f.a('/tokens', 'POST', {
         label: 'Files', scopes: ['read', 'write'], allowed_circle_ids: [circle.id],
       }, 201);
       const run = (name: string, args: object) => f.call(token.token, name, args);
+      await removeFiles(circle.id);
       await run('commit', { sql, message: 'Create files table' });
       return run;
     };
@@ -226,6 +240,7 @@ test('registration adapts to hand-made files tables and reports all preflight pr
       f.objects.set(up.upload_url.split('/put/')[1], file.size_bytes);
       return run('files', { action: 'finalize_upload', file_id: up.file_id, register });
     };
+    await removeFiles(f.circle.id);
     await f.commit('CREATE TABLE files(file_id uuid PRIMARY KEY, title text, tags text[])');
     const tags = ["ops,runbook", "owner's notes"];
     const array = await upload(f.run, { tags });
@@ -295,7 +310,7 @@ test('a failed registration savepoint release leaves the upload ready without co
       },
     };
     const f = await setupAgent(appFixture(controlled));
-    const initial = await f.commit('CREATE TABLE files(file_id uuid PRIMARY KEY, title text)');
+    const initial = (await f.run('discover')).circles[0];
     await f.run('webhooks', { action: 'create', url: 'https://receiver.example.com/register', ignore_self: false });
     const up = await f.run('files', { action: 'request_upload', ...file });
     f.objects.set(up.upload_url.split('/put/')[1], file.size_bytes);
@@ -332,7 +347,6 @@ test('delete with unregister audits the row removal and rolls it back if storage
   const { pg, database } = await openPglite();
   try {
     const f = await setupAgent(appFixture(database));
-    await f.commit('CREATE TABLE files(file_id uuid PRIMARY KEY, title text)');
     const up = await f.run('files', { action: 'request_upload', ...file });
     f.objects.set(up.upload_url.split('/put/')[1], file.size_bytes);
     const registered = await f.run('files', { action: 'finalize_upload', file_id: up.file_id, register: {} });

@@ -39,12 +39,12 @@ test('same-slug circles isolate data and archive protects writes while preservin
     const bob = f.api(await f.login(email));
     async function create(name: string) {
       const { workspace } = await owner('/workspaces', 'POST', { name }, 201);
-      const { circle } = await owner('/workspaces/' + workspace.slug + '/circles', 'POST', { name: 'General', template: 'blank' }, 201);
+      const { circle } = await owner('/workspaces/' + workspace.slug + '/circles', 'POST', { name: 'General', template: 'starter' }, 201);
       return circle;
     }
     const acme = await create('Acme');
     const beta = await create('Beta');
-    const { circle: source } = await owner('/workspaces/acme/circles', 'POST', { name: 'Source', template: 'blank' }, 201);
+    const { circle: source } = await owner('/workspaces/acme/circles', 'POST', { name: 'Source', template: 'starter' }, 201);
     assert.equal((await pg.query('SELECT DISTINCT schema_name FROM circles WHERE id IN ($1,$2)', [acme.id, beta.id])).rows.length, 2);
     const { token } = await owner('/tokens', 'POST', { label: 'Agent', scopes: ['read', 'write'], allowed_circle_ids: [acme.id, beta.id, source.id] }, 201);
     const run = (name: string, args: object, status = 200) => f.call(token, name, args, status);
@@ -102,7 +102,7 @@ test('same-slug circles isolate data and archive protects writes while preservin
     await owner(path + '/unarchive', 'POST');
     await commit(acme.id, 'INSERT INTO ledger VALUES (3)');
     const { circle: summary } = await owner(path + '/summary');
-    assert.equal(summary.commits_7d, 3); // includes the projection meta-commit
+    assert.equal(summary.commits_7d, 4); // includes the projection meta-commit
     assert.equal(summary.rows_written_7d, 2);
     assert.ok(summary.activity.table_writes_7d > 0);
     assert.ok(summary.activity.reads_7d > 0);

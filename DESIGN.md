@@ -45,7 +45,7 @@ Two display fields say whose a workspace is. `owner_name` is the creator while t
 | `/api/tokens/:id/rotate` | POST (session only) swap a live token's secret: the old secret dies at once and the response carries a 10-minute single-use `scb_` code; the exchange then gives that same token row its new `sc_` secret (name, grant, expiry and history unchanged) |
 | `/api/bootstrap-tokens` | POST mint a 10-minute single-use `scb_` setup code with the same grant as a token |
 | `/api/tokens/exchange` | POST with `Authorization: Bearer scb_…` or `{bootstrap_token}`, no session; returns a new `sc_` token once |
-| `/api/circle-templates` | GET circle templates (API-only; the app creates `starter` circles) |
+| `/api/circle-templates` | GET template metadata, statements and SQL with a session or agent bearer token. The app creates `starter` circles. |
 | `/api/workspaces/:slug/radar` | GET footprint, momentum, freshness and recent commits |
 | `/api/circles/:slug/summary` | GET the same metrics for one circle the caller belongs to |
 

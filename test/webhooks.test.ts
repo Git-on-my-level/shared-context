@@ -426,7 +426,7 @@ test('commits and reverts deliver signed payloads after the commit, honoring tab
   const echo = await f.run('webhooks', { action: 'create', url: 'https://alice.example.com/echo', ignore_self: false });
 
   const first = await f.commit('CREATE TABLE tasks(id int PRIMARY KEY, title text); INSERT INTO tasks VALUES(1,\'a\')', 'Add tasks');
-  assert.equal(first.head, 1);
+  assert.equal(first.head, 2);
   const urls = () => f.deliveries.map((d) => d.url).sort();
   assert.deepEqual(urls(), ['https://alice.example.com/echo', 'https://bob.example.com/all']);
   const d = f.deliveries.find((x) => x.url.endsWith('/all'))!;
@@ -439,7 +439,7 @@ test('commits and reverts deliver signed payloads after the commit, honoring tab
   assert.deepEqual(Object.keys(body), ['event', 'circle', 'circle_id', 'head', 'commit_id', 'agent', 'summary', 'tables_touched', 'at']);
   assert.deepEqual(
     { ...body, at: undefined },
-    { event: 'circle.commit', circle: 'family', circle_id: f.circle.id, head: 1, commit_id: first.commit_id, agent: 'Agent', summary: 'Add tasks', tables_touched: ['tasks'], at: undefined },
+    { event: 'circle.commit', circle: 'family', circle_id: f.circle.id, head: 2, commit_id: first.commit_id, agent: 'Agent', summary: 'Add tasks', tables_touched: ['tasks'], at: undefined },
   );
   assert.ok(verify(echo.secret, f.deliveries.find((x) => x.url.endsWith('/echo'))!));
   assert.equal(self.webhook.ignore_self, true);
@@ -457,7 +457,7 @@ test('commits and reverts deliver signed payloads after the commit, honoring tab
   assert.equal(r.headers['x-shared-context-event'], 'circle.revert');
   assert.deepEqual(
     (({ event, head, commit_id, tables_touched }) => ({ event, head, commit_id, tables_touched }))(JSON.parse(r.body)),
-    { event: 'circle.revert', head: 3, commit_id: reverted.commit_id, tables_touched: ['notes'] },
+    { event: 'circle.revert', head: 4, commit_id: reverted.commit_id, tables_touched: ['notes'] },
   );
 
   // Bob's own commits are skipped for his ignore_self webhooks (he has a write token here).
@@ -467,7 +467,7 @@ test('commits and reverts deliver signed payloads after the commit, honoring tab
   const mineHook = await f.call(writer.token, 'webhooks', { action: 'create', url: 'https://bob.example.com/mine' });
   await f.call(writer.token, 'commit', { message: 'Bob edits', sql: "INSERT INTO tasks VALUES(2,'b')" });
   assert.deepEqual(urls(), ['https://alice.example.com/echo', 'https://alice.example.com/self', 'https://bob.example.com/all']);
-  assert.equal(JSON.parse(f.deliveries[0].body).head, 4);
+  assert.equal(JSON.parse(f.deliveries[0].body).head, 5);
   assert.ok(mineHook.webhook.id);
 
   // A failed commit delivers nothing.
@@ -555,12 +555,12 @@ test('webhook deadlines skip retries and remaining events that cannot fit, and p
     const { head } = JSON.parse(String(init.body));
     heads.push(head);
     elapsed = [9_000, 14_700, 15_300][heads.length - 1] ?? elapsed;
-    return new Response(null, { status: head === 2 ? 503 : 204 });
+    return new Response(null, { status: head === 3 ? 503 : 204 });
   }, events, () => start + elapsed);
 
   // At 14.7 s a new attempt fits, but the 503 retry also needs at least 400 ms of backoff.
   // At 15.3 s even a first attempt no longer fits. Record one skip for the remaining events.
-  assert.deepEqual(heads, [1, 2, 3]);
+  assert.deepEqual(heads, [2, 3, 4]);
   assert.deepEqual(outcomes.map(({ status, error }) => [status, error]), [
     [204, null], [503, 'HTTP 503'], [204, null], [null, 'Webhook delivery deadline reached'],
   ]);
@@ -634,13 +634,13 @@ test('webhook failures never fail the commit; outcomes are recorded and persiste
 
 test('changes feed pages by head with has_more, tables filter and read permission', async () => {
   const f = await setup();
-  const empty = await f.run('changes', {});
+  const empty = await f.run('changes', { since_head: 1 });
   assert.deepEqual(
     { ...empty, untrusted_content: undefined },
-    { circle: 'family', circle_id: f.circle.id, current_head: 0, since_head: 0, has_more: false, next_since_head: 0, commits: [], head: 0, changes: [], untrusted_content: undefined },
+    { circle: 'family', circle_id: f.circle.id, current_head: 1, since_head: 1, has_more: false, next_since_head: 1, commits: [], head: 1, changes: [], untrusted_content: undefined },
   );
   const initial = (await f.run('discover')).circles[0];
-  assert.deepEqual([initial.head, initial.head_commit_id], [0, null]);
+  assert.deepEqual([initial.head, initial.head_commit_id], [1, f.circle.head_commit_id]);
   await f.commit('CREATE TABLE a(id int PRIMARY KEY, note text); CREATE TABLE b(id int PRIMARY KEY)', 'Tables');
   await f.commit("INSERT INTO a VALUES(1,'; CREATE TABLE ignored')", 'One a');
   const oneB = await f.commit('INSERT INTO b VALUES(1)', 'One b');
@@ -650,30 +650,30 @@ test('changes feed pages by head with has_more, tables filter and read permissio
   const last = await f.commit('/* mixed batch */ CREATE TABLE c(id int PRIMARY KEY); INSERT INTO a (id) VALUES(2)', 'Two a');
   await f.run('history', { action: 'revert', commit_id: last.commit_id });
 
-  const page1 = await f.run('changes', { limit: 2 });
-  assert.deepEqual(page1.commits.map((c: { head: number }) => c.head), [1, 2]);
-  assert.deepEqual([page1.current_head, page1.has_more, page1.next_since_head], [5, true, 2]);
+  const page1 = await f.run('changes', { since_head: 1, limit: 2 });
+  assert.deepEqual(page1.commits.map((c: { head: number }) => c.head), [2, 3]);
+  assert.deepEqual([page1.current_head, page1.has_more, page1.next_since_head], [6, true, 3]);
   assert.deepEqual([page1.commits[0].row_changes_count, page1.commits[0].schema], [0, true]);
   assert.deepEqual(page1.commits[1], {
-    head: 2, commit_id: page1.commits[1].commit_id, event: 'circle.commit', agent: 'Agent',
+    head: 3, commit_id: page1.commits[1].commit_id, event: 'circle.commit', agent: 'Agent',
     author_token_id: f.token.id, summary: 'One a', tables_touched: ['a'], at: page1.commits[1].at, row_changes_count: 1, schema: false,
   });
   const page2 = await f.run('changes', { since_head: page1.next_since_head, limit: 2 });
-  assert.deepEqual(page2.commits.map((c: { head: number }) => c.head), [3, 4]);
+  assert.deepEqual(page2.commits.map((c: { head: number }) => c.head), [4, 5]);
   assert.deepEqual([page2.commits[1].row_changes_count, page2.commits[1].schema], [1, true]);
   const page3 = await f.run('changes', { since_head: page2.next_since_head, limit: 2 });
-  assert.deepEqual(page3.commits.map((c: { head: number; event: string }) => [c.head, c.event]), [[5, 'circle.revert']]);
-  assert.deepEqual([page3.has_more, page3.next_since_head], [false, 5]);
+  assert.deepEqual(page3.commits.map((c: { head: number; event: string }) => [c.head, c.event]), [[6, 'circle.revert']]);
+  assert.deepEqual([page3.has_more, page3.next_since_head], [false, 6]);
   assert.deepEqual([page3.commits[0].row_changes_count, page3.commits[0].schema], [1, false]);
-  assert.deepEqual((await f.run('changes', { since_head: 5 })).commits, []);
-  const future = await f.run('changes', { since_head: 6 }, 400);
-  assert.deepEqual([future.current_head, future.since_head], [5, 6]);
+  assert.deepEqual((await f.run('changes', { since_head: 6 })).commits, []);
+  const future = await f.run('changes', { since_head: 7 }, 400);
+  assert.deepEqual([future.current_head, future.since_head], [6, 7]);
 
   const onlyB = await f.run('changes', { tables: ['b'] });
   assert.deepEqual(onlyB.commits.map((c: { summary: string }) => c.summary), ['Tables', 'One b']);
-  assert.equal(onlyB.next_since_head, 5, 'a filtered feed still advances to the current head');
-  const filteredPage = await f.run('changes', { tables: ['a', 'zzz'], limit: 1, since_head: 1 });
-  assert.deepEqual([filteredPage.commits[0].head, filteredPage.has_more, filteredPage.next_since_head], [2, true, 2]);
+  assert.equal(onlyB.next_since_head, 6, 'a filtered feed still advances to the current head');
+  const filteredPage = await f.run('changes', { tables: ['a', 'zzz'], limit: 1, since_head: 2 });
+  assert.deepEqual([filteredPage.commits[0].head, filteredPage.has_more, filteredPage.next_since_head], [3, true, 3]);
 
   for (const bad of [{ limit: 101 }, { limit: 0 }, { since_head: -1 }]) {
     const r = await json(await f.rpc(f.token.token, 'tools/call', { name: 'changes', arguments: bad }));
@@ -682,22 +682,22 @@ test('changes feed pages by head with has_more, tables filter and read permissio
   await f.run('changes', { circle: 'elsewhere' }, 404);
 
   // REST, for a signed-in member and for a bearer token (curl poller).
-  const rest = await f.a('/circles/family/changes?since_head=3&limit=1');
-  assert.deepEqual([rest.commits[0].head, rest.has_more, rest.current_head], [4, true, 5]);
+  const rest = await f.a('/circles/family/changes?since_head=4&limit=1');
+  assert.deepEqual([rest.commits[0].head, rest.has_more, rest.current_head], [5, true, 6]);
   const restTables = await f.a('/circles/' + f.circle.id + '/changes?tables=b');
   assert.equal(restTables.commits.length, 2);
-  const polled = await json(await f.request('/api/circles/family/changes?since_head=4', { headers: { authorization: 'Bearer ' + f.token.token } }));
-  assert.deepEqual(polled.commits.map((c: { head: number }) => c.head), [5]);
+  const polled = await json(await f.request('/api/circles/family/changes?since_head=5', { headers: { authorization: 'Bearer ' + f.token.token } }));
+  assert.deepEqual(polled.commits.map((c: { head: number }) => c.head), [6]);
   await f.a('/circles/family/changes?limit=500', 'GET', undefined, 400);
-  await f.a('/circles/family/changes?since_head=6', 'GET', undefined, 400);
+  await f.a('/circles/family/changes?since_head=7', 'GET', undefined, 400);
 
   // Read access is required: non-members, tokens without the circle and anonymous callers are refused.
-  const other = (await f.a('/circles', 'POST', { name: 'Private', slug: 'private', template: 'blank' }, 201)).circle;
+  const other = (await f.a('/circles', 'POST', { name: 'Private', slug: 'private', template: 'starter' }, 201)).circle;
   await f.commit('CREATE TABLE secret(id int PRIMARY KEY)', 'Family only');
   const b = await withBob(f);
   await b.run('changes', { circle: 'private' }, 404);
   await b.bob('/circles/private/changes', 'GET', undefined, 404);
-  assert.equal((await b.run('changes', {})).current_head, 6, 'a reader sees the family feed');
+  assert.equal((await b.run('changes', {})).current_head, 7, 'a reader sees the family feed');
   await json(await f.request('/api/circles/private/changes', { headers: { authorization: 'Bearer ' + b.token } }), 404);
   await json(await f.request('/api/circles/family/changes'), 401);
   assert.ok(other.id);

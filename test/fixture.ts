@@ -190,7 +190,7 @@ export function setup() {
 export async function setupAgent<T extends ReturnType<typeof appFixture>>(f: T) {
   const cookie = await f.login();
   const a = f.api(cookie);
-  const { circle } = await a('/circles', 'POST', { name: 'Family', slug: 'family', template: 'blank' }, 201);
+  const { circle } = await a('/circles', 'POST', { name: 'Family', slug: 'family', template: 'starter' }, 201);
   const user = (await a('/me')).user;
   const token = await a(
     '/tokens',
