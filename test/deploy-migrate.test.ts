@@ -284,10 +284,10 @@ test('selectBackupBranchesToPrune prunes oldest pre-migrate-* and legacy backup-
 test('findNeonProjectId resolves unique shared-context project and checkDeployGitState enforces main sync', async () => {
   assert.equal(
     findNeonProjectId([
-      { id: 'dry-boat-98872106', name: 'zhc' },
-      { id: 'dry-lab-87321982', name: 'shared-context' },
+      { id: 'dry-boat-98872106', name: 'other-project' },
+      { id: 'dry-lab-00000000', name: 'shared-context' },
     ]),
-    'dry-lab-87321982',
+    'dry-lab-00000000',
   );
   assert.throws(() => findNeonProjectId([{ id: 'x', name: 'other' }]), /No Neon project named "shared-context"/);
   assert.throws(
