@@ -24,6 +24,7 @@ function parseArgs(argv) {
     includeDeferred: false,
     noBackup: false,
     backupDays: 14,
+    keepBackups: 3,
     lockTimeout: '5s',
     statementTimeout: '60s',
     projectId: process.env.NEON_PROJECT_ID || '',
@@ -40,6 +41,7 @@ function parseArgs(argv) {
     else if (arg === '--include-deferred') args.includeDeferred = true;
     else if (arg === '--no-backup') args.noBackup = true;
     else if (arg.startsWith('--backup-days=')) args.backupDays = Number(arg.split('=')[1]);
+    else if (arg.startsWith('--keep-backups=')) args.keepBackups = Number(arg.split('=')[1]);
     else if (arg.startsWith('--lock-timeout=')) args.lockTimeout = arg.split('=')[1];
     else if (arg.startsWith('--statement-timeout=')) args.statementTimeout = arg.split('=')[1];
     else if (arg.startsWith('--project-id=')) args.projectId = arg.split('=')[1];
@@ -56,6 +58,9 @@ function parseArgs(argv) {
   }
   if (!Number.isInteger(args.backupDays) || args.backupDays < 1 || args.backupDays > 90) {
     throw new Error('--backup-days must be an integer between 1 and 90');
+  }
+  if (!Number.isInteger(args.keepBackups) || args.keepBackups < 1 || args.keepBackups > 20) {
+    throw new Error('--keep-backups must be an integer between 1 and 20');
   }
   return args;
 }
@@ -74,6 +79,7 @@ function usage() {
     '  --include-deferred    Include deferred migrations (e.g. 015_mcp_events.sql)',
     '  --no-backup           Skip neonctl backup branch creation (for non-Neon or already-backed-up DBs)',
     '  --backup-days=<n>     Expiration in days for Neon backup branch (default: 14)',
+    '  --keep-backups=<n>    Max pre-migrate-* backup branches to retain (default: 3)',
     '  --lock-timeout=<dur>  Postgres lock_timeout per migration (default: 5s)',
     '  --statement-timeout=<dur>  Postgres statement_timeout per migration (default: 60s)',
     '  --project-id=<id>     Neon project ID (defaults to NEON_PROJECT_ID or .neon)',
@@ -97,7 +103,48 @@ function runPsql(url, sql, { tuples = false } = {}) {
   return res.stdout;
 }
 
-function createNeonBackupBranch({ projectId, backupDays }) {
+const PRE_MIGRATE_BRANCH_RE = /^pre-migrate-\d{8}T\d{6}Z$/;
+
+export function selectBackupBranchesToPrune(branches, keepBackups = 3) {
+  const candidates = branches
+    .filter(
+      (b) =>
+        b &&
+        typeof b.name === 'string' &&
+        PRE_MIGRATE_BRANCH_RE.test(b.name) &&
+        !b.default &&
+        !b.protected,
+    )
+    .sort((a, b) => String(a.created_at || a.name).localeCompare(String(b.created_at || b.name)));
+  const maxExisting = Math.max(0, keepBackups - 1);
+  return candidates.length > maxExisting ? candidates.slice(0, candidates.length - maxExisting) : [];
+}
+
+function pruneOldBackupBranches({ projectId, keepBackups }) {
+  const listArgs = ['branches', 'list', '-o', 'json'];
+  if (projectId) listArgs.push('--project-id', projectId);
+  const res = spawnSync('neonctl', listArgs, { encoding: 'utf8' });
+  if (res.error || res.status !== 0) return [];
+  let branches;
+  try {
+    const parsed = JSON.parse(res.stdout);
+    branches = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.branches) ? parsed.branches : [];
+  } catch {
+    return [];
+  }
+  const toDelete = selectBackupBranchesToPrune(branches, keepBackups);
+  const pruned = [];
+  for (const branch of toDelete) {
+    const delArgs = ['branches', 'delete', branch.id || branch.name];
+    if (projectId) delArgs.push('--project-id', projectId);
+    const del = spawnSync('neonctl', delArgs, { encoding: 'utf8' });
+    if (!del.error && del.status === 0) pruned.push(branch.name);
+  }
+  return pruned;
+}
+
+function createNeonBackupBranch({ projectId, backupDays, keepBackups }) {
+  pruneOldBackupBranches({ projectId, keepBackups });
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
   const branchName = `pre-migrate-${stamp}`;
   const expiresAt = new Date(Date.now() + backupDays * 86_400_000).toISOString().replace(/\.\d+Z$/, 'Z');
@@ -303,7 +350,11 @@ async function main() {
   // Create a Neon backup branch before mutating any Neon database.
   let backup = null;
   if (!args.noBackup && isNeonUrl(args.url)) {
-    backup = createNeonBackupBranch({ projectId: args.projectId, backupDays: args.backupDays });
+    backup = createNeonBackupBranch({
+      projectId: args.projectId,
+      backupDays: args.backupDays,
+      keepBackups: args.keepBackups,
+    });
   } else if (args.noBackup && isNeonUrl(args.url) && !args.json) {
     console.warn('Warning: skipping Neon backup branch (--no-backup).');
   }
