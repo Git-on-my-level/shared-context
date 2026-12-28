@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startDevServer } from '../dev/server.ts';
 import { createClient, isWrite, McpError, TransportError } from '../bin/cli/client.ts';
-import { bundleCtx, stampScMcp } from '../scripts/build-cli.mjs';
+import { bundleCtx, renderCliManifest, stampScMcp } from '../scripts/build-cli.mjs';
 import { issue } from '../src/auth.ts';
 import { tokenInput } from '../src/model.ts';
 import { origin, setup } from './fixture.ts';
@@ -16,7 +16,7 @@ const root = join(import.meta.dirname, '..');
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const ctxBin = join(root, 'bin', 'ctx');
 const bridgeBin = join(root, 'bin', 'sc-mcp.mjs');
-const commandNames = ['discover', 'query', 'commit', 'history', 'doctor', 'sync', 'mcp', 'call', 'version'];
+const commandNames = ['discover', 'query', 'commit', 'history', 'doctor', 'sync', 'mcp', 'call', 'update', 'version'];
 
 function newHome(tokens: Record<string, string> = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ctx-home-'));
@@ -104,8 +104,14 @@ const value = (structuredContent: unknown, isError = false): Reply => ({ result:
 
 test('build outputs are current, self-contained and stamped from package.json', { timeout: 30_000 }, async () => {
   const served = readFileSync(join(root, 'public', 'ctx.mjs'), 'utf8');
+  const bridge = readFileSync(bridgeBin, 'utf8');
   assert.ok(served === await bundleCtx(), 'run: npm run build:cli');
-  assert.ok(readFileSync(bridgeBin, 'utf8') === stampScMcp(), 'run: npm run build:cli');
+  assert.ok(bridge === stampScMcp(), 'run: npm run build:cli');
+  assert.equal(
+    readFileSync(join(root, 'src', 'cli-manifest.ts'), 'utf8'),
+    renderCliManifest({ version: pkg.version, ctxSource: served, scMcpSource: bridge }),
+    'run: npm run build:cli',
+  );
   assert.equal(realpathSync(ctxBin), join(root, 'public', 'ctx.mjs'));
   assert.deepEqual(pkg.bin, { ctx: './bin/ctx', 'sc-mcp': './bin/sc-mcp.mjs', 'sc-md-sync': './bin/sc-md-sync.ts' });
   const imports = [...served.matchAll(/^import .*from "([^"]+)"/gm)].map((m) => m[1]);
@@ -386,7 +392,7 @@ test('every command accepts --text and --output text in any position', { timeout
     commit: [['c', '--sql', 'UPDATE t SET a=1', '--expected-head', '7'], /^head: 8\ncommit_id: abc\n$/],
     doctor: [[], /^ok: true$/m], sync: [['preview', '--root', vault], /^files: 1\nchanges: \{"add":1\}$/m],
     call: [['webhooks', '--json-body', '{"action":"list"}'], /^hooks: \[\{"id":1\}\]\nnote: a\\nb$/m],
-    mcp: [[], /^$/], version: [[], /^ctx \d/],
+    mcp: [[], /^$/], update: [['status'], /^tool: ctx$/m], version: [[], /^ctx \d/],
   };
   try {
     assert.deepEqual(Object.keys(cases).sort(), [...commandNames].sort());

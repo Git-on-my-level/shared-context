@@ -110,7 +110,9 @@ Results are compact JSON on stdout. An error is one JSON line on stderr: `{"code
 
 `--key` stores an idempotency key at the end of the commit message. A repeat finds that commit in `_commits` and returns `replayed: true` without comparing the SQL, so use a new key for each change.
 
-The source is `bin/cli/`, which shares its token and transport code with `bin/sc-mcp.mjs`. `npm run build:cli` bundles it into `public/ctx.mjs` and stamps the version from `package.json` (a test fails if the bundle is stale). `bin/ctx` links to the bundle. `ctx version` also prints a build ID, the start of the file’s SHA-256.
+The source is `bin/cli/`, which shares its token, transport and auto-update code with `bin/sc-mcp.mjs`. `npm run build:cli` bundles it into `public/ctx.mjs`, syncs `public/sc-mcp.mjs`, stamps the version from `package.json`, and writes their SHA-256 digests to `src/cli-manifest.ts` (tests fail if any artifact is stale). `bin/ctx` links to the bundle. `ctx version` prints the build ID (first 12 hex chars of the file’s SHA-256).
+
+Both `ctx` and `sc-mcp` support `update status|now|policy auto|notify|off`. Managed installs (outside a git checkout) default to `auto`: when the hub advertises a newer build in `X-Shared-Context-Cli-Build` (or once per UTC day), a detached background worker fetches `/.well-known/mcp.json`, verifies the same-origin SHA-256 digest, probes `--version`, and atomically replaces the installed `.mjs` file with rollback on failure (taking effect on the next launch). Set `SHARED_CONTEXT_AUTO_UPDATE=off` or `CI=1` to disable automatic checks.
 
 ### Agent discovery files
 

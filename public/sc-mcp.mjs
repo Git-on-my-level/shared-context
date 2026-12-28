@@ -2,10 +2,15 @@
 // sc-mcp: stdio bridge for a Shared Context MCP server (Streamable HTTP).
 // Zero dependencies. Needs Node 18+ (built-in fetch). Source: GET /sc-mcp.mjs on your hub.
 // The ctx CLI (bin/cli) imports the token, URL and transport code below, so both resolve credentials alike.
-import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  accessSync, chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync,
+  mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync,
+  unlinkSync, writeFileSync,
+} from 'node:fs';
 import { homedir, hostname, platform } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
@@ -37,6 +42,7 @@ const help = () => [
   'Usage: sc-mcp [--workspace <handle>] [--token-file <path>] [--url <url>]',
   '       sc-mcp status [--json] [--offline] [--url <url>] [--config-dir <dir>]',
   '       sc-mcp doctor   (alias for status)',
+  '       sc-mcp update <status|now|policy> [auto|notify|off] [--check] [--json] [--url <url>]',
   '       For data commands (discover, query, commit, history, sync) use the ctx CLI.',
   '',
   'Speaks newline-delimited JSON-RPC on stdin/stdout and forwards it to the hub over',
@@ -46,9 +52,10 @@ const help = () => [
   '  --url <url>          Hub MCP URL or origin (env SHARED_CONTEXT_URL; default ' + DEFAULT_URL + ')',
   '  --token-file <path>  File holding the token (env SHARED_CONTEXT_TOKEN_FILE)',
   '  --workspace <handle> Use ~/.config/shared-context/<handle>.token (env SHARED_CONTEXT_WORKSPACE)',
-  '  --json               (status only) print the report as JSON',
+  '  --json               (status/update) print the report as JSON',
   '  --offline            (status only) skip the hub round trip; just inspect local files',
-  '  --config-dir <dir>   (status only) read tokens from this directory instead of ~/.config/shared-context',
+  '  --check              (update now) check the hub for a newer build without installing',
+  '  --config-dir <dir>   (status/update) use this directory instead of ~/.config/shared-context',
   '  --help, --version',
   '',
   'Flags always beat environment variables. Token lookup order:',
@@ -59,6 +66,7 @@ const help = () => [
   '  5. SHARED_CONTEXT_WORKSPACE  (~/.config/shared-context/<handle>.token)',
   '  6. ~/.config/shared-context/token',
   'Token files are re-read on a 401, so a rotated token needs no restart.',
+  'Managed installs auto-update in the background (policy: auto|notify|off; SHARED_CONTEXT_AUTO_UPDATE=off disables).',
   '',
 ].join('\n');
 
@@ -69,15 +77,27 @@ function parseArgs(argv) {
   if (argv[0] === 'status' || argv[0] === 'doctor') {
     out.command = 'status';
     argv = argv.slice(1);
+  } else if (argv[0] === 'update') {
+    out.command = 'update';
+    out.updateArgs = [];
+    argv = argv.slice(1);
   }
   const names = { '--url': 'url', '--token-file': 'tokenFile', '--workspace': 'workspace', '--config-dir': 'configDir' };
-  const bools = { '--json': 'json', '--offline': 'offline' };
+  const bools = {
+    '--json': 'json',
+    '--offline': 'offline',
+    '--check': 'check',
+    '--scheduled': 'scheduled',
+    '--server-trigger': 'serverTrigger',
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') out.help = true;
     else if (arg === '--version' || arg === '-v') out.version = true;
     else if (Object.hasOwn(bools, arg)) out[bools[arg]] = true;
-    else {
+    else if (out.command === 'update' && !arg.startsWith('-')) {
+      out.updateArgs.push(arg);
+    } else {
       const eq = arg.indexOf('=');
       const flag = eq > 0 ? arg.slice(0, eq) : arg;
       if (!Object.hasOwn(names, flag)) throw new Error('Unknown option: ' + arg);
@@ -163,7 +183,13 @@ const BridgeError = class extends Error {
 };
 
 /** POST JSON-RPC bodies to the hub with the token and session headers. A 401 re-reads a token file once. */
-export function createSender({ url, source, fetchImpl = fetch, client = 'sc-mcp' }) {
+export function createSender({
+  url,
+  source,
+  fetchImpl = fetch,
+  client = 'sc-mcp',
+  onServerBuild = /** @type {((builds: Record<string, string>) => void) | undefined} */ (undefined),
+}) {
   let token = null;
   const secrets = new Set();
   let sessionId = null;
@@ -227,6 +253,10 @@ export function createSender({ url, source, fetchImpl = fetch, client = 'sc-mcp'
     }
     sessionId = response.headers.get('mcp-session-id') || sessionId;
     if (response.status === 404) sessionId = null;
+    if (response.ok && onServerBuild) {
+      const builds = parseServerCliBuild(response.headers.get('x-shared-context-cli-build'));
+      try { onServerBuild(builds); } catch {}
+    }
     return response;
   }
 
@@ -582,7 +612,16 @@ export function redactForMessage(text, ...secrets) {
 // Verify one token against a hub origin via /api/me. Never echoes the token value in any message,
 // and never passes a malformed token string to fetch (which would raise an Error quoting the raw
 // bytes in its message).
-export async function verifyToken(url, token, { fetchImpl = fetch, client = 'sc-mcp', timeoutMs = 8000 } = {}) {
+export async function verifyToken(
+  url,
+  token,
+  {
+    fetchImpl = fetch,
+    client = 'sc-mcp',
+    timeoutMs = 8000,
+    onServerBuild = /** @type {((builds: Record<string, string>) => void) | undefined} */ (undefined),
+  } = {},
+) {
   if (!isTokenWellFormed(token)) {
     return { ok: false, status: null, code: 'invalid_token_format', error: 'invalid_token_format' };
   }
@@ -647,6 +686,10 @@ export async function verifyToken(url, token, { fetchImpl = fetch, client = 'sc-
     // Every string pulled from the parsed `/api/me` body is redacted. A compromised hub that echoes
     // the bearer token inside `label`, `workspace_id` or anywhere else must not land it in the
     // status report that the caller then prints or saves to disk.
+    if (onServerBuild) {
+      const builds = parseServerCliBuild(response.headers.get('x-shared-context-cli-build'));
+      try { onServerBuild(builds); } catch {}
+    }
     const circleCount = hasCirclesArray ? data.circles.length : null;
     return {
       ok: true,
@@ -786,6 +829,621 @@ async function runStatus(args, { home = homedir(), env = process.env, fetchImpl 
   return ok ? 0 : missing ? 3 : 1;
 }
 
+const UPDATE_POLICIES = new Set(['auto', 'notify', 'off']);
+const VALID_BUILD_RE = /^[a-f0-9]{12}$/;
+const VALID_SHA256_RE = /^[a-f0-9]{64}$/;
+const SEMVER_RE = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/;
+const AUTO_UPDATE_COOLDOWN_MS = 10 * 60 * 1000;
+const UPDATE_LOCK_STALE_MS = 5 * 60 * 1000;
+const MAX_MANIFEST_BYTES = 256 * 1024;
+const MAX_SCRIPT_BYTES = 4 * 1024 * 1024;
+
+/** Parse X-Shared-Context-Cli-Build ("ctx=<12-hex>,sc-mcp=<12-hex>") strictly. */
+export function parseServerCliBuild(header) {
+  const out = {};
+  if (typeof header !== 'string' || !header.trim()) return out;
+  for (const part of header.split(',')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if ((key === 'ctx' || key === 'sc-mcp') && VALID_BUILD_RE.test(val)) out[key] = val;
+  }
+  return out;
+}
+
+export function validUpdatePolicy(value) {
+  return typeof value === 'string' && UPDATE_POLICIES.has(value);
+}
+
+function updateConfigDir({ configDir, home = homedir() } = {}) {
+  return configDir || join(home, '.config', 'shared-context');
+}
+
+function atomicWriteJson(filePath, data, mode = 0o600) {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = join(dir, '.' + basename(filePath) + '.' + process.pid + '.' + randomBytes(4).toString('hex') + '.tmp');
+  writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode });
+  try { chmodSync(tmp, mode); } catch {}
+  renameSync(tmp, filePath);
+}
+
+function readJsonFile(filePath) {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readUpdatePolicy({ configDir, home = homedir(), env = process.env } = {}) {
+  const envVal = (env.SHARED_CONTEXT_AUTO_UPDATE || env.SHARED_CONTEXT_UPDATE_POLICY || '').trim().toLowerCase();
+  if (validUpdatePolicy(envVal)) return { policy: envVal, source: 'env' };
+  const dir = updateConfigDir({ configDir, home });
+  const saved = readJsonFile(join(dir, 'update-policy.json'));
+  if (validUpdatePolicy(saved?.policy)) return { policy: saved.policy, source: 'file' };
+  return { policy: 'auto', source: 'default' };
+}
+
+export function writeUpdatePolicy(policy, { configDir, home = homedir() } = {}) {
+  if (!validUpdatePolicy(policy)) throw new Error('Invalid update policy: expected auto, notify, or off');
+  const dir = updateConfigDir({ configDir, home });
+  atomicWriteJson(join(dir, 'update-policy.json'), {
+    policy,
+    updated_at: new Date().toISOString(),
+  });
+  return { policy, source: 'file', path: join(dir, 'update-policy.json') };
+}
+
+export function readUpdateState(tool, { configDir, home = homedir() } = {}) {
+  const dir = updateConfigDir({ configDir, home });
+  return readJsonFile(join(dir, 'update-' + tool + '-state.json')) || {};
+}
+
+function writeUpdateState(tool, state, { configDir, home = homedir() } = {}) {
+  const dir = updateConfigDir({ configDir, home });
+  atomicWriteJson(join(dir, 'update-' + tool + '-state.json'), state);
+}
+
+function isInsideSourceCheckout(filePath) {
+  let current = dirname(filePath);
+  for (let depth = 0; depth < 8; depth++) {
+    const pkgPath = join(current, 'package.json');
+    if (existsSync(pkgPath)) {
+      const pkg = readJsonFile(pkgPath);
+      if (pkg?.name === 'shared-context') return true;
+    }
+    if (existsSync(join(current, '.git')) && (existsSync(join(current, 'bin', 'sc-mcp.mjs')) || existsSync(join(current, 'public', 'ctx.mjs')))) {
+      return true;
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return false;
+}
+
+/** Inspect the running script to determine digest and whether managed in-place replacement is safe. */
+export function inspectInstall(scriptPath = fileURLToPath(import.meta.url)) {
+  let realPath = scriptPath;
+  try {
+    realPath = realpathSync(scriptPath);
+  } catch {
+    return { path: scriptPath, realPath: null, build: 'unknown', sha256: null, managed: false, unmanagedReason: 'path_unavailable' };
+  }
+  let sha256 = null;
+  try {
+    sha256 = createHash('sha256').update(readFileSync(realPath)).digest('hex');
+  } catch {
+    return { path: scriptPath, realPath, build: 'unknown', sha256: null, managed: false, unmanagedReason: 'unreadable' };
+  }
+  const build = sha256.slice(0, 12);
+  if (!realPath.endsWith('.mjs')) {
+    return { path: scriptPath, realPath, build, sha256, managed: false, unmanagedReason: 'unsupported_install_layout' };
+  }
+  if (isInsideSourceCheckout(realPath)) {
+    return { path: scriptPath, realPath, build, sha256, managed: false, unmanagedReason: 'repo_checkout' };
+  }
+  try {
+    accessSync(realPath, fsConstants.W_OK);
+    accessSync(dirname(realPath), fsConstants.W_OK);
+  } catch {
+    return { path: scriptPath, realPath, build, sha256, managed: false, unmanagedReason: 'not_writable' };
+  }
+  return { path: scriptPath, realPath, build, sha256, managed: true, unmanagedReason: null };
+}
+
+function hubOriginFromUrl(url) {
+  const parsed = new URL(normalizeUrl(url));
+  parsed.pathname = parsed.pathname.replace(/\/mcp\/?$/, '');
+  parsed.search = '';
+  parsed.hash = '';
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+function acquireUpdateLock(lockPath) {
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const tryOpen = () => {
+    const fd = openSync(lockPath, 'wx', 0o600);
+    try {
+      writeFileSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }) + '\n');
+    } finally {
+      closeSync(fd);
+    }
+    return () => { try { unlinkSync(lockPath); } catch {} };
+  };
+  try {
+    return tryOpen();
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error;
+    let stale = false;
+    try {
+      const stat = statSync(lockPath);
+      const data = readJsonFile(lockPath);
+      if (Date.now() - stat.mtimeMs > UPDATE_LOCK_STALE_MS) stale = true;
+      else if (data?.pid && !isPidAlive(Number(data.pid))) stale = true;
+    } catch {
+      stale = true;
+    }
+    if (!stale) return null;
+    try { unlinkSync(lockPath); } catch {}
+    try {
+      return tryOpen();
+    } catch (retryError) {
+      if (retryError?.code === 'EEXIST') return null;
+      throw retryError;
+    }
+  }
+}
+
+async function fetchCliManifest(hubOrigin, tool, { fetchImpl = fetch, timeoutMs = 10_000 } = {}) {
+  const manifestUrl = hubOrigin + '/.well-known/mcp.json';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchImpl(manifestUrl, {
+      method: 'GET',
+      redirect: 'error',
+      headers: { Accept: 'application/json', 'Cache-Control': 'no-cache', 'User-Agent': tool + '/' + VERSION },
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw Object.assign(new Error('Manifest request failed with HTTP ' + response.status), { stage: 'manifest_http' });
+    }
+    const text = await readBoundedText(response, MAX_MANIFEST_BYTES);
+    let data;
+    try { data = JSON.parse(text); }
+    catch { throw Object.assign(new Error('Hub manifest is not valid JSON'), { stage: 'manifest_parse' }); }
+    const entry = tool === 'ctx' ? data?.cli : data?.stdio_bridge;
+    if (!entry || typeof entry !== 'object') {
+      throw Object.assign(new Error('Hub manifest is missing ' + tool + ' metadata'), { stage: 'manifest_schema' });
+    }
+    if (typeof entry.url !== 'string' || typeof entry.sha256 !== 'string' || !VALID_SHA256_RE.test(entry.sha256)) {
+      throw Object.assign(new Error('Hub manifest lacks a valid SHA-256 digest for ' + tool), { stage: 'manifest_schema' });
+    }
+    const expectedPath = tool === 'ctx' ? '/ctx.mjs' : '/sc-mcp.mjs';
+    let downloadUrl;
+    try { downloadUrl = new URL(entry.url); }
+    catch { throw Object.assign(new Error('Invalid download URL in manifest'), { stage: 'manifest_origin' }); }
+    const expectedOrigin = new URL(hubOrigin).origin;
+    if (downloadUrl.origin !== expectedOrigin || downloadUrl.pathname !== expectedPath) {
+      throw Object.assign(new Error('Refusing cross-origin or unexpected download URL: ' + entry.url), { stage: 'manifest_origin' });
+    }
+    const build = typeof entry.build === 'string' && VALID_BUILD_RE.test(entry.build)
+      ? entry.build
+      : entry.sha256.slice(0, 12);
+    if (build !== entry.sha256.slice(0, 12)) {
+      throw Object.assign(new Error('Manifest build ID does not match SHA-256 digest'), { stage: 'manifest_schema' });
+    }
+    return {
+      url: downloadUrl.toString(),
+      version: typeof entry.version === 'string' ? entry.version : null,
+      build,
+      sha256: entry.sha256,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function probeCandidate(candidatePath, tool) {
+  const res = spawnSync(process.execPath, [candidatePath, '--version'], {
+    encoding: 'utf8',
+    timeout: 5000,
+    env: { ...process.env, SHARED_CONTEXT_AUTO_UPDATE: 'off', SHARED_CONTEXT_UPDATE_CHILD: '1' },
+  });
+  if (res.error || res.status !== 0) {
+    return { ok: false, reason: res.error?.message || ('exit ' + res.status) };
+  }
+  const out = (res.stdout || '').trim();
+  if (tool === 'sc-mcp') {
+    if (!SEMVER_RE.test(out)) return { ok: false, reason: 'unexpected version output' };
+    return { ok: true, version: out };
+  }
+  try {
+    const parsed = JSON.parse(out);
+    if (typeof parsed?.version === 'string' && SEMVER_RE.test(parsed.version) && typeof parsed?.build === 'string') {
+      return { ok: true, version: parsed.version, build: parsed.build };
+    }
+  } catch {}
+  return { ok: false, reason: 'unexpected version output' };
+}
+
+export function getUpdateStatus({
+  tool = 'sc-mcp',
+  scriptPath = fileURLToPath(import.meta.url),
+  configDir = /** @type {string | undefined} */ (undefined),
+  home = homedir(),
+  env = process.env,
+} = {}) {
+  const install = inspectInstall(scriptPath);
+  const { policy, source: policy_source } = readUpdatePolicy({ configDir, home, env });
+  const state = readUpdateState(tool, { configDir, home });
+  return {
+    tool,
+    version: VERSION,
+    build: install.build,
+    sha256: install.sha256,
+    install_path: install.realPath ?? install.path,
+    managed: install.managed,
+    ...(install.unmanagedReason ? { unmanaged_reason: install.unmanagedReason } : {}),
+    policy,
+    policy_source,
+    state,
+  };
+}
+
+export async function runUpdateNow({
+  tool = 'sc-mcp',
+  url = /** @type {string | undefined} */ (undefined),
+  scriptPath = fileURLToPath(import.meta.url),
+  configDir = /** @type {string | undefined} */ (undefined),
+  home = homedir(),
+  env = process.env,
+  check = false,
+  scheduled = false,
+  serverTrigger = false,
+  fetchImpl = fetch,
+} = {}) {
+  const hubOrigin = hubOriginFromUrl(url || env.SHARED_CONTEXT_URL || DEFAULT_URL);
+  const install = inspectInstall(scriptPath);
+  const { policy, source: policy_source } = readUpdatePolicy({ configDir, home, env });
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  const nowIso = new Date().toISOString();
+  const prevState = readUpdateState(tool, { configDir, home });
+
+  if (check) {
+    const manifest = await fetchCliManifest(hubOrigin, tool, { fetchImpl });
+    return {
+      tool,
+      checked: true,
+      url: hubOrigin,
+      current_version: VERSION,
+      current_build: install.build,
+      latest_version: manifest.version,
+      latest_build: manifest.build,
+      update_available: install.sha256 !== manifest.sha256,
+      managed: install.managed,
+      ...(install.unmanagedReason ? { unmanaged_reason: install.unmanagedReason } : {}),
+      policy,
+      policy_source,
+    };
+  }
+
+  if (scheduled && (policy === 'off' || (serverTrigger && policy !== 'auto'))) {
+    return { tool, updated: false, skipped: true, reason: 'policy_' + policy, policy };
+  }
+  if (!install.managed || !install.realPath) {
+    if (scheduled) return { tool, updated: false, skipped: true, reason: install.unmanagedReason || 'unmanaged' };
+    throw Object.assign(
+      new Error('Cannot update ' + tool + ' in place (' + (install.unmanagedReason || 'unmanaged') + ': ' + (install.realPath ?? install.path) + ')'),
+      { stage: 'install_check', code: install.unmanagedReason || 'unmanaged' },
+    );
+  }
+
+  const lockPath = join(updateConfigDir({ configDir, home }), 'update-' + tool + '.lock');
+  const releaseLock = acquireUpdateLock(lockPath);
+  if (!releaseLock) {
+    return { tool, updated: false, skipped: true, reason: 'update_in_progress' };
+  }
+
+  const baseState = {
+    ...prevState,
+    checked_on: todayUtc,
+    ...(scheduled ? {
+      last_automatic_attempt_at: nowIso,
+      last_automatic_trigger: serverTrigger ? 'server_build' : 'daily',
+    } : {}),
+  };
+
+  let tmpPath = null;
+  let backupPath = null;
+  try {
+    const manifest = await fetchCliManifest(hubOrigin, tool, { fetchImpl });
+    if (install.sha256 === manifest.sha256) {
+      const nextState = {
+        ...baseState,
+        latest_build: manifest.build,
+        latest_version: manifest.version,
+        failure_stage: null,
+        failure_reason: null,
+        rollback: 'not_needed',
+        ...(scheduled ? { last_automatic_result: 'already_current' } : {}),
+      };
+      writeUpdateState(tool, nextState, { configDir, home });
+      return {
+        tool,
+        updated: false,
+        already_current: true,
+        build: install.build,
+        version: manifest.version || VERSION,
+      };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    let bodyText;
+    try {
+      const response = await fetchImpl(manifest.url, {
+        method: 'GET',
+        redirect: 'error',
+        headers: { Accept: 'text/javascript, */*', 'Cache-Control': 'no-cache', 'User-Agent': tool + '/' + VERSION },
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw Object.assign(new Error('Download failed with HTTP ' + response.status), { stage: 'download_http' });
+      }
+      bodyText = await readBoundedText(response, MAX_SCRIPT_BYTES);
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const downloadedSha = createHash('sha256').update(bodyText, 'utf8').digest('hex');
+    if (downloadedSha !== manifest.sha256) {
+      throw Object.assign(
+        new Error('Downloaded SHA-256 mismatch (expected ' + manifest.sha256.slice(0, 12) + ', got ' + downloadedSha.slice(0, 12) + ')'),
+        { stage: 'verify_sha256' },
+      );
+    }
+
+    const targetDir = dirname(install.realPath);
+    const nonce = process.pid + '-' + randomBytes(4).toString('hex');
+    tmpPath = join(targetDir, '.sc-update-' + tool + '-' + nonce + '.mjs');
+    writeFileSync(tmpPath, bodyText, { mode: 0o755 });
+    try { chmodSync(tmpPath, 0o755); } catch {}
+
+    const preProbe = probeCandidate(tmpPath, tool);
+    if (!preProbe.ok) {
+      throw Object.assign(new Error('Candidate binary failed --version probe: ' + preProbe.reason), { stage: 'probe' });
+    }
+
+    backupPath = join(targetDir, '.sc-rollback-' + tool + '-' + nonce + '.mjs');
+    copyFileSync(install.realPath, backupPath);
+    try { chmodSync(backupPath, 0o755); } catch {}
+
+    renameSync(tmpPath, install.realPath);
+    tmpPath = null;
+
+    const postProbe = probeCandidate(install.realPath, tool);
+    if (!postProbe.ok) {
+      renameSync(backupPath, install.realPath);
+      backupPath = null;
+      throw Object.assign(new Error('Post-swap probe failed and was rolled back: ' + postProbe.reason), {
+        stage: 'post_swap_probe',
+        rollback: 'restored',
+      });
+    }
+
+    try { unlinkSync(backupPath); } catch {}
+    backupPath = null;
+
+    const nextState = {
+      ...baseState,
+      latest_build: manifest.build,
+      latest_version: manifest.version || preProbe.version,
+      installed_build: manifest.build,
+      installed_at: nowIso,
+      failure_stage: null,
+      failure_reason: null,
+      rollback: 'not_needed',
+      ...(scheduled ? { last_automatic_result: 'updated' } : {}),
+    };
+    writeUpdateState(tool, nextState, { configDir, home });
+    return {
+      tool,
+      updated: true,
+      previous_build: install.build,
+      build: manifest.build,
+      version: manifest.version || preProbe.version,
+      install_path: install.realPath,
+    };
+  } catch (error) {
+    if (tmpPath) { try { unlinkSync(tmpPath); } catch {} }
+    if (backupPath) { try { unlinkSync(backupPath); } catch {} }
+    const stage = error?.stage || 'unknown';
+    const reason = String(error?.message || error).slice(0, 200);
+    const rollback = error?.rollback || 'not_needed';
+    try {
+      writeUpdateState(tool, {
+        ...baseState,
+        failure_stage: stage,
+        failure_reason: reason,
+        rollback,
+        ...(scheduled ? { last_automatic_result: 'failed' } : {}),
+      }, { configDir, home });
+    } catch {}
+    if (scheduled) {
+      return { tool, updated: false, failed: true, failure_stage: stage, failure_reason: reason, rollback };
+    }
+    throw error;
+  } finally {
+    releaseLock();
+  }
+}
+
+/**
+ * Invocation-triggered background update scheduler. Never blocks the caller and skips
+ * unmanaged installs, CI environments, child workers, and policy=off.
+ */
+export function maybeScheduleAutoUpdate({
+  tool = 'sc-mcp',
+  url = /** @type {string | undefined} */ (undefined),
+  serverBuilds = /** @type {Record<string, string>} */ ({}),
+  scriptPath = fileURLToPath(import.meta.url),
+  configDir = /** @type {string | undefined} */ (undefined),
+  home = homedir(),
+  env = process.env,
+  stderr = process.stderr,
+} = {}) {
+  if (env.SHARED_CONTEXT_UPDATE_CHILD === '1') return { scheduled: false, reason: 'child_process' };
+  const ci = String(env.CI || '').trim().toLowerCase();
+  if (ci && ci !== '0' && ci !== 'false') return { scheduled: false, reason: 'ci' };
+  const { policy } = readUpdatePolicy({ configDir, home, env });
+  if (policy === 'off') return { scheduled: false, reason: 'policy_off' };
+
+  const install = inspectInstall(scriptPath);
+  if (!install.managed || !install.realPath) {
+    return { scheduled: false, reason: install.unmanagedReason || 'unmanaged' };
+  }
+
+  let hubOrigin;
+  try {
+    hubOrigin = hubOriginFromUrl(url || env.SHARED_CONTEXT_URL || DEFAULT_URL);
+  } catch {
+    return { scheduled: false, reason: 'invalid_url' };
+  }
+
+  const state = readUpdateState(tool, { configDir, home });
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  const advertised = typeof serverBuilds?.[tool] === 'string' && VALID_BUILD_RE.test(serverBuilds[tool])
+    ? serverBuilds[tool]
+    : null;
+  const serverMismatch = !!advertised && advertised !== install.build;
+
+  if (policy === 'notify') {
+    if (serverMismatch && stderr?.isTTY && (state.notified_build !== advertised || state.notified_on !== todayUtc)) {
+      try {
+        stderr.write('Note: newer ' + tool + ' build ' + advertised + ' is available (running ' + install.build + '). Run `' + tool + ' update now` to upgrade.\n');
+        writeUpdateState(tool, { ...state, server_build: advertised, notified_build: advertised, notified_on: todayUtc }, { configDir, home });
+      } catch {}
+      return { scheduled: false, notified: true, reason: 'policy_notify' };
+    }
+    return { scheduled: false, reason: 'policy_notify' };
+  }
+
+  let trigger = null;
+  if (serverMismatch) {
+    const lastAt = state.last_automatic_attempt_at ? Date.parse(state.last_automatic_attempt_at) : 0;
+    const sameBuildRecent = state.server_build === advertised && Number.isFinite(lastAt) && (Date.now() - lastAt) < AUTO_UPDATE_COOLDOWN_MS;
+    if (!sameBuildRecent) trigger = 'server_build';
+  } else if (!advertised && state.checked_on !== todayUtc) {
+    const lastAt = state.last_automatic_attempt_at ? Date.parse(state.last_automatic_attempt_at) : 0;
+    if (!Number.isFinite(lastAt) || (Date.now() - lastAt) >= AUTO_UPDATE_COOLDOWN_MS) trigger = 'daily';
+  }
+
+  if (!trigger) return { scheduled: false, reason: 'up_to_date' };
+
+  try {
+    writeUpdateState(tool, {
+      ...state,
+      ...(advertised ? { server_build: advertised } : {}),
+      last_automatic_attempt_at: new Date().toISOString(),
+      last_automatic_trigger: trigger,
+    }, { configDir, home });
+  } catch {}
+
+  const workerArgs = [
+    install.realPath,
+    'update',
+    'now',
+    '--scheduled',
+    ...(trigger === 'server_build' ? ['--server-trigger'] : []),
+    '--url',
+    hubOrigin,
+  ];
+  if (tool === 'sc-mcp' && configDir) workerArgs.push('--config-dir', configDir);
+
+  try {
+    const child = spawn(process.execPath, workerArgs, {
+      detached: true,
+      stdio: 'ignore',
+      env: { ...env, SHARED_CONTEXT_UPDATE_CHILD: '1' },
+    });
+    child.unref();
+    return { scheduled: true, trigger };
+  } catch {
+    return { scheduled: false, reason: 'spawn_failed' };
+  }
+}
+
+async function runScMcpUpdate(args, { home = homedir(), env = process.env, stdout = process.stdout } = {}) {
+  const [sub = 'status', arg2, ...rest] = args.updateArgs || [];
+  if (rest.length > 0 || (sub !== 'policy' && arg2 !== undefined)) {
+    throw new Error('Usage: sc-mcp update status | now [--check] | policy auto|notify|off');
+  }
+  const scriptPath = fileURLToPath(import.meta.url);
+  if (sub === 'status') {
+    const status = getUpdateStatus({ tool: 'sc-mcp', scriptPath, configDir: args.configDir, home, env });
+    if (args.json) stdout.write(JSON.stringify(status) + '\n');
+    else {
+      stdout.write('sc-mcp ' + status.version + ' (build ' + status.build + ')\n');
+      stdout.write('Install: ' + status.install_path + ' (' + (status.managed ? 'managed' : 'unmanaged: ' + status.unmanaged_reason) + ')\n');
+      stdout.write('Policy: ' + status.policy + ' (' + status.policy_source + ')\n');
+      if (status.state?.latest_build) stdout.write('Latest seen: ' + status.state.latest_build + (status.state.checked_on ? ' on ' + status.state.checked_on : '') + '\n');
+      if (status.state?.failure_stage) stdout.write('Last error: ' + status.state.failure_stage + ': ' + status.state.failure_reason + '\n');
+    }
+    return 0;
+  }
+  if (sub === 'policy') {
+    if (!validUpdatePolicy(arg2)) throw new Error('Usage: sc-mcp update policy auto|notify|off');
+    const saved = writeUpdatePolicy(arg2, { configDir: args.configDir, home });
+    if (args.json) stdout.write(JSON.stringify(saved) + '\n');
+    else stdout.write('Update policy set to ' + saved.policy + '\n');
+    return 0;
+  }
+  if (sub === 'now') {
+    const result = await runUpdateNow({
+      tool: 'sc-mcp',
+      url: args.url,
+      scriptPath,
+      configDir: args.configDir,
+      home,
+      env,
+      check: !!args.check,
+      scheduled: !!args.scheduled,
+      serverTrigger: !!args.serverTrigger,
+    });
+    if (args.json) stdout.write(JSON.stringify(result) + '\n');
+    else if (result.checked) {
+      stdout.write(result.update_available
+        ? 'Update available: ' + result.current_build + ' -> ' + result.latest_build + '\n'
+        : 'sc-mcp is up to date (' + result.current_build + ')\n');
+    } else if (result.updated) {
+      stdout.write('Updated sc-mcp: ' + result.previous_build + ' -> ' + result.build + '\n');
+    } else if (result.already_current) {
+      stdout.write('sc-mcp is already up to date (' + result.build + ')\n');
+    } else {
+      stdout.write('sc-mcp update skipped (' + (result.reason || result.failure_stage || 'noop') + ')\n');
+    }
+    return 0;
+  }
+  throw new Error('Unknown update subcommand "' + sub + '". Use status, now, or policy.');
+}
+
 async function main() {
   let args;
   try {
@@ -806,6 +1464,15 @@ async function main() {
     }
     return;
   }
+  if (args.command === 'update') {
+    try {
+      process.exitCode = await runScMcpUpdate(args, { stdout: process.stdout });
+    } catch (error) {
+      process.stderr.write('sc-mcp: ' + error.message + '\n');
+      process.exitCode = error?.stage ? 1 : 2;
+    }
+    return;
+  }
   const log = (text) => process.stderr.write('sc-mcp: ' + text + '\n');
   let url, source;
   try {
@@ -820,9 +1487,19 @@ async function main() {
 }
 
 /** Serve stdio until stdin closes. Returns 3 when there was no token and no request to report that to. */
-export async function runBridge({ url, source, log, timeoutMs = 0 }) {
+export async function runBridge({ url, source, log, timeoutMs = 0, tool = 'sc-mcp', scriptPath = fileURLToPath(import.meta.url) }) {
   log('Token source: ' + source.source);
-  const sender = createSender({ url, source });
+  let updateChecked = false;
+  const sender = createSender({
+    url,
+    source,
+    client: tool,
+    onServerBuild: (serverBuilds) => {
+      if (updateChecked) return;
+      updateChecked = true;
+      maybeScheduleAutoUpdate({ tool, url, serverBuilds, scriptPath });
+    },
+  });
   const bridge = createBridge({ url, sender, log, timeoutMs, write: (m) => process.stdout.write(JSON.stringify(m) + '\n') });
   let received = false;
   for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {

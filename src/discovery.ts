@@ -1,5 +1,6 @@
 import type { Context, Hono } from 'hono';
 import type { Bindings } from './auth.ts';
+import { cliManifest } from './cli-manifest.ts';
 import { renderGuidance } from './guidance.ts';
 
 // Public discovery documents for agents. They hold no user data, no secrets and no per-request state
@@ -375,8 +376,20 @@ function mcpJson(origin: string) {
       oauth_authorization_server: origin + '/.well-known/oauth-authorization-server',
     },
     docs: { llms_txt: origin + '/llms.txt', agents_md: origin + '/agents.md' },
-    stdio_bridge: { url: origin + '/sc-mcp.mjs', runtime: 'node>=18' },
-    cli: { url: origin + '/ctx.mjs', runtime: 'node>=18' },
+    stdio_bridge: {
+      url: origin + '/sc-mcp.mjs',
+      version: cliManifest.version,
+      build: cliManifest.scMcp.build,
+      sha256: cliManifest.scMcp.sha256,
+      runtime: 'node>=18',
+    },
+    cli: {
+      url: origin + '/ctx.mjs',
+      version: cliManifest.version,
+      build: cliManifest.ctx.build,
+      sha256: cliManifest.ctx.sha256,
+      runtime: 'node>=18',
+    },
     tools: publicTools.map((t) => ({ name: t.name, description: t.summary })),
   };
 }

@@ -23,6 +23,9 @@ export const flags: Record<string, Flag> = {
   out: { value: 'dir', help: 'new or empty directory to write (export)' },
   circle: { value: 'circle', help: 'target circle' },
   namespace: { value: 'name', help: 'stable name for this vault' },
+  check: { help: 'check the hub for a newer build without installing' },
+  scheduled: { help: 'internal background update worker flag' },
+  'server-trigger': { help: 'internal server-build trigger flag' },
 };
 export const globalFlags = ['workspace', 'token-file', 'url', 'timeout', 'json', 'text', 'help'];
 
@@ -85,6 +88,12 @@ export const commands: Record<string, Command> = {
     example: `ctx call webhooks --json-body '{"action":"list","circle":"research"}'`,
     notes: 'Prints the tool’s raw result.',
   },
+  update: {
+    args: '<status|now|policy> [auto|notify|off]', max: 2, flags: ['check', 'scheduled', 'server-trigger'],
+    summary: 'Inspect or control automatic CLI updates from the hub',
+    example: 'ctx update status',
+    notes: 'Policy defaults to auto on managed installs (notify or off via `ctx update policy` or SHARED_CONTEXT_AUTO_UPDATE).',
+  },
   version: { args: '', max: 0, flags: [], summary: 'Print version and build', example: 'ctx version' },
 };
 
@@ -101,7 +110,7 @@ export const rootHelp = () => [
   ...rows(['discover', 'query', 'commit', 'history', 'doctor']),
   '',
   'More:',
-  ...rows(['sync', 'mcp', 'call', 'version']),
+  ...rows(['sync', 'mcp', 'call', 'update', 'version']),
   '',
   'Flags, in any position:',
   ...listFlags(globalFlags),
