@@ -1,0 +1,252 @@
+import assert from 'node:assert/strict';
+import { PGlite } from '@electric-sql/pglite';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  applyMigrationsWithClient,
+  DEFERRED_MIGRATIONS,
+  isNeonUrl,
+  isPooledNeonUrl,
+  lintMigration,
+  listMigrations,
+  planMigrations,
+  wrapMigrationSql,
+} from '../scripts/lib/migrations.mjs';
+import { validateDirectUrl } from '../scripts/migrate.mjs';
+import { parseWranglerDeployOutput, verifyLiveHealth } from '../scripts/deploy.mjs';
+import { createApp } from '../src/app.ts';
+import { fixture, origin } from './fixture.ts';
+import { test } from './runner.ts';
+
+test('migrations inventory is well-formed, ordered, and passes DDL lock-hygiene lint', async () => {
+  const migrations = listMigrations();
+  assert.ok(migrations.length >= 18);
+  assert.equal(migrations[0].filename, '001_init.sql');
+  assert.ok(DEFERRED_MIGRATIONS.has('015_mcp_events.sql'));
+  for (const m of migrations) {
+    assert.deepEqual(lintMigration(m), [], `DDL hygiene issue in ${m.filename}`);
+  }
+  // Future migrations (019+) catch blocking DDL patterns unless annotated or safe.
+  assert.ok(
+    lintMigration({
+      filename: '019_bad_index.sql',
+      number: 19,
+      sql: 'CREATE INDEX idx_users_created ON users(created_at);',
+    }).length > 0,
+  );
+  assert.deepEqual(
+    lintMigration({
+      filename: '019_good_index.sql',
+      number: 19,
+      sql: '-- no-transaction\nCREATE INDEX CONCURRENTLY idx_users_created ON users(created_at);',
+    }),
+    [],
+  );
+  assert.deepEqual(
+    lintMigration({
+      filename: '019_new_table.sql',
+      number: 19,
+      sql: 'CREATE TABLE new_thing (id uuid PRIMARY KEY);\nCREATE INDEX idx_new_thing ON new_thing(id);',
+    }),
+    [],
+  );
+  assert.ok(
+    lintMigration({
+      filename: '019_bad_check.sql',
+      number: 19,
+      sql: 'ALTER TABLE agent_tokens ADD CONSTRAINT bad_chk CHECK (length(label) > 0);',
+    }).length > 0,
+  );
+  assert.deepEqual(
+    lintMigration({
+      filename: '019_not_valid_check.sql',
+      number: 19,
+      sql: 'ALTER TABLE agent_tokens ADD CONSTRAINT good_chk CHECK (length(label) > 0) NOT VALID;\nALTER TABLE agent_tokens VALIDATE CONSTRAINT good_chk;',
+    }),
+    [],
+  );
+  assert.deepEqual(
+    lintMigration({
+      filename: '019_checked_lock.sql',
+      number: 19,
+      sql: '-- lock-checked: tiny lookup table\nLOCK TABLE workspaces IN SHARE ROW EXCLUSIVE MODE;',
+    }),
+    [],
+  );
+});
+
+test('real Postgres: tracked migrations skip deferred 015, stay idempotent, and revoke executor privileges', { timeout: 30_000 }, async () => {
+  const pg = new PGlite();
+  try {
+    const first = await applyMigrationsWithClient(pg);
+    assert.ok(first.applied.includes('001_init.sql'));
+    assert.ok(first.applied.includes('018_default_workspace_names.sql'));
+    assert.ok(!first.applied.includes('015_mcp_events.sql'));
+    assert.deepEqual(first.skippedDeferred, ['015_mcp_events.sql']);
+
+    // Second run is a clean no-op.
+    const second = await applyMigrationsWithClient(pg);
+    assert.deepEqual(second.applied, []);
+    assert.deepEqual(second.skippedDeferred, ['015_mcp_events.sql']);
+
+    // shared_context_sql_exec must have no privileges on schema_migrations.
+    const privs = await pg.query<{ ok: boolean }>(
+      "SELECT has_table_privilege('shared_context_sql_exec', 'public.schema_migrations', 'SELECT') AS ok",
+    );
+    assert.equal(privs.rows[0].ok, false);
+
+    // Explicitly opting into deferred applies only 015.
+    const deferred = await applyMigrationsWithClient(pg, { includeDeferred: true });
+    assert.deepEqual(deferred.applied, ['015_mcp_events.sql']);
+    assert.deepEqual(deferred.skippedDeferred, []);
+  } finally {
+    await pg.close();
+  }
+});
+
+test('real Postgres: legacy pre-tracker database bootstraps schema_migrations via live schema markers without re-applying', { timeout: 30_000 }, async () => {
+  const pg = new PGlite();
+  try {
+    // Simulate existing production DB: 001-014 and 016-018 applied directly, 015 skipped, no schema_migrations table.
+    const all = listMigrations();
+    for (const m of all) {
+      if (m.filename === '015_mcp_events.sql') continue;
+      await pg.exec('BEGIN;\n' + m.sql + '\nCOMMIT;');
+    }
+    const before = await pg.query<{ exists: boolean }>(
+      "SELECT to_regclass('public.schema_migrations') IS NOT NULL AS exists",
+    );
+    assert.equal(before.rows[0].exists, false);
+
+    // Bootstrapping detects all 17 applied migrations, applies 0 new ones, and keeps 015 deferred.
+    const result = await applyMigrationsWithClient(pg);
+    assert.deepEqual(result.applied, []);
+    assert.deepEqual(result.skippedDeferred, ['015_mcp_events.sql']);
+    assert.equal(result.totalTracked, all.length - 1);
+
+    const tracked = await pg.query<{ filename: string }>(
+      'SELECT filename FROM public.schema_migrations ORDER BY filename',
+    );
+    assert.equal(tracked.rows.length, all.length - 1);
+    assert.ok(!tracked.rows.some((r) => r.filename === '015_mcp_events.sql'));
+  } finally {
+    await pg.close();
+  }
+});
+
+test('planMigrations detects checksum mismatches and wrapMigrationSql enforces lock_timeout', async () => {
+  const migrations = listMigrations();
+  const applied = [{ filename: '001_init.sql', sha256: 'deadbeef', applied_at: '2026-12-28T00:00:00Z' }];
+  const plan = planMigrations(migrations, applied);
+  assert.equal(plan.checksumMismatches.length, 1);
+  assert.equal(plan.checksumMismatches[0].filename, '001_init.sql');
+
+  const wrapped = wrapMigrationSql(migrations[0], { lockTimeout: '3s', statementTimeout: '30s' });
+  assert.match(wrapped, /SET LOCAL lock_timeout = '3s';/);
+  assert.match(wrapped, /SET LOCAL statement_timeout = '30s';/);
+  assert.match(wrapped, /INSERT INTO public\.schema_migrations/);
+
+  const concurrent = wrapMigrationSql({
+    filename: '019_concurrent.sql',
+    sql: '-- no-transaction\nCREATE INDEX CONCURRENTLY idx_x ON users(created_at);',
+    sha256: 'abc',
+  });
+  assert.ok(!concurrent.startsWith('BEGIN;'));
+  assert.match(concurrent, /^SET lock_timeout = '5s';/m);
+});
+
+test('URL validation refuses pooled Neon URLs and detects Neon hosts', async () => {
+  assert.equal(isNeonUrl('postgres://u:p@ep-cool-123.us-east-2.aws.neon.tech/neondb'), true);
+  assert.equal(isNeonUrl('postgres://u:p@localhost:5432/db'), false);
+  assert.equal(isPooledNeonUrl('postgres://u:p@ep-cool-123-pooler.us-east-2.aws.neon.tech/neondb'), true);
+  assert.equal(isPooledNeonUrl('postgres://u:p@ep-cool-123.us-east-2.aws.neon.tech/neondb'), false);
+  assert.throws(
+    () => validateDirectUrl('postgres://u:p@ep-cool-123-pooler.us-east-2.aws.neon.tech/neondb'),
+    /pooled Neon URL/i,
+  );
+  assert.throws(() => validateDirectUrl(''), /DATABASE_URL_UNPOOLED/);
+  assert.doesNotThrow(() => validateDirectUrl('postgres://u:p@ep-cool-123.us-east-2.aws.neon.tech/neondb'));
+});
+
+test('deploy helpers parse wrangler version ID and verify live /api/health version', async () => {
+  const sample = `
+Uploaded shared-context (2.15 sec)
+Deployed shared-context triggers (0.81 sec)
+  https://ctx.scalingforever.com
+Current Version ID: 270f715b-e60f-41c2-b0e1-8ce4fa62f32c
+`;
+  const parsed = parseWranglerDeployOutput(sample);
+  assert.equal(parsed.versionId, '270f715b-e60f-41c2-b0e1-8ce4fa62f32c');
+  assert.equal(parsed.url, 'https://ctx.scalingforever.com');
+
+  let calls = 0;
+  const verified = await verifyLiveHealth('https://ctx.scalingforever.com', '270f715b-e60f-41c2-b0e1-8ce4fa62f32c', {
+    attempts: 3,
+    intervalMs: 1,
+    fetchImpl: async () => {
+      calls++;
+      const version = calls === 1 ? 'old-version' : '270f715b-e60f-41c2-b0e1-8ce4fa62f32c';
+      return new Response(JSON.stringify({ ok: true, db: 'ok', version }), { status: 200 });
+    },
+  });
+  assert.equal(verified.attempt, 2);
+  assert.equal(verified.body.version, '270f715b-e60f-41c2-b0e1-8ce4fa62f32c');
+
+  await assert.rejects(
+    () =>
+      verifyLiveHealth('https://ctx.scalingforever.com', 'expected-id', {
+        attempts: 2,
+        intervalMs: 1,
+        fetchImpl: async () => new Response(JSON.stringify({ ok: true, db: 'ok', version: 'wrong' }), { status: 200 }),
+      }),
+    /version mismatch/,
+  );
+});
+
+test('GET /api/health includes Cloudflare version metadata when bound and preserves 503 secrecy', async () => {
+  const f = fixture();
+  const envWithMeta = {
+    ...f.env,
+    CF_VERSION_METADATA: {
+      id: '270f715b-e60f-41c2-b0e1-8ce4fa62f32c',
+      tag: 'v1.1.0',
+      timestamp: '2026-12-28T19:00:00Z',
+    },
+  };
+  Object.assign(f.env, { CF_VERSION_METADATA: envWithMeta.CF_VERSION_METADATA });
+  const ok = await f.request('/api/health');
+  assert.equal(ok.status, 200);
+  assert.deepEqual(await ok.json(), {
+    ok: true,
+    db: 'ok',
+    version: '270f715b-e60f-41c2-b0e1-8ce4fa62f32c',
+    version_tag: 'v1.1.0',
+    version_timestamp: '2026-12-28T19:00:00Z',
+  });
+
+  const broken = createApp(() => ({
+    transaction: async () => {
+      throw new Error('sensitive db secret');
+    },
+  }));
+  const down = await broken.request(origin + '/api/health', {}, envWithMeta, {
+    waitUntil() {},
+    passThroughOnException() {},
+    props: {},
+  });
+  assert.equal(down.status, 503);
+  assert.deepEqual(await down.json(), {
+    ok: false,
+    db: 'error',
+    version: '270f715b-e60f-41c2-b0e1-8ce4fa62f32c',
+    version_tag: 'v1.1.0',
+    version_timestamp: '2026-12-28T19:00:00Z',
+  });
+});
+
+test('wrangler.toml configures version_metadata binding alongside keep_vars and observability', async () => {
+  const toml = readFileSync(join(process.cwd(), 'wrangler.toml'), 'utf8');
+  assert.match(toml, /^keep_vars\s*=\s*true$/m);
+  assert.match(toml, /\[observability\][\s\S]*enabled\s*=\s*true/);
+  assert.match(toml, /\[version_metadata\][\s\S]*binding\s*=\s*"CF_VERSION_METADATA"/);
+});

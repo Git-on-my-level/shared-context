@@ -6,36 +6,22 @@ The Cloudflare Worker serves a small control plane and a Streamable HTTP JSON-RP
 
 ## Set up Postgres 18
 
-Use a **fresh dedicated database** for the 001 baseline, which changes public schema privileges. For an existing installation, apply the remaining migrations in order before deploying the new Worker, following the production exception for migration 015 below. Migration 002 groups existing circles by creator and backfills workspace owners. Migration 010 backfills workspace membership for existing circle members. Use the same trusted login for migration and Worker transactions. Keep its credentials out of agent configuration.
+Use a **fresh dedicated database** for a new installation (migration `001_init.sql` tightens `public` schema privileges). Use the same trusted login for migrations and Worker transactions, and keep its credentials out of agent configuration.
 
-Use the direct Neon URL for the following commands. On a fresh database, the first command runs a rollback-only smoke test with `CREATEROLE`. The remaining commands apply the migrations.
+Migrations are tracked in `public.schema_migrations` and applied via `npm run migrate` using the direct (unpooled) Neon connection string (`DATABASE_URL_UNPOOLED`). Before mutating a Neon database, `npm run migrate -- apply` automatically creates an expiring, zero-compute backup branch via `neonctl` (`--no-compute --no-secrets --expires-at`), wraps each migration in a transaction with `lock_timeout = '5s'`, and holds deferred migrations (`015_mcp_events.sql` while native MCP push is deferred). On an existing pre-tracker database it probes real schema markers once to seed `schema_migrations` idempotently.
 
 ```sh
+# Optional rollback-only smoke test on a fresh database with CREATEROLE:
 psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -f test/pg-smoke.sql
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/001_init.sql
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/002_workspaces_invites_usage.sql
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/003_templates_radar_bootstrap.sql
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/004_workspace_tokens.sql
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/005_token_seen.sql
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/006_projections.sql
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/007_webhooks.sql
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/008_table_activity.sql
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/009_concurrent_commit_seq.sql
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/010_membership_root.sql
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/011_token_history_rotation.sql
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/012_workspace_slugs_archive.sql
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/013_session_epoch.sql
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/014_proposals_trash.sql
-# Skip this next command in production while native MCP push is deferred.
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/015_mcp_events.sql
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/016_webhook_auth_header.sql
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/017_admin_agent_scope.sql
-psql -X "$DATABASE_URL_UNPOOLED" -v ON_ERROR_STOP=1 -1 -f migrations/018_default_workspace_names.sql
+
+# Inspect migration state (read-only):
+npm run migrate -- status
+
+# Create a Neon backup branch via neonctl and apply all pending non-deferred migrations:
+npm run migrate -- apply
 ```
 
-Migration 016 adds nullable fields for sealed webhook auth headers and can run directly after 014. Migration 017 relaxes the `scopes` CHECK constraint on `agent_tokens` and `bootstrap_tokens` to allow the opt-in `admin` scope (requiring `read` and `write`). Apply both before deploying this Worker. Migration 018 changes data only and can run before or after the deploy. It renames auto-created workspaces still called `Personal` to `<name>’s workspace` and leaves custom names and every slug alone. Production skips 015 until native MCP push has a self-hosted relay or a verified egress adapter that validates and pins destination IPs.
-
-Migration 003 is re-runnable. It adds `circles.allow_agent_ddl` (existing circles keep `true`), the `bootstrap_tokens` table and a radar index. Migration 004 is additive and re-runnable: it adds nullable `agent_tokens.workspace_id` for workspace-wide tokens. Migration 007 is additive and re-runnable: it numbers each circle's commits (`commits.seq`, the `head` used by `changes`, backfilled in commit order and assigned by a trigger for commits from an older Worker) and adds the `circle_webhooks` table. Apply it before deploying the Worker that uses it. Migration 011 is additive and re-runnable. It adds durable commit attribution by token ID and stores reusable pending rotation codes in the private bootstrap table. Migration 013 adds the session epoch used to revoke browser sessions on logout. Migration 014 adds circle proposals, schema revert metadata and 30-day trash. It also updates the read mirrors to hide trashed columns. Apply both before deploying the Worker.
+Set `NEON_PROJECT_ID` (or link `.neon` / authenticate `neonctl`) so `neonctl` can create the backup branch. Pass `--no-backup` only when targeting a non-Neon Postgres instance. Pass `--include-deferred` only in local/test environments exercising migration `015_mcp_events.sql`.
 
 Use the database owner (typically `neondb_owner`) with schema creation and role creation privileges for independent circle roles. The migration creates `shared_context_sql_exec` for cross-circle reads. Each new circle gets its own non-login role when the Worker login can create it and grant membership.
 
@@ -60,9 +46,9 @@ Migration 015 creates the native MCP event subscription store (additive, re-runn
 2. Set `DATABASE_URL`, a random `SESSION_SECRET` of at least 32 characters, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Register `${APP_ORIGIN}/auth/google/callback` with Google. Set `APP_ORIGIN` without a trailing slash. The local default is `http://localhost:8787`.
 3. Signups are open: any verified Google account can sign in. A new user gets a workspace named `<name>’s workspace` unless they already belong to one or are following an invite. `ALLOWED_EMAILS` no longer has any effect and can be left unset.
 4. Configure a private Neon S3 bucket. Set `S3_ENDPOINT` to its HTTPS endpoint before the bucket path, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`. The Worker signs path-style PUT, HEAD and GET requests.
-5. Run `npm run dev`. For production, set `APP_ORIGIN` in the Cloudflare dashboard (it is deliberately absent from `wrangler.toml`, which also sets `keep_vars = true`, so a plain `wrangler deploy` cannot overwrite it) and store sensitive values with `wrangler secret put`. Keep local credentials and signed URLs private.
+5. Run `npm run dev`. For production, set `APP_ORIGIN` in the Cloudflare dashboard (it is deliberately absent from `wrangler.toml`, which also sets `keep_vars = true`, so a deploy cannot overwrite it) and store sensitive values with `wrangler secret put`. Deploy with `npm run deploy` (pass `--migrate` to apply pending migrations first, or `--dry-run` to preview). It runs typecheck, tests, dry-run build, migration verification, deploys with the git SHA message, and verifies `/api/health` reports the uploaded Cloudflare version ID. Roll back any release instantly with `npx wrangler rollback`.
 
-The Worker adds a strict Content-Security-Policy to every HTML response, including ones served from static assets, and exposes `GET /api/health` (`{ ok, db }`, 503 when the database is unreachable) for uptime checks. `GET /` serves `public/landing.html` to visitors without a session cookie and the app to everyone else. `public/robots.txt` lets crawlers index the landing page and agent docs, and keeps them out of `/api/`, `/auth/`, `/invite/`, `/oauth/` and `/mcp`.
+The Worker adds a strict Content-Security-Policy to every HTML response, including ones served from static assets, and exposes `GET /api/health` (`{ ok, db, version? }`, 503 when the database is unreachable) for uptime checks and post-deploy verification. `GET /` serves `public/landing.html` to visitors without a session cookie and the app to everyone else. `public/robots.txt` lets crawlers index the landing page and agent docs, and keeps them out of `/api/`, `/auth/`, `/invite/`, `/oauth/` and `/mcp`.
 
 ## Workspaces and invites
 

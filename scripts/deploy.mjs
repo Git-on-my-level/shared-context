@@ -1,0 +1,205 @@
+#!/usr/bin/env node
+// Gated production deploy lever for Shared Context.
+// Runs local verification, checks migration state, deploys to Cloudflare Workers with a git SHA message,
+// and verifies the live /api/health endpoint reports the newly uploaded Worker version ID.
+import { spawnSync } from 'node:child_process';
+import { REPO_ROOT } from './lib/migrations.mjs';
+
+const DEFAULT_ORIGIN = 'https://ctx.scalingforever.com';
+
+export function parseArgs(argv) {
+  const args = {
+    dryRun: false,
+    allowDirty: false,
+    skipChecks: false,
+    skipMigrationCheck: false,
+    migrate: false,
+    message: '',
+    origin: process.env.APP_ORIGIN || '',
+    verifyAttempts: 8,
+    verifyIntervalMs: 1500,
+    help: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') args.help = true;
+    else if (arg === '--dry-run') args.dryRun = true;
+    else if (arg === '--allow-dirty') args.allowDirty = true;
+    else if (arg === '--skip-checks') args.skipChecks = true;
+    else if (arg === '--skip-migration-check') args.skipMigrationCheck = true;
+    else if (arg === '--migrate') args.migrate = true;
+    else if (arg.startsWith('--message=')) args.message = arg.slice('--message='.length);
+    else if (arg === '--message' || arg === '-m') args.message = argv[++i] ?? '';
+    else if (arg.startsWith('--origin=')) args.origin = arg.slice('--origin='.length);
+    else if (arg === '--origin') args.origin = argv[++i] ?? '';
+    else throw new Error(`Unknown flag: ${arg}`);
+  }
+  return args;
+}
+
+export function parseWranglerDeployOutput(output) {
+  const versionMatch = output.match(/Current Version ID:\s*([0-9a-f-]{36})/i);
+  const urlMatch = output.match(/https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?:\/[^\s)]*)?/i);
+  return {
+    versionId: versionMatch ? versionMatch[1] : null,
+    url: urlMatch ? urlMatch[0].replace(/\/+$/, '') : null,
+  };
+}
+
+function usage() {
+  return [
+    'Usage: npm run deploy -- [options]',
+    '',
+    'Options:',
+    '  --dry-run                Run checks and migration verification without deploying',
+    '  --migrate                Apply pending migrations (with Neon backup) before deploying',
+    '  --message <text>         Custom Cloudflare deployment message (defaults to "<sha>: <subject>")',
+    '  --origin <url>           Origin to verify /api/health against (default: APP_ORIGIN or https://ctx.scalingforever.com)',
+    '  --allow-dirty            Allow deploying with uncommitted working-tree changes',
+    '  --skip-checks            Skip typecheck, test, and dry-run build gates',
+    '  --skip-migration-check   Proceed even when DATABASE_URL_UNPOOLED is unset',
+  ].join('\n');
+}
+
+function runInherited(cmd, cmdArgs, label) {
+  console.log(`\n==> ${label}`);
+  const res = spawnSync(cmd, cmdArgs, {
+    cwd: REPO_ROOT,
+    stdio: 'inherit',
+    env: { ...process.env, WRANGLER_HIDE_BANNER: 'true' },
+  });
+  if (res.error) throw new Error(`${label} failed to launch: ${res.error.message}`);
+  if (res.status !== 0) throw new Error(`${label} failed (exit ${res.status})`);
+}
+
+function runCapture(cmd, cmdArgs) {
+  const res = spawnSync(cmd, cmdArgs, {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    env: { ...process.env, WRANGLER_HIDE_BANNER: 'true' },
+  });
+  if (res.error) throw new Error(`Failed to run ${cmd}: ${res.error.message}`);
+  if (res.status !== 0) {
+    throw new Error((res.stderr || res.stdout || `${cmd} exited ${res.status}`).trim());
+  }
+  return res.stdout.trim();
+}
+
+export async function verifyLiveHealth(origin, expectedVersionId, {
+  attempts = 8,
+  intervalMs = 1500,
+  fetchImpl = fetch,
+} = {}) {
+  const url = origin.replace(/\/+$/, '') + '/api/health';
+  let lastError = 'no response';
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const response = await fetchImpl(url, {
+        headers: { accept: 'application/json', 'cache-control': 'no-cache' },
+      });
+      const body = await response.json().catch(() => null);
+      if (response.ok && body?.ok === true && body?.db === 'ok') {
+        if (!expectedVersionId || body.version === expectedVersionId) {
+          return { url, status: response.status, body, attempt };
+        }
+        lastError = `version mismatch: live=${body.version ?? 'unset'} expected=${expectedVersionId}`;
+      } else {
+        lastError = `HTTP ${response.status}: ${JSON.stringify(body)}`;
+      }
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error);
+    }
+    if (attempt < attempts) {
+      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    }
+  }
+  throw new Error(`Live health verification failed for ${url} after ${attempts} attempts (${lastError})`);
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (args.help) {
+    console.log(usage());
+    return;
+  }
+
+  // 1. Git state & identity
+  const status = runCapture('git', ['status', '--porcelain']);
+  if (status && !args.allowDirty) {
+    throw new Error('Working tree has uncommitted changes. Commit or stash first, or pass --allow-dirty.');
+  }
+  const sha = runCapture('git', ['rev-parse', '--short', 'HEAD']);
+  const branch = runCapture('git', ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const subject = runCapture('git', ['log', '-1', '--pretty=%s']);
+  const message = args.message || `${sha} (${branch}): ${subject}`.slice(0, 120);
+  console.log(`Target commit: ${sha} on ${branch}`);
+  console.log(`Deploy message: ${message}`);
+
+  // 2. Quality gates (typecheck, full test suite including CLI/discovery sync, Wrangler dry-run build)
+  if (!args.skipChecks) {
+    runInherited('npm', ['run', 'typecheck'], 'Typecheck');
+    runInherited('npm', ['test'], 'Test suite');
+    runInherited('npm', ['run', 'build'], 'Wrangler dry-run build');
+  }
+
+  // 3. Database migration gate
+  if (process.env.DATABASE_URL_UNPOOLED) {
+    if (args.migrate) {
+      const migrateArgs = ['scripts/migrate.mjs', 'apply'];
+      if (args.dryRun) migrateArgs.push('--dry-run');
+      runInherited('node', migrateArgs, args.dryRun ? 'Migration apply (dry-run)' : 'Apply pending migrations');
+    } else {
+      runInherited('node', ['scripts/migrate.mjs', 'status', '--check'], 'Verify database migrations are current');
+    }
+  } else if (!args.skipMigrationCheck) {
+    throw new Error(
+      'DATABASE_URL_UNPOOLED is not set, so pending migrations cannot be verified. ' +
+        'Export DATABASE_URL_UNPOOLED (and optionally pass --migrate) or pass --skip-migration-check if this deploy has no schema changes.',
+    );
+  } else {
+    console.log('\n==> Skipping migration check (--skip-migration-check)');
+  }
+
+  if (args.dryRun) {
+    console.log('\nDry run complete. No Cloudflare deployment was executed.');
+    return;
+  }
+
+  // 4. Deploy Worker
+  console.log('\n==> Deploy Cloudflare Worker');
+  const deployRes = spawnSync(
+    'npx',
+    ['wrangler', 'deploy', '--message', message],
+    {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      env: { ...process.env, WRANGLER_HIDE_BANNER: 'true' },
+    },
+  );
+  if (deployRes.stdout) process.stdout.write(deployRes.stdout);
+  if (deployRes.stderr) process.stderr.write(deployRes.stderr);
+  if (deployRes.error) throw new Error(`wrangler deploy failed to launch: ${deployRes.error.message}`);
+  if (deployRes.status !== 0) throw new Error(`wrangler deploy failed (exit ${deployRes.status})`);
+
+  const combined = `${deployRes.stdout ?? ''}\n${deployRes.stderr ?? ''}`;
+  const { versionId } = parseWranglerDeployOutput(combined);
+  if (!versionId) {
+    throw new Error('Could not parse Current Version ID from wrangler deploy output');
+  }
+
+  // 5. Verify live artifact via /api/health
+  const origin = args.origin || DEFAULT_ORIGIN;
+  console.log(`\n==> Verify live /api/health at ${origin} (expecting version ${versionId})`);
+  const verified = await verifyLiveHealth(origin, versionId, {
+    attempts: args.verifyAttempts,
+    intervalMs: args.verifyIntervalMs,
+  });
+  console.log(`Live verified on attempt ${verified.attempt}: ${JSON.stringify(verified.body)}`);
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  });
+}
