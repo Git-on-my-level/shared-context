@@ -65,7 +65,7 @@ function load<T>(name: string): T {
 
 test('workspace handles drop random slug suffixes and only disambiguate on a clash', async () => {
   const handle = load<(slug: string, siblings?: string[]) => string>('workspaceHandle');
-  const uuid = 'personal-134ec817-6f6e-400a-9324-96481d086a19';
+  const uuid = 'personal-3f9a2c1e-6f6e-400a-9324-96481d086a19';
   assert.equal(handle(uuid), 'personal');
   assert.equal(handle(uuid, [uuid, 'acme-research']), 'personal', 'its own slug is not a clash');
   assert.equal(handle('omi-3f9a2c1e-7b44-4d0e-9c55-1a2b3c4d5e6f'), 'omi');
@@ -75,10 +75,10 @@ test('workspace handles drop random slug suffixes and only disambiguate on a cla
   for (const kept of ['acme-research', 'family', 'archive-2025', 'archive-20251231', 'q4-planning', 'deadbeef-cafe'])
     assert.equal(handle(kept), kept);
   // Two workspaces that would both be "personal": the stripped one keeps a short tag.
-  assert.equal(handle(uuid, ['personal']), 'personal-134ec8');
+  assert.equal(handle(uuid, ['personal']), 'personal-3f9a2c');
   assert.equal(handle('personal', [uuid]), 'personal');
   const twin = 'personal-99aa0011-6f6e-400a-9324-96481d086a19';
-  assert.equal(handle(uuid, [twin]), 'personal-134ec8');
+  assert.equal(handle(uuid, [twin]), 'personal-3f9a2c');
   assert.equal(handle(twin, [uuid]), 'personal-99aa00');
   // Unsafe characters never reach a path or env var.
   assert.equal(handle('a b;rm -rf'), 'abrm-rf');
@@ -88,11 +88,11 @@ test('workspace handles drop random slug suffixes and only disambiguate on a cla
 test('the quick-start prompt for a personal-<uuid> workspace uses the short handle everywhere', async () => {
   const handle = load<(slug: string, siblings?: string[]) => string>('workspaceHandle');
   const buildPrompt = load<(o: Record<string, unknown>) => string>('buildPrompt');
-  const slug = 'personal-134ec817-6f6e-400a-9324-96481d086a19';
+  const slug = 'personal-3f9a2c1e-6f6e-400a-9324-96481d086a19';
   const prompt = buildPrompt({ origin: 'https://hub.test', workspaceName: 'Personal', workspaceSlug: handle(slug), bootstrap: { code: 'scb_CODE', expires_at: null } });
   assert.match(prompt, /~\/.config\/shared-context\/personal\.token with mode 0600/);
   assert.ok(prompt.includes('--url https://hub.test/mcp --workspace personal'));
-  assert.ok(!prompt.includes('134ec817'), 'no UUID anywhere in the prompt');
+  assert.ok(!prompt.includes('3f9a2c1e'), 'no UUID anywhere in the prompt');
 });
 
 test('setup and rotation prompts select authentication based on the agent runtime', async () => {

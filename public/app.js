@@ -1864,7 +1864,7 @@ async function inviteModal(preset = {}) {
   const modeLink = h('input', { type: 'radio', name: 'mode', value: 'link', checked: preset.mode !== 'email', id: 'mode-link' });
   const modeEmail = h('input', { type: 'radio', name: 'mode', value: 'email', checked: preset.mode === 'email', id: 'mode-email' });
   const seg = h('fieldset', { class: 'segmented' }, h('legend', { class: 'sr-only' }, 'Invite type'), modeLink, h('label', { for: 'mode-link' }, icon('link'), 'Share link'), modeEmail, h('label', { for: 'mode-email' }, icon('mail'), 'By email'));
-  const email = input('email', { type: 'email', maxlength: 254, placeholder: 'huong@gmail.com', autocomplete: 'email' });
+  const email = input('email', { type: 'email', maxlength: 254, placeholder: 'name@example.com', autocomplete: 'email' });
   const emailField = field('Google account email', email, 'Only this account can use the link.');
   const wsRole = selectEl('workspace_role', isOwner() ? WS_ROLES : { admin: 'Admin', member: 'Member' }, 'member');
   const wsHint = h('small', { class: 'hint' }, WS_ROLE_HINT.member);
@@ -2660,7 +2660,7 @@ function circleShapeCard(c, viewer, { openOnLoad } = {}) {
 
 // A short, stable handle for a workspace's token file, env var and MCP server name. Slugs can end
 // in a random suffix (personal-<uuid>, workspace-1a2b3c4d); strip it so the agent writes
-// personal.token, not personal-134ec817-….token. siblings are the user's other workspace slugs:
+// personal.token, not personal-3f9a2c1e-….token. siblings are the user's other workspace slugs:
 // only when two of them would collapse to the same handle does a stripped one keep a 6-char tag.
 function workspaceHandle(slug, siblings = []) {
   const clean = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9-]/g, '').replace(/-+/g, '-').replace(/^-|-$/g, '');

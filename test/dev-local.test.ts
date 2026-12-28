@@ -236,7 +236,7 @@ test('discover reports real row counts, a lean payload, and per-bot commit attri
     }, 201);
     const agent = mcp(dev, minted.token);
     const first = await agent.call('commit', {
-      circle: 'family', expected_head: null, message: 'Seed', agent_label: '  zhc-meta (fake)  ',
+      circle: 'family', expected_head: null, message: 'Seed', agent_label: '  notes-bot (fake)  ',
       sql: "CREATE TABLE people (id int PRIMARY KEY, name text); INSERT INTO people VALUES (1,'a'),(2,'b'),(3,'c')",
     });
     // A second bot names itself with the header instead.
@@ -256,7 +256,7 @@ test('discover reports real row counts, a lean payload, and per-bot commit attri
     const history = found.tables.find((t: { name: string }) => t.name === '_commits');
     if (history) assert.deepEqual(history.columns, []);
     assert.deepEqual(found.commits.map((c: { author_agent_label: string }) => c.author_agent_label),
-      ['Shared (sc-bot)', 'Shared (zhc-meta fake)']);
+      ['Shared (sc-bot)', 'Shared (notes-bot fake)']);
     assert.ok(found.commits.every((c: { author_email: string }) => c.author_email === 'owner@dev.local'));
 
     // Views: summary lists them with null counts, full adds the SQL definition.
