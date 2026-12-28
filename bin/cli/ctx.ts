@@ -2,9 +2,11 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
-  buildId, DEFAULT_URL, describePermissions, isTokenWellFormed, normalizeUrl, readTokenFile, redactExactSecrets, redactForMessage,
-  resolveToken, runBridge, verifyToken, VERSION, whyNoToken,
+  buildId, DEFAULT_URL, describePermissions, getUpdateStatus, isTokenWellFormed, maybeScheduleAutoUpdate,
+  normalizeUrl, readTokenFile, redactExactSecrets, redactForMessage, resolveToken, runBridge, runUpdateNow,
+  validUpdatePolicy, verifyToken, VERSION, whyNoToken, writeUpdatePolicy,
 } from '../sc-mcp.mjs';
 import { exportVault, importVault, previewVault } from '../md-sync/migration.ts';
 import { VaultRootError } from '../md-sync/vault.ts';
@@ -40,6 +42,8 @@ type Options = { command?: string; positionals: string[]; values: Record<string,
 let options: Options = { positionals: [], values: {} };
 let client: Client | undefined;
 let secret: string | null = null;
+let observedBuilds: Record<string, string> | undefined;
+let observedUrl: string | undefined;
 
 const write = (text: string) => process.stdout.write(text + '\n');
 /** One result: compact JSON, or with --text a `key: value` line per field. */
@@ -220,7 +224,15 @@ function credentials() {
 }
 
 function connect() {
-  return client = createClient({ ...credentials(), timeoutMs: timeoutMs() });
+  const creds = credentials();
+  observedUrl = creds.url;
+  return client = createClient({
+    ...creds,
+    timeoutMs: timeoutMs(),
+    onServerBuild: (builds) => {
+      observedBuilds = { ...observedBuilds, ...builds };
+    },
+  });
 }
 
 /** Rows for one page: the asked-for count, or the 20-row and 4 KB defaults. */
@@ -381,7 +393,14 @@ async function history() {
 
 async function doctor() {
   const { url, source } = credentials();
-  const me = await verifyToken(url, secret, { client: 'ctx', timeoutMs: timeoutMs() }) as {
+  observedUrl = url;
+  const me = await verifyToken(url, secret, {
+    client: 'ctx',
+    timeoutMs: timeoutMs(),
+    onServerBuild: (builds: Record<string, string>) => {
+      observedBuilds = { ...observedBuilds, ...builds };
+    },
+  }) as {
     ok: boolean; status: number | null; code: string | null; error?: string; token_label?: string; token_scopes?: string[]; accessible_circles?: number;
   };
   if (!me.ok) {
@@ -463,11 +482,55 @@ async function call() {
 
 async function mcp() {
   const { url, source } = hub();
-  process.exitCode = await runBridge({ url, source, ...(has('timeout') ? { timeoutMs: timeoutMs() } : {}), log: (text: string) => process.stderr.write('ctx mcp: ' + text + '\n') });
+  process.exitCode = await runBridge({
+    url,
+    source,
+    tool: 'ctx',
+    scriptPath: fileURLToPath(import.meta.url),
+    ...(has('timeout') ? { timeoutMs: timeoutMs() } : {}),
+    log: (text: string) => process.stderr.write('ctx mcp: ' + text + '\n'),
+  });
+}
+
+async function update() {
+  const [sub = 'status', policyArg] = options.positionals;
+  const scriptPath = fileURLToPath(import.meta.url);
+  if (sub === 'status') {
+    if (policyArg !== undefined || has('check') || has('scheduled') || has('server-trigger'))
+      throw usage('ctx update status takes no extra arguments', 'ctx help update');
+    return print(getUpdateStatus({ tool: 'ctx', scriptPath }));
+  }
+  if (sub === 'policy') {
+    if (!validUpdatePolicy(policyArg) || has('check') || has('scheduled') || has('server-trigger'))
+      throw usage('Usage: ctx update policy auto|notify|off', 'ctx help update');
+    return print(writeUpdatePolicy(policyArg));
+  }
+  if (sub === 'now') {
+    if (policyArg !== undefined) throw usage('Unexpected argument: ' + policyArg, 'ctx help update');
+    const url = normalizeUrl(options.values.url ?? (process.env.SHARED_CONTEXT_URL || DEFAULT_URL)) as string;
+    try {
+      const result = await runUpdateNow({
+        tool: 'ctx',
+        url,
+        scriptPath,
+        check: has('check'),
+        scheduled: has('scheduled'),
+        serverTrigger: has('server-trigger'),
+      });
+      return print(result);
+    } catch (error) {
+      const err = error as Error & { stage?: string; code?: string };
+      if (err.stage === 'install_check') {
+        throw new CliError('conflict', err.message, 'ctx update status', { code: err.code || 'unmanaged' });
+      }
+      throw new CliError('transport', err.message, 'ctx update status', { code: err.stage || 'update_failed', retryable: true });
+    }
+  }
+  throw usage('Unknown update action: ' + sub + '. Use status, now, or policy', 'ctx help update');
 }
 
 const run: Record<string, () => unknown> = {
-  discover, query, commit, history, doctor, sync, mcp, call,
+  discover, query, commit, history, doctor, sync, mcp, call, update,
   version: () => print(has('text') ? 'ctx ' + VERSION + ' (build ' + buildId() + ')' : { version: VERSION, build: buildId() }),
 };
 
@@ -528,7 +591,24 @@ try {
   const { command, values } = parse(process.argv.slice(2));
   if (values.help)
     process.stdout.write(!command && values.all && values.json ? JSON.stringify(catalog()) + '\n' : command ? commandHelp(command) : rootHelp());
-  else await run[command!]();
+  else {
+    await run[command!]();
+    if (
+      observedUrl &&
+      command &&
+      command !== 'update' &&
+      command !== 'version' &&
+      command !== 'mcp' &&
+      !values['dry-run']
+    ) {
+      maybeScheduleAutoUpdate({
+        tool: 'ctx',
+        url: observedUrl,
+        serverBuilds: observedBuilds,
+        scriptPath: fileURLToPath(import.meta.url),
+      });
+    }
+  }
 } catch (error) {
   report(explain(error));
 }

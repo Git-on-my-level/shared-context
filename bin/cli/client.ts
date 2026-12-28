@@ -57,10 +57,10 @@ function transportError(error: unknown, url: string, timeoutMs: number, redact: 
     { unsent: unsentCodes.has(cause?.code ?? '') });
 }
 
-export function createClient({ url, source, fetchImpl = fetch, timeoutMs = 60_000 }: {
-  url: string; source: TokenSource; fetchImpl?: typeof fetch; timeoutMs?: number;
+export function createClient({ url, source, fetchImpl = fetch, timeoutMs = 60_000, onServerBuild }: {
+  url: string; source: TokenSource; fetchImpl?: typeof fetch; timeoutMs?: number; onServerBuild?: (builds: Record<string, string>) => void;
 }) {
-  const sender = createSender({ url, source, fetchImpl, client: 'ctx' });
+  const sender = createSender({ url, source, fetchImpl, client: 'ctx', onServerBuild });
   let id = 0;
   let protocol = '2025-11-25';
   // Set once a write was applied, or once its outcome is unknown.

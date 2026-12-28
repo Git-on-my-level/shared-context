@@ -6,6 +6,7 @@ import { api } from './api.ts';
 import { agentBearer, auth, bearer, hasSessionCookie, type Bindings, type Env } from './auth.ts';
 import { mcp } from './mcp.ts';
 import { bootstrap, exchangePath } from './bootstrap.ts';
+import { cliBuildHeader, cliManifest } from './cli-manifest.ts';
 import { radarRoutes } from './radar.ts';
 import { agentRestRoutes, discovery } from './discovery.ts';
 import { containsNul, csp, isJsonContentType, nulInput } from './http.ts';
@@ -92,6 +93,10 @@ export function createApp(
     c.set('deliver', deliver);
     c.set('eventTransport', eventTransport);
     await next();
+    if (path === '/mcp' || path === '/api/me' || path === '/api/health') {
+      c.res = new Response(c.res.body, c.res);
+      c.res.headers.set('X-Shared-Context-Cli-Build', cliBuildHeader);
+    }
     // Routes that set their own CSP (the OAuth consent page) keep it.
     if (c.res.headers.get('content-type')?.startsWith('text/html') && !c.res.headers.has('content-security-policy')) {
       c.res = new Response(c.res.body, c.res);
@@ -175,6 +180,11 @@ export function createApp(
     }
     const response = staticAsset(served, 'text/javascript; charset=utf-8', 'public, max-age=300');
     response.headers.set('Content-Type', 'text/javascript; charset=utf-8');
+    response.headers.set('X-Shared-Context-Cli-Build', cliBuildHeader);
+    response.headers.set(
+      'X-Shared-Context-Cli-Sha256',
+      c.req.path === '/sc-mcp.mjs' ? cliManifest.scMcp.sha256 : cliManifest.ctx.sha256,
+    );
     return response;
   });
   discovery(app);

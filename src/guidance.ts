@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-28.1',
+    date: '2026-12-28',
+    title: 'CLI & bridge auto-update',
+    summary: 'ctx and sc-mcp add `update status|now|policy auto|notify|off`. Managed installs auto-update in the background when the hub advertises a newer X-Shared-Context-Cli-Build or once per UTC day, verifying SHA-256 digests from /.well-known/mcp.json, probing --version, and atomically swapping with rollback on failure. Set SHARED_CONTEXT_AUTO_UPDATE=off or CI=1 to disable.',
+  },
+  {
     version: '2026-12-27.1',
     date: '2026-12-27',
     title: 'Compact MCP guidance',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-24',
     title: 'Credentials are rejected on write',
     summary: 'Commit, revert, files, proposals and projections reject API keys, access tokens and private keys in SQL, params, messages, descriptions, labels, filenames and register fields with 400 secret_rejected. The error names the matched rule only and nothing is written. Store a reference to your secret store instead.',
-  },
-  {
-    version: '2026-12-23.3',
-    date: '2026-12-23',
-    title: 'Webhook delivery deadline and header validation',
-    summary: 'Webhook attempts share a 25-second delivery budget. Auth headers reject reserved Content-Encoding and Expect names and values with leading or trailing whitespace. If a stored header becomes unreadable after key rotation, re-register with an explicit auth_header or null.',
   },
 ] as const;
 
