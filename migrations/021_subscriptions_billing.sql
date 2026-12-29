@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS public.stripe_webhook_events (
   workspace_id uuid REFERENCES public.workspaces(id) ON DELETE SET NULL,
   processed_at timestamptz NOT NULL DEFAULT now()
 );
-REVOKE ALL ON TABLE public.stripe_webhook_events FROM PUBLIC;
+REVOKE ALL ON public.stripe_webhook_events FROM PUBLIC, shared_context_sql_exec;
 
 UPDATE public.workspaces
 SET plan_source = 'comp'

@@ -749,7 +749,6 @@ function parseHash() {
   const path = qIndex >= 0 ? raw.slice(0, qIndex) : raw;
   const query = qIndex >= 0 ? raw.slice(qIndex + 1) : '';
   const parts = path.split('/').filter(Boolean).map(decodeURIComponent);
-  if (parts.length === 3 && parts[0] === 'w' && parts[2] === 'usage') parts.shift();
   return { ws: parts[0] || null, view: parts[1] || 'circles', sub: parts[2] || null, params: new URLSearchParams(query) };
 }
 // Rewrite the query-string portion of the hash in place without triggering hashchange or

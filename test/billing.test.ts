@@ -113,7 +113,7 @@ test('checkout resolves the price each time and persists a reusable customer bef
     email: f.user.email, name: f.ws.name, 'metadata[app]': 'shared-context',
     'metadata[workspace_id]': f.ws.id, 'metadata[workspace_slug]': f.ws.slug,
   });
-  const url = origin + '/#w/' + encodeURIComponent(f.ws.slug) + '/usage';
+  const url = origin + '/#/' + encodeURIComponent(f.ws.slug) + '/usage';
   assert.deepEqual(Object.fromEntries(session.form), {
     mode: 'subscription', customer: 'cus_test', 'line_items[0][price]': 'price_from_lookup',
     'line_items[0][quantity]': '1', client_reference_id: f.ws.id, 'metadata[app]': 'shared-context',
@@ -132,9 +132,11 @@ test('checkout resolves the price each time and persists a reusable customer bef
   assert.equal((await f.usage()).billing.has_customer, true);
   f.stripe.reply = async () => Response.json({ data: [] });
   await f.post('checkout', 502);
-  for (const status of ['active', 'trialing']) {
+  for (const status of ['active', 'trialing', 'past_due', 'incomplete']) {
     await f.event('customer.subscription.updated', { ...f.sub, status });
-    assert.deepEqual(await f.post('checkout', 409), { error: 'This workspace already has an active Pro subscription' });
+    assert.deepEqual(await f.post('checkout', 409), {
+      error: 'This workspace already has a subscription. Use Manage billing instead.',
+    });
   }
 });
 
@@ -167,6 +169,45 @@ test('other products, unknown workspaces and unrelated events are ignored', asyn
   assert.deepEqual(f.account(), before);
 });
 
+test('customer mismatches and unrelated subscriptions and invoices leave no billing changes or event records', async () => {
+  const f = await billing();
+  await f.event('customer.subscription.created', f.sub);
+  const before = f.account();
+  const ignored = { received: true, ignored: true };
+  const customer = f.sub.customer;
+  const invoice = { customer, subscription: f.sub.id };
+  for (const [type, obj] of [
+    ['customer.subscription.updated', { ...f.sub, customer: 'cus_other' }],
+    ['checkout.session.completed', { ...f.checkout, customer: { id: 'cus_other' } }],
+    ['customer.subscription.created', { id: 'sub_other', customer, status: 'active' }],
+    ['invoice.payment_failed', { customer, subscription: 'sub_other' }],
+    ['invoice.payment_failed', { ...invoice, customer: 'cus_other', subscription_details: { metadata: f.metadata } }],
+    ['invoice.payment_failed', { customer, subscription_details: { metadata: f.metadata } }],
+    ['invoice.payment_failed', { customer }],
+  ] as const) {
+    assert.deepEqual(await f.event(type, obj), ignored);
+    assert.deepEqual(f.account(), before);
+  }
+  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM stripe_webhook_events').get()!.n, 1);
+});
+
+test('deleted subscriptions stay canceled until a different paid checkout activates Pro', async () => {
+  const f = await billing();
+  await f.event('customer.subscription.deleted', f.sub);
+  const canceled = f.account();
+  assert.equal(canceled.stripe_subscription_id, f.sub.id);
+  assert.equal(canceled.stripe_subscription_status, 'canceled');
+  await f.event('customer.subscription.updated', f.sub);
+  assert.deepEqual(f.account(), canceled);
+  await f.event('checkout.session.completed', f.checkout);
+  assert.deepEqual(f.account(), canceled);
+  await f.post('checkout');
+  await f.event('checkout.session.completed', { ...f.checkout, subscription: 'sub_new' });
+  assert.equal(f.account().stripe_subscription_id, 'sub_new');
+  assert.equal(f.account().stripe_subscription_status, 'active');
+  assert.equal(f.account().plan, 'pro');
+});
+
 test('checkout stores references, upgrades only after payment and deduplicates across later changes', async () => {
   const f = await billing();
   const type = 'checkout.session.completed';
@@ -186,7 +227,7 @@ test('subscription transitions update advisory limits and preserve stored data',
   const f = await billing();
   await f.commit('CREATE TABLE records(id int primary key); INSERT INTO records VALUES(42)');
   const end = 1800000000;
-  for (const status of ['active', 'trialing', 'past_due', 'incomplete', 'canceled', 'unpaid', 'paused', 'incomplete_expired']) {
+  for (const status of ['active', 'trialing', 'past_due', 'incomplete', 'unpaid', 'paused', 'canceled', 'incomplete_expired']) {
     const pro = ['active', 'trialing', 'past_due', 'incomplete'].includes(status);
     const plan = getPlan(pro ? 'pro' : 'free');
     await f.event(status === 'active' ? 'customer.subscription.created' : 'customer.subscription.updated', {
@@ -209,16 +250,19 @@ test('stale subscriptions cannot downgrade active Pro and invoices match by meta
   await f.event('customer.subscription.created', { ...f.sub, current_period_end: 1800000000 });
   const before = f.account();
   const stale = { ...f.sub, id: 'sub_old', status: 'canceled' };
+  await f.event('customer.subscription.updated', { ...stale, status: 'active' });
+  assert.deepEqual(f.account(), before);
+  await f.event('checkout.session.completed', { ...f.checkout, subscription: stale.id });
+  assert.deepEqual(f.account(), before);
   await f.event('customer.subscription.updated', stale);
   await f.event('customer.subscription.deleted', stale);
   await f.event('invoice.payment_failed', { metadata: f.metadata, customer: f.sub.customer, subscription: stale.id });
   assert.deepEqual(f.account(), before);
   for (const invoice of [
     { parent: { subscription_details: { metadata: f.metadata, subscription: f.sub.id } } },
-    { subscription_details: { metadata: f.metadata } },
-    { lines: { data: [{ metadata: f.metadata }] } },
+    { subscription: f.sub.id, subscription_details: { metadata: f.metadata } },
+    { subscription: f.sub.id, lines: { data: [{ metadata: f.metadata }] } },
     { subscription: f.sub.id },
-    { customer: f.sub.customer },
   ]) {
     await f.event('customer.subscription.updated', f.sub);
     await f.event('invoice.payment_failed', invoice);
@@ -226,8 +270,11 @@ test('stale subscriptions cannot downgrade active Pro and invoices match by meta
     assert.equal(f.account().plan, 'pro');
   }
   await f.event('customer.subscription.deleted', { id: f.sub.id });
+  assert.equal(f.account().stripe_subscription_id, f.sub.id);
   assert.equal(f.account().plan, 'free');
   assert.equal(f.account().stripe_subscription_status, 'canceled');
+  await f.event('customer.subscription.updated', f.sub);
+  assert.equal(f.account().plan, 'free');
 });
 
 test('complimentary workspaces reject both sessions and skip every Stripe event', async () => {
@@ -239,7 +286,7 @@ test('complimentary workspaces reject both sessions and skip every Stripe event'
   for (const type of ['checkout.session.completed', 'customer.subscription.created', 'customer.subscription.updated',
     'customer.subscription.deleted', 'invoice.payment_failed']) {
     const obj = type.startsWith('checkout') ? f.checkout : type.startsWith('invoice')
-      ? { subscription_details: { metadata: f.metadata } } : f.sub;
+      ? { subscription: f.sub.id, subscription_details: { metadata: f.metadata } } : f.sub;
     assert.deepEqual(await f.event(type, obj), { received: true, skipped: 'comp' });
     assert.deepEqual(f.account(), before);
   }
@@ -249,12 +296,17 @@ test('complimentary workspaces reject both sessions and skip every Stripe event'
 test('migration 021 backfills only the designated Pro workspace and preserves later changes', async () => {
   const pg = new PGlite();
   try {
-    await pg.exec('CREATE TABLE public.workspaces (id uuid PRIMARY KEY, plan text NOT NULL)');
+    await pg.exec('CREATE ROLE shared_context_sql_exec; CREATE TABLE public.workspaces (id uuid PRIMARY KEY, plan text NOT NULL)');
     const id = '198e3d55-06a7-4869-a0cc-511736fa5d97';
     const other = crypto.randomUUID();
     await pg.query("INSERT INTO workspaces(id,plan) VALUES ($1,'pro'),($2,'pro')", [id, other]);
     const migration = readFileSync('migrations/021_subscriptions_billing.sql', 'utf8');
     await pg.exec(migration);
+    await pg.exec('GRANT ALL ON public.stripe_webhook_events TO PUBLIC, shared_context_sql_exec');
+    await pg.exec(migration);
+    const { rows } = await pg.query(`SELECT has_table_privilege('shared_context_sql_exec',
+      'public.stripe_webhook_events', 'SELECT,INSERT,UPDATE,DELETE') AS allowed`);
+    assert.deepEqual(rows, [{ allowed: false }]);
     const source = async (workspace: string) =>
       (await pg.query<{ plan_source: string }>('SELECT plan_source FROM workspaces WHERE id=$1', [workspace])).rows[0].plan_source;
     assert.equal(await source(id), 'comp');

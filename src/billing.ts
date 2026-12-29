@@ -6,6 +6,8 @@ import { getPlan } from './plans.ts';
 export const webhookPath = '/api/billing/webhook';
 const app = 'shared-context';
 const complimentary = 'This workspace already has a complimentary plan';
+const LIVE_STATUSES = new Set(['active', 'trialing', 'past_due', 'incomplete']);
+const TERMINAL_STATUSES = new Set(['canceled', 'incomplete_expired']);
 const active = (status: string | null) => status === 'active' || status === 'trialing';
 
 export function isBillingEnabled(env: Env) {
@@ -54,17 +56,17 @@ async function stripe(c: Ctx, send: typeof fetch, path: string, form?: Record<st
   throw new Problem(502, 'Stripe request failed');
 }
 
-function checkCheckout(w: Pick<Workspace, 'plan_source' | 'plan' | 'stripe_subscription_status'>) {
+function checkCheckout(w: Account) {
   check(w.plan_source !== 'comp', 409, complimentary);
-  check(!(w.plan === 'pro' && w.plan_source === 'stripe' && active(w.stripe_subscription_status)),
-    409, 'This workspace already has an active Pro subscription');
+  check(w.stripe_subscription_id === null || TERMINAL_STATUSES.has(w.stripe_subscription_status ?? ''),
+    409, 'This workspace already has a subscription. Use Manage billing instead.');
 }
 
 export async function billingAccount(db: Store, w: Workspace, checkout: boolean) {
-  if (checkout) checkCheckout(w);
-  else check(w.plan_source !== 'comp', 409, complimentary);
-  const [row] = await db.query<{ stripe_customer_id: string | null }>(
-    'SELECT stripe_customer_id FROM workspaces WHERE id=$1 FOR UPDATE', [w.id]);
+  const [row] = await db.query<Account>(`SELECT id,stripe_customer_id,plan_source,stripe_subscription_id,
+    stripe_subscription_status FROM workspaces WHERE id=$1 FOR UPDATE`, [w.id]);
+  if (checkout) checkCheckout(row);
+  else check(row.plan_source !== 'comp', 409, complimentary);
   if (!checkout) check(row.stripe_customer_id, 400, 'No Stripe billing account for this workspace');
   return row.stripe_customer_id;
 }
@@ -72,7 +74,7 @@ export async function billingAccount(db: Store, w: Workspace, checkout: boolean)
 export async function billingSession(
   c: Ctx, send: typeof fetch, w: Workspace, user: User, customer: string | null, checkout: boolean,
 ) {
-  const returnUrl = c.env.APP_ORIGIN + '/#w/' + encodeURIComponent(w.slug) + '/usage';
+  const returnUrl = c.env.APP_ORIGIN + '/#/' + encodeURIComponent(w.slug) + '/usage';
   if (!checkout) {
     const form: Record<string, string> = { customer: customer!, return_url: returnUrl };
     if (c.env.STRIPE_PORTAL_CONFIGURATION_ID) form.configuration = c.env.STRIPE_PORTAL_CONFIGURATION_ID;
@@ -97,7 +99,7 @@ export async function billingSession(
     customer = await c.var.db.transaction(async db => {
       await db.query(`UPDATE workspaces SET stripe_customer_id=$2
         WHERE id=$1 AND stripe_customer_id IS NULL AND plan_source<>'comp'`, [w.id, created.id]);
-      const [linked] = await db.query<Account>(`SELECT stripe_customer_id,plan_source,plan,stripe_subscription_status
+      const [linked] = await db.query<Account>(`SELECT id,stripe_customer_id,plan_source,stripe_subscription_id,stripe_subscription_status
         FROM workspaces WHERE id=$1`, [w.id]);
       check(linked, 409, 'Workspace billing account changed');
       checkCheckout(linked);
@@ -133,7 +135,7 @@ type StripeObject = {
   subscription_details?: { metadata?: Metadata };
   lines?: { data?: { metadata?: Metadata }[] };
 };
-type Account = Pick<Workspace, 'id' | 'plan' | 'plan_source' | 'stripe_subscription_status'> & {
+type Account = Pick<Workspace, 'id' | 'plan_source' | 'stripe_subscription_status'> & {
   stripe_customer_id: string | null;
   stripe_subscription_id: string | null;
 };
@@ -142,29 +144,34 @@ const ignored = { received: true, ignored: true };
 
 async function applyEvent(db: Store, ws: Account, type: string, obj: StripeObject, customer: string | null, sub: string | null) {
   const stale = ws.stripe_subscription_id && ws.stripe_subscription_id !== sub;
+  const current = ws.stripe_subscription_status ?? '';
+  const terminal = ws.stripe_subscription_id === sub && TERMINAL_STATUSES.has(current);
   const pro = getPlan('pro');
   const free = getPlan('free');
   if (type === 'checkout.session.completed') {
+    if (terminal || (stale && sub && ws.plan_source === 'stripe' && ['active', 'trialing', 'past_due'].includes(current))) return;
     if (obj.payment_status === 'paid') {
       await db.query(`UPDATE workspaces SET stripe_customer_id=coalesce($2,stripe_customer_id),
         stripe_subscription_id=coalesce($3,stripe_subscription_id),plan='pro',plan_source='stripe',
         monthly_ops_limit=$4,storage_limit_bytes=$5,
-        stripe_subscription_status=coalesce(stripe_subscription_status,'active') WHERE id=$1`,
+        stripe_subscription_status='active' WHERE id=$1`,
         [ws.id, customer, sub, pro.monthly_ops_limit, pro.storage_limit_bytes]);
     } else if (customer || sub) {
       await db.query(`UPDATE workspaces SET stripe_customer_id=coalesce($2,stripe_customer_id),
         stripe_subscription_id=coalesce($3,stripe_subscription_id) WHERE id=$1`, [ws.id, customer, sub]);
     }
   } else if (type === 'invoice.payment_failed') {
-    if (ws.plan_source === 'stripe' && (!sub || !stale))
+    if (ws.plan_source === 'stripe' && !stale && !terminal)
       await db.query("UPDATE workspaces SET stripe_subscription_status='past_due' WHERE id=$1", [ws.id]);
   } else if (type === 'customer.subscription.deleted') {
     if (!stale) await db.query(`UPDATE workspaces SET plan='free',plan_source='default',
       monthly_ops_limit=$2,storage_limit_bytes=$3,stripe_subscription_status='canceled',
-      stripe_cancel_at_period_end=false WHERE id=$1`, [ws.id, free.monthly_ops_limit, free.storage_limit_bytes]);
+      stripe_cancel_at_period_end=false,stripe_subscription_id=$4 WHERE id=$1`,
+      [ws.id, free.monthly_ops_limit, free.storage_limit_bytes, sub]);
   } else {
     const status = obj.status ?? null;
-    if (stale && ws.plan_source === 'stripe' && active(ws.stripe_subscription_status) && !active(status)) return;
+    if (stale && ws.plan_source === 'stripe' && LIVE_STATUSES.has(current)) return;
+    if (terminal && !TERMINAL_STATUSES.has(status ?? '')) return;
     const end = obj.current_period_end ?? obj.items?.data?.[0]?.current_period_end;
     const date = new Date(Number(end) * 1000);
     const period = Number.isFinite(date.getTime()) ? date.toISOString() : null;
@@ -201,20 +208,13 @@ export async function billingWebhook(c: Ctx) {
   const customer = reference(obj.customer);
   const sub = checkout || invoice
     ? reference(obj.subscription ?? obj.parent?.subscription_details?.subscription) : obj.id;
-  if (!checkout && !invoice && !sub) return c.json(ignored);
+  if (!checkout && !sub) return c.json(ignored);
 
   const result = await c.var.db.transaction(async db => {
-    let target = workspaceId;
-    if (!target) {
-      const [linked] = await db.query<{ id: string }>(`SELECT id FROM workspaces
-        WHERE stripe_subscription_id=$1 OR stripe_customer_id=$2
-        ORDER BY CASE WHEN stripe_subscription_id=$1 THEN 0 ELSE 1 END LIMIT 1`, [sub ?? null, customer]);
-      target = linked?.id;
-    }
-    if (!target) return ignored;
-    const [ws] = await db.query<Account>(`SELECT id,plan,plan_source,stripe_customer_id,
-      stripe_subscription_id,stripe_subscription_status FROM workspaces WHERE id=$1 FOR UPDATE`, [target]);
-    if (!ws) return ignored;
+    const [ws] = await db.query<Account>(`SELECT id,plan_source,stripe_customer_id,
+      stripe_subscription_id,stripe_subscription_status FROM workspaces
+      WHERE ${workspaceId ? 'id' : 'stripe_subscription_id'}=$1 FOR UPDATE`, [workspaceId ?? sub]);
+    if (!ws || (ws.stripe_customer_id && customer && ws.stripe_customer_id !== customer)) return ignored;
     const inserted = await db.query(`INSERT INTO stripe_webhook_events(event_id,event_type,workspace_id)
       VALUES ($1,$2,$3) ON CONFLICT (event_id) DO NOTHING RETURNING event_id`, [event.id, type, ws.id]);
     if (!inserted.length) return { received: true, duplicate: true };
