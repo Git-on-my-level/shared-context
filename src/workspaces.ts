@@ -46,6 +46,7 @@ export async function workspaces(db: Store, user: User, key?: string): Promise<W
     `SELECT w.id,w.slug,w.name,w.guidance,w.plan,w.plan_source,w.stripe_subscription_status,
       w.stripe_current_period_end,w.stripe_cancel_at_period_end,
       w.stripe_customer_id IS NOT NULL AS has_stripe_customer,
+      w.stripe_subscription_id IS NOT NULL AS has_stripe_subscription,
       w.storage_limit_bytes::float8 AS storage_limit_bytes,
       w.monthly_ops_limit::float8 AS monthly_ops_limit,m.role,
       (SELECT count(*)::int FROM circles c WHERE c.workspace_id=w.id AND c.archived_at IS NULL

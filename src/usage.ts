@@ -1,4 +1,5 @@
 import type { Ctx } from './auth.ts';
+import { hasLiveSubscription } from './billing.ts';
 import { savepoint, type Principal, type Seen, type Store, type User, type Workspace } from './model.ts';
 import { recordTokenSeen } from './postgres.ts';
 import { primaryMembership } from './workspaces.ts';
@@ -172,6 +173,7 @@ export async function usageReport(db: Store, w: Workspace, user: User, billingEn
       current_period_end: w.stripe_current_period_end,
       cancel_at_period_end: w.stripe_cancel_at_period_end,
       has_customer: w.has_stripe_customer,
+      has_live_subscription: hasLiveSubscription(w.stripe_subscription_status, w.has_stripe_subscription),
     },
     plan: w.plan, storage_limit_bytes: w.storage_limit_bytes, monthly_ops_limit: w.monthly_ops_limit,
     postgres_bytes, s3_bytes, storage_bytes: postgres_bytes + s3_bytes, totals_30d,

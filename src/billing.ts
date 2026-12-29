@@ -6,8 +6,13 @@ import { getPlan } from './plans.ts';
 export const webhookPath = '/api/billing/webhook';
 const app = 'shared-context';
 const complimentary = 'This workspace already has a complimentary plan';
-const LIVE_STATUSES = new Set(['active', 'trialing', 'past_due', 'incomplete']);
 const TERMINAL_STATUSES = new Set(['canceled', 'incomplete_expired']);
+const isLiveStatus = (status: string | null) => !TERMINAL_STATUSES.has(status ?? '');
+
+export function hasLiveSubscription(status: string | null, hasSubscriptionId: boolean) {
+  return hasSubscriptionId && isLiveStatus(status);
+}
+
 const active = (status: string | null) => status === 'active' || status === 'trialing';
 
 export function isBillingEnabled(env: Env) {
@@ -58,7 +63,7 @@ async function stripe(c: Ctx, send: typeof fetch, path: string, form?: Record<st
 
 function checkCheckout(w: Account) {
   check(w.plan_source !== 'comp', 409, complimentary);
-  check(w.stripe_subscription_id === null || TERMINAL_STATUSES.has(w.stripe_subscription_status ?? ''),
+  check(!hasLiveSubscription(w.stripe_subscription_status, w.stripe_subscription_id !== null),
     409, 'This workspace already has a subscription. Use Manage billing instead.');
 }
 
@@ -139,26 +144,29 @@ type Account = Pick<Workspace, 'id' | 'plan_source' | 'stripe_subscription_statu
   stripe_customer_id: string | null;
   stripe_subscription_id: string | null;
 };
-const reference = (ref?: Reference) => (typeof ref === 'string' ? ref : ref?.id) || null;
+function reference(ref?: Reference) {
+  const value = typeof ref === 'string' ? ref : ref?.id;
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
 const ignored = { received: true, ignored: true };
 
-async function applyEvent(db: Store, ws: Account, type: string, obj: StripeObject, customer: string | null, sub: string | null) {
-  const stale = ws.stripe_subscription_id && ws.stripe_subscription_id !== sub;
-  const current = ws.stripe_subscription_status ?? '';
-  const terminal = ws.stripe_subscription_id === sub && TERMINAL_STATUSES.has(current);
+async function applyEvent(db: Store, ws: Account, type: string, obj: StripeObject, customer: string | null, sub: string) {
+  const stale = ws.stripe_subscription_id !== null && ws.stripe_subscription_id !== sub;
+  const terminal = ws.stripe_subscription_id === sub && !isLiveStatus(ws.stripe_subscription_status);
+  if (stale && isLiveStatus(ws.stripe_subscription_status)) return;
   const pro = getPlan('pro');
   const free = getPlan('free');
   if (type === 'checkout.session.completed') {
-    if (terminal || (stale && sub && ws.plan_source === 'stripe' && ['active', 'trialing', 'past_due'].includes(current))) return;
+    if (terminal) return;
     if (obj.payment_status === 'paid') {
       await db.query(`UPDATE workspaces SET stripe_customer_id=coalesce($2,stripe_customer_id),
-        stripe_subscription_id=coalesce($3,stripe_subscription_id),plan='pro',plan_source='stripe',
+        stripe_subscription_id=$3,plan='pro',plan_source='stripe',
         monthly_ops_limit=$4,storage_limit_bytes=$5,
         stripe_subscription_status='active' WHERE id=$1`,
         [ws.id, customer, sub, pro.monthly_ops_limit, pro.storage_limit_bytes]);
-    } else if (customer || sub) {
+    } else {
       await db.query(`UPDATE workspaces SET stripe_customer_id=coalesce($2,stripe_customer_id),
-        stripe_subscription_id=coalesce($3,stripe_subscription_id) WHERE id=$1`, [ws.id, customer, sub]);
+        stripe_subscription_id=$3 WHERE id=$1`, [ws.id, customer, sub]);
     }
   } else if (type === 'invoice.payment_failed') {
     if (ws.plan_source === 'stripe' && !stale && !terminal)
@@ -170,8 +178,7 @@ async function applyEvent(db: Store, ws: Account, type: string, obj: StripeObjec
       [ws.id, free.monthly_ops_limit, free.storage_limit_bytes, sub]);
   } else {
     const status = obj.status ?? null;
-    if (stale && ws.plan_source === 'stripe' && LIVE_STATUSES.has(current)) return;
-    if (terminal && !TERMINAL_STATUSES.has(status ?? '')) return;
+    if (terminal && isLiveStatus(status)) return;
     const end = obj.current_period_end ?? obj.items?.data?.[0]?.current_period_end;
     const date = new Date(Number(end) * 1000);
     const period = Number.isFinite(date.getTime()) ? date.toISOString() : null;
@@ -206,20 +213,21 @@ export async function billingWebhook(c: Ctx) {
   const workspaceId = sources.find(m => m?.app === app && id.safeParse(m.workspace_id).success)?.workspace_id;
   if (checkout && (!workspaceId || obj.mode !== 'subscription')) return c.json(ignored);
   const customer = reference(obj.customer);
-  const sub = checkout || invoice
-    ? reference(obj.subscription ?? obj.parent?.subscription_details?.subscription) : obj.id;
-  if (!checkout && !sub) return c.json(ignored);
+  const sub = invoice ? reference(obj.subscription ?? obj.parent?.subscription_details?.subscription)
+    : reference(checkout ? obj.subscription : obj.id);
+  if (!sub) return c.json(ignored);
 
   const result = await c.var.db.transaction(async db => {
     const [ws] = await db.query<Account>(`SELECT id,plan_source,stripe_customer_id,
       stripe_subscription_id,stripe_subscription_status FROM workspaces
       WHERE ${workspaceId ? 'id' : 'stripe_subscription_id'}=$1 FOR UPDATE`, [workspaceId ?? sub]);
-    if (!ws || (ws.stripe_customer_id && customer && ws.stripe_customer_id !== customer)) return ignored;
+    if (!ws) return ignored;
+    if (ws.stripe_customer_id && (workspaceId || customer) && ws.stripe_customer_id !== customer) return ignored;
     const inserted = await db.query(`INSERT INTO stripe_webhook_events(event_id,event_type,workspace_id)
       VALUES ($1,$2,$3) ON CONFLICT (event_id) DO NOTHING RETURNING event_id`, [event.id, type, ws.id]);
     if (!inserted.length) return { received: true, duplicate: true };
     if (ws.plan_source === 'comp') return { received: true, skipped: 'comp' };
-    await applyEvent(db, ws, type, obj, customer, sub ?? null);
+    await applyEvent(db, ws, type, obj, customer, sub);
     return { received: true };
   });
   return c.json(result);

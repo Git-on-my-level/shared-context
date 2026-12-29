@@ -91,6 +91,7 @@ export type Workspace = {
   stripe_current_period_end: string | null;
   stripe_cancel_at_period_end: boolean;
   has_stripe_customer: boolean;
+  has_stripe_subscription: boolean;
   storage_limit_bytes: number;
   monthly_ops_limit: number;
   circles_count: number;

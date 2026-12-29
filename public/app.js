@@ -1999,8 +1999,9 @@ function inviteCreated({ url, invite, email_sent, email_status }, payload, circl
 function billingAction(u, base) {
   const billing = u.billing;
   if (!billing?.enabled || !billing.can_manage || u.plan_source === 'comp') return;
-  const upgrade = u.plan === 'free';
-  if (!upgrade && !(u.plan_source === 'stripe' && billing.has_customer)) return;
+  const manageLive = billing.has_live_subscription && billing.has_customer;
+  const upgrade = !manageLive && u.plan === 'free';
+  if (!manageLive && !upgrade && !(u.plan_source === 'stripe' && billing.has_customer)) return;
   const error = h('span', { class: 'form-error', role: 'alert', hidden: true });
   const button = btn(upgrade ? 'Upgrade to Pro' : 'Manage billing', async () => {
     button.disabled = true;

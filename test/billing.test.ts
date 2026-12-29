@@ -169,6 +169,17 @@ test('other products, unknown workspaces and unrelated events are ignored', asyn
   assert.deepEqual(f.account(), before);
 });
 
+test('checkout requires a subscription ID before recording any billing changes', async () => {
+  const f = await billing();
+  const before = f.account();
+  for (const subscription of [undefined, '', { id: 123 }]) {
+    const result = await f.event('checkout.session.completed', { ...f.checkout, subscription });
+    assert.deepEqual(result, { received: true, ignored: true });
+    assert.deepEqual(f.account(), before);
+  }
+  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM stripe_webhook_events').get()!.n, 0);
+});
+
 test('customer mismatches and unrelated subscriptions and invoices leave no billing changes or event records', async () => {
   const f = await billing();
   await f.event('customer.subscription.created', f.sub);
@@ -178,6 +189,8 @@ test('customer mismatches and unrelated subscriptions and invoices leave no bill
   const invoice = { customer, subscription: f.sub.id };
   for (const [type, obj] of [
     ['customer.subscription.updated', { ...f.sub, customer: 'cus_other' }],
+    ['customer.subscription.updated', { ...f.sub, customer: undefined }],
+    ['checkout.session.completed', { ...f.checkout, customer: undefined }],
     ['checkout.session.completed', { ...f.checkout, customer: { id: 'cus_other' } }],
     ['customer.subscription.created', { id: 'sub_other', customer, status: 'active' }],
     ['invoice.payment_failed', { customer, subscription: 'sub_other' }],
@@ -223,6 +236,35 @@ test('checkout stores references, upgrades only after payment and deduplicates a
   assert.equal(f.account().plan, 'free');
 });
 
+test('a fresh incomplete subscription stays on Free with a live billing account', async () => {
+  const f = await billing();
+  assert.equal((await f.usage()).billing.has_live_subscription, false);
+  await f.event('customer.subscription.created', { ...f.sub, status: 'incomplete' });
+  const report = await f.usage();
+  assert.equal(report.plan, 'free');
+  assert.equal(report.billing.has_live_subscription, true);
+  assert.equal(report.billing.has_customer, true);
+  await f.post('checkout', 409);
+  await f.post('portal');
+});
+
+test('delayed events cannot replace a live subscription on Free', async () => {
+  const f = await billing();
+  const stale = { ...f.sub, id: 'sub_old' };
+  for (const status of ['incomplete', 'unpaid', 'paused']) {
+    await f.event('customer.subscription.updated', { ...f.sub, status });
+    const before = f.account();
+    assert.equal(before.plan, 'free');
+    assert.equal(before.stripe_subscription_status, status);
+    for (const type of ['customer.subscription.created', 'customer.subscription.updated']) {
+      await f.event(type, stale);
+      assert.deepEqual(f.account(), before);
+    }
+    await f.event('checkout.session.completed', { ...f.checkout, subscription: stale.id });
+    assert.deepEqual(f.account(), before);
+  }
+});
+
 test('subscription transitions update advisory limits and preserve stored data', async () => {
   const f = await billing();
   await f.commit('CREATE TABLE records(id int primary key); INSERT INTO records VALUES(42)');
@@ -239,6 +281,7 @@ test('subscription transitions update advisory limits and preserve stored data',
     assert.equal(report.monthly_ops_limit, plan.monthly_ops_limit);
     assert.equal(report.storage_limit_bytes, plan.storage_limit_bytes);
     assert.deepEqual(report.billing, { enabled: true, can_manage: true, status, has_customer: true,
+      has_live_subscription: !['canceled', 'incomplete_expired'].includes(status),
       current_period_end: new Date(end * 1000).toISOString(), cancel_at_period_end: pro });
   }
   const result = await f.run('query', { sql: 'SELECT id FROM records' });
@@ -259,9 +302,9 @@ test('stale subscriptions cannot downgrade active Pro and invoices match by meta
   await f.event('invoice.payment_failed', { metadata: f.metadata, customer: f.sub.customer, subscription: stale.id });
   assert.deepEqual(f.account(), before);
   for (const invoice of [
-    { parent: { subscription_details: { metadata: f.metadata, subscription: f.sub.id } } },
-    { subscription: f.sub.id, subscription_details: { metadata: f.metadata } },
-    { subscription: f.sub.id, lines: { data: [{ metadata: f.metadata }] } },
+    { customer: f.sub.customer, parent: { subscription_details: { metadata: f.metadata, subscription: f.sub.id } } },
+    { customer: f.sub.customer, subscription: f.sub.id, subscription_details: { metadata: f.metadata } },
+    { customer: f.sub.customer, subscription: f.sub.id, lines: { data: [{ metadata: f.metadata }] } },
     { subscription: f.sub.id },
   ]) {
     await f.event('customer.subscription.updated', f.sub);

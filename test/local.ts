@@ -583,7 +583,7 @@ export function local(legacy = false) {
     return rows.map((row) => {
       for (const k of [...arrays, ...(raw ? [] : json)])
         if (row[k]) row[k] = JSON.parse(String(row[k]));
-      for (const k of ['stripe_cancel_at_period_end', 'has_stripe_customer', 'truncated', 'shared_executor', 'allow_agent_ddl', 'ignore_self', 'enabled', 'writer', 'was_not_null', 'expired', 'has_seed_sql', 'seed_sql_truncated', 'admin'])
+      for (const k of ['stripe_cancel_at_period_end', 'has_stripe_customer', 'has_stripe_subscription', 'truncated', 'shared_executor', 'allow_agent_ddl', 'ignore_self', 'enabled', 'writer', 'was_not_null', 'expired', 'has_seed_sql', 'seed_sql_truncated', 'admin'])
         if (k in row) Object.assign(row, { [k]: !!row[k] });
       return row;
     });
