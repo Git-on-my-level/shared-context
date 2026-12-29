@@ -1,6 +1,18 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-28.4',
+    date: '2026-12-28',
+    title: 'Workspace guidance in discover',
+    summary: 'Discover includes guidance for workspace tokens even when all circles are archived. Oversized responses can omit workspace notes with truncated: true. Filter by circle to read one workspace’s note. Saving guidance trims surrounding whitespace and clears blank notes.',
+  },
+  {
+    version: '2026-12-28.3',
+    date: '2026-12-28',
+    title: 'Workspace guidance',
+    summary: 'Discover returns workspace_guidance by slug. Workspace owners and admins can update guidance with PATCH /api/workspaces/:slug or use admin set_workspace_guidance with a workspace-scoped admin token.',
+  },
+  {
     version: '2026-12-28.2',
     date: '2026-12-28',
     title: 'Circle templates and proposals',
@@ -47,18 +59,6 @@ const entries = [
     date: '2026-12-25',
     title: 'ctx command-line client',
     summary: 'Agents with a shell can use the zero-dependency ctx CLI from /ctx.mjs (Node 18+): discover, query, commit, history, doctor, sync, mcp and call. It uses the same tokens as sc-mcp and prints compact JSON. commit --key makes a retry safe. ctx sync replaces sc-md-sync, which now prints a deprecation notice. sc-mcp doctor with --workspace or --token-file exits 3 when that token file is missing, and the bridge exits 3 when stdin closes with no token and no request.',
-  },
-  {
-    version: '2026-12-25.1',
-    date: '2026-12-25',
-    title: 'Team-readiness backend upgrades',
-    summary: 'Query accepts max_cell_bytes (256..28672, default 8192) to keep a single large cell intact within the 32 KiB envelope. New human routes: GET /api/circles/:slug/ddl lists recent DDL commits and restorable trash, POST /api/circles/:slug/trash/:id/restore restores a soft-dropped table or column in one audited commit, GET /api/circles/:slug/search runs a bounded ILIKE across visible tables, and GET /api/circles/:slug/export streams a JSON snapshot of visible tables. The sc-mcp bridge gains a status/doctor subcommand that checks enrolled workspace tokens, token file permissions and local MCP harness configs without leaking token values.',
-  },
-  {
-    version: '2026-12-24.2',
-    date: '2026-12-24',
-    title: 'Parameterized multi-statement commits',
-    summary: 'Commit accepts statements [{sql, params}, ...] to bind params per statement in one atomic commit. Discover summaries list up to 30 tables per circle. Integers beyond 9007199254740991 return as exact strings. In sc-mcp, --workspace now beats token environment variables.',
   },
 ] as const;
 

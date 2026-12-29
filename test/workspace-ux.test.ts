@@ -75,6 +75,9 @@ test('a rename keeps the slug, circle references and workspace-wide tokens worki
   try {
     const f = await setupAgent(appFixture(database));
     const [before] = (await f.a('/workspaces')).workspaces;
+    assert.equal(before.guidance, '');
+    await f.a('/workspaces/' + before.slug, 'PATCH', { guidance: 'Keep this note' });
+    before.guidance = 'Keep this note';
     const wide = await f.a('/tokens', 'POST', { label: 'Wide', scopes: ['read', 'write'], workspace_id: before.id }, 201);
     const key = before.slug + '/family';
     const read = async () => (await f.call(wide.token, 'query', { circle: key, sql: 'SELECT 1 AS n' })).rows;

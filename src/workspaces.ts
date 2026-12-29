@@ -1,4 +1,5 @@
-import { Problem, check, found, personName, slug, type Store, type User, type Workspace } from './model.ts';
+import { Problem, check, found, personName, slug, workspaceGuidance, type Principal, type Store, type User, type Workspace } from './model.ts';
+import { assertNoSecrets } from './secret-guard.ts';
 
 export function makeSlug(name: string, fallback: string) {
   return slug.parse(
@@ -42,7 +43,7 @@ export async function primaryMembership(db: Store, user: User) {
 export async function workspaces(db: Store, user: User, key?: string): Promise<Workspace[]> {
   // The owner shown to others is the creator while they still own it, else the longest-standing signed-in owner.
   const rows = await db.query<Omit<Workspace, 'owner_name'> & { owner_display: string | null; owner_email: string }>(
-    `SELECT w.id,w.slug,w.name,w.plan,w.storage_limit_bytes::float8 AS storage_limit_bytes,
+    `SELECT w.id,w.slug,w.name,w.guidance,w.plan,w.storage_limit_bytes::float8 AS storage_limit_bytes,
       w.monthly_ops_limit::float8 AS monthly_ops_limit,m.role,
       (SELECT count(*)::int FROM circles c WHERE c.workspace_id=w.id AND c.archived_at IS NULL
         AND (m.role IN ('owner','admin') OR EXISTS (
@@ -64,12 +65,33 @@ export async function workspaces(db: Store, user: User, key?: string): Promise<W
   }));
 }
 
-export async function workspace(db: Store, user: User, key: string, manage = true) {
+export async function workspace(db: Store, user: User, key: string, manage = true, agent?: Principal['agent']) {
+  if (agent)
+    check(agent.workspace_id && agent.scopes.includes('admin'), 403, 'Workspace-scoped admin token required');
   // Serialize role changes, including concurrent removals of different owners.
-  if (manage) await db.query('SELECT id FROM workspaces WHERE slug=$1 FOR NO KEY UPDATE', [key]);
-  const w = found((await workspaces(db, user, key))[0]);
+  if (manage) {
+    const [target] = await db.query('SELECT id FROM workspaces WHERE slug=$1 FOR NO KEY UPDATE', [key]);
+    if (agent) check(target?.id === agent.workspace_id, 403, 'Workspace outside token scope');
+  }
+  const [member] = await workspaces(db, user, key);
+  if (agent) check(member, 403, 'Workspace owner or admin required');
+  const w = found(member);
   check(!manage || w.role !== 'member', 403, 'Workspace owner or admin required');
   return w;
+}
+
+export async function updateWorkspace(db: Store, p: Principal, key: string, patch: { name?: string; guidance?: string }) {
+  const w = await workspace(db, p.user, key, true, p.agent);
+  const name = patch.name ?? w.name;
+  let guidance = w.guidance;
+  if (patch.guidance !== undefined) {
+    const parsed = workspaceGuidance.safeParse(patch.guidance);
+    check(parsed.success, 400, 'Workspace guidance exceeds 4096 characters');
+    guidance = parsed.data;
+    assertNoSecrets(guidance);
+  }
+  await db.query('UPDATE workspaces SET name=$1,guidance=$2 WHERE id=$3', [name, guidance, w.id]);
+  return { ...w, name, guidance };
 }
 
 export async function createWorkspace(db: Store, user: User, name: string, key?: string) {

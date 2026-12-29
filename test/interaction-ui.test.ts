@@ -156,7 +156,7 @@ test('the schema badge appears only while locked and offers to unlock only to ma
 
 const spaces = [
   { id: '1', slug: 'mine', name: 'Same', role: 'owner', circles_count: 1, owner_name: null },
-  { id: '2', slug: 'shared', name: 'Same', role: 'admin', circles_count: 2, owner_name: 'Ada' },
+  { id: '2', slug: 'shared', name: 'Same', guidance: 'Original note', role: 'admin', circles_count: 2, owner_name: 'Ada' },
   { id: '3', slug: 'guest', name: 'Guest', role: 'member', circles_count: 0, owner_name: 'Bo' },
 ];
 function switcher() {
@@ -184,7 +184,7 @@ test('the rename pencil renames that workspace without switching and is reachabl
   const { wsMenu, calls } = switcher();
   const pencils = wsMenu.all().filter((e) => e.has('icon-button'));
   assert.equal(pencils.length, 2, 'members get no pencil');
-  assert.deepEqual(pencils.map((p) => p.attrs['aria-label']), ['Rename Same', 'Rename Same']);
+  assert.deepEqual(pencils.map((p) => p.attrs['aria-label']), ['Edit Same', 'Edit Same']);
   wsMenu.onkeydown!(key('ArrowDown'));
   wsMenu.onkeydown!(key('ArrowRight'));
   assert.equal(El.active, pencils[1]);
@@ -196,18 +196,38 @@ test('the rename pencil renames that workspace without switching and is reachabl
 
 test('saving a rename keeps the active workspace, and an unchanged name just closes', async () => {
   const log: string[] = [];
+  const patches: object[] = [];
   const state = { ws: spaces[0], workspaces: spaces };
   let modal: { onSubmit: (d: FormData) => Promise<void> } | undefined;
+  let note: El | undefined;
   const { renameWorkspace } = run<{ renameWorkspace: (w: object) => void }>(['renameWorkspace'], {
-    state, modalBusy: false, input: () => null, footer: () => null, field: (_l: string, _i: unknown, hint: string) => log.push(hint),
+    state, modalBusy: false, input: () => null, footer: () => null, field: (label: string, control: El, hint: string) => {
+      if (label === 'Workspace guidance') note = control;
+      else log.push(hint);
+    },
     openModal: (o: typeof modal) => { modal = o; }, closeModal: () => log.push('close'), toast: (t: string) => log.push(t), route: () => {},
-    api: async (path: string, method: string, body: { name: string }) => { log.push(method + ' ' + path + ' ' + body.name); }, loadWorkspaces: async () => {},
+    api: async (path: string, method: string, body: { name?: string; guidance?: string }) => {
+      patches.push(body);
+      log.push(method + ' ' + path + ' ' + (body.name ?? body.guidance));
+    }, loadWorkspaces: async () => {},
   });
-  const save = async (name: string) => { log.length = 0; const d = new FormData(); d.set('name', name); await modal!.onSubmit(d); return [...log]; };
+  const save = async (name: string, guidance = 'Original note') => { log.length = 0; const d = new FormData(); d.set('name', name); d.set('guidance', guidance); await modal!.onSubmit(d); return [...log]; };
   renameWorkspace(spaces[1]);
+  assert.equal(note?.tag, 'textarea');
+  assert.equal(note?.value, 'Original note');
+  assert.equal(note?.attrs.maxlength, '4096');
+  assert.match(rule('textarea'), /font-size: var\(--field-font\)/);
+  assert.match(css, /--field-font: 16px/);
+  assert.doesNotMatch(pick('renameWorkspace'), /\.select\(|\bstyle:|innerHTML/);
   assert.deepEqual(log, ['Links and connected agents keep working.']);
   assert.deepEqual(await save(' Same '), ['close']);
   assert.deepEqual(await save('Lab'), ['PATCH workspaces/shared Lab', 'close', 'Renamed to Lab']);
+  assert.deepEqual(await save('Same', 'New note'), ['PATCH workspaces/shared New note', 'close', 'Workspace guidance saved']);
+  await save('Lab', 'New note');
+  await save('Same', '');
+  assert.deepEqual(patches, [
+    { name: 'Lab' }, { guidance: 'New note' }, { name: 'Lab', guidance: 'New note' }, { guidance: '' },
+  ]);
   assert.equal(state.ws.slug, 'mine');
 });
 

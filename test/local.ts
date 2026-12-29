@@ -146,6 +146,7 @@ export function local(legacy = false) {
   sql.exec(readFileSync('migrations/013_session_epoch.sql', 'utf8').replace('ADD COLUMN IF NOT EXISTS', 'ADD COLUMN'));
   if (!legacy) {
     migrateWorkspaces(sql);
+    sql.exec(readFileSync('migrations/019_workspace_guidance.sql', 'utf8').replace('SET LOCAL search_path = public;', ''));
   sql.exec('ALTER TABLE circles ADD COLUMN archived_at text; CREATE UNIQUE INDEX circles_workspace_id_slug_key ON circles(workspace_id,slug);');
     migrateTemplates(sql);
     migrateWorkspaceTokens(sql);
