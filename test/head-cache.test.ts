@@ -108,10 +108,99 @@ for (const enabled of [true, false]) {
       if (enabled) assert.equal(f.calls.length, before);
       else assert.ok(f.calls.length > before);
     }
-    const rows = await f.head.drainPendingUsage();
-    assert.deepEqual(rows.map(row => [row.api_calls, row.mcp_calls]), enabled ? [[3, 2]] : []);
+    const { rows } = await f.head.drainPendingUsage();
+    assert.deepEqual(rows.map(row => [row.api_calls, row.mcp_calls]), enabled ? [[0, 5]] : []);
   });
 }
+
+test('REST bearer hits and misses charge the same counters on the first selected circle', async () => {
+  const f = await setup();
+  const path = '/workspaces/' + f.circle.workspace_slug;
+  const { circle } = await f.a(path + '/circles', 'POST', { name: 'Second', template: 'starter' }, 201);
+  await f.a('/tokens/' + f.token.id, 'PATCH', { allowed_circle_ids: [f.circle.id, circle.id] });
+  const calls = [
+    () => f.rest('circles/' + f.circle.id + '/changes?since_head=1'),
+    () => f.rest('circles/' + f.circle.id + '/head'),
+    () => f.rest('changes', {
+      circles: [circle.id, f.circle.id], since_heads: { [circle.id]: 1, [f.circle.id]: 1 },
+    }),
+  ];
+  for (const [index, request] of calls.entries()) {
+    await f.auth.invalidateAuth();
+    for (const status of ['miss', 'hit']) {
+      f.sql.exec('DELETE FROM usage_daily');
+      const response = await request();
+      assert.equal(response.headers.get('x-head-cache'), status);
+      await json(response);
+      const report = await f.a(path + '/usage');
+      assert.equal(report.totals_30d.mcp_calls, 1);
+      assert.deepEqual(f.sql.prepare(
+        'SELECT circle_id,api_calls,mcp_calls FROM usage_daily WHERE token_id=?'
+      ).all(f.token.id).map(row => [row.circle_id, row.api_calls, row.mcp_calls]),
+      [[index === 2 ? circle.id : f.circle.id, 0, 1]]);
+    }
+  }
+  await json(await f.poll({ circle: f.circle.id, since_head: 1 }));
+  const daily = await f.a(path + '/usage/daily');
+  assert.equal(daily.days.at(-1).mcp_calls, 2);
+});
+
+test('a failed report transaction restores pending usage for the next report', async () => {
+  const f = await setup();
+  await json(await f.poll());
+  await json(await f.poll());
+  const path = '/workspaces/' + f.circle.workspace_slug + '/usage';
+  f.sql.exec("CREATE TRIGGER fail_report BEFORE INSERT ON usage_daily BEGIN SELECT RAISE(ABORT,'failed'); END");
+  await f.a(path, 'GET', undefined, 409);
+  f.sql.exec('DROP TRIGGER fail_report');
+  assert.equal((await f.a(path)).totals_30d.mcp_calls, 2);
+});
+
+test('usage RPC failure preserves the cached response', async () => {
+  const f = await setup();
+  const expected = await json(await f.poll());
+  f.head.recordCachedUsage = async () => { throw Error('unavailable'); };
+  const response = await f.poll();
+  assert.equal(response.headers.get('x-head-cache'), 'hit');
+  assert.deepEqual(await json(response), expected);
+});
+
+test('database reads invalidate stale heads and discard table coverage', async () => {
+  const f = await setup();
+  for (const head of [1, 2]) {
+    await f.head.invalidateCircleHead();
+    await f.head.bumpCircleHead({ head, head_commit_id: 'stale', tables_touched: ['messages'] });
+    await f.a('/circles/family/head');
+    const state = await f.head.getCircleHead();
+    assert.equal(state.known, false);
+    assert.deepEqual(state.table_heads, {});
+    await f.a('/circles/family/head');
+    assert.equal((await f.head.getCircleHead()).head_commit_id, f.circle.head_commit_id);
+  }
+});
+
+test('auth invalidation retries twice and logs exhausted failures', async () => {
+  const f = await setup();
+  const invalidate = f.auth.invalidateAuth;
+  let attempts = 0;
+  f.auth.invalidateAuth = async () => {
+    if (++attempts !== 3) throw Error('unavailable');
+    await invalidate();
+  };
+  const errors: unknown[] = [];
+  const original = console.error;
+  console.error = message => errors.push(message);
+  try {
+    await f.a('/tokens/' + f.token.id, 'PATCH', { scopes: ['read'] });
+    assert.equal(attempts, 3);
+    assert.deepEqual(errors, []);
+    await f.a('/tokens/' + f.token.id, 'DELETE');
+    assert.equal(attempts, 6);
+    assert.deepEqual(errors, ['Auth cache invalidation failed']);
+  } finally {
+    console.error = original;
+  }
+});
 
 test('table coverage, REST commit, MCP commit and revert, preview and rollback', async () => {
   const f = await setup();
@@ -227,12 +316,19 @@ test('usage flushes on DB access and at threshold, with failed writes requeued',
     circle_id: f.circle.id, token_id: f.token.id, user_id: f.user.id, agent_label: 'Agent',
     mcp_calls: USAGE_FLUSH_THRESHOLD - 1, api_calls: 0 };
   await f.head.recordCachedUsage(row);
+  const requeue = f.head.requeuePendingUsage;
+  let attempts = 0;
+  f.head.requeuePendingUsage = async batch => {
+    await requeue(batch);
+    if (++attempts === 1) throw Error('RPC response lost');
+  };
   f.sql.exec("CREATE TRIGGER fail_usage BEFORE INSERT ON usage_daily BEGIN SELECT RAISE(ABORT,'failed'); END");
   await json(await f.poll());
+  assert.equal(attempts, 2);
   f.sql.exec('DROP TRIGGER fail_usage');
   await json(await f.poll());
   assert.equal(total(), before + 2 + USAGE_FLUSH_THRESHOLD + 1);
-  assert.deepEqual(await f.head.drainPendingUsage(), []);
+  assert.deepEqual((await f.head.drainPendingUsage()).rows, []);
 })
 
 test('Workerd runs the actual SQLite Durable Object RPCs', async () => {
@@ -253,6 +349,14 @@ test('Workerd runs the actual SQLite Durable Object RPCs', async () => {
           if (state.head !== 1 || state.table_heads.messages !== 1) throw Error('head');
           await stub.invalidateCircleHead();
           if ((await stub.getCircleHead()).known) throw Error('invalidation');
+          await stub.recordCachedUsage({
+            day: '2026-01-01', workspace_id: 'w', circle_id: 'c', user_id: 'u',
+            token_id: 't', agent_label: 'Agent', api_calls: 0, mcp_calls: 1,
+          });
+          const batch = await stub.drainPendingUsage();
+          await stub.requeuePendingUsage(batch);
+          await stub.requeuePendingUsage(batch);
+          if ((await stub.drainPendingUsage()).rows[0].mcp_calls !== 1) throw Error('duplicate usage');
           const auth = env.HEAD_CACHE.getByName('auth:test');
           await auth.invalidateAuth();
           if ((await auth.getAuth()).generation !== 1) throw Error('auth');
@@ -292,6 +396,9 @@ test('multi-circle hits require every head and respect workspace-qualified alias
   assert.equal(response.headers.get('x-head-cache'), 'hit');
   assert.deepEqual(await json(response), first.result.structuredContent);
   assert.equal(f.calls.length, before);
+  const { rows } = await circleCache(f.ns, circle.id).drainPendingUsage();
+  assert.deepEqual(rows.map(row => [row.circle_id, row.api_calls, row.mcp_calls]), [[circle.id, 0, 1]]);
+  assert.deepEqual((await f.head.drainPendingUsage()).rows, []);
   await json(await f.rest('circles/family/head'), 400);
   await f.run('commit', { circle: ref, message: 'New table', sql: 'CREATE TABLE other(id int PRIMARY KEY)' });
   const changed = await f.poll(input);

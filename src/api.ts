@@ -15,7 +15,7 @@ import { sendInviteEmail } from './email.ts';
 import { lockMembership, offboard, offboardCircle, revokePendingInvites } from './offboard.ts';
 import { createWorkspace, primaryWorkspace, updateWorkspace, workspace, workspaces } from './workspaces.ts';
 import { billingAccount, billingSession, isBillingEnabled } from './billing.ts';
-import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
+import { scheduleUsage, usageDaily, usageReport, withUsageDrain } from './usage.ts';
 import { identifier, withViewRepair } from './schema-refactor.ts';
 import { CommitPreview, read, restoreTrashItem, RETURNING_ROWS } from './engine.ts';
 import { browse } from './browse.ts';
@@ -51,6 +51,22 @@ async function scopedWorkspace(c: Ctx, db: Store, p: Principal, manage: boolean)
   const w = await workspace(db, p.user, slug.parse(c.req.param('slug')), manage);
   c.var.usage.workspace_id = w.id;
   return w;
+}
+
+function usageRoute(fn: WorkspaceOperation) {
+  return async (c: Ctx) => {
+    const { result, p } = await withUsageDrain(c, async (db, drain) => {
+      const p = await human(c, db);
+      const w = await scopedWorkspace(c, db, p, false);
+      if (c.env.HEAD_CACHE) {
+        const circles = await db.query<{ id: string }>('SELECT id FROM circles WHERE workspace_id=$1', [w.id]);
+        await drain(circles.map(circle => circle.id));
+      }
+      return { result: await fn(c, db, p, w), p };
+    });
+    scheduleUsage(c, p);
+    return c.json(result);
+  };
 }
 
 function scoped(fn: WorkspaceOperation, manage = true, status: 200 | 201 = 200) {
@@ -870,8 +886,8 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
       return c.json(session);
     });
   }
-  app.get(scope + '/usage', scoped((c, db, p, w) => usageReport(db, w, p.user, isBillingEnabled(c.env)), false));
-  app.get(scope + '/usage/daily', scoped((_, db, _p, w) => usageDaily(db, w), false));
+  app.get(scope + '/usage', usageRoute((c, db, p, w) => usageReport(db, w, p.user, isBillingEnabled(c.env))));
+  app.get(scope + '/usage/daily', usageRoute((_, db, _p, w) => usageDaily(db, w)));
   // The Agents page for one workspace: the caller's tokens that reach it, either a workspace-wide
   // grant for this workspace or a circle grant that includes at least one of its circles.
   app.get(scope + '/tokens', scoped(async (_, db, p, w) => {

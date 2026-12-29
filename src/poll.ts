@@ -60,6 +60,8 @@ export function databaseHead(c: Ctx, q: Query): HeadReader {
       return readHead(q, circle);
     }
     const head = await readHead(q, circle);
+    if (state.known && (state.head !== head.head || state.head_commit_id !== head.head_commit_id))
+      await stub.invalidateCircleHead().catch(() => console.warn('Head invalidation failed'));
     if (!state.known && Number.isSafeInteger(head.head))
       await stub.primeCircleHead({ ...head, expectedGeneration: state.generation })
         .catch(() => console.warn('Head cache prime failed'));
@@ -74,18 +76,18 @@ export async function cachedPoll(c: Ctx, input: z.infer<typeof changesInput> | {
   const { agent } = principal;
   if (!agent.scopes.includes('read') || !live(agent)) return;
   const readable = circles.filter(row => row.role && reaches(agent, row));
+  let first: Readable | undefined;
   const select = (key?: string) => {
-    if (key) return resolveCircle(readable, key);
-    const active = readable.filter(row => !row.archived_at);
-    if (active.length !== 1) throw Error();
-    return active[0];
+    const active = key ? readable : readable.filter(row => !row.archived_at);
+    if (!key && active.length !== 1) throw Error();
+    const circle = key ? resolveCircle(active, key) : active[0];
+    first ??= circle;
+    return circle;
   };
-  const used = new Map<string, Readable>();
   const reader: HeadReader = async (circle, args) => {
     const state = await circleCache(c.env.HEAD_CACHE!, circle.id).getCircleHead();
     if (!state.known || state.head === null || !Number.isSafeInteger(state.head) ||
         (!('key' in input) && !unchanged(state, args.since_head!, args.tables))) throw Error();
-    used.set(circle.id, readable.find(row => row.id === circle.id)!);
     return { head: state.head, head_commit_id: state.head_commit_id };
   };
   let result;
@@ -107,8 +109,8 @@ export async function cachedPoll(c: Ctx, input: z.infer<typeof changesInput> | {
     // Missing, ambiguous or inaccessible references and changed heads use the normal diagnostics.
     return;
   }
-  if (!live(agent)) return;
-  await cachedUsage(c, principal, [...used.values()]);
+  if (!first || !live(agent)) return;
+  await cachedUsage(c, principal, first);
   c.header(header, 'hit');
   return result;
 }

@@ -31,6 +31,8 @@ export type PendingUsage = {
   mcp_calls: number;
 };
 
+export type UsageBatch = { batchId: string; rows: PendingUsage[] };
+
 export function unchanged(state: CircleHead, since: number, tables?: string[]) {
   if (!state.known || state.head === null || since > state.head) return false;
   return since === state.head || (!!tables?.length && state.table_heads_valid_from !== null &&
@@ -70,6 +72,8 @@ export class HeadCacheStorage {
       day TEXT NOT NULL, workspace_id TEXT NOT NULL, circle_id TEXT NOT NULL, user_id TEXT NOT NULL,
       token_id TEXT NOT NULL, agent_label TEXT NOT NULL, api_calls INTEGER NOT NULL, mcp_calls INTEGER NOT NULL,
       PRIMARY KEY(day, workspace_id, circle_id, user_id, token_id, agent_label))`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS requeued_batches (
+      batch_id TEXT PRIMARY KEY, created_at INTEGER NOT NULL)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS auth_cache (
       id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL, payload_json TEXT, expires_at_ms INTEGER)`);
     sql.exec('INSERT OR IGNORE INTO circle_head VALUES(1,0,NULL,NULL,0,NULL,?)', Date.now());
@@ -154,12 +158,20 @@ export class HeadCacheStorage {
     });
   }
 
-  drainPendingUsage() {
-    return this.#sql.exec<PendingUsage>('DELETE FROM pending_usage RETURNING *').toArray();
+  drainPendingUsage(): UsageBatch {
+    const batchId = crypto.randomUUID();
+    const rows = this.#sql.exec<PendingUsage>('DELETE FROM pending_usage RETURNING *').toArray();
+    return { batchId, rows };
   }
 
-  requeuePendingUsage(rows: PendingUsage[]) {
-    this.#atomic(() => rows.forEach(row => this.#add(row)));
+  requeuePendingUsage({ batchId, rows }: UsageBatch) {
+    this.#atomic(() => {
+      const now = Date.now();
+      this.#sql.exec('DELETE FROM requeued_batches WHERE created_at < ?', now - 86400000);
+      const inserted = this.#sql.exec(
+        'INSERT OR IGNORE INTO requeued_batches VALUES(?,?) RETURNING batch_id', batchId, now);
+      if (inserted.toArray().length) rows.forEach(row => this.#add(row));
+    });
   }
 }
 
@@ -200,9 +212,22 @@ async function retry(fn: () => Promise<void>) {
   catch { await fn(); }
 }
 
+async function invalidateAuth(ns: HeadCacheNamespace, hash: string) {
+  for (const delay of [0, 25, 75]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    try {
+      await authCache(ns, hash).invalidateAuth();
+      return;
+    } catch {
+      // Retry transient RPC failures before alerting.
+    }
+  }
+  console.error('Auth cache invalidation failed');
+}
+
 async function publish(ns: HeadCacheNamespace, changes: Mutations) {
   const { hashes, bumps, invalidated } = changes;
-  const tasks = [...hashes].map(hash => retry(() => authCache(ns, hash).invalidateAuth()));
+  const tasks = [...hashes].map(hash => invalidateAuth(ns, hash));
   for (const id of invalidated) tasks.push(retry(() => circleCache(ns, id).invalidateCircleHead()));
   const invalidations = Promise.allSettled(tasks);
   // Preserve commit order within a transaction, including multi-statement seeds.

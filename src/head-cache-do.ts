@@ -31,7 +31,7 @@ export class HeadCacheDO extends DurableObject<Env> {
     return this.#cache.recordCachedUsage(input);
   }
   drainPendingUsage() { return this.#cache.drainPendingUsage(); }
-  requeuePendingUsage(rows: Parameters<HeadCacheStorage['requeuePendingUsage']>[0]) {
-    this.#cache.requeuePendingUsage(rows);
+  requeuePendingUsage(batch: Parameters<HeadCacheStorage['requeuePendingUsage']>[0]) {
+    this.#cache.requeuePendingUsage(batch);
   }
 }

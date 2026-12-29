@@ -1,4 +1,4 @@
-import { circleCache, USAGE_FLUSH_THRESHOLD, type Readable, type PendingUsage, type HeadCacheStub } from './head-cache.ts';
+import { circleCache, USAGE_FLUSH_THRESHOLD, type Readable, type PendingUsage, type UsageBatch, type HeadCacheStub } from './head-cache.ts';
 import type { Ctx } from './auth.ts';
 import { hasLiveSubscription } from './billing.ts';
 import { savepoint, type Principal, type Seen, type Store, type User, type Workspace } from './model.ts';
@@ -89,46 +89,50 @@ async function addUsage(db: Store, row: PendingUsage, commits = 0, bytes = 0) {
   );
 }
 
-async function flush(c: Ctx, ids: Set<string>, run?: (db: Store) => Promise<void>) {
+export async function withUsageDrain<T>(
+  c: Ctx, run: (db: Store, drain: (ids: Iterable<string>) => Promise<void>) => Promise<T>,
+) {
   const ns = c.env.HEAD_CACHE;
-  const drained = new Map<HeadCacheStub, PendingUsage[]>();
+  const drained = new Map<HeadCacheStub, UsageBatch>();
   try {
-    await c.var.db.transaction(async db => {
-      if (ns) for (const id of ids) {
+    return await c.var.db.transaction(db => run(db, async ids => {
+      if (!ns) return;
+      for (const id of ids) {
         const stub = circleCache(ns, id);
-        const rows = await stub.drainPendingUsage().catch(() => {
+        const batch = await stub.drainPendingUsage().catch(() => {
           console.warn('Cached usage drain failed');
-          return [];
         });
-        if (rows.length) drained.set(stub, rows);
-        for (const row of rows) await addUsage(db, row);
+        if (!batch?.rows.length) continue;
+        drained.set(stub, batch);
+        for (const row of batch.rows) await addUsage(db, row);
       }
-      await run?.(db);
-    });
+    }));
   } catch (error) {
-    await Promise.all([...drained].map(async ([stub, rows]) => {
-      try { await stub.requeuePendingUsage(rows); }
-      catch { await stub.requeuePendingUsage(rows); }
+    await Promise.all([...drained].map(async ([stub, batch]) => {
+      try { await stub.requeuePendingUsage(batch); }
+      catch { await stub.requeuePendingUsage(batch); }
     }));
     throw error;
   }
 }
 
-export async function cachedUsage(c: Ctx, p: Principal, circles: Readable[]) {
+export async function cachedUsage(c: Ctx, p: Principal, circle: Readable) {
   const agent = p.agent!;
-  const mcp = c.req.path === '/mcp';
   const day = new Date().toISOString().slice(0, 10);
-  for (const circle of circles) {
+  try {
     const stub = circleCache(c.env.HEAD_CACHE!, circle.id);
     const { totalPending } = await stub.recordCachedUsage({
       day, workspace_id: circle.workspace_id, circle_id: circle.id, user_id: p.user.id,
-      token_id: agent.id, agent_label: agent.label, api_calls: mcp ? 0 : 1, mcp_calls: mcp ? 1 : 0,
+      token_id: agent.id, agent_label: agent.label, api_calls: 0, mcp_calls: 1,
     });
     if (totalPending >= USAGE_FLUSH_THRESHOLD) {
-      const task = flush(c, new Set([circle.id])).catch(() => console.warn('Cached usage flush failed'));
+      const task = withUsageDrain(c, (_, drain) => drain([circle.id]))
+        .catch(() => console.warn('Cached usage flush failed'));
       try { c.executionCtx.waitUntil(task); }
       catch { await task; }
     }
+  } catch {
+    console.warn('Cached usage recording failed');
   }
 }
 
@@ -140,7 +144,8 @@ export function scheduleUsage(c: Ctx, p?: Principal) {
   const ids = event.circleIds ?? new Set<string>();
   if (event.circle_id) ids.add(event.circle_id);
   const task = Promise.resolve()
-    .then(() => flush(c, ids, async db => {
+    .then(() => withUsageDrain(c, async (db, drain) => {
+      await drain(ids);
       // No savepoint needed when usage is the only operation.
       if (!tables?.size && !seen) return record(db, p, event, day);
       await savepoint(db.query, 'record_usage', () => record(db, p, event, day))
