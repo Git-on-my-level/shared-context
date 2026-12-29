@@ -140,14 +140,10 @@ function fitNotes<T extends { workspace_guidance?: Record<string, string>; trunc
   return prefix(largestFit(notes.length, n => fits(prefix(n))));
 }
 
-// Fit a summary without hiding circles: lower one shared cap on tables per circle first, then shorten the guidance
-// changelog and descriptions, then keep only identity, access and head. Circles drop only when even that cannot fit.
+// Lower the shared table cap, shorten the changelog and descriptions, then strip circle extras.
+// Drop workspace notes only if the minimal summary still exceeds the budget, before dropping circles.
 export function fitSummary<T extends Summary>(value: T, offset: number, fits: (value: T) => boolean): T {
   if (fits(value)) return value;
-  if (value.workspace_guidance) {
-    value = fitNotes(value, fits);
-    if (fits(value)) return value;
-  }
   const reduced: T = {
     ...value, truncated: true,
     hint: value.hint ?? (value.circles.length > 1 ? circleAdvice : tableAdvice) + ' ' + paging,
@@ -189,7 +185,8 @@ export function fitSummary<T extends Summary>(value: T, offset: number, fits: (v
     })),
   };
   if (fits(cap(minimal, 0))) return cap(minimal, most(minimal));
-  const bare = cap(minimal, 0);
+  const bare = fitNotes(cap(minimal, 0), fits);
+  if (fits(bare)) return bare;
   const first = (count: number): T => ({ ...bare, circles: bare.circles.slice(0, count) });
   return first(largestFit(bare.circles.length, (n) => fits(first(n))));
 }
