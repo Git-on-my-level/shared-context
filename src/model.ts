@@ -63,7 +63,7 @@ export const circleInput = z.strictObject({
 const role = z.enum(['owner', 'editor', 'reader']);
 export const email = z.email().max(254).toLowerCase();
 export const membership = z.strictObject({ email, role });
-export const workspaceGuidance = z.string().max(4096);
+export const workspaceGuidance = z.string().trim().max(4096);
 export const workspacePatch = z.strictObject({
   name: label.optional(),
   guidance: workspaceGuidance.optional(),

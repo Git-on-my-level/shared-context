@@ -82,12 +82,14 @@ export async function workspace(db: Store, user: User, key: string, manage = tru
 
 export async function updateWorkspace(db: Store, p: Principal, key: string, patch: { name?: string; guidance?: string }) {
   const w = await workspace(db, p.user, key, true, p.agent);
-  if (patch.guidance !== undefined) {
-    check(workspaceGuidance.safeParse(patch.guidance).success, 400, 'Workspace guidance exceeds 4096 characters');
-    assertNoSecrets(patch.guidance);
-  }
   const name = patch.name ?? w.name;
-  const guidance = patch.guidance ?? w.guidance;
+  let guidance = w.guidance;
+  if (patch.guidance !== undefined) {
+    const parsed = workspaceGuidance.safeParse(patch.guidance);
+    check(parsed.success, 400, 'Workspace guidance exceeds 4096 characters');
+    guidance = parsed.data;
+    assertNoSecrets(guidance);
+  }
   await db.query('UPDATE workspaces SET name=$1,guidance=$2 WHERE id=$3', [name, guidance, w.id]);
   return { ...w, name, guidance };
 }

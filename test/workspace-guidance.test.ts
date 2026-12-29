@@ -8,7 +8,9 @@ test('discover groups guidance by reachable workspace, including a workspace wit
   assert.equal(ws.guidance, '');
   const path = '/workspaces/' + ws.slug;
   const guidance = 'First line\nSecond line';
-  await f.a(path, 'PATCH', { name: 'Team', guidance });
+  const saved = await f.a(path, 'PATCH', { name: 'Team', guidance: '  ' + guidance + '  ' });
+  assert.equal(saved.workspace.name, 'Team');
+  assert.equal(saved.workspace.guidance, guidance);
   const { workspace: other } = await f.a('/workspaces', 'POST', { name: 'Other' }, 201);
   assert.equal(other.guidance, '');
   await f.a('/workspaces/other', 'PATCH', { guidance: 'Private note' });
@@ -40,6 +42,42 @@ test('discover groups guidance by reachable workspace, including a workspace wit
   assert.deepEqual((await f.call(multi.token, 'discover', { circle: 'third' })).workspace_guidance,
     { other: 'Private note' });
   assert.deepEqual((await f.run('discover')).workspace_guidance, { [ws.slug]: guidance });
+
+  await f.a('/circles/other%2Fthird/archive', 'POST');
+  const archived = await f.call(await grant(other.id), 'discover');
+  assert.deepEqual(archived.circles, []);
+  assert.deepEqual(archived.workspace_guidance, { other: 'Private note' });
+
+  await f.a(path, 'PATCH', { guidance: '   ' });
+  const [cleared] = (await f.a('/workspaces')).workspaces;
+  assert.equal(cleared.name, 'Team');
+  assert.equal(cleared.guidance, '');
+  assert.equal((await f.call(reader, 'discover')).workspace_guidance, undefined);
+});
+
+test('discover bounds large workspace notes across the complete MCP envelope', async () => {
+  const f = await setup();
+  const [ws] = (await f.a('/workspaces')).workspaces;
+  const { workspace: other } = await f.a('/workspaces', 'POST', { name: 'Other' }, 201);
+  const { circle } = await f.a('/workspaces/other/circles', 'POST', { name: 'Third' }, 201);
+  const note = 'é"'.repeat(2048);
+  for (const slug of [ws.slug, other.slug])
+    await f.a('/workspaces/' + slug, 'PATCH', { guidance: note });
+  const { token } = await f.a('/tokens', 'POST', {
+    label: 'Both', scopes: ['read'], allowed_circle_ids: [f.circle.id, circle.id],
+  }, 201);
+  for (const detail of ['summary', 'full']) for (const format of ['json', 'index']) {
+    const response = await f.rpc(token, 'tools/call', { name: 'discover', arguments: { detail, format } });
+    const raw = await response.text();
+    assert.ok(Buffer.byteLength(raw) <= 32 * 1024, detail + ' ' + format + ' exceeded 32 KiB');
+    const { content, structuredContent: value } = JSON.parse(raw).result;
+    assert.equal(value.truncated, true);
+    assert.equal(value.circles.length, 2);
+    assert.deepEqual(Object.values(value.workspace_guidance), [note]);
+    if (format === 'json') assert.deepEqual(JSON.parse(content[0].text), value);
+    else for (const slug of [ws.slug, other.slug])
+      assert.equal(content[0].text.includes('Workspace guidance (' + slug + ')'), slug in value.workspace_guidance);
+  }
 });
 
 test('workspace guidance checks live roles, bearer reach, Origin, length and secrets', async () => {
@@ -61,7 +99,7 @@ test('workspace guidance checks live roles, bearer reach, Origin, length and sec
     f.call(token, 'admin', { action: 'set_workspace_guidance', workspace: ws.slug, guidance }, status);
   await f.a(path, 'PATCH', {}, 400);
   await f.a(path, 'PATCH', { guidance: 12 }, 400);
-  await rest(admin, 'a'.repeat(4096));
+  await rest(admin, ' ' + 'a'.repeat(4096) + ' ');
   assert.equal((await rest(admin)).workspaces[0].guidance.length, 4096);
   await mcp(admin, 'Saved');
   for (const token of [admin, f.token.token]) {
@@ -89,7 +127,7 @@ test('workspace guidance checks live roles, bearer reach, Origin, length and sec
   await bob(path, 'PATCH', { guidance: 'Bob' });
   const delegated = await grant(scopes, { workspace_id: ws.id }, bob);
   await rest(delegated, 'Updated');
-  await mcp(delegated, '');
+  await mcp(delegated, '   ');
   assert.equal((await f.run('discover')).workspace_guidance, undefined);
   await f.a(members, 'PATCH', { email, role: 'member' });
   await bob(path, 'PATCH', { guidance: 'Denied' }, 403);

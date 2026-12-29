@@ -196,6 +196,7 @@ test('the rename pencil renames that workspace without switching and is reachabl
 
 test('saving a rename keeps the active workspace, and an unchanged name just closes', async () => {
   const log: string[] = [];
+  const patches: object[] = [];
   const state = { ws: spaces[0], workspaces: spaces };
   let modal: { onSubmit: (d: FormData) => Promise<void> } | undefined;
   let note: El | undefined;
@@ -205,7 +206,10 @@ test('saving a rename keeps the active workspace, and an unchanged name just clo
       else log.push(hint);
     },
     openModal: (o: typeof modal) => { modal = o; }, closeModal: () => log.push('close'), toast: (t: string) => log.push(t), route: () => {},
-    api: async (path: string, method: string, body: { name?: string; guidance?: string }) => { log.push(method + ' ' + path + ' ' + (body.name ?? body.guidance)); }, loadWorkspaces: async () => {},
+    api: async (path: string, method: string, body: { name?: string; guidance?: string }) => {
+      patches.push(body);
+      log.push(method + ' ' + path + ' ' + (body.name ?? body.guidance));
+    }, loadWorkspaces: async () => {},
   });
   const save = async (name: string, guidance = 'Original note') => { log.length = 0; const d = new FormData(); d.set('name', name); d.set('guidance', guidance); await modal!.onSubmit(d); return [...log]; };
   renameWorkspace(spaces[1]);
@@ -214,11 +218,16 @@ test('saving a rename keeps the active workspace, and an unchanged name just clo
   assert.equal(note?.attrs.maxlength, '4096');
   assert.match(rule('textarea'), /font-size: var\(--field-font\)/);
   assert.match(css, /--field-font: 16px/);
-  assert.doesNotMatch(pick('renameWorkspace'), /\.select\(|style:|innerHTML/);
+  assert.doesNotMatch(pick('renameWorkspace'), /\.select\(|\bstyle:|innerHTML/);
   assert.deepEqual(log, ['Links and connected agents keep working.']);
   assert.deepEqual(await save(' Same '), ['close']);
   assert.deepEqual(await save('Lab'), ['PATCH workspaces/shared Lab', 'close', 'Renamed to Lab']);
   assert.deepEqual(await save('Same', 'New note'), ['PATCH workspaces/shared New note', 'close', 'Workspace guidance saved']);
+  await save('Lab', 'New note');
+  await save('Same', '');
+  assert.deepEqual(patches, [
+    { name: 'Lab' }, { guidance: 'New note' }, { name: 'Lab', guidance: 'New note' }, { guidance: '' },
+  ]);
   assert.equal(state.ws.slug, 'mine');
 });
 

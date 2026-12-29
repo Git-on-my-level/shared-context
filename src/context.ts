@@ -117,15 +117,37 @@ export async function listFiles(q: Store['query'], s3: Storage, c: Circle, input
 // outbox collects committed changes; the caller delivers webhooks only after the transaction commits.
 type HubOptions = { sessionSecret?: string; outbox?: CommitEvent[]; eventDelivery?: boolean; origin?: string };
 const DISCOVER_BYTES = 64 * 1024;
+const clipping = 'When present, columns_total gives the full column count.';
 const paging = 'Pass tables_next_offset as tables_offset with the same circle, detail and tables filter.';
 const circleAdvice = 'Filter by circle to inspect one circle.';
 const tableAdvice = 'Filter by tables: [...] to inspect specific tables.';
-type SummaryCircle = { description: string; tables: unknown[]; tables_next_offset?: number };
-type Summary = { circles: SummaryCircle[]; guidance_changelog: readonly unknown[]; truncated?: boolean; hint?: string };
+type SummaryCircle = {
+  description: string;
+  tables: { name: string; columns?: unknown[]; columns_total?: number; definition?: string | null }[];
+  tables_next_offset?: number;
+};
+type Summary = { workspace_guidance?: Record<string, string>; circles: SummaryCircle[]; guidance_changelog: readonly unknown[]; truncated?: boolean; hint?: string };
+// Measure whole notes with the caller's renderer, including escaping and the second MCP copy.
+function fitNotes<T extends { workspace_guidance?: Record<string, string>; truncated?: boolean }>(
+  value: T, fits: (value: T) => boolean,
+): T {
+  if (!value.workspace_guidance) return value;
+  const notes = Object.entries(value.workspace_guidance);
+  const prefix = (count: number): T => ({
+    ...value, truncated: true,
+    workspace_guidance: count ? Object.fromEntries(notes.slice(0, count)) : undefined,
+  });
+  return prefix(largestFit(notes.length, n => fits(prefix(n))));
+}
+
 // Fit a summary without hiding circles: lower one shared cap on tables per circle first, then shorten the guidance
 // changelog and descriptions, then keep only identity, access and head. Circles drop only when even that cannot fit.
 export function fitSummary<T extends Summary>(value: T, offset: number, fits: (value: T) => boolean): T {
   if (fits(value)) return value;
+  if (value.workspace_guidance) {
+    value = fitNotes(value, fits);
+    if (fits(value)) return value;
+  }
   const reduced: T = {
     ...value, truncated: true,
     hint: value.hint ?? (value.circles.length > 1 ? circleAdvice : tableAdvice) + ' ' + paging,
@@ -135,9 +157,24 @@ export function fitSummary<T extends Summary>(value: T, offset: number, fits: (v
     circles: base.circles.map((c) => c.tables.length > count
       ? { ...c, tables: c.tables.slice(0, count), tables_next_offset: offset + count } : c),
   });
-  const most = (base: T) => largestFit(SUMMARY_TABLES, (n) => fits(cap(base, n)));
+  const limit = value.circles.reduce((max, c) => Math.max(max, c.tables.length), 0);
+  const most = (base: T) => largestFit(limit, (n) => fits(cap(base, n)));
   const tables = most(reduced);
   if (tables) return cap(reduced, tables);
+  const firstTable = value.circles[0]?.tables[0];
+  if (firstTable?.columns) {
+    const columns = firstTable.columns;
+    const partial = (count: number): T => {
+      const page = cap(reduced, 1);
+      page.circles[0].tables = [{
+        ...firstTable, definition: undefined, columns: columns.slice(0, count),
+        columns_total: firstTable.columns_total ?? columns.length,
+      }];
+      page.hint = reduced.hint + ' ' + clipping;
+      return page;
+    };
+    if (fits(partial(0))) return partial(largestFit(columns.length, n => fits(partial(n))));
+  }
   const brief: T = {
     ...reduced,
     guidance_changelog: value.guidance_changelog.slice(0, 1),
@@ -185,10 +222,12 @@ export async function discoverCircles(
   }
   const result: Awaited<ReturnType<typeof describeCircle>>['entry'][] = [];
   const notes = new Map<string, string>();
-  for (const c of circles)
-    if (c.workspace_guidance) notes.set(c.workspace_slug, c.workspace_guidance);
-  // A workspace grant can discover its note before the first circle exists.
-  if (emptyWorkspace?.guidance) notes.set(emptyWorkspace.slug, emptyWorkspace.guidance);
+  for (const c of circles) {
+    const note = c.workspace_guidance?.trim();
+    if (note) notes.set(c.workspace_slug, note);
+  }
+  const fallback = emptyWorkspace?.guidance.trim();
+  if (emptyWorkspace && fallback) notes.set(emptyWorkspace.slug, fallback);
   const response = {
     ...(notes.size ? { workspace_guidance: Object.fromEntries(notes) } : {}),
     guidance_version: guidanceVersion,
@@ -206,7 +245,6 @@ export async function discoverCircles(
     !key ? circleAdvice : !names ? tableAdvice : '',
     detail === 'full' && !names ? 'Use detail: "summary" for a compact table index.' : '',
   ];
-  const clipping = 'When present, columns_total gives the full column count.';
   const hintText = (parts: string[]) => parts.filter(Boolean).join(' ');
   if (detail === 'summary') {
     // Only read-only probes run in this section. ROLLBACK TO keeps the
@@ -236,8 +274,11 @@ export async function discoverCircles(
     // MCP fits its own envelope, which repeats the result as text.
     return fitSummary(summary, tablesOffset, (value) => jsonBytes(value) <= DISCOVER_BYTES);
   }
-  let remaining = DISCOVER_BYTES - jsonBytes({ ...response, truncated: true, hint: hintText([...advice, paging, clipping]) });
-  let truncated = false;
+  const size = (v: typeof response) => jsonBytes({ ...v, truncated: true, hint: hintText([...advice, paging, clipping]) });
+  const pageResponse = size(response) <= DISCOVER_BYTES ? response :
+    fitNotes(response, v => size(v) <= DISCOVER_BYTES);
+  let remaining = DISCOVER_BYTES - size(pageResponse);
+  let truncated = pageResponse.workspace_guidance !== response.workspace_guidance;
   let hasMoreTables = false;
   let clippedColumns = false;
   for (const c of circles) {
@@ -272,7 +313,7 @@ export async function discoverCircles(
     if (page.truncated) break;
   }
   const hint = hintText([...advice, hasMoreTables ? paging : '', clippedColumns ? clipping : '']);
-  return { ...response, ...(truncated ? { truncated: true, ...(hint ? { hint } : {}) } : {}) };
+  return { ...pageResponse, ...(truncated ? { truncated: true, ...(hint ? { hint } : {}) } : {}) };
 }
 
 export async function context(
@@ -622,7 +663,7 @@ export async function context(
         expires_at: agent.expires_at ? new Date(agent.expires_at).toISOString() : null,
       };
       if (agent.workspace_id) {
-        const emptyWorkspace = circles.length ? undefined :
+        const emptyWorkspace = selected.length ? undefined :
           found((await q<{ slug: string; guidance: string }>(
             'SELECT slug,guidance FROM workspaces WHERE id=$1', [agent.workspace_id]))[0]);
         return discoverCircles(q, selected, agent, key, detail, names, tablesOffset, circles, {

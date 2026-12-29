@@ -54,7 +54,7 @@ const tools = [
             structuredContent: v,
             isError: false,
           });
-      return render(value.detail === 'summary' ? fitSummary(value, args.tables_offset ?? 0, (v) => fits(render(v))) : value);
+      return render(fitSummary(value, args.tables_offset ?? 0, (v) => fits(render(v))));
     },
   ),
   tool(

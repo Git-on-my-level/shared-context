@@ -27,7 +27,7 @@ export type DiscoverCaller = {
   other_circles_count?: number;
   hint?: string;
 };
-type DiscoverValue = { workspace_guidance?: Record<string, string>; detail: 'summary' | 'full'; circles: Circ[]; caller?: DiscoverCaller; hint?: string };
+type DiscoverValue = { workspace_guidance?: Record<string, string>; detail: 'summary' | 'full'; circles: Circ[]; caller?: DiscoverCaller; truncated?: boolean; hint?: string };
 
 const MAX_COLUMNS = 12;
 function staleText(f: NonNullable<Circ['freshness']>) {
@@ -88,6 +88,7 @@ export function discoverIndex(v: DiscoverValue) {
       ? '* = primary key. Types, views, comments, commits and guidance_changelog in structuredContent or format "json".'
       : 'Schema/commits: pass circle or detail "full". Data and guidance_changelog: structuredContent or format "json".',
   );
+  if (v.truncated) out.push('Discover result truncated.');
   if (v.hint) out.push(v.hint);
   return out.join('\n');
 }
