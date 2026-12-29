@@ -135,6 +135,10 @@ function bytes(n) {
   }
   return (i === 0 ? String(Math.round(n)) : n.toFixed(n >= 100 ? 0 : n >= 10 ? 1 : 2)) + ' ' + units[i];
 }
+// Plan limits are round numbers, so "2.00 GiB" reads better as "2 GiB".
+function limitBytes(n) {
+  return bytes(n).replace(/\.0+ /, ' ');
+}
 const dateFmt = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 function date(value) {
   return value ? dateFmt.format(new Date(value)) : '';
@@ -2001,17 +2005,20 @@ function billingAction(u, base) {
   if (!billing?.enabled || !billing.can_manage || u.plan_source === 'comp') return;
   const manage = billing.has_live_subscription || (u.plan_source === 'stripe' && billing.has_customer);
   if (!manage && u.plan !== 'free') return;
-  const error = h('div', { class: 'form-error', role: 'alert', hidden: true });
+  const buttons = [];
   function action(tier) {
+    const error = h('div', { class: 'form-error', role: 'alert', hidden: true });
     const label = h('span', { class: 'billing-label' },
       h('span', null, tier ? 'Upgrade to ' + tier.name : 'Manage billing'), h('span', null, 'Redirecting…'));
     const button = btn(label, null, 'billing-button' + (tier ? '' : ' secondary'));
+    buttons.push(button);
     const reset = () => {
-      button.disabled = false;
+      for (const b of buttons) b.disabled = false;
       button.removeAttribute('aria-busy');
     };
     button.onclick = async () => {
-      button.disabled = true;
+      // One checkout at a time: the other plans wait while this one redirects.
+      for (const b of buttons) b.disabled = true;
       button.setAttribute('aria-busy', 'true');
       error.hidden = true;
       try {
@@ -2026,16 +2033,23 @@ function billingAction(u, base) {
         if (document.activeElement === document.body) button.focus();
       }
     };
-    return button;
+    return { button, error };
   }
-  if (manage) return { button: action(), error };
-  const picker = h('div', { class: 'billing-plans' }, ...billing.plans.map(tier =>
-    h('section', { class: 'card billing-plan' },
-      h('h2', null, tier.name, h('span', null, '$' + tier.monthly_price_usd + '/mo')),
-      h('p', null, num(tier.monthly_ops_limit) + ' ops/month · ' + bytes(tier.storage_limit_bytes) + ' storage'),
-      h('p', null, bytes(tier.max_upload_bytes) + ' per file'),
-      action(tier))));
-  return { picker, error };
+  if (manage) return action();
+  const picker = h('div', { class: 'billing-plans' }, billing.plans.map((tier) => {
+    const { button, error } = action(tier);
+    const spec = (label, value) => h('div', null, h('dt', null, label), h('dd', null, value));
+    return h('section', { class: 'card billing-plan' },
+      h('div', { class: 'billing-plan-head' },
+        h('h2', null, tier.name),
+        h('p', { class: 'billing-price' }, h('strong', null, '$' + nf.format(tier.monthly_price_usd)), ' / month')),
+      h('dl', { class: 'billing-specs' },
+        spec('Monthly operations', num(tier.monthly_ops_limit)),
+        spec('Storage', limitBytes(tier.storage_limit_bytes)),
+        spec('Max file size', limitBytes(tier.max_upload_bytes))),
+      error, button);
+  }));
+  return { picker };
 }
 
 function billingNotice(u) {
@@ -2063,11 +2077,11 @@ async function viewUsage(seq) {
   const [u, daily] = await Promise.all([api(base), api(base + '/daily').catch(() => null)]);
   if (!current(seq)) return;
   const comped = u.plan_source === 'comp';
-  const status = [pill(comped ? capitalize(u.plan) + ' (comped)' : capitalize(u.plan) + ' plan', u.plan !== 'free' ? 'accent' : '')];
-  if (u.billing?.status === 'past_due') status.push(pill([icon('alert'), 'Payment past due'], 'warning'));
+  const status = [pill(capitalize(u.plan) + (comped ? ' · Complimentary' : ' plan'), u.plan !== 'free' ? 'accent' : '')];
+  if (!comped && u.billing?.status === 'past_due') status.push(pill([icon('alert'), 'Payment past due'], 'warning'));
   if (u.plan_source === 'stripe') {
     if (u.billing?.cancel_at_period_end && u.billing.current_period_end)
-      status.push(pill(capitalize(u.plan) + ' ends ' + date(u.billing.current_period_end), 'warning'));
+      status.push(pill('Ends ' + date(u.billing.current_period_end), 'warning'));
   }
   sub.prepend(...status);
   const billing = billingAction(u, workspace);
@@ -2158,23 +2172,18 @@ function storageMeter(u) {
   const limit = u.storage_limit_bytes || 1;
   const pct = (u.storage_bytes / limit) * 100;
   const lv = level(pct);
+  const parts = [
+    { value: u.postgres_bytes, cls: 's1', label: 'Tables' },
+    { value: u.s3_bytes, cls: 's2', label: 'Files' },
+    { value: u.history_bytes, cls: 's3', label: 'History' },
+  ].map((part) => ({ ...part, text: bytes(part.value) }));
   return h(
     'section',
     { class: 'card meter ' + lv },
-    h('div', { class: 'meter-head' }, h('h2', null, 'Storage'), h('span', { class: 'meta-line' }, bytes(u.max_upload_bytes) + ' per file'), lv ? pill(lv === 'critical' ? 'Over limit' : 'Near limit', lv) : null),
-    h('div', { class: 'meter-figure' }, h('strong', null, bytes(u.storage_bytes)), h('span', null, ' of ' + bytes(limit)), h('span', { class: 'pct' }, fmtPct(pct))),
-    meterBar(
-      [
-        { value: u.postgres_bytes, cls: 's1', label: 'Tables', text: bytes(u.postgres_bytes) },
-        { value: u.history_bytes, cls: 's3', label: 'History', text: bytes(u.history_bytes) },
-        { value: u.s3_bytes, cls: 's2', label: 'Files', text: bytes(u.s3_bytes) },
-      ],
-      limit,
-      'Storage ' + fmtPct(pct) + ' used: tables ' + bytes(u.postgres_bytes) + ', history ' + bytes(u.history_bytes) + ', files ' + bytes(u.s3_bytes),
-    ),
-    h('ul', { class: 'legend' }, h('li', null, h('span', { class: 'key s1', 'aria-hidden': 'true' }), 'Tables ', h('strong', null, bytes(u.postgres_bytes))),
-      h('li', null, h('span', { class: 'key s3', 'aria-hidden': 'true' }), 'History ', h('strong', null, bytes(u.history_bytes))),
-      h('li', null, h('span', { class: 'key s2', 'aria-hidden': 'true' }), 'Files ', h('strong', null, bytes(u.s3_bytes)))),
+    h('div', { class: 'meter-head' }, h('h2', null, 'Storage'), h('span', { class: 'card-hint' }, 'Files up to ' + limitBytes(u.max_upload_bytes)), lv ? pill(lv === 'critical' ? 'Over limit' : 'Near limit', lv) : null),
+    h('div', { class: 'meter-figure' }, h('strong', null, bytes(u.storage_bytes)), h('span', null, ' of ' + limitBytes(limit)), h('span', { class: 'pct' }, fmtPct(pct))),
+    meterBar(parts, limit, 'Storage ' + fmtPct(pct) + ' used: ' + parts.map((part) => part.label.toLowerCase() + ' ' + part.text).join(', ')),
+    h('ul', { class: 'legend' }, parts.map((part) => h('li', null, h('span', { class: 'key ' + part.cls, 'aria-hidden': 'true' }), part.label + ' ', h('strong', null, part.text)))),
   );
 }
 function opsMeter(u) {
@@ -2228,7 +2237,7 @@ function circleTable(u) {
     table(
       [
         { label: 'Circle', cell: (r) => h('a', { href: href('circle', r.slug), class: 'cell-link' }, h('span', { class: 'dot ' + hue(r.slug), 'aria-hidden': 'true' }), h('span', { class: 'truncate', title: r.name }, r.name)) },
-        { label: 'Storage', cell: (r) => h('div', { class: 'cell-bar' }, h('span', { class: 'num-cell' }, bytes(r.storage_bytes)), inlineBar(r.storage_bytes, maxStore, 'Tables ' + bytes(r.postgres_bytes) + ' · History ' + bytes(r.history_bytes) + ' · Files ' + bytes(r.s3_bytes))) },
+        { label: 'Storage', cell: (r) => h('div', { class: 'cell-bar' }, h('span', { class: 'num-cell' }, bytes(r.storage_bytes)), inlineBar(r.storage_bytes, maxStore, 'Tables ' + bytes(r.postgres_bytes) + ' · Files ' + bytes(r.s3_bytes) + ' · History ' + bytes(r.history_bytes))) },
         { label: 'Activity', cell: (r) => h('div', { class: 'cell-bar' }, h('span', { class: 'num-cell' }, num(r.api_calls + r.mcp_calls)), inlineBar(r.api_calls + r.mcp_calls, maxOps)) },
         { label: 'API', num: true, cell: (r) => num(r.api_calls) },
         { label: 'MCP', num: true, cell: (r) => num(r.mcp_calls) },
