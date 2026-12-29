@@ -60,18 +60,6 @@ const entries = [
     title: 'Workspace guidance',
     summary: 'Discover returns workspace_guidance by slug. Workspace owners and admins can update guidance with PATCH /api/workspaces/:slug or use admin set_workspace_guidance with a workspace-scoped admin token.',
   },
-  {
-    version: '2026-12-28.2',
-    date: '2026-12-28',
-    title: 'Circle templates and proposals',
-    summary: 'GET /api/circle-templates accepts bearer tokens and returns statements and sql for starter, knowledge, message-board and ledger. Template SQL starts with CREATE TABLE files. Remove that statement for an existing circle. For a new circle, pass template to proposals action propose_circle and omit template tables from seed_sql. Approved circles start with DDL locked.',
-  },
-  {
-    version: '2026-12-28.1',
-    date: '2026-12-28',
-    title: 'CLI & bridge auto-update',
-    summary: 'ctx and sc-mcp add `update status|now|policy auto|notify|off`. Managed installs auto-update in the background when the hub advertises a newer X-Shared-Context-Cli-Build or once per UTC day, verifying SHA-256 digests from /.well-known/mcp.json, probing --version, and atomically swapping with rollback on failure. Set SHARED_CONTEXT_AUTO_UPDATE=off or CI=1 to disable.',
-  },
 ] as const;
 
 export const guidanceChangelog = entries.map(({ version, date, summary }) => ({ version, date, summary }));

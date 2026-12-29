@@ -137,7 +137,7 @@ test('migration 022 upgrades existing stamps and shares a directory guard', asyn
       CREATE TRIGGER stamp BEFORE INSERT ON replies FOR EACH ROW
         EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','author','directory','id','tokens');
     `);
-    const migrate = () => pg.exec('BEGIN; ' + migrations.find(m => m.number === 21)!.sql + '; COMMIT;');
+    const migrate = () => pg.exec('BEGIN; ' + migrations.find(m => m.number === 22)!.sql + '; COMMIT;');
     await migrate();
     await migrate();
     const privileges = await pg.query(`SELECT has_function_privilege(
