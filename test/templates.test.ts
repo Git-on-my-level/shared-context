@@ -425,6 +425,58 @@ test('rollout stamps protect authorship immediately and a writer can replay an a
   }
 });
 
+test('legacy directory dependencies are guarded before the next statement and on trash restore', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = appFixture(database);
+    const a = f.api(await f.login());
+    const { circle } = await a('/circles', 'POST', { name: 'Dependencies', allow_agent_ddl: true }, 201);
+    const { token } = await a('/tokens', 'POST',
+      { label: 'Writer', scopes: ['read', 'write'], allowed_circle_ids: [circle.id] }, 201);
+    const commit = (sql: string, status = 200, dry_run = false) =>
+      f.call(token, 'commit', { sql, message: 'Dependencies', dry_run }, status);
+    const { rows: [{ schema_name }] } = await pg.query<{ schema_name: string }>(
+      'SELECT schema_name FROM circles WHERE id=$1', [circle.id]);
+    await commit(`CREATE TABLE posts (id text PRIMARY KEY, actor text, claim text);
+      INSERT INTO posts VALUES ('a','original','first');
+      CREATE TABLE partial_dir (id text PRIMARY KEY);
+      INSERT INTO partial_dir VALUES ('victim');
+      CREATE TABLE archived_dir (id text PRIMARY KEY, tokens text[]);
+      DROP TABLE archived_dir`);
+    const [trash] = (await f.call(token, 'history', { action: 'trash' })).trash;
+    await pg.exec(`ALTER EVENT TRIGGER sc_stamp_created DISABLE;
+      CREATE TRIGGER stale BEFORE INSERT ON ${schema_name}.posts FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','claim','missing','id','tokens');
+      ALTER EVENT TRIGGER sc_stamp_created ENABLE`);
+    await commit("UPDATE posts SET claim='fake'", 409, true);
+    assert.deepEqual((await pg.query("SELECT tgtype FROM pg_trigger WHERE tgname='stale'")).rows, [{ tgtype: 7 }]);
+    await commit("UPDATE posts SET claim='fake'", 409);
+    await pg.exec(`CREATE TRIGGER partial_stamp BEFORE INSERT ON ${schema_name}.posts FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','claim','partial_dir','id','tokens');
+      CREATE TRIGGER archived_stamp BEFORE INSERT ON ${schema_name}.posts FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','claim','archived_dir','id','tokens')`);
+    const create = 'CREATE TABLE missing (id text PRIMARY KEY, tokens text[])';
+    const foreign = create + "; INSERT INTO missing VALUES ('victim', ARRAY['other','another'])";
+    await commit(foreign, 409, true);
+    await commit(foreign, 409);
+    await commit("ALTER TABLE partial_dir ADD COLUMN tokens text[]; UPDATE partial_dir SET tokens=ARRAY['other']", 409);
+    const mixed = await commit("ALTER TABLE partial_dir ADD COLUMN tokens text[]; UPDATE posts SET id='b'");
+    const undone = await f.call(token, 'history', { action: 'revert', commit_id: mixed.commit_id });
+    assert.equal(undone.schema_not_reverted, true);
+    await commit("UPDATE partial_dir SET tokens=ARRAY['other']", 409);
+    await commit(create + "; INSERT INTO missing VALUES ('self', ARRAY[current_setting('app.token_id')])");
+    await commit("UPDATE missing SET tokens=NULL", 409);
+    await commit("CREATE TRIGGER arbitrary BEFORE INSERT OR UPDATE OR DELETE ON posts " +
+      "FOR EACH ROW EXECUTE FUNCTION sc_tpl_guard_binding('id','actor')", 400);
+    await a('/circles/' + circle.id + '/trash/' + trash.id + '/restore', 'POST', {});
+    const { rows } = await pg.query(`SELECT tgname FROM pg_trigger
+      WHERE tgrelid='${schema_name}.archived_dir'::regclass AND tgfoid='public.sc_tpl_guard_binding()'::regprocedure`);
+    assert.equal(rows.length, 1);
+  } finally {
+    await pg.close();
+  }
+});
+
 test('reverting a stamp installation removes only its unused companion and redo restores both', async () => {
   const { pg, database } = await openPglite();
   try {

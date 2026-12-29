@@ -17,7 +17,7 @@ import {
 } from './model.ts';
 import { assertNoSecrets, findSecret } from './secret-guard.ts';
 import { guardCommit, guardQuery, hasSchemaStatements, readTables } from './sql-guard.ts';
-import { applyRefactor, checkLegacyViews, identifier as quote, lockSchema, purgeExpiredTrash, reconcileStamps, relation, syncAddedColumns, validateViewDependencies, type SchemaChange } from './schema-refactor.ts';
+import { applyRefactor, checkLegacyViews, identifier as quote, lockSchema, purgeExpiredTrash, reconcileStamps, relation, stampsPending, syncAddedColumns, validateViewDependencies, type SchemaChange } from './schema-refactor.ts';
 import { sqlError } from './sql-errors.ts';
 import type { z } from 'zod';
 
@@ -755,15 +755,16 @@ export async function write(
   const indexErrors = dryRun || (typeof input !== 'string' && input.statements !== undefined);
   const ddl = statements.find((s) => s.ddl);
   if (ddl && indexErrors) ddl.index = statements.indexOf(ddl);
+  const sharedPreview = dryRun && !ddl && !c.shared_executor && !await stampsPending(q, c);
   if (ddl || c.shared_executor || dryRun) {
     // A preview on a dedicated executor shares this lock with other previews while excluding schema changes.
-    if (!reverting) await lockSchema(q, c.id, dryRun && !ddl && !c.shared_executor);
+    if (!reverting) await lockSchema(q, c.id, sharedPreview);
     // Re-read after waiting so a commit or settings change that landed meanwhile is seen before DDL runs.
     const current = await gate(q, c, p, expected, ddl, reverting);
     access = current;
     if (revert) checkRevertAuthor(revert.author, p, current);
   }
-  if (!dryRun) await reconcileStamps(q, c);
+  await reconcileStamps(q, c);
   if (dryRun) {
     // PostgreSQL does not roll back calls to nextval on existing sequences. An existing default
     // can reach a sequence indirectly through a write or a foreign-key action in this circle.

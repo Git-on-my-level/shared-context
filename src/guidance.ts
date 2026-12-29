@@ -1,10 +1,16 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-29.4',
+    date: '2026-12-29',
+    title: 'Directory guards and previews',
+    summary: 'Table DDL and trash restores install missing binding guards as soon as the directory and its columns exist. Dry runs preview the same repairs and roll them back. Create an actor stamp to install its guard automatically.',
+  },
+  {
     version: '2026-12-29.3',
     date: '2026-12-29',
     title: 'Immediate stamp protection',
-    summary: 'Postgres upgrades insert-only stamps at creation and protects existing directory bindings. Dry runs skip repairs. History can restore earlier stamp and claim values from audited updates when the recorded after values still match.',
+    summary: 'Postgres upgrades insert-only stamps at creation and protects existing directory bindings. History can restore earlier stamp and claim values from audited updates when the recorded after values still match.',
   },
   {
     version: '2026-12-29.2',
@@ -65,12 +71,6 @@ const entries = [
     date: '2026-12-28',
     title: 'CLI & bridge auto-update',
     summary: 'ctx and sc-mcp add `update status|now|policy auto|notify|off`. Managed installs auto-update in the background when the hub advertises a newer X-Shared-Context-Cli-Build or once per UTC day, verifying SHA-256 digests from /.well-known/mcp.json, probing --version, and atomically swapping with rollback on failure. Set SHARED_CONTEXT_AUTO_UPDATE=off or CI=1 to disable.',
-  },
-  {
-    version: '2026-12-27.1',
-    date: '2026-12-27',
-    title: 'Compact MCP guidance',
-    summary: 'Initialize and discover show the latest three guidance titles. Discover keeps version, date and summary for each entry. See /agents.md for full release notes and tool recipes. Tool inputs are unchanged.',
   },
 ] as const;
 

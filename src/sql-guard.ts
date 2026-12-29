@@ -192,7 +192,11 @@ const triggerForms = {
   sc_tpl_guard_binding: { events: 'before insert or update or delete', count: 2 },
 };
 
-function guardTrigger(parts: string[]) {
+export function catalogTrigger(sql: string) {
+  return guardTrigger(split(sql)[0], true).refactor;
+}
+
+function guardTrigger(parts: string[], catalog = false) {
   const words = parts.map(word => word.toLowerCase());
   const valid = (name: string) => ident.test(name) && name.length <= 63 &&
     !blocked.test(name) && !forbidden.has(name) && !soft.has(name) && !['files', 'only'].includes(name);
@@ -209,6 +213,7 @@ function guardTrigger(parts: string[]) {
     refactor = { kind: 'drop_trigger', name, ifExists };
   } else {
     const fn = words[on + 7];
+    check(catalog || fn !== 'sc_tpl_guard_binding', 400, 'Binding guards are installed automatically by actor stamps');
     const form = triggerForms[fn as keyof typeof triggerForms];
     const events = words.slice(3, on).join(' ');
     // Accept legacy stamp SQL but always install the hardened form.

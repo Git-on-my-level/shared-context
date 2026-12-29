@@ -4,7 +4,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import { postgres } from '../src/postgres.ts';
-import { guardCommit, isTrashName } from '../src/sql-guard.ts';
+import { catalogTrigger, isTrashName } from '../src/sql-guard.ts';
 import { identifier } from '../src/schema-refactor.ts';
 
 function migrateBilling(sql: DatabaseSync) {
@@ -285,7 +285,7 @@ export function local(legacy = false) {
   function installTrigger(statement: string, target: string, table: string) {
     const definition = statement.replace(' ON "' + target + '"."' + table + '"', ' ON ' + table)
       .replace(' FUNCTION public.', ' FUNCTION ');
-    const op = guardCommit(definition)[0].refactor;
+    const op = catalogTrigger(definition);
     if (op?.kind !== 'create_trigger') throw Error('Expected a template trigger');
     const { name, fn, args: a } = op.trigger;
     const install = (event: string, body: string) => {

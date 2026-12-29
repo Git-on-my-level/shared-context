@@ -1,5 +1,5 @@
 import { check, Problem, savepoint, type Circle, type Database, type Query, type Store } from './model.ts';
-import { guardCommit, isTrashName, trashPrefix, type Refactor, type Trigger } from './sql-guard.ts';
+import { catalogTrigger, isTrashName, trashPrefix, type Refactor, type Trigger } from './sql-guard.ts';
 
 export const identifier = (s: string) => '"' + s.replaceAll('"', '""') + '"';
 const qualified = (schema: string, name: string) => identifier(schema) + '.' + identifier(name);
@@ -251,7 +251,7 @@ async function templateTriggers(q: Query, schema: string) {
   );
   return rows.filter(row => !isTrashName(row.table_name)).map(({ table_name, definition, insert_only }) => {
     const sql = definition.replace(/"([a-z_][a-z0-9_]*)"/g, '$1').replace('INSERT OR DELETE OR UPDATE', 'INSERT OR UPDATE OR DELETE').replace(' ON ' + schema + '.', ' ON ').replace(' FUNCTION public.', ' FUNCTION ');
-    const op = guardCommit(sql)[0].refactor;
+    const op = catalogTrigger(sql);
     check(op?.kind === 'create_trigger', 409, 'Unexpected template trigger definition');
     // The SQL guard normalizes legacy input. Keep the actual catalog events for repair.
     if (op.trigger.fn === 'sc_tpl_stamp_actor' && insert_only)
@@ -313,17 +313,24 @@ async function installGuard(q: Query, schema: string, triggers: InstalledTrigger
 // Repair platform invariants independently of the user's audited changes.
 // Recheck under the DDL lock. New stamps are protected at creation even if
 // they appear after the fast check. Never parse unrelated template SQL here.
-export async function reconcileStamps(q: Query, c: Circle) {
-  const checkStamps = (repair: boolean) => q(
+function checkStamps(q: Query, c: Circle, repair: boolean) {
+  return q(
     `SELECT public.sc_repair_stamp(g.oid, $2) AS pending
      FROM pg_trigger g JOIN pg_class t ON t.oid=g.tgrelid
      JOIN pg_namespace n ON n.oid=t.relnamespace
      WHERE n.nspname=$1 AND g.tgfoid='public.sc_tpl_stamp_actor()'::regprocedure`,
     [c.schema_name, repair],
   );
-  if (!(await checkStamps(false)).some(row => row.pending)) return;
+}
+
+export async function stampsPending(q: Query, c: Circle) {
+  return (await checkStamps(q, c, false)).some(row => row.pending);
+}
+
+export async function reconcileStamps(q: Query, c: Circle) {
+  if (!await stampsPending(q, c)) return;
   await lockSchema(q, c.id);
-  await checkStamps(true);
+  await checkStamps(q, c, true);
 }
 
 async function applyTrigger(q: Query, schema: string, table: string, op: Extract<Undo, { kind: 'create_trigger' | 'drop_trigger' }>) {

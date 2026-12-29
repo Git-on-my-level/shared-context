@@ -149,13 +149,35 @@ BEGIN
   RETURN true;
 END $$;
 
--- CREATE OR REPLACE fires this hook again. The replacement already has both
--- events, and the companion uses a different function, so recursion stops.
+-- Table DDL runs as the circle role, which cannot install platform triggers.
+-- Use the migration owner's privileges only for catalog-identified stamps in
+-- the affected circle. A replacement already has both events, and a companion
+-- uses a different function, so nested CREATE TRIGGER calls terminate.
 CREATE OR REPLACE FUNCTION public.sc_stamp_created() RETURNS event_trigger
-LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
   stamp_oid oid;
 BEGIN
+  IF TG_TAG <> 'CREATE TRIGGER' THEN
+    -- A new table, added column or rename (including trash restore) can
+    -- complete a directory or bring a stamped table back into use.
+    FOR stamp_oid IN
+      SELECT DISTINCT g.oid FROM pg_event_trigger_ddl_commands() cmd
+      JOIN pg_class changed ON changed.oid = cmd.objid
+      JOIN pg_namespace n ON n.oid = changed.relnamespace
+      JOIN pg_class stamped ON stamped.relnamespace = n.oid
+      JOIN pg_trigger g ON g.tgrelid = stamped.oid
+      WHERE cmd.classid = 'pg_class'::regclass AND changed.relkind = 'r'
+        AND n.nspname ~ '^c_[a-f0-9]{12}$'
+        AND g.tgfoid = 'public.sc_tpl_stamp_actor()'::regprocedure
+        AND (stamped.oid = changed.oid OR changed.relname =
+          (string_to_array(encode(g.tgargs, 'escape'), chr(92) || '000'))[3])
+      ORDER BY g.oid
+    LOOP
+      PERFORM public.sc_repair_stamp(stamp_oid, true);
+    END LOOP;
+    RETURN;
+  END IF;
   FOR stamp_oid IN
     SELECT cmd.objid FROM pg_event_trigger_ddl_commands() cmd
     JOIN pg_trigger g ON g.oid = cmd.objid
@@ -170,7 +192,7 @@ REVOKE EXECUTE ON FUNCTION public.sc_repair_stamp(oid, boolean), public.sc_stamp
   FROM PUBLIC, shared_context_sql_exec;
 DROP EVENT TRIGGER IF EXISTS sc_stamp_created;
 CREATE EVENT TRIGGER sc_stamp_created ON ddl_command_end
-  WHEN TAG IN ('CREATE TRIGGER') EXECUTE FUNCTION public.sc_stamp_created();
+  WHEN TAG IN ('CREATE TRIGGER', 'CREATE TABLE', 'ALTER TABLE') EXECUTE FUNCTION public.sc_stamp_created();
 
 -- Match lockSchema before inspecting each circle. Standalone schemas used
 -- without the hub catalog have no gateway writers to serialize with.
