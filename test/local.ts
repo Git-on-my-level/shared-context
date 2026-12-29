@@ -4,7 +4,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import { postgres } from '../src/postgres.ts';
-import { isTrashName } from '../src/sql-guard.ts';
+import { guardCommit, isTrashName } from '../src/sql-guard.ts';
 import { identifier } from '../src/schema-refactor.ts';
 
 // Execute 002's actual DDL and backfill, translating only PostgreSQL syntax.
@@ -262,6 +262,40 @@ export function local(legacy = false) {
       sql.enableDefensive?.(true);
     }
   }
+  // Keep trigger definitions transactional alongside SQLite's emulated catalog.
+  sql.exec('CREATE TEMP TABLE template_triggers (schema_name, table_name, name, definition, PRIMARY KEY(schema_name,table_name,name))');
+
+  function installTrigger(statement: string, target: string, table: string) {
+    const definition = statement.replace(' ON "' + target + '"."' + table + '"', ' ON ' + table)
+      .replace(' FUNCTION public.', ' FUNCTION ');
+    const op = guardCommit(definition)[0].refactor;
+    if (op?.kind !== 'create_trigger') throw Error('Expected a template trigger');
+    const { name, fn, args: a } = op.trigger;
+    const install = (event: string, body: string) => {
+      const id = identifier('tpl_' + table + '_' + name + '_' + event);
+      sql.exec(`CREATE TRIGGER ${target}.${id} AFTER ${event} ON "${table}" BEGIN ${body}; END`);
+    };
+    sql.prepare('INSERT INTO template_triggers VALUES (?,?,?,?)').run(target, table, name, definition);
+    if (fn === 'sc_tpl_stamp_actor') {
+      install('INSERT', `SELECT RAISE(ABORT,'Claimed name requires a bound token')
+        WHERE EXISTS (SELECT 1 FROM "${a[2]}" WHERE "${a[3]}"=new."${a[1]}" AND json_array_length("${a[4]}")>0
+          AND NOT EXISTS (SELECT 1 FROM json_each("${a[4]}") WHERE value=current_setting('app.token_id')));
+        UPDATE "${table}" SET "${a[0]}"=current_setting('ctx.actor') WHERE rowid=new.rowid AND "${a[0]}" IS NOT current_setting('ctx.actor')`);
+    } else if (fn === 'sc_tpl_handoff') {
+      install('INSERT', `UPDATE "${a[0]}" SET "${a[6]}"=new."${a[5]}"
+        WHERE "${a[1]}"=new."${a[2]}" AND new."${a[3]}"='${a[4]}' AND new."${a[5]}" IS NOT NULL`);
+    } else {
+      const latest = `FROM "${table}" c WHERE c."${a[2]}"="${a[0]}"."${a[1]}" ORDER BY c."${a[4]}" DESC,c."${a[7]}" DESC LIMIT 1`;
+      for (const event of ['INSERT', 'UPDATE', 'DELETE']) {
+        const keys = event === 'UPDATE' ? 'old."' + a[2] + '",new."' + a[2] + '"' :
+          (event === 'DELETE' ? 'old' : 'new') + '."' + a[2] + '"';
+        install(event, `UPDATE "${a[0]}" SET ("${a[3]}","${a[5]}") =
+          (SELECT c."${a[4]}",c."${a[6]}" ${latest})
+          WHERE "${a[1]}" IN (${keys}) AND EXISTS (SELECT 1 ${latest})`);
+      }
+    }
+  }
+
   function execute(statement: string, params: unknown[]): Record<string, unknown>[] {
     calls.push(statement);
     let s = statement;
@@ -279,6 +313,22 @@ export function local(legacy = false) {
     if (/^COMMENT ON VIEW "c_[a-f0-9]+"\./.test(s)) return [];
     if (s.includes('a.attidentity') && s.includes('pg_attrdef')) return [];
     if (s === 'SET CONSTRAINTS ALL IMMEDIATE') return [];
+    if (s.includes("FROM jsonb_array_elements(current_setting('app.refresh_keys')")) return [];
+    if (s.startsWith('SELECT t.relname AS table_name,pg_get_triggerdef'))
+      return sql.prepare('SELECT table_name,definition FROM template_triggers WHERE schema_name=?').all(String(params[0]));
+    const createTrigger = /^CREATE TRIGGER .* ON "(c_[a-f0-9]+)"."(\w+)" FOR EACH ROW EXECUTE FUNCTION public.sc_tpl_/.exec(s);
+    if (createTrigger) {
+      installTrigger(s, createTrigger[1], createTrigger[2]);
+      return [];
+    }
+    const dropTrigger = /^DROP TRIGGER "(\w+)" ON "(c_[a-f0-9]+)"."(\w+)"$/.exec(s);
+    if (dropTrigger) {
+      const [, name, target, table] = dropTrigger;
+      for (const event of ['INSERT', 'UPDATE', 'DELETE'])
+        sql.exec('DROP TRIGGER IF EXISTS ' + target + '.' + identifier('tpl_' + table + '_' + name + '_' + event));
+      sql.prepare('DELETE FROM template_triggers WHERE schema_name=? AND table_name=? AND name=?').run(target, table, name);
+      return [];
+    }
     if (s.startsWith('SELECT t.oid::text AS id,t.relkind::text AS kind')) {
       const [targetSchema, name] = params as [string, string];
       if (!existsSchema(targetSchema)) return [];
@@ -379,8 +429,8 @@ export function local(legacy = false) {
     if (s.startsWith("SELECT pg_catalog.set_config('search_path'")) return [];
     if (s.startsWith('SELECT set_config')) {
       if (s.includes('commit_id')) [cid, revision] = params as string[];
-      for (const [i, [, name]] of [...s.matchAll(/set_config\('([\w.]+)',\$\d/g)].entries())
-        settings.set(name, String(params[i]));
+      for (const [, name, position] of s.matchAll(/set_config\('([\w.]+)',\$(\d+)/g))
+        settings.set(name, String(params[Number(position) - 1]));
       return [];
     }
     if (s.startsWith('SELECT public.sc_instrument')) {
@@ -489,6 +539,9 @@ export function local(legacy = false) {
       .replaceAll(/(\w+) && (\$\d+)::text\[\]/g, 'EXISTS (SELECT 1 FROM json_each($1) a JOIN json_each($2) b ON a.value=b.value)')
       .replaceAll(/=ANY\((\$\d+)::\w+\[\]\)/g, ' IN (SELECT value FROM json_each($1))')
       .replaceAll("now() - interval '5 minutes'", "strftime('%Y-%m-%dT%H:%M:%fZ',now(),'-5 minutes')")
+      .replaceAll(/ARRAY \[ ([^\]]*) \]/gi, 'json_array($1)')
+      .replaceAll(/ARRAY \[ \]/gi, 'json_array()')
+      .replaceAll(/text \[ \]/gi, 'text')
       .replaceAll(/DEFAULT now \( \)/gi, 'DEFAULT (now())')
       .replaceAll(/DEFAULT (current_setting \( '[\w.]+' (?:, \w+ )?\))/gi, 'DEFAULT ($1)')
       .replaceAll("nextval('public.sc_commit_seq_tmp')", "NULL")

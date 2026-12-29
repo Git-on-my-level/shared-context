@@ -39,7 +39,7 @@ const callable = new Set(
 
 // The only settings SQL may read: the gateway-set actor identity (see identify in engine.ts).
 // Each must be an exact literal, so app.read_ids, server settings or a dynamic name never pass.
-const identity = new Set(["'app.agent_name'", "'app.token_id'", "'app.actor_type'"]);
+const identity = new Set(["'app.agent_name'", "'app.token_id'", "'app.actor_type'", "'ctx.actor'", "'ctx.actor_label'"]);
 
 const dollarQuote = /\$(?:[a-zA-Z_\u0080-\uFFFF][\w\u0080-\uFFFF]*)?\$/y;
 const regexOperator = /!?~\*?/y;
@@ -138,7 +138,16 @@ export function isAllowedRelationName(name: string) {
     !forbidden.has(lower) && !soft.has(lower) && !writeKeywords.has(lower) &&
     !['_commits', 'only', 'returning'].includes(lower);
 }
+export type Trigger = {
+  name: string;
+  fn: string;
+  args: string[];
+  events: string;
+};
+
 export type Refactor =
+  | { kind: 'create_trigger'; trigger: Trigger }
+  | { kind: 'drop_trigger'; name: string; ifExists: boolean }
   | { kind: 'drop_table'; ifExists: boolean }
   | { kind: 'drop_view'; ifExists: boolean }
   | { kind: 'rename_table'; to: string }
@@ -176,9 +185,49 @@ function refactorCommand(parts: string[], w: string[]): { target: number; refact
     return { target, refactor: { kind: 'drop_not_null', column: name(5) }, drops: [6] };
 }
 
+const triggerForms = {
+  sc_tpl_sync_latest: { events: 'after insert or update or delete', count: 8 },
+  sc_tpl_handoff: { events: 'after insert', count: 7 },
+  sc_tpl_stamp_actor: { events: 'before insert', count: 5 },
+};
+
+function guardTrigger(parts: string[]) {
+  const words = parts.map(word => word.toLowerCase());
+  const valid = (name: string) => ident.test(name) && name.length <= 63 &&
+    !blocked.test(name) && !forbidden.has(name) && !soft.has(name) && !['files', 'only'].includes(name);
+  const drop = words[0] === 'drop';
+  const ifExists = drop && words[2] === 'if' && words[3] === 'exists';
+  const index = ifExists ? 4 : 2;
+  const name = words[index];
+  const on = words.indexOf('on', index + 1);
+  const table = words[on + 1];
+  check(on > index && valid(name) && valid(table), 400, 'Invalid trigger or table name');
+  let refactor: Refactor;
+  if (drop) {
+    check(on === index + 1 && words.length === on + 2, 400, 'Invalid DROP TRIGGER');
+    refactor = { kind: 'drop_trigger', name, ifExists };
+  } else {
+    const fn = words[on + 7];
+    const form = triggerForms[fn as keyof typeof triggerForms];
+    check(Object.hasOwn(triggerForms, fn) && words.slice(3, on).join(' ') === form.events &&
+      words.slice(on + 2, on + 7).join(' ') === 'for each row execute function' &&
+      words[on + 8] === '(' && words.at(-1) === ')', 400, 'CREATE TRIGGER is not supported for this function or event list');
+    const literals = parts.slice(on + 9, -1);
+    check(literals.length === form.count * 2 - 1 && literals.every((word, i) =>
+      i % 2 ? word === ',' : /^'[a-zA-Z_][a-zA-Z0-9_]{0,62}'$/.test(word) &&
+        (fn === 'sc_tpl_handoff' && i === 8 || valid(word.slice(1, -1)))),
+    400, 'Invalid trigger arguments');
+    const args = literals.filter((_, i) => i % 2 === 0).map(word => word.slice(1, -1));
+    refactor = { kind: 'create_trigger', trigger: { name, fn, args, events: form.events } };
+  }
+  return { sql: parts.join(' '), table, refactor, ddl: true, instrument: false, returning: false, createView: undefined };
+}
+
 function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
   const w = parts.map((x) => x.replaceAll('"', '').toLowerCase());
   const head = w[0];
+  if (!read && ['create', 'drop'].includes(head) && parts[1]?.toLowerCase() === 'trigger')
+    return guardTrigger(parts);
   const command = read ? undefined : refactorCommand(parts, w);
   let target = -1,
     indexName = -1;
@@ -342,7 +391,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
           (w[i + 3] === ')' ||
             (w[i + 3] === ',' && ['true', 'false'].includes(w[i + 4]) && w[i + 5] === ')')),
         400,
-        "current_setting may only read 'app.agent_name', 'app.token_id' or 'app.actor_type'",
+        "current_setting may only read 'app.agent_name', 'app.token_id', 'app.actor_type', 'ctx.actor' or 'ctx.actor_label'",
       );
     else if (
       next === '(' &&

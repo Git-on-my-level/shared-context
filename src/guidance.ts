@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-28.6',
+    date: '2026-12-28',
+    title: 'Actor stamps and guarded row triggers',
+    summary: 'Read ctx.actor and ctx.actor_label in SQL. Guarded triggers stamp inserts, check token bindings, apply handoffs and sync latest child values. New message boards use all three.',
+  },
+  {
     version: '2026-12-28.5',
     date: '2026-12-28',
     title: 'Workspace guidance priority',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-26',
     title: 'API, MCP, proposal, projection and sync hardening',
     summary: 'Proposals reject $1 parameter placeholders in seed_sql upfront with 400. Modern MCP 2026-07-28 history diff keeps fallback responses strictly inside the 32 KiB envelope and rejects NUL bytes in event RPCs. Projections enforce canonical lock ordering, re-verify circle membership under the schema lock and keep bounded write timeouts through commit finalization. ctx discover --all guards non-advancing pagination offsets, ctx error follow-ups redact secrets, and ctx sync preserves head on skipped commits and uses authoritative discover heads.',
-  },
-  {
-    version: '2026-12-26.1',
-    date: '2026-12-26',
-    title: 'Security, SQL-guard and webhook hardening',
-    summary: 'Webhooks reject credential-shaped tables_filter names with 400 secret_rejected (including valid SQL identifiers) and redact any legacy stored values in list and warning output. SQL commits reject CREATE TABLE ... (LIKE ...) and schema-qualified functions or casts, and projections reject SQL write keywords (update, delete, insert, returning) as view_name. sc-mcp and ctx refuse HTTP redirects and retain all rotated tokens for redaction.',
   },
 ] as const;
 

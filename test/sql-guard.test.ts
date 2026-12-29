@@ -249,3 +249,28 @@ test('guard blocks schema-qualified functions/casts, CREATE TABLE LIKE, and unqu
   for (const name of ['notes', 'updates', 'deleted_items'])
     assert.equal(isAllowedRelationName(name), true, name);
 });
+
+test('only fixed row triggers and literal actor settings pass the guard', async () => {
+  const create = "CREATE TRIGGER stamp BEFORE INSERT ON posts FOR EACH ROW EXECUTE FUNCTION sc_tpl_stamp_actor('actor','name','directory','key','tokens')";
+  assert.equal(guardCommit(create)[0].ddl, true);
+  guardCommit('DROP TRIGGER IF EXISTS stamp ON posts');
+  for (const sql of [
+    create.replace('BEFORE', 'AFTER'), create.replace('INSERT', 'INSERT OR UPDATE'),
+    create.replace('FOR EACH ROW', 'FOR EACH STATEMENT'), create.replace('EXECUTE', 'WHEN (true) EXECUTE'),
+    create.replace('CREATE', 'CREATE CONSTRAINT'), create.replace('posts', 'public.posts'),
+    create.replace('sc_tpl_stamp_actor', 'sc_audit_trigger'), create.replace('sc_tpl_stamp_actor', 'public.sc_tpl_stamp_actor'),
+    create.replace("'actor'", '$1'), create.replace("'actor'", '$$actor$$'), create.replace("'actor'", "'a.b'"),
+    create.replace("'actor',", ''), create + ' CASCADE', 'DROP TRIGGER sc_audit ON posts',
+    'DROP TRIGGER stamp ON public.posts', 'DROP TRIGGER stamp ON posts CASCADE',
+    'CREATE FUNCTION arbitrary() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$',
+  ]) assert.throws(() => guardCommit(sql), { status: 400 }, sql);
+  for (const key of ['ctx.actor', 'ctx.actor_label']) {
+    guardQuery(`SELECT current_setting('${key}',true)`);
+    guardCommit(`ALTER TABLE posts ADD COLUMN stamp text DEFAULT current_setting('${key}',true)`);
+    for (const sql of [
+      `SET LOCAL ${key} = 'x'`, `RESET ${key}`, `ALTER ROLE test SET ${key} = 'x'`,
+      `UPDATE posts SET stamp=set_config('${key}','x',true)`,
+    ]) assert.throws(() => guardCommit(sql), { status: 400 }, sql);
+    assert.throws(() => guardQuery(`SELECT current_setting('${key}' || '')`), { status: 400 });
+  }
+});
