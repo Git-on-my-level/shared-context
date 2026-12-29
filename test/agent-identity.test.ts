@@ -144,6 +144,12 @@ test('PGlite: each token and human session gets its own unforgeable identity in 
     const human = await database.transaction((s) => read(s.query, { user: member }, [family], false, identity), true);
     assert.deepEqual(human.rows, [{ agent_name: 'member@dev.local', token_id: '', actor_type: 'human' }]);
 
+    const actorSettings = "SELECT current_setting('ctx.actor') AS actor, current_setting('ctx.actor_label') AS label";
+    const humanActor = await database.transaction((s) => read(s.query, { user: member }, [family], false, actorSettings), true);
+    assert.deepEqual(humanActor.rows, [{ actor: 'user:' + member.id, label: member.email }]);
+    const tokenActor = await database.transaction((s) => read(s.query, agent(owner, alpha), [family], false, actorSettings), true);
+    assert.deepEqual(tokenActor.rows, [{ actor: 'agent:' + alpha.id, label: alpha.label }]);
+
     // Forgery attempts are rejected before reaching Postgres, and the identity never leaks across transactions.
     for (const sql of [
       "INSERT INTO claims (id) SELECT 4 WHERE set_config('app.agent_name','Beta bot',true) IS NOT NULL",

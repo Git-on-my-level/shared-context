@@ -1,5 +1,5 @@
 import { check, Problem, savepoint, type Circle, type Database, type Query, type Store } from './model.ts';
-import { isTrashName, trashPrefix, type Refactor } from './sql-guard.ts';
+import { guardCommit, isTrashName, trashPrefix, type Refactor, type Trigger } from './sql-guard.ts';
 
 export const identifier = (s: string) => '"' + s.replaceAll('"', '""') + '"';
 const qualified = (schema: string, name: string) => identifier(schema) + '.' + identifier(name);
@@ -7,6 +7,7 @@ const shared = 'shared_context_sql_exec';
 
 type Undo =
   | (Refactor & { relationId?: string; columnId?: number })
+  | { kind: 'drop_trigger'; name: string; ifExists: false; relationId: string; expected: Trigger }
   | { kind: 'restore_trash'; id: string }
   | { kind: 'set_not_null'; column: string; relationId: string; columnId: number }
   | { kind: 'restore_view'; expected: View | null; prior: View | null };
@@ -239,6 +240,57 @@ export async function lockSchema(q: Query, circleId: string, sharedLock = false)
   await q(`SELECT ${lock}(hashtext('sc_schema:' || $1))`, [circleId]);
 }
 
+// Read only platform triggers. The catalog definition is parsed back through the
+// same grammar before it can enter history or be replayed.
+async function templateTriggers(q: Query, schema: string) {
+  const rows = await q<{ table_name: string; definition: string }>(
+    `SELECT t.relname AS table_name,pg_get_triggerdef(g.oid) AS definition
+     FROM pg_trigger g JOIN pg_class t ON t.oid=g.tgrelid JOIN pg_namespace n ON n.oid=t.relnamespace
+     JOIN pg_proc f ON f.oid=g.tgfoid
+     WHERE n.nspname=$1 AND f.pronamespace='public'::regnamespace AND left(f.proname,7)='sc_tpl_'`, [schema],
+  );
+  return rows.map(({ table_name, definition }) => {
+    const sql = definition.replace(/"([a-z_][a-z0-9_]*)"/g, '$1').replace('INSERT OR DELETE OR UPDATE', 'INSERT OR UPDATE OR DELETE').replace(' ON ' + schema + '.', ' ON ').replace(' FUNCTION public.', ' FUNCTION ');
+    const op = guardCommit(sql)[0].refactor;
+    check(op?.kind === 'create_trigger', 409, 'Unexpected template trigger definition');
+    return { table: table_name, trigger: op.trigger };
+  });
+}
+
+function triggerColumns(table: string, { fn, args: a }: Trigger): [string, string[]][] {
+  if (fn === 'sc_tpl_stamp_actor') return [[table, [a[0], a[1]]], [a[2], [a[3], a[4]]]];
+  if (fn === 'sc_tpl_handoff') return [[table, [a[2], a[3], a[5]]], [a[0], [a[1], a[6]]]];
+  return [[table, [a[2], a[4], a[6], a[7]]], [a[0], [a[1], a[3], a[5]]]];
+}
+
+async function applyTrigger(q: Query, schema: string, table: string, op: Extract<Undo, { kind: 'create_trigger' | 'drop_trigger' }>) {
+  const name = op.kind === 'create_trigger' ? op.trigger.name : op.name;
+  const existing = (await templateTriggers(q, schema)).find(t => t.table === table && t.trigger.name === name);
+  const target = qualified(schema, table);
+  if (op.kind === 'drop_trigger') {
+    if (!existing && op.ifExists) return;
+    check(existing, 409, 'Template trigger not found: ' + name);
+    if ('expected' in op)
+      check(existing.trigger.fn === op.expected.fn && existing.trigger.events === op.expected.events &&
+        existing.trigger.args.join(',') === op.expected.args.join(','), 409, 'Trigger has changed since this commit');
+    await q(`DROP TRIGGER ${identifier(name)} ON ${target}`);
+    return { table, undo: { kind: 'create_trigger' as const, trigger: existing.trigger } };
+  }
+  const { fn, args, events } = op.trigger;
+  check(!existing, 409, 'Trigger already exists: ' + name);
+  for (const [relationName, names] of triggerColumns(table, op.trigger)) {
+    const rel = await relation(q, schema, relationName);
+    check(rel?.kind === 'r', 400, 'Trigger requires a table named ' + relationName);
+    const cols = await columns(q, schema, relationName);
+    check(names.every(n => cols.some(col => col.name === n)), 400, 'Missing trigger column on ' + relationName);
+  }
+  // The runtime login owns the functions and inherits the table owner's privileges.
+  // PostgreSQL checks EXECUTE at installation, then fires as the invoking role.
+  const literals = args.map(arg => "'" + arg + "'").join(',');
+  await q(`CREATE TRIGGER ${name} ${events} ON ${target} FOR EACH ROW EXECUTE FUNCTION public.${fn}(${literals})`);
+  return { table, undo: { kind: 'drop_trigger' as const, name, ifExists: false, expected: op.trigger } };
+}
+
 async function moveTable(q: Query, c: Circle, run: Run, from: string, to: string) {
   await run(`ALTER TABLE ${identifier(from)} RENAME TO ${identifier(to)}`);
   await q("UPDATE circle_trash SET current_table=$1 WHERE circle_id=$2 AND current_table=$3 AND kind='column' AND restored_at IS NULL AND purged_at IS NULL",
@@ -319,6 +371,17 @@ export async function applyRefactor(
   if ('relationId' in op && op.relationId)
     check(rel.id === op.relationId, 409, 'The table has changed since this commit');
 
+  if (op.kind === 'create_trigger' || op.kind === 'drop_trigger') {
+    const change = await applyTrigger(q, c.schema_name, table, op);
+    return change && { table, undo: { ...change.undo, relationId: rel.id } };
+  }
+  if (op.kind === 'rename_table' || op.kind === 'drop_table' || op.kind === 'rename_column' || op.kind === 'drop_column') {
+    for (const entry of await templateTriggers(q, c.schema_name)) {
+      const dependent = triggerColumns(entry.table, entry.trigger).some(([name, cols]) =>
+        name === table && (!('column' in op) || cols.includes(op.column)));
+      check(!dependent, 409, 'Drop dependent trigger ' + entry.trigger.name + ' on ' + entry.table + ' first');
+    }
+  }
   if (op.kind === 'rename_table') {
     await detach(q, c, table);
     await moveTable(q, c, run, table, op.to);

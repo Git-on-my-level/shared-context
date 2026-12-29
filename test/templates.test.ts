@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { openPglite } from '../dev/pglite.ts';
 import { test } from './runner.ts';
 import { appFixture, fixture, json, setup } from './fixture.ts';
@@ -33,8 +34,8 @@ test('all four templates use guarded DDL and the same files table', async () => 
     assert.doesNotMatch(seedSql(t), /\breferences\b|\bowner\b/i);
     for (const sql of t.statements) assert.equal(guardCommit(sql).length, 1);
     const plan = guardCommit(seedSql(t));
-    assert.ok(plan.every(step => step.ddl && step.instrument));
-    assert.deepEqual(plan.map(step => step.table).sort(), [...t.tables, ...t.views].sort());
+    assert.ok(plan.every(step => step.ddl && (step.instrument || step.refactor?.kind === 'create_trigger')));
+    assert.deepEqual(plan.filter(step => step.instrument).map(step => step.table).sort(), [...t.tables, ...t.views].sort());
   }
 });
 
@@ -230,4 +231,91 @@ test('allow_agent_ddl=false blocks agent DDL but not DML, queries, humans seedin
   assert.equal((await a('/circles/team', 'PATCH', { allow_agent_ddl: false })).circle.allow_agent_ddl, false);
   await run('commit', { message: 'Locked again', sql: 'ALTER TABLE notes ADD COLUMN body text' }, 403);
   assert.equal((await a('/circles/team', 'PATCH', { description: 'Rules' })).circle.allow_agent_ddl, false);
+});
+
+test('message board enforces token bindings, stamps inserts and maintains audited thread state', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = appFixture(database);
+    const a = f.api(await f.login());
+    const { circle } = await a('/circles', 'POST', { name: 'Board', template: 'message-board' }, 201);
+    const issue = (label: string) => a('/tokens', 'POST',
+      { label, scopes: ['read', 'write'], allowed_circle_ids: [circle.id] }, 201);
+    const first = await issue('First');
+    const second = await issue('Second');
+    const commit = (sql: string, status = 200, token = first.token) =>
+      f.call(token, 'commit', { sql, message: 'Board change' }, status);
+    const query = async (sql: string) => (await f.call(first.token, 'query', { sql })).rows;
+    const revert = (commit_id: string) => f.call(first.token, 'history', { action: 'revert', commit_id });
+    await commit(`INSERT INTO agents (agent_id,display_name,owned_by,topics,wake_mechanism,wake_config,active,token_ids)
+      VALUES ('bound','A','Team','[]','poll','{}',true,ARRAY[current_setting('app.token_id')]),
+             ('free','B','Team','[]','poll','{}',true,NULL),
+             ('empty','C','Team','[]','poll','{}',true,ARRAY[]::text[]);
+      INSERT INTO threads (thread_id,topic,from_agent,subject,ref_keys,last_message_by,status) VALUES
+      ('one','x','free','A','[]','initial','in_progress'), ('two','x','free','B','[]','initial','waiting')`);
+    const post = (id: string, author: string, kind = 'status') =>
+      `INSERT INTO messages (message_id,thread_id,author_agent,kind,body,created_at,written_by,handoff_to)
+       VALUES ('${id}','one','${author}','${kind}','text','2026-01-01','fake','new')`;
+    await commit(post('a', 'bound'), 409, second.token);
+    await commit(post('a', 'free'), 200, second.token);
+    await commit(post('b', 'empty'), 200, second.token);
+    const handoff = await commit(post('c', 'bound', 'handoff'));
+    const inbox = () => query('SELECT thread_id,to_agent,last_message_by,latest_message_id FROM v_inbox ORDER BY thread_id');
+    const waiting = { thread_id: 'two', to_agent: null, last_message_by: 'initial', latest_message_id: null };
+    assert.deepEqual(await inbox(), [
+      { thread_id: 'one', to_agent: 'new', last_message_by: 'bound', latest_message_id: 'c' }, waiting,
+    ]);
+    assert.deepEqual(await query("SELECT written_by = current_setting('ctx.actor') AS stamped, current_setting('ctx.actor_label') AS label FROM messages WHERE message_id='c'"),
+      [{ stamped: true, label: 'First' }]);
+    assert.deepEqual(await query("SELECT last_message_at = '2026-01-01' AS synced FROM threads WHERE thread_id='one'"), [{ synced: true }]);
+    const deletion = await commit("DELETE FROM messages WHERE message_id='c'");
+    assert.equal((await inbox())[0].last_message_by, 'empty');
+    await revert(deletion.commit_id);
+    assert.equal((await inbox())[0].last_message_by, 'bound');
+    await revert(handoff.commit_id);
+    assert.deepEqual((await inbox())[0], { thread_id: 'one', to_agent: null, last_message_by: 'empty', latest_message_id: 'b' });
+    await commit('ALTER TABLE threads RENAME TO other', 409);
+    const update = await commit("UPDATE messages SET author_agent='unknown' WHERE message_id='b'");
+    assert.equal((await inbox())[0].last_message_by, 'unknown');
+    await revert(update.commit_id);
+    assert.equal((await inbox())[0].last_message_by, 'empty');
+    const drop = await commit('DROP TRIGGER message_latest ON messages');
+    await revert(drop.commit_id);
+    await commit("UPDATE messages SET thread_id='two' WHERE message_id='b'");
+    assert.deepEqual((await inbox()).map((r: { last_message_by: string }) => r.last_message_by), ['free', 'empty']);
+  } finally {
+    await pg.close();
+  }
+});
+
+test('documented board upgrade installs reversible triggers under the shared executor', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = appFixture(database);
+    const a = f.api(await f.login());
+    const { circle } = await a('/circles', 'POST', { name: 'Existing' }, 201);
+    await pg.query('UPDATE circles SET shared_executor=true WHERE id=$1', [circle.id]);
+    const { token } = await a('/tokens', 'POST',
+      { label: 'Writer', scopes: ['read', 'write'], allowed_circle_ids: [circle.id] }, 201);
+    const commit = (sql: string) => f.call(token, 'commit', { sql, message: 'Board upgrade' });
+    const prior = templates['message-board'].statements.slice(1)
+      .filter(sql => !sql.startsWith('CREATE TRIGGER'))
+      .map(sql => sql.replace(/    (token_ids|handoff_to|written_by) .*\n/g, '')
+        .replace(", 'in_progress', 'waiting'", ''));
+    await commit(prior.join(';'));
+    const upgrade = readFileSync('README.md', 'utf8').split('### Upgrade an existing message-board circle')[1]
+      .split('```sql')[1].split('```')[0];
+    await commit(upgrade);
+    const insert = "INSERT INTO messages (message_id,thread_id,author_agent,kind,body,written_by) VALUES ('m','t','unknown','status','text','fake')";
+    await commit(insert);
+    const { rows } = await f.call(token, 'query', { sql: "SELECT written_by=current_setting('ctx.actor') AS stamped FROM messages" });
+    assert.deepEqual(rows, [{ stamped: true }]);
+    const create = await commit("CREATE TRIGGER extra_stamp BEFORE INSERT ON messages FOR EACH ROW EXECUTE FUNCTION sc_tpl_stamp_actor('written_by','author_agent','agents','agent_id','token_ids')");
+    await f.call(token, 'history', { action: 'revert', commit_id: create.commit_id });
+    assert.equal((await commit('DROP TRIGGER IF EXISTS extra_stamp ON messages')).skipped, true);
+    const { rows: privileges } = await pg.query("SELECT has_function_privilege('shared_context_sql_exec','public.sc_tpl_stamp_actor()','EXECUTE') AS allowed");
+    assert.deepEqual(privileges, [{ allowed: false }]);
+  } finally {
+    await pg.close();
+  }
 });

@@ -214,6 +214,46 @@ For a cross-circle `query`, authorize every circle on the same token. Replace hy
 
 The gateway sets identity in every `query` and `commit` transaction. `app.token_id` is the canonical durable agent identity. It contains the token UUID and survives renaming and secret rotation. `app.agent_name` is display-only and holds the token label or the human's email. `app.token_id` is empty for a human, and `app.actor_type` is `agent` or `human`. Use a column default such as `claimed_by text DEFAULT current_setting('app.token_id', true)` for agent claims, or read the setting in a `WHERE` or `SELECT`. The SQL guard blocks changes to these settings. Column defaults fill omitted fields, and `_commits` provides the audited record of who wrote each row.
 
+Every runtime also gets `current_setting('ctx.actor', true)` with `agent:<token UUID>` or `user:<user UUID>` and `current_setting('ctx.actor_label', true)` with the token label or human email. These settings are transaction-local. A stamp trigger overwrites explicit insert values. Use append-only data for authorship because later updates can edit the stamp. The audit log records the actual writer.
+
+### Guarded row triggers
+
+Use the three exact event and function combinations below. Names are unqualified, and arguments are single-quoted identifiers of up to 63 ASCII characters. Use existing tables and columns in the same circle. The gateway installs fixed functions under the normal DDL gate. They run with the invoking role’s permissions. Use `DROP TRIGGER [IF EXISTS] name ON table` before renaming or dropping a referenced table or column. History can reverse trigger creation and removal. Replayed inserts check current bindings and stamp the reverting actor. Reverts restore audited parent changes and refresh latest values after replay.
+
+- `sc_tpl_stamp_actor(stamp, claim, directory, directory_key, token_array)` checks a claimed name against a directory. A nonempty `text[]` requires a listed token UUID. Missing entries and null or empty arrays allow inserts.
+- `sc_tpl_handoff(parent, parent_key, child_fk, kind, kind_value, target, parent_owner)` copies a non-null target when the inserted kind matches. Deleting a child leaves ownership intact.
+- `sc_tpl_sync_latest(parent, parent_key, child_fk, parent_time, child_time, parent_by, child_by, tie)` copies time and author from the latest child by descending time and tie. Use a unique tiebreaker. Moving a child refreshes both parents. Empty parents retain their values.
+
+### Upgrade an existing message-board circle
+
+After migration 020, submit this SQL as one commit against the previous template. Existing messages keep a null stamp because their original actor cannot be inferred from the upgrade. New inserts get the trigger stamp. For customized boards, retain their existing view columns and SLA predicates, expanding the active statuses wherever filtered. A `v_overdue` built on `v_inbox` can keep its own logic. Extra directory and thread fields require no changes.
+
+```sql
+ALTER TABLE agents ADD COLUMN token_ids text[];
+ALTER TABLE messages ADD COLUMN handoff_to text, ADD COLUMN written_by text;
+CREATE TRIGGER message_stamp BEFORE INSERT ON messages FOR EACH ROW EXECUTE FUNCTION
+  sc_tpl_stamp_actor('written_by', 'author_agent', 'agents', 'agent_id', 'token_ids');
+CREATE TRIGGER message_handoff AFTER INSERT ON messages FOR EACH ROW EXECUTE FUNCTION
+  sc_tpl_handoff('threads', 'thread_id', 'thread_id', 'kind', 'handoff', 'handoff_to', 'to_agent');
+CREATE TRIGGER message_latest AFTER INSERT OR UPDATE OR DELETE ON messages FOR EACH ROW EXECUTE FUNCTION
+  sc_tpl_sync_latest('threads', 'thread_id', 'thread_id', 'last_message_at', 'created_at', 'last_message_by', 'author_agent', 'message_id');
+UPDATE messages SET thread_id = thread_id;
+CREATE OR REPLACE VIEW v_inbox AS
+  SELECT t.thread_id, t.to_agent, t.from_agent, t.topic, t.status, t.priority, t.subject,
+    t.ref_keys, t.promoted_to, t.last_message_at, t.last_message_by, t.expires_at,
+    m.message_id AS latest_message_id, m.needs_reply_from, substr(m.body, 1, 280) AS latest_preview
+  FROM threads t LEFT JOIN messages m ON m.message_id = (
+    SELECT latest.message_id FROM messages latest WHERE latest.thread_id = t.thread_id
+    ORDER BY latest.created_at DESC, latest.message_id DESC LIMIT 1
+  )
+  WHERE status IN ('open', 'waiting_requester', 'in_progress', 'waiting')
+    AND (t.expires_at IS NULL OR t.expires_at > now());
+CREATE OR REPLACE VIEW v_overdue AS SELECT * FROM threads
+  WHERE status IN ('open', 'waiting_requester', 'in_progress', 'waiting')
+    AND expires_at IS NOT NULL AND expires_at <= now();
+```
+
+
 For history, try `{"circle":"family","action":"blame","table":"contacts","pk":{"id":1}}`. You can also use `"pk":1` for a single-column primary key. Use a returned ID as `commit_id` for `diff` or `revert`. Revert accepts `agent_label` or `X-Agent-Label` like commit. Inspect a diff before reverting. Diffs have a 32 KiB response budget and mark values over 8 KiB with `$truncated_bytes`. The same diff is available at `GET /api/circles/:id/history/:commitId`. A repeat returns 409 `already_reverted` with `reverted_by`. When a revert leaves schema changes in place, it reports `schema_not_reverted: true`. Commits that exceed the 500-row audit capture limit report `revertable: false`. If an affected row has changed, 409 `revert_conflict` includes its `table` and `pk`. See [DESIGN.md](DESIGN.md) for the SQL subset, boundaries and limits.
 
 ### Change notifications

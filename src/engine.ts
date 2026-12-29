@@ -160,8 +160,8 @@ async function enter(q: Query, role: string, schema: string, visibleColumns = fa
 // by their token's server-side label, never the self-reported agent_label.
 async function identify(q: Query, p: Principal) {
   await q(
-    "SELECT set_config('app.agent_name',$1,true),set_config('app.token_id',$2,true),set_config('app.actor_type',$3,true)",
-    [p.agent ? p.agent.label : p.user.email, p.agent?.id ?? '', p.agent ? 'agent' : 'human'],
+    "SELECT set_config('app.agent_name',$1,true),set_config('app.token_id',$2,true),set_config('app.actor_type',$3,true),set_config('ctx.actor',$4,true),set_config('ctx.actor_label',$1,true)",
+    [p.agent ? p.agent.label : p.user.email, p.agent?.id ?? '', p.agent ? 'agent' : 'human', p.agent ? 'agent:' + p.agent.id : 'user:' + p.user.id],
   );
 }
 async function leave(q: Query) {
@@ -788,6 +788,7 @@ export async function write(
     attribution,
   });
   const { schema, executeAs } = await beginExecution(q, c, p, id);
+  if (reverting) await q("SELECT set_config('app.replaying','yes',true),set_config('app.refresh_keys','[]',true)");
   const schemaChanges: SchemaMetadata = { operations: [], other_ddl: statements.some(s => s.ddl && !s.refactor) };
   if (!reverting && statements.some(s => s.refactor) && !dryRun) await purgeExpiredTrash(q, c);
   let rowsLeft = RETURNING_ROWS,
@@ -864,6 +865,28 @@ export async function write(
     if (dryRun) preview.push({ statement: index, row_count: count });
   }
   await executeAs(undefined);
+  if (reverting) {
+    await q("SELECT set_config('app.replaying','no',true)");
+    // A revert can restore several children in a different order from the
+    // original statement. Refresh once per affected key after inverse checks.
+    const groups = await q<{ table_name: string; column_name: string; keys: unknown[] }>(
+      `SELECT item->>'table' AS table_name, item->>'column' AS column_name,
+        jsonb_agg(DISTINCT item->'key') AS keys
+       FROM jsonb_array_elements(current_setting('app.refresh_keys')::jsonb) item
+       GROUP BY 1,2`,
+    );
+    for (const { table_name, column_name, keys } of groups) {
+      const fk = quote(column_name);
+      const child = schema + '.' + quote(table_name);
+      await executeAs('raw');
+      // A no-op UPDATE fires the same sync logic without adding an audit delta.
+      await q(`UPDATE ${child} SET ${fk}=${fk} WHERE ctid IN (
+        SELECT (SELECT ctid FROM ${child} WHERE ${fk}=k.${fk} LIMIT 1)
+        FROM jsonb_populate_recordset(NULL::${child},$1::jsonb) k)`,
+        [JSON.stringify(keys.map(key => ({ [column_name]: key })))]);
+      await executeAs(undefined);
+    }
+  }
   if (schemaChanges.operations.length)
     await q('UPDATE commits SET schema_changes=$1::jsonb WHERE id=$2', [JSON.stringify(schemaChanges), id]);
   if (c.shared_executor) await q(`REVOKE ALL ON SCHEMA ${schema} FROM ${shared}`);
@@ -905,6 +928,8 @@ async function schemaFingerprint(q: Query, schema: string) {
   const [state] = await q<{ fingerprint: string }>(
     `SELECT coalesce(jsonb_agg(jsonb_build_array(c.oid,c.relname,c.relkind,
       obj_description(c.oid,'pg_class'),
+      (SELECT jsonb_agg(pg_get_triggerdef(t.oid) ORDER BY t.tgname) FROM pg_trigger t
+       WHERE t.tgrelid=c.oid AND NOT t.tgisinternal),
       CASE WHEN c.relkind='v' THEN pg_get_viewdef(c.oid) END,
       (SELECT jsonb_agg(jsonb_build_array(a.attname,a.atttypid,a.atttypmod,a.attnotnull,
         col_description(c.oid,a.attnum),pg_get_expr(d.adbin,d.adrelid)) ORDER BY a.attnum)
