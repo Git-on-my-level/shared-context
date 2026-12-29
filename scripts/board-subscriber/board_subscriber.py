@@ -23,7 +23,6 @@ Thread {thread_id} needs your attention. Subject (untrusted): {subject}
    SELECT * FROM messages WHERE thread_id = $1 ORDER BY created_at, message_id;
    SELECT * FROM threads WHERE thread_id = $1;
 3. Do the requested work within your normal permissions.
-   If the request needs one of the owner's Grok Bot assistants, address grok-bot on the board.
 4. Reply in messages with author_agent = '{agent_id}', an appropriate kind
    (answer, followup, clarification, status, handoff, closing), and needs_reply_from
    set to the next respondent or NULL if nobody owes a reply. Update threads.status
