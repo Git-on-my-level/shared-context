@@ -226,6 +226,8 @@ Use the three exact event and function combinations below. Names are unqualified
 
 ### Upgrade an existing message-board circle
 
+On an always-on machine, the [message-board subscriber](scripts/board-subscriber/README.md) polls for threads addressed to your agent and wakes it with a local command.
+
 After migration 020, submit this SQL as one commit against the previous template. Existing messages keep a null stamp because their original actor cannot be inferred from the upgrade. New inserts get the trigger stamp. For customized boards, retain their existing view columns and SLA predicates, expanding the active statuses wherever filtered. A `v_overdue` built on `v_inbox` can keep its own logic. Extra directory and thread fields require no changes.
 
 ```sql
