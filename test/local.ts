@@ -163,6 +163,18 @@ export function local(legacy = false) {
   if (!legacy) {
     migrateWorkspaces(sql);
     migrateBilling(sql);
+    sql.exec('ALTER TABLE circles ADD COLUMN history_bytes bigint NOT NULL DEFAULT 0');
+    // SQLite stand-in for pg_column_size on the history rows.
+    for (const table of ['commits', 'commit_changes']) {
+      const size = (row: string) => `length(cast(json_array(${sql.prepare('PRAGMA table_info(' + table + ')').all()
+        .map(col => row + '.' + col.name).join(',')}) as blob))`;
+      for (const op of ['INSERT', 'UPDATE', 'DELETE']) {
+        const delta = op === 'INSERT' ? size('new') : op === 'DELETE' ? '-' + size('old') : size('new') + '-' + size('old');
+        sql.exec(`CREATE TRIGGER history_${table}_${op} AFTER ${op} ON ${table} BEGIN
+          UPDATE circles SET history_bytes=max(0,history_bytes+${delta}) WHERE id=${op === 'DELETE' ? 'old' : 'new'}.circle_id;
+        END`);
+      }
+    }
     sql.exec(readFileSync('migrations/019_workspace_guidance.sql', 'utf8').replace('SET LOCAL search_path = public;', ''));
   sql.exec('ALTER TABLE circles ADD COLUMN archived_at text; CREATE UNIQUE INDEX circles_workspace_id_slug_key ON circles(workspace_id,slug);');
     migrateTemplates(sql);
@@ -460,6 +472,10 @@ export function local(legacy = false) {
     if (s.startsWith('SELECT public.sc_provision')) {
       sql.exec(`ATTACH DATABASE ':memory:' AS "${params[1]}"`);
       return [];
+    }
+    if (s.startsWith('UPDATE circles SET head_commit_id=$1,')) {
+      // SQLite history triggers already applied the delta.
+      s = 'UPDATE circles SET head_commit_id=$1 WHERE id=$2';
     }
     if (s.startsWith("SELECT pg_catalog.set_config('search_path'")) return [];
     if (s.startsWith('SELECT set_config')) {

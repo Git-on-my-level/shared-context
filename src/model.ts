@@ -4,7 +4,7 @@ import { assertNoSecrets, findSecret } from './secret-guard.ts';
 
 export class Problem extends Error {
   details: Record<string, unknown>;
-  status: 400 | 401 | 403 | 404 | 410 | 409 | 415 | 502;
+  status: 400 | 401 | 403 | 404 | 410 | 409 | 413 | 415 | 502;
   constructor(status: Problem['status'], message: string, details: Record<string, unknown> = {}) {
     super(message);
     this.details = details;

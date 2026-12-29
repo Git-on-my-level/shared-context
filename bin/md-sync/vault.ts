@@ -1,10 +1,11 @@
+import { MAX_UPLOAD_BYTES } from '../../src/plans.ts';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, posix, resolve } from 'node:path';
 
 export const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
-export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+export const MAX_ATTACHMENT_BYTES = MAX_UPLOAD_BYTES;
 
 type EdgeState = 'resolved' | 'ambiguous' | 'unresolved' | 'out_of_scope' | 'unreadable';
 type Rejection = 'out_of_scope' | 'unreadable';

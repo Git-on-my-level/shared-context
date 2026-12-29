@@ -1,7 +1,7 @@
 import type { Ctx, Env } from './auth.ts';
 import { bytes, hmac } from './crypto.ts';
 import { check, id, Problem, type Store, type User, type Workspace } from './model.ts';
-import { getPlan } from './plans.ts';
+import { getPlan, isPaidPlan, planByLookupKey, type PaidPlanId } from './plans.ts';
 
 export const webhookPath = '/api/billing/webhook';
 const app = 'shared-context';
@@ -54,7 +54,7 @@ async function stripe(c: Ctx, send: typeof fetch, path: string, form?: Record<st
     const response = await send('https://api.stripe.com/v1/' + path, {
       method: form ? 'POST' : 'GET', headers, body: form && new URLSearchParams(form),
     });
-    if (response.ok) return await response.json() as { id?: string; url?: string; data?: { id: string }[] };
+    if (response.ok) return await response.json() as { id?: string; url?: string; data?: { id: string }[] } & StripeObject;
   } catch {
     // Keep provider errors and credentials out of the browser response.
   }
@@ -77,7 +77,7 @@ export async function billingAccount(db: Store, w: Workspace, checkout: boolean)
 }
 
 export async function billingSession(
-  c: Ctx, send: typeof fetch, w: Workspace, user: User, customer: string | null, checkout: boolean,
+  c: Ctx, send: typeof fetch, w: Workspace, user: User, customer: string | null, checkout: boolean, tier: PaidPlanId = 'pro',
 ) {
   const returnUrl = c.env.APP_ORIGIN + '/#/' + encodeURIComponent(w.slug) + '/usage';
   if (!checkout) {
@@ -88,11 +88,11 @@ export async function billingSession(
     return { url: session.url };
   }
 
-  const lookup = c.env.STRIPE_PRO_PRICE_LOOKUP_KEY || getPlan('pro').stripe_lookup_key;
-  const params = new URLSearchParams({ 'lookup_keys[]': lookup, active: 'true', limit: '1' });
+  const plan = getPlan(tier);
+  const params = new URLSearchParams({ 'lookup_keys[]': plan.stripe_lookup_key, active: 'true', limit: '1' });
   const prices = await stripe(c, send, 'prices?' + params);
   const price = prices?.data?.[0]?.id;
-  check(price, 502, 'No active Pro price found');
+  check(price, 502, 'No active ' + plan.name + ' price found');
 
   const metadata = { 'metadata[app]': app, 'metadata[workspace_id]': w.id };
   if (!customer) {
@@ -114,7 +114,7 @@ export async function billingSession(
   }
   const session = await stripe(c, send, 'checkout/sessions', {
     mode: 'subscription', customer, 'line_items[0][price]': price, 'line_items[0][quantity]': '1',
-    client_reference_id: w.id, ...metadata,
+    client_reference_id: w.id, ...metadata, 'metadata[plan]': tier, 'subscription_data[metadata][plan]': tier,
     'subscription_data[metadata][app]': app, 'subscription_data[metadata][workspace_id]': w.id,
     allow_promotion_codes: 'true', success_url: returnUrl + '?billing=success',
     cancel_url: returnUrl + '?billing=canceled',
@@ -123,7 +123,7 @@ export async function billingSession(
   return { url: session.url };
 }
 
-type Metadata = { app?: string; workspace_id?: string };
+type Metadata = { plan?: string; app?: string; workspace_id?: string };
 type Reference = string | { id?: string } | null;
 type StripeObject = {
   id?: string;
@@ -135,7 +135,7 @@ type StripeObject = {
   status?: string;
   cancel_at_period_end?: boolean;
   current_period_end?: number;
-  items?: { data?: { current_period_end?: number }[] };
+  items?: { data?: { current_period_end?: number; price?: { lookup_key?: string | null } }[] };
   parent?: { subscription_details?: { metadata?: Metadata; subscription?: Reference } };
   subscription_details?: { metadata?: Metadata };
   lines?: { data?: { metadata?: Metadata }[] };
@@ -150,51 +150,51 @@ function reference(ref?: Reference) {
 }
 const ignored = { received: true, ignored: true };
 
-async function applyEvent(db: Store, ws: Account, type: string, obj: StripeObject, customer: string | null, sub: string) {
+function eligible(ws: Account, type: string, sub: string) {
   const stale = ws.stripe_subscription_id !== null && ws.stripe_subscription_id !== sub;
-  const terminal = ws.stripe_subscription_id === sub && !isLiveStatus(ws.stripe_subscription_status);
-  if (stale && isLiveStatus(ws.stripe_subscription_status)) return;
-  const pro = getPlan('pro');
-  const free = getPlan('free');
-  if (type === 'checkout.session.completed') {
-    if (terminal) return;
-    if (obj.payment_status === 'paid') {
-      await db.query(`UPDATE workspaces SET stripe_customer_id=coalesce($2,stripe_customer_id),
-        stripe_subscription_id=$3,plan='pro',plan_source='stripe',
-        monthly_ops_limit=$4,storage_limit_bytes=$5,
-        stripe_subscription_status='active' WHERE id=$1`,
-        [ws.id, customer, sub, pro.monthly_ops_limit, pro.storage_limit_bytes]);
-    } else {
-      await db.query(`UPDATE workspaces SET stripe_customer_id=coalesce($2,stripe_customer_id),
-        stripe_subscription_id=$3 WHERE id=$1`, [ws.id, customer, sub]);
-    }
-  } else if (type === 'invoice.payment_failed') {
-    if (ws.plan_source === 'stripe' && !stale && !terminal)
-      await db.query("UPDATE workspaces SET stripe_subscription_status='past_due' WHERE id=$1", [ws.id]);
-  } else if (type === 'customer.subscription.deleted') {
-    if (!stale) await db.query(`UPDATE workspaces SET plan='free',plan_source='default',
-      monthly_ops_limit=$2,storage_limit_bytes=$3,stripe_subscription_status='canceled',
-      stripe_cancel_at_period_end=false,stripe_subscription_id=$4 WHERE id=$1`,
-      [ws.id, free.monthly_ops_limit, free.storage_limit_bytes, sub]);
-  } else {
-    const status = obj.status ?? null;
-    if (terminal && isLiveStatus(status)) return;
-    const end = obj.current_period_end ?? obj.items?.data?.[0]?.current_period_end;
-    const date = new Date(Number(end) * 1000);
-    const period = Number.isFinite(date.getTime()) ? date.toISOString() : null;
-    const downgrade = ['canceled', 'unpaid', 'incomplete_expired', 'paused'].includes(status ?? '');
-    const plan = downgrade ? free : active(status) || status === 'past_due' ? pro : null;
-    await db.query(`UPDATE workspaces SET stripe_customer_id=coalesce($2,stripe_customer_id),
-      stripe_subscription_id=$3,stripe_subscription_status=$4,stripe_current_period_end=$5,
-      stripe_cancel_at_period_end=$6,plan=coalesce($7,plan),plan_source=coalesce($8,plan_source),
-      monthly_ops_limit=coalesce($9,monthly_ops_limit),storage_limit_bytes=coalesce($10,storage_limit_bytes)
-      WHERE id=$1`, [ws.id, customer, sub, status, period, !downgrade && Boolean(obj.cancel_at_period_end),
-      plan?.id ?? null, plan ? (downgrade ? 'default' : 'stripe') : null,
-      plan?.monthly_ops_limit ?? null, plan?.storage_limit_bytes ?? null]);
-  }
+  if (stale && (isLiveStatus(ws.stripe_subscription_status) || type.startsWith('invoice.') ||
+    type === 'customer.subscription.deleted')) return false;
+  return type !== 'invoice.payment_failed' || ws.plan_source === 'stripe';
 }
 
-export async function billingWebhook(c: Ctx) {
+function unpaidCheckout(type: string, obj: StripeObject) {
+  return type === 'checkout.session.completed' && obj.payment_status !== 'paid' && obj.payment_status !== 'no_payment_required';
+}
+
+async function applyEvent(db: Store, ws: Account, type: string, obj: StripeObject,
+  subscription: StripeObject, customer: string | null, sub: string) {
+  const deleted = type === 'customer.subscription.deleted';
+  const status = deleted ? 'canceled' : type.startsWith('customer.subscription.')
+    ? obj.status ?? subscription.status ?? null : subscription.status ?? null;
+  if (ws.stripe_subscription_id === sub && !isLiveStatus(ws.stripe_subscription_status) && !deleted && isLiveStatus(status)) return;
+  if (unpaidCheckout(type, obj)) {
+    await db.query(`UPDATE workspaces SET stripe_customer_id=coalesce($2,stripe_customer_id),
+      stripe_subscription_id=$3 WHERE id=$1`, [ws.id, customer, sub]);
+    return;
+  }
+  const owner = reference(subscription.customer);
+  if (owner && (customer ?? ws.stripe_customer_id) && owner !== (customer ?? ws.stripe_customer_id)) return;
+  const downgrade = ['canceled', 'unpaid', 'incomplete_expired', 'paused', 'past_due'].includes(status ?? '');
+  const key = subscription.items?.data?.[0]?.price?.lookup_key;
+  const hint = subscription.metadata?.plan ?? obj.metadata?.plan;
+  const paid = key ? planByLookupKey(key) : hint && isPaidPlan(hint) ? getPlan(hint) : undefined;
+  if (active(status) && !paid) console.warn('Unrecognized Stripe subscription price, preserving workspace limits');
+  const plan = downgrade ? getPlan('free') : active(status) ? paid : undefined;
+  const end = obj.current_period_end ?? obj.items?.data?.[0]?.current_period_end ??
+    subscription.current_period_end ?? subscription.items?.data?.[0]?.current_period_end;
+  const date = new Date(Number(end) * 1000);
+  const period = Number.isFinite(date.getTime()) ? date.toISOString() : null;
+  await db.query(`UPDATE workspaces SET stripe_customer_id=coalesce($2,stripe_customer_id),
+    stripe_subscription_id=$3,stripe_subscription_status=$4,stripe_current_period_end=coalesce($5,stripe_current_period_end),
+    stripe_cancel_at_period_end=$6,plan=coalesce($7,plan),plan_source=coalesce($8,plan_source),
+    monthly_ops_limit=coalesce($9,monthly_ops_limit),storage_limit_bytes=coalesce($10,storage_limit_bytes)
+    WHERE id=$1`, [ws.id, customer, sub, status, period,
+    !downgrade && Boolean(obj.cancel_at_period_end ?? subscription.cancel_at_period_end),
+    plan?.id ?? null, plan ? (downgrade ? 'default' : 'stripe') : null,
+    plan?.monthly_ops_limit ?? null, plan?.storage_limit_bytes ?? null]);
+}
+
+export async function billingWebhook(c: Ctx, send: typeof fetch) {
   const raw = await c.req.text();
   check(await verifyStripeSignature(raw, c.req.header('Stripe-Signature'), c.env.STRIPE_WEBHOOK_SECRET!),
     400, 'Invalid Stripe signature');
@@ -202,7 +202,7 @@ export async function billingWebhook(c: Ctx) {
   check(typeof event?.id === 'string' && typeof event.type === 'string', 400, 'Invalid Stripe event');
   const type: string = event.type;
   const checkout = type === 'checkout.session.completed';
-  const invoice = type === 'invoice.payment_failed';
+  const invoice = type === 'invoice.payment_failed' || type === 'invoice.paid';
   if (!checkout && !invoice && !['customer.subscription.created', 'customer.subscription.updated',
     'customer.subscription.deleted'].includes(type)) return c.json(ignored);
 
@@ -217,17 +217,42 @@ export async function billingWebhook(c: Ctx) {
     : reference(checkout ? obj.subscription : obj.id);
   if (!sub) return c.json(ignored);
 
-  const result = await c.var.db.transaction(async db => {
+  const account = async (db: Store, lock: boolean) => {
     const [ws] = await db.query<Account>(`SELECT id,plan_source,stripe_customer_id,
       stripe_subscription_id,stripe_subscription_status FROM workspaces
-      WHERE ${workspaceId ? 'id' : 'stripe_subscription_id'}=$1 FOR UPDATE`, [workspaceId ?? sub]);
+      WHERE ${workspaceId ? 'id' : 'stripe_subscription_id'}=$1${lock ? ' FOR UPDATE' : ''}`, [workspaceId ?? sub]);
+    if (ws?.stripe_customer_id && (workspaceId || customer) && ws.stripe_customer_id !== customer) return;
+    return ws;
+  };
+  let subscription: StripeObject | undefined;
+  const needsFetch = invoice || (checkout && !unpaidCheckout(type, obj)) ||
+    (type !== 'customer.subscription.deleted' && !checkout && active(obj.status ?? null) && !obj.items?.data?.[0]?.price?.lookup_key);
+  if (!needsFetch) {
+    subscription = checkout ? {} : obj;
+  } else {
+    const shouldFetch = await c.var.db.transaction(async db => {
+      const ws = await account(db, false);
+      if (!ws || ws.plan_source === 'comp' || !eligible(ws, type, sub)) return false;
+      const [duplicate] = await db.query('SELECT event_id FROM stripe_webhook_events WHERE event_id=$1', [event.id]);
+      return !duplicate;
+    }, true);
+    if (shouldFetch) {
+      subscription = await stripe(c, send, 'subscriptions/' + encodeURIComponent(sub) + '?expand[]=items.data.price');
+    }
+  }
+
+  const result = await c.var.db.transaction(async db => {
+    const ws = await account(db, true);
     if (!ws) return ignored;
-    if (ws.stripe_customer_id && (workspaceId || customer) && ws.stripe_customer_id !== customer) return ignored;
     const inserted = await db.query(`INSERT INTO stripe_webhook_events(event_id,event_type,workspace_id)
       VALUES ($1,$2,$3) ON CONFLICT (event_id) DO NOTHING RETURNING event_id`, [event.id, type, ws.id]);
     if (!inserted.length) return { received: true, duplicate: true };
     if (ws.plan_source === 'comp') return { received: true, skipped: 'comp' };
-    await applyEvent(db, ws, type, obj, customer, sub);
+    if (!eligible(ws, type, sub)) return { received: true };
+    if (!subscription) {
+      throw new Problem(409, 'Billing state changed, retry the webhook');
+    }
+    await applyEvent(db, ws, type, obj, subscription, customer, sub);
     return { received: true };
   });
   return c.json(result);

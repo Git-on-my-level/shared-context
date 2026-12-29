@@ -2,7 +2,8 @@ import { test } from './runner.ts';
 import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
 import { fileKey, storage } from '../src/s3.ts';
-import { setup, file } from './fixture.ts';
+import { getPlan } from '../src/plans.ts';
+import { setup, file, json } from './fixture.ts';
 
 const config = {
   S3_REGION: 'us-east-1',
@@ -209,7 +210,7 @@ test('commit accepts up to 250,000 characters of SQL', async () => {
 
 test('upload boundaries, MIME policy and unsupported actions fail before signing', async () => {
   const { rpc, token, run } = await setup();
-  for (const size_bytes of [1, 25 * 1024 * 1024]) {
+  for (const size_bytes of [1, 10 * 1024 * 1024]) {
     const accepted = await run('files', {
       action: 'request_upload',
       filename: 'boundary.bin',
@@ -223,7 +224,7 @@ test('upload boundaries, MIME policy and unsupported actions fail before signing
     { ...file, size_bytes: 0 },
     { ...file, size_bytes: -1 },
     { ...file, size_bytes: 1.5 },
-    { ...file, size_bytes: 25 * 1024 * 1024 + 1 },
+    { ...file, size_bytes: 250 * 1024 * 1024 + 1 },
     { ...file, mime_type: 'text/html' },
     { ...file, mime_type: 'image/svg+xml' },
     { ...file, mime_type: 'IMAGE/PNG' },
@@ -263,7 +264,7 @@ test('file keys and SigV4 signing reject traversal, malformed configuration, ove
   for (const key of ['', '..', 'a//b', 'a/./b', 'a/../b']) {
     await assert.rejects(signer.get(key), /Invalid path/);
   }
-  assert.throws(() => signer.put('safe', { ...file, size_bytes: 25 * 1024 * 1024 + 1 }));
+  assert.throws(() => signer.put('safe', { ...file, size_bytes: 250 * 1024 * 1024 + 1 }));
 
   for (const override of [
     { S3_ENDPOINT: 'http://storage.test' },
@@ -299,4 +300,33 @@ test('HEAD verification works on Workers: never asks fetch for redirect:error an
   assert.equal((await signer.verify('k', file)).ok, true);
   redirect = true;
   assert.equal((await signer.verify('k', file)).reason, 'redirect');
+});
+
+test('MCP and REST enforce workspace caps and recheck pending uploads after a downgrade', async () => {
+  const f = await setup();
+  const post = (body: object) => f.request('/api/circles/family/files', {
+    method: 'POST', headers: { authorization: 'Bearer ' + f.token.token, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  for (const tier of ['free', 'pro', 'scale', 'swarm']) {
+    const plan = getPlan(tier);
+    f.sql.prepare('UPDATE workspaces SET plan=?').run(tier);
+    const size_bytes = plan.max_upload_bytes;
+    const up = await json(await post({ ...file, size_bytes }));
+    assert.equal(up.size_bytes, size_bytes);
+    if (tier !== 'swarm') {
+      const tooBig = { ...file, size_bytes: size_bytes + 1 };
+      const error = await json(await post(tooBig), 413);
+      assert.equal(error.code, 'file_too_large');
+      assert.match(error.error, new RegExp(plan.name));
+      const mcp = await f.run('files', { action: 'request_upload', ...tooBig }, 413);
+      assert.equal(mcp.code, error.code);
+    }
+    if (tier === 'pro') {
+      f.sql.exec("UPDATE workspaces SET plan='free'");
+      const finish = { action: 'finalize_upload', file_id: up.file_id };
+      assert.equal((await json(await post(finish), 413)).code, 'file_too_large');
+      assert.equal((await f.run('files', finish, 413)).code, 'file_too_large');
+    }
+  }
 });

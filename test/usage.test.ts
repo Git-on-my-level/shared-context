@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { PGlite } from '@electric-sql/pglite';
+import { readFileSync } from 'node:fs';
 import { test } from './runner.ts';
-import { file, googleEmail, setup } from './fixture.ts';
+import { openPglite } from '../dev/pglite.ts';
+import { appFixture, file, googleEmail, setup, setupAgent } from './fixture.ts';
 
 test('usage upserts successful calls, commits, reverts and verified bytes by agent and circle', async () => {
   const f = await setup();
@@ -18,10 +21,12 @@ test('usage upserts successful calls, commits, reverts and verified bytes by age
   const report = await f.a(path);
   assert.equal(report.plan, 'free');
   assert.equal(report.monthly_ops_limit, 100000);
-  assert.equal(report.storage_limit_bytes, 536870912);
+  assert.equal(report.storage_limit_bytes, 104857600);
   assert.equal(report.postgres_bytes, 0);
   assert.equal(report.s3_bytes, file.size_bytes);
-  assert.equal(report.storage_bytes, file.size_bytes);
+  assert.equal(report.max_upload_bytes, 10485760);
+  assert.ok(report.history_bytes > 0);
+  assert.equal(report.storage_bytes, file.size_bytes + report.history_bytes);
   assert.deepEqual(report.totals_30d, { api_calls: 5, mcp_calls: 5, commits: 2, bytes_uploaded: 12 });
   assert.equal(report.monthly_ops, 10);
   assert.deepEqual(report.by_agent, [{ email: googleEmail, token_id: f.token.id, agent_label: 'Agent',
@@ -30,6 +35,8 @@ test('usage upserts successful calls, commits, reverts and verified bytes by age
   const [circle] = report.by_circle;
   assert.equal(circle.circle_id, f.circle.id);
   assert.equal(circle.s3_bytes, file.size_bytes);
+  assert.equal(circle.history_bytes, report.history_bytes);
+  assert.equal(circle.storage_bytes, report.storage_bytes);
   assert.equal(circle.api_calls, 3);
   assert.equal(circle.mcp_calls, 5);
   assert.equal(circle.commits, 2);
@@ -139,4 +146,81 @@ test('scoped token management and MCP calls charge the selected workspace, with 
   assert.equal(report.by_circle[0].mcp_calls, 2);
   assert.equal(report.by_agent[0].token_id, agent.id);
   assert.equal((await f.a('/workspaces/' + f.circle.workspace_slug + '/usage')).totals_30d.mcp_calls, 0);
+});
+
+test('migration 023 backfills history, preserves custom limits and tracks changes transactionally', async () => {
+  const pg = new PGlite();
+  try {
+    await pg.exec(`
+      CREATE ROLE shared_context_sql_exec;
+      CREATE TABLE workspaces(plan text DEFAULT 'free', plan_source text DEFAULT 'default',
+        monthly_ops_limit bigint DEFAULT 100000, storage_limit_bytes bigint DEFAULT 536870912);
+      INSERT INTO workspaces VALUES ('free','default',100000,536870912),('free','comp',100000,536870912),
+        ('free','default',100001,536870912),('free','default',100000,123);
+      CREATE TABLE circles(id uuid PRIMARY KEY);
+      CREATE TABLE commits(circle_id uuid, message text);
+      CREATE TABLE commit_changes(circle_id uuid, diff jsonb);
+      INSERT INTO circles VALUES (gen_random_uuid()), (gen_random_uuid());
+      INSERT INTO commits SELECT id, 'original' FROM circles;
+      INSERT INTO commit_changes SELECT id, '{"x":1}' FROM circles;
+    `);
+    const migration = readFileSync('migrations/023_billing_tiers_and_history_storage.sql', 'utf8');
+    await pg.exec(migration);
+    await pg.exec('UPDATE circles SET history_bytes=0');
+    await pg.exec(migration);
+    await pg.exec('INSERT INTO workspaces DEFAULT VALUES');
+    const limits = await pg.query<{ storage_limit_bytes: number }>('SELECT storage_limit_bytes FROM workspaces ORDER BY storage_limit_bytes');
+    assert.deepEqual(limits.rows.map(r => r.storage_limit_bytes), [123,104857600,104857600,536870912,536870912]);
+    const check = async () => {
+      const rows = await pg.query<{ history_bytes: number; expected: number }>(`
+        SELECT c.history_bytes, coalesce(a.bytes,0) + coalesce(b.bytes,0) AS expected
+        FROM circles c
+        LEFT JOIN (SELECT circle_id, sum(pg_column_size(t)) AS bytes FROM commits t GROUP BY circle_id) a ON a.circle_id=c.id
+        LEFT JOIN (SELECT circle_id, sum(pg_column_size(t)) AS bytes FROM commit_changes t GROUP BY circle_id) b ON b.circle_id=c.id`);
+      for (const row of rows.rows) assert.equal(row.history_bytes, row.expected);
+    };
+    await check();
+    await pg.exec(`INSERT INTO commits SELECT id, 'added' FROM circles LIMIT 1;
+      UPDATE commits SET message = repeat('ab',100);
+      INSERT INTO commit_changes SELECT id, '{"x":2}' FROM circles LIMIT 1;`);
+    await check();
+    await pg.exec(`UPDATE commits SET circle_id=(SELECT id FROM circles ORDER BY id LIMIT 1);
+      UPDATE commit_changes SET circle_id=(SELECT id FROM circles ORDER BY id DESC LIMIT 1);`);
+    await check();
+    await pg.exec('BEGIN; DELETE FROM commits; ROLLBACK; DELETE FROM commit_changes;');
+    await check();
+    await pg.exec('INSERT INTO commit_changes SELECT id, null FROM circles; TRUNCATE commits');
+    await check();
+    await pg.exec('TRUNCATE commit_changes');
+    await check();
+    await pg.exec('UPDATE circles SET history_bytes=42');
+    await pg.exec(migration);
+    await check();
+  } finally {
+    await pg.close();
+  }
+});
+
+test('real commit and audit rows contribute to usage after finalization in PGlite', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = await setupAgent(appFixture(database));
+    await pg.exec(`CREATE TABLE circle_updates(id uuid);
+      CREATE FUNCTION count_circle_updates() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN INSERT INTO circle_updates VALUES (NEW.id); RETURN NULL; END $$;
+      CREATE TRIGGER count_updates AFTER UPDATE ON circles FOR EACH ROW EXECUTE FUNCTION count_circle_updates();`);
+    await f.commit("CREATE TABLE records(id int primary key, note text); INSERT INTO records SELECT i, 'hello' FROM generate_series(1,500) i");
+    assert.equal((await pg.query('SELECT id FROM circle_updates')).rows.length, 1);
+    const report = await f.a('/workspaces/' + f.circle.workspace_slug + '/usage');
+    const { rows } = await pg.query<{ bytes: number }>(`SELECT
+      (SELECT sum(pg_column_size(t)) FROM commits t) + (SELECT sum(pg_column_size(t)) FROM commit_changes t) AS bytes`);
+    assert.ok(report.postgres_bytes > 0);
+    assert.equal(report.history_bytes, Number(rows[0].bytes));
+    assert.equal(report.storage_bytes, report.postgres_bytes + report.history_bytes);
+    const radar = await f.a('/workspaces/' + f.circle.workspace_slug + '/radar');
+    assert.equal(radar.totals.history_bytes, report.history_bytes);
+    assert.equal(radar.totals.bytes, report.storage_bytes);
+  } finally {
+    await pg.close();
+  }
 });

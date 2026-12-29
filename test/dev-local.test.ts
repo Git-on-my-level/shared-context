@@ -68,7 +68,7 @@ function mcp(dev: Dev, token: string) {
 test('dev:local boots with real migrations, local sign-in and seeded personas', async () => {
   const dev = await startDevServer({ port: 0, quiet: true });
   try {
-    assert.deepEqual(dev.applied, ['001_init.sql', '002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql', '004_workspace_tokens.sql', '005_token_seen.sql', '006_projections.sql', '007_webhooks.sql', '008_table_activity.sql', '009_concurrent_commit_seq.sql', '010_membership_root.sql', '011_token_history_rotation.sql', '012_workspace_slugs_archive.sql', '013_session_epoch.sql', '014_proposals_trash.sql', '015_mcp_events.sql', '016_webhook_auth_header.sql', '017_admin_agent_scope.sql', '018_default_workspace_names.sql', '019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql', '022_authorship_hardening.sql']);
+    assert.deepEqual(dev.applied, ['001_init.sql', '002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql', '004_workspace_tokens.sql', '005_token_seen.sql', '006_projections.sql', '007_webhooks.sql', '008_table_activity.sql', '009_concurrent_commit_seq.sql', '010_membership_root.sql', '011_token_history_rotation.sql', '012_workspace_slugs_archive.sql', '013_session_epoch.sql', '014_proposals_trash.sql', '015_mcp_events.sql', '016_webhook_auth_header.sql', '017_admin_agent_scope.sql', '018_default_workspace_names.sql', '019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql', '022_authorship_hardening.sql', '023_billing_tiers_and_history_storage.sql']);
     assert.ok(dev.bootMs < 30000);
     const { rows } = await dev.pg.query<{ n: number }>(
       "SELECT count(*)::int AS n FROM pg_roles WHERE rolname='shared_context_sql_exec'",
@@ -183,7 +183,8 @@ test('agent flows over real HTTP: MCP tools, SQL history, files, usage and error
     const oversize = await agent.rpc('tools/call', {
       name: 'files', arguments: { circle: 'family', action: 'request_upload', ...file, size_bytes: 26 * 1024 * 1024 },
     });
-    assert.equal(oversize.body.error.code, -32602);
+    assert.equal(oversize.body.result.structuredContent.status, 413);
+    assert.equal(oversize.body.result.structuredContent.code, 'file_too_large');
     const malformed = await agent.rpc('tools/call', { name: 'query', arguments: { circle: 'family' } });
     assert.equal(malformed.body.error.code, -32602);
     assert.equal((await agent.call('discover', { circle: 'japan-trip' }, 403)).code, 'token_not_scoped');

@@ -1,4 +1,5 @@
 import { bytes, hash, hex, hmac } from './crypto.ts';
+import { MAX_UPLOAD_BYTES } from './plans.ts';
 import { z } from 'zod';
 
 export interface StorageConfig {
@@ -18,7 +19,7 @@ export const upload = z.strictObject({
   size_bytes: z
     .int()
     .min(1)
-    .max(25 * 1024 * 1024),
+    .max(MAX_UPLOAD_BYTES),
 });
 export type Upload = z.infer<typeof upload>;
 export interface Storage {

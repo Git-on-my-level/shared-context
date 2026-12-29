@@ -55,11 +55,20 @@ The Worker adds a strict Content-Security-Policy to every HTML response, includi
 
 ## Optional Stripe billing
 
-Billing is off by default. Self-hosters can leave it off. To enable Pro subscriptions, set `BILLING_ENABLED=true` and store `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` as Worker secrets. Set `STRIPE_PRO_PRICE_LOOKUP_KEY` to the lookup key of your active monthly Pro price (default `ctx_pro_monthly`). Optionally set `STRIPE_PORTAL_CONFIGURATION_ID` for a custom customer portal.
+Billing is off by default. Self-hosters can leave it off. To enable subscriptions, set `BILLING_ENABLED=true` and store `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` as Worker secrets. Create active monthly prices with lookup keys `ctx_pro_monthly`, `ctx_scale_monthly` and `ctx_swarm_monthly`. Optionally set `STRIPE_PORTAL_CONFIGURATION_ID` for a custom customer portal.
 
-Grant the restricted Stripe key write access to Checkout Sessions, Customers and Billing Portal Sessions, and read access to Subscriptions and Prices. Configure the webhook at `/api/billing/webhook` on your app origin for `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted` and `invoice.payment_failed`.
+Grant the restricted Stripe key write access to Checkout Sessions, Customers and Billing Portal Sessions, and read access to Subscriptions and Prices. Configure the webhook at `/api/billing/webhook` on your app origin for `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.paid` and `invoice.payment_failed`.
 
-Workspace owners and admins can upgrade or manage billing from Usage. Limits are advisory and downgrades preserve workspace data.
+Workspace owners and admins can upgrade or manage billing from Usage. Downgrades preserve workspace data.
+
+| Plan | Monthly price | Operations/month | Storage | Maximum file |
+| --- | ---: | ---: | ---: | ---: |
+| Free | $0 | 100,000 | 100 MiB | 10 MiB |
+| Pro | $20 | 2,000,000 | 2 GiB | 50 MiB |
+| Scale | $50 | 5,000,000 | 10 GiB | 100 MiB |
+| Swarm | $200 | 20,000,000 | 20 GiB | 250 MiB |
+
+Monthly operations and storage limits are advisory. Storage includes live circle tables, ready S3 files and commit history. Per-file limits are enforced when requesting and finalizing uploads.
 
 ## Workspaces and invites
 
@@ -75,7 +84,7 @@ Add a pending member by email or create an email-bound or shareable link with `P
 
 Opening the link loads the invite landing page without signing in or using the invite. The page can preview the invite through `GET /api/invites/:token`. Following `/invite/:token/join` redirects to the invite page. Sign in with Google if needed, then select **Accept invite** to send `POST /api/invites/:token/accept`. If selected circles were archived after the invite was created, redemption skips them and the accept API reports their IDs and slugs in `skipped_archived_circles`.
 
-`GET /api/workspaces/:slug/usage` reports storage, 30-day activity and monthly operations. The free plan defaults to 512 MiB and 100,000 operations each month. Both limits are informational while accounting is best effort. The per-file 25 MiB cap still applies.
+`GET /api/workspaces/:slug/usage` reports storage, 30-day activity and monthly operations. It includes `history_bytes` and the current `max_upload_bytes`.
 
 ## Connect an agent
 
@@ -188,6 +197,8 @@ For MCP `discover` and `GET /api/discover`, each circle reports `tables_total`. 
 The built-in `files` table starts with `file_id uuid`, `title text`, `mime_type text`, `tags text`, `owned_by text`, `notes text` and `created_at timestamptz`. For this built-in schema, registration stores `register.tags` as comma-joined text. Custom `files` tables can use `text[]` for tags. An incompatible table still allows the upload to finalize, with `register_code: "files_table_incompatible"` and details in `register_error`. Discovery freshness reports `files_table_issue` when the table cannot accept registration. Pass `unregister: true` to `delete` to audit removal of the registered row in the same call.
 
 MCP `files` with `action: "list"` and `GET /api/circles/:slug/files` accept `status` (ready, pending or all), `limit` (default 50, max 200) and `offset` (default 0). Each returns `total` and `truncated`. Advance `offset` by the number of files returned when truncated.
+
+Circle writers can send the `request_upload` or `finalize_upload` arguments to `POST /api/circles/:slug/files` with a bearer token. The action defaults to `request_upload`.
 
 `POST /api/circles/:slug/query` accepts `sql` and optional `params` for a read-only query. SQL errors surface as 400 or 409 with a `sqlstate` and a diagnostic message.
 

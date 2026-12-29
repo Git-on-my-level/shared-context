@@ -1705,6 +1705,25 @@ details.inactive[open] > .card {
 }
 
 /* ---------- usage ---------- */
+.billing-plans {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
+  gap: 16px;
+}
+.billing-plan {
+  padding: 18px;
+}
+.billing-plan h2 {
+  display: flex;
+  justify-content: space-between;
+}
+.billing-plan p {
+  color: var(--muted);
+  margin: 6px 0;
+}
+.billing-plan button {
+  margin-top: 10px;
+}
 .billing-label {
   display: grid;
   justify-items: center;
@@ -1769,6 +1788,12 @@ details.inactive[open] > .card {
 }
 .s2 {
   fill: var(--s2);
+}
+.s3 {
+  fill: var(--warn);
+}
+.key.s3 {
+  background: var(--warn);
 }
 .meter.warning .pct {
   color: var(--warn);

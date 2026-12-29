@@ -14,6 +14,7 @@ import { createInvite, listInvites, preview, redeem } from './invites.ts';
 import { sendInviteEmail } from './email.ts';
 import { lockMembership, offboard, offboardCircle, revokePendingInvites } from './offboard.ts';
 import { createWorkspace, primaryWorkspace, updateWorkspace, workspace, workspaces } from './workspaces.ts';
+import { isPaidPlan } from './plans.ts';
 import { billingAccount, billingSession, isBillingEnabled } from './billing.ts';
 import { scheduleUsage, usageDaily, usageReport, withUsageDrain } from './usage.ts';
 import { identifier, withViewRepair } from './schema-refactor.ts';
@@ -26,7 +27,7 @@ import { templateList, templateName, templateSeed, templates } from './templates
 import { z } from 'zod';
 import {
   commit, discover, changesInput, validChangesSelection, circleInput, circleKey, reaches, resolveCircle, lockActiveCircle, savepoint, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
-  fileList, query, scopes, workspaceInput, workspacePatch, workspaceMember, type Store, type Principal, type Workspace,
+  fileAction, fileList, query, scopes, workspaceInput, workspacePatch, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
 type Operation = (c: Ctx, db: Store, p: Principal, outbox: CommitEvent[]) => Promise<unknown>;
@@ -705,6 +706,11 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
       return listFiles(db.query, c.var.s3, await readableCircle(c, db, p), input);
     }),
   ));
+  app.post('/api/circles/:slug/files', viaToken(async (hub, c) => {
+    const input = fileAction.parse({ action: 'request_upload', ...await c.req.json(), circle: c.req.param('slug') });
+    check(input.action === 'request_upload' || input.action === 'finalize_upload', 400, 'Expected an upload action');
+    return hub.files(input);
+  }));
   app.post('/api/circles/:slug/query', either(
     viaToken(async (hub, c) => hub.query({
       ...circleQuery.parse(await c.req.json()), circle: circleKey.parse(c.req.param('slug')),
@@ -881,7 +887,10 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
         const w = await scopedWorkspace(c, db, p, true);
         return { p, w, customer: await billingAccount(db, w, checkout) };
       });
-      const session = await billingSession(c, send, w, p.user, customer, checkout);
+      const body = checkout ? await c.req.text() : '';
+      const input = z.strictObject({ plan: z.string().default('pro') }).parse(body ? JSON.parse(body) : {});
+      check(isPaidPlan(input.plan), 400, 'Choose pro, scale or swarm');
+      const session = await billingSession(c, send, w, p.user, customer, checkout, input.plan);
       scheduleUsage(c, p);
       return c.json(session);
     });
