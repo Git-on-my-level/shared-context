@@ -2002,30 +2002,46 @@ function billingAction(u, base) {
   const manageLive = billing.has_live_subscription && billing.has_customer;
   const upgrade = !manageLive && u.plan === 'free';
   if (!manageLive && !upgrade && !(u.plan_source === 'stripe' && billing.has_customer)) return;
-  const error = h('span', { class: 'form-error', role: 'alert', hidden: true });
-  const button = btn(upgrade ? 'Upgrade to Pro' : 'Manage billing', async () => {
+  const error = h('div', { class: 'form-error', role: 'alert', hidden: true });
+  // Both labels share one grid cell, so the button keeps its width while busy.
+  const label = h('span', { class: 'billing-label' }, h('span', null, upgrade ? 'Upgrade to Pro' : 'Manage billing'), h('span', null, 'Redirecting…'));
+  const button = btn(label, null, 'billing-button' + (upgrade ? '' : ' secondary'));
+  const reset = () => {
+    button.disabled = false;
+    button.removeAttribute('aria-busy');
+  };
+  button.onclick = async () => {
     button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
     error.hidden = true;
     try {
       const res = await api(base + '/billing/' + (upgrade ? 'checkout' : 'portal'), 'POST', {});
-      window.location.assign(res.url);
+      // The Back button can restore this page from memory with the button still busy.
+      addEventListener('pageshow', reset, { once: true });
+      location.assign(res.url);
     } catch (e) {
-      error.textContent = e.message;
+      error.replaceChildren(icon('alert'), h('span', null, e.message));
       error.hidden = false;
-      button.disabled = false;
+      reset();
+      if (document.activeElement === document.body) button.focus();
     }
-  });
-  return h('div', { class: 'billing-action' }, button, error);
+  };
+  return { button, error };
 }
 
-function billingNotice() {
+function billingNotice(u) {
   const result = parseHash().params.get('billing');
   if (result !== 'success' && result !== 'canceled') return null;
-  const message = result === 'success' ? 'Checkout complete. Your plan may take a moment to update.' : 'Checkout canceled.';
-  const notice = h('div', { class: 'callout billing-notice', role: 'status' }, message, btn('Dismiss', () => {
+  const success = result === 'success';
+  const message = !success ? 'Checkout canceled. Your plan hasn’t changed.'
+    : u.plan === 'pro' ? 'Checkout complete. This workspace is on Pro.'
+    : 'Checkout complete. Pro will be active shortly.';
+  const notice = h('div', { class: 'callout billing-notice' + (success ? ' ok' : ''), role: 'status' }, success ? icon('check') : null, h('span', null, message));
+  notice.append(h('button', { type: 'button', class: 'icon-button sm', 'aria-label': 'Dismiss', onclick: () => {
     updateHashParams({ billing: null });
     notice.remove();
-  }, 'small'));
+    view.focus({ preventScroll: true });
+  } }, icon('x')));
   return notice;
 }
 
@@ -2038,14 +2054,15 @@ async function viewUsage(seq) {
   const [u, daily] = await Promise.all([api(base), api(base + '/daily').catch(() => null)]);
   if (!current(seq)) return;
   const comped = u.plan === 'pro' && u.plan_source === 'comp';
-  sub.prepend(pill(comped ? 'Pro (comped)' : capitalize(u.plan) + ' plan', 'accent'));
+  const status = [pill(comped ? 'Pro (comped)' : capitalize(u.plan) + ' plan', u.plan === 'pro' ? 'accent' : '')];
   if (u.plan_source === 'stripe') {
-    if (u.billing?.status === 'past_due') sub.append(pill('Payment past due', 'warning'));
+    if (u.billing?.status === 'past_due') status.push(pill([icon('alert'), 'Payment past due'], 'warning'));
     if (u.billing?.cancel_at_period_end && u.billing.current_period_end)
-      sub.append('Pro ends ' + date(u.billing.current_period_end));
+      status.push(pill('Pro ends ' + date(u.billing.current_period_end), 'warning'));
   }
-  const action = billingAction(u, workspace);
-  if (action) head.append(action);
+  sub.prepend(...status);
+  const billing = billingAction(u, workspace);
+  if (billing) head.append(h('div', { class: 'page-actions' }, billing.button));
   const meters = h('div', { class: 'meters' }, storageMeter(u), opsMeter(u));
   const t = u.totals_30d || {};
   const tiles = h(
@@ -2056,7 +2073,7 @@ async function viewUsage(seq) {
     tile('Commits', num(t.commits), 'Including reverts'),
     tile('Uploaded', bytes(t.bytes_uploaded), 'Files added'),
   );
-  const nodes = [head, billingNotice(), meters, tiles, daily ? dailyCard(daily) : null, circleTable(u), agentTable(u)].filter(Boolean);
+  const nodes = [head, billing?.error, billingNotice(u), meters, tiles, daily ? dailyCard(daily) : null, circleTable(u), agentTable(u)].filter(Boolean);
   mount(seq, ...nodes);
 }
 // Daily operations (people + agents) over the rolling 30 days: one series, CSP-safe inline SVG,
