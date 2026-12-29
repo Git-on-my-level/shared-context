@@ -917,7 +917,10 @@ export async function write(
     );
     skipped = Number(row_changes_count) === 0 && (!ddl || schemaBefore === await schemaFingerprint(q, c.schema_name));
   }
-  if (skipped) await q('DELETE FROM commits WHERE id=$1', [id]);
+  if (skipped) {
+    await q('DELETE FROM commits WHERE id=$1', [id]);
+    await q("SELECT set_config('app.history_delta','',true)");
+  }
   const out = skipped ? null : await advanceHead(q, c.id, id, head_commit_id);
   if (dryRun) {
     // Surface deferred constraints just as COMMIT would, while the head and user rows are still locked.
@@ -967,6 +970,8 @@ type CommitMetadata = {
 async function insertCommit(q: Query, circleId: string, p: Principal, meta: CommitMetadata) {
   assertNoSecrets(p.agent?.label, meta.attribution);
   const id = crypto.randomUUID();
+  // Keep history accounting local until the head lock, including per-row audit writes.
+  await q("SELECT set_config('app.history_delta','0',true)");
   // A rolled-back preview can consume a temporary sequence value. advanceHead assigns the gap-free public head.
   // parent_commit_id and created_at are set when the head moves, so history order matches the chain.
   await q(
@@ -1002,7 +1007,9 @@ async function advanceHead(q: Query, circleId: string, id: string, head_commit_i
       )
     )[0],
   );
-  await q('UPDATE circles SET head_commit_id=$1 WHERE id=$2', [id, circleId]);
+  await q(`UPDATE circles SET head_commit_id=$1,
+    history_bytes=history_bytes+current_setting('app.history_delta')::bigint WHERE id=$2`, [id, circleId]);
+  await q("SELECT set_config('app.history_delta','',true)");
   recordHead(q, circleId, { head: Number(done.head), head_commit_id: id, tables_touched: done.tables_touched });
   return revertability({ ...done, head: Number(done.head) });
 }

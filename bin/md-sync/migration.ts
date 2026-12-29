@@ -113,7 +113,7 @@ async function plan(vault: Vault, store?: Store) {
     duplicate_basenames: vault.duplicate_basenames,
     retained: [...notes.retained, ...attachments.retained].map((file) => file.source_path).sort(),
     blockers: binaries.filter(({ file }) => file.size_bytes > MAX_ATTACHMENT_BYTES)
-      .map(({ file }) => ({ source_path: file.source_path, reason: 'Attachment exceeds the hub’s 25 MiB limit' })),
+      .map(({ file }) => ({ source_path: file.source_path, reason: 'Attachment exceeds 250 MiB. Your workspace plan may have a lower upload limit.' })),
   };
   return { indexed, binaries, report };
 }

@@ -81,6 +81,7 @@ export function createApp(
       throw new Problem(403, tokenRouteMessage, { code: 'use_mcp_or_token_route' });
     // A bare curl -X POST to the exchange or archive lifecycle sends no body; any body it does send must be JSON.
     const emptyPost = method === 'POST' && (
+      (/^\/api\/workspaces\/[^/]+\/billing\/checkout$/.test(path) && !c.req.header('content-type')) ||
       (path === exchangePath && !c.req.header('content-type')) ||
       (/^\/api\/circles\/[^/]+\/(archive|unarchive)$/.test(path) && !isJsonContentType(c.req.header('content-type')))
     ) && !(await c.req.text());
@@ -219,7 +220,7 @@ export function createApp(
     return staticAsset(shell, 'text/html; charset=utf-8', 'no-store');
   });
   auth(app, send);
-  app.post(webhookPath, billingWebhook);
+  app.post(webhookPath, c => billingWebhook(c, send));
   api(app, send);
   bootstrap(app);
   radarRoutes(app);

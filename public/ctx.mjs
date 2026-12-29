@@ -1289,13 +1289,54 @@ async function answer(response, id) {
 // bin/md-sync/store.ts
 import { basename as basename3 } from "node:path";
 
+// src/plans.ts
+var MAX_UPLOAD_BYTES = 262144e3;
+var plans = {
+  free: {
+    id: "free",
+    name: "Free",
+    monthly_price_usd: 0,
+    monthly_ops_limit: 1e5,
+    storage_limit_bytes: 104857600,
+    max_upload_bytes: 10485760
+  },
+  pro: {
+    id: "pro",
+    name: "Pro",
+    monthly_price_usd: 20,
+    monthly_ops_limit: 2e6,
+    storage_limit_bytes: 2147483648,
+    max_upload_bytes: 52428800,
+    stripe_lookup_key: "ctx_pro_monthly"
+  },
+  scale: {
+    id: "scale",
+    name: "Scale",
+    monthly_price_usd: 50,
+    monthly_ops_limit: 5e6,
+    storage_limit_bytes: 10737418240,
+    max_upload_bytes: 104857600,
+    stripe_lookup_key: "ctx_scale_monthly"
+  },
+  swarm: {
+    id: "swarm",
+    name: "Swarm",
+    monthly_price_usd: 200,
+    monthly_ops_limit: 2e7,
+    storage_limit_bytes: 21474836480,
+    max_upload_bytes: MAX_UPLOAD_BYTES,
+    stripe_lookup_key: "ctx_swarm_monthly"
+  }
+};
+var PAID_PLANS = [plans.pro, plans.scale, plans.swarm];
+
 // bin/md-sync/vault.ts
 import { createHash as createHash2 } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { basename as basename2, dirname as dirname2, extname, isAbsolute, join as join2, posix, resolve } from "node:path";
 var sha256 = (bytes) => createHash2("sha256").update(bytes).digest("hex");
-var MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+var MAX_ATTACHMENT_BYTES = MAX_UPLOAD_BYTES;
 function safeRelative(path) {
   return !isAbsolute(path) && !path.includes("\\") && !path.includes("\0") && !/^[a-z]:/i.test(path) && path.split("/").every((part) => part && part !== "." && part !== "..");
 }
@@ -1931,7 +1972,7 @@ async function plan(vault, store) {
     excluded: vault.excluded,
     duplicate_basenames: vault.duplicate_basenames,
     retained: [...notes.retained, ...attachments.retained].map((file) => file.source_path).sort(),
-    blockers: binaries.filter(({ file }) => file.size_bytes > MAX_ATTACHMENT_BYTES).map(({ file }) => ({ source_path: file.source_path, reason: "Attachment exceeds the hub\u2019s 25 MiB limit" }))
+    blockers: binaries.filter(({ file }) => file.size_bytes > MAX_ATTACHMENT_BYTES).map(({ file }) => ({ source_path: file.source_path, reason: "Attachment exceeds 250 MiB. Your workspace plan may have a lower upload limit." }))
   };
   return { indexed, binaries, report: report2 };
 }

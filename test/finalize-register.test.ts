@@ -135,6 +135,7 @@ test('finalize_upload stores and lists a verified sha256 and rejects a wrong one
 test('sha256 is not accepted for files above the hashing cap', async () => {
   const t = await circles();
   const docs = await t.mk('docs', 'starter');
+  t.sql.exec("UPDATE workspaces SET plan='pro'");
   const up = await docs.run('files', { action: 'request_upload', filename: 'big.csv', mime_type: 'text/csv', size_bytes: 11 * 1024 * 1024 });
   t.objects.set(up.upload_url.split('/put/')[1], 11 * 1024 * 1024);
   const res = await docs.run('files', { action: 'finalize_upload', file_id: up.file_id, sha256: 'a'.repeat(64) }, 400);

@@ -508,7 +508,7 @@ test('Pass 7 md-sync hardening: Store.pages rejects stalled cursors and Store.do
   await assert.rejects(() => stalled.index(), /pagination cursor did not advance/i);
   assert.equal(queryCalls, 2);
 
-  // 2. Store.download rejects attachments exceeding 25 MiB via Content-Length or streaming body and cancels the stream.
+  // 2. Store.download rejects attachments exceeding 250 MiB via Content-Length or streaming body and cancels the stream.
   let headerCanceled = false;
   let streamCanceled = false;
   let pulls = 0;
@@ -521,9 +521,13 @@ test('Pass 7 md-sync hardening: Store.pages rejects stalled cursors and Store.do
     fetch: fetchImpl,
   }, 'family', 'ns');
 
+  const largerStore = makeDownloadStore(async () => new Response(new Uint8Array(26 * 1024 * 1024)));
+  const larger = await largerStore.attachmentBytes({ source_path: 'large.bin', sha256: '0'.repeat(64), size_bytes: 26 * 1024 * 1024 });
+  assert.equal(larger.length, 26 * 1024 * 1024);
+
   const headerStore = makeDownloadStore(async () => new Response(
     new ReadableStream({ cancel() { headerCanceled = true; } }),
-    { status: 200, headers: { 'content-length': String(25 * 1024 * 1024 + 1) } },
+    { status: 200, headers: { 'content-length': String(250 * 1024 * 1024 + 1) } },
   ));
   await assert.rejects(
     () => headerStore.attachmentBytes({ source_path: 'big.bin', sha256: '0'.repeat(64), size_bytes: 100 }),
@@ -535,7 +539,7 @@ test('Pass 7 md-sync hardening: Store.pages rejects stalled cursors and Store.do
     new ReadableStream({
       pull(controller) {
         pulls++;
-        controller.enqueue(new Uint8Array(10 * 1024 * 1024));
+        controller.enqueue(new Uint8Array(100 * 1024 * 1024));
       },
       cancel() { streamCanceled = true; },
     }, { highWaterMark: 0 }),
@@ -546,5 +550,5 @@ test('Pass 7 md-sync hardening: Store.pages rejects stalled cursors and Store.do
     /exceeds/,
   );
   assert.equal(streamCanceled, true);
-  assert.equal(pulls, 3, 'download must stop and cancel once 25 MiB is exceeded');
+  assert.equal(pulls, 3, 'download must stop and cancel once 250 MiB is exceeded');
 });

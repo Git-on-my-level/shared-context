@@ -32,7 +32,6 @@ export interface Env extends StorageConfig, EmailEnv {
   STRIPE_SECRET_KEY?: string;
   STRIPE_WEBHOOK_SECRET?: string;
   STRIPE_PORTAL_CONFIGURATION_ID?: string;
-  STRIPE_PRO_PRICE_LOOKUP_KEY?: string;
   HEAD_CACHE?: import('./head-cache.ts').HeadCacheNamespace;
   APP_ORIGIN: string;
   SESSION_SECRET: string;

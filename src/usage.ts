@@ -1,4 +1,5 @@
 import { circleCache, USAGE_FLUSH_THRESHOLD, type Readable, type PendingUsage, type UsageBatch, type HeadCacheStub } from './head-cache.ts';
+import { getPlan, PAID_PLANS } from './plans.ts';
 import type { Ctx } from './auth.ts';
 import { hasLiveSubscription } from './billing.ts';
 import { savepoint, type Principal, type Seen, type Store, type User, type Workspace } from './model.ts';
@@ -166,7 +167,7 @@ export function scheduleUsage(c: Ctx, p?: Principal) {
   }
 }
 
-function relationSizes(db: Store, workspace: string) {
+export function relationSizes(db: Store, workspace: string) {
   // PostgreSQL aborts the transaction on a missing/unsupported catalog function.
   return savepoint(db.query, 'storage_probe', async () => {
     const rows = await db.query<{ id: string; bytes: number }>(
@@ -194,8 +195,8 @@ export async function usageReport(db: Store, w: Workspace, user: User, billingEn
     `SELECT coalesce(sum(api_calls+mcp_calls),0)::float8 AS ops FROM usage_daily
      WHERE workspace_id=$1 AND day BETWEEN $2 AND $3`, [w.id, month, today]);
   const sizes = await relationSizes(db, w.id);
-  const rows = await db.query<{circle_id: string; s3_bytes: number; linked: string | null}>(
-    `SELECT c.id AS circle_id,c.name,c.slug,m.user_id AS linked,
+  const rows = await db.query<{circle_id: string; history_bytes: number; s3_bytes: number; linked: string | null}>(
+    `SELECT c.id AS circle_id,c.name,c.slug,m.user_id AS linked,c.history_bytes::float8 AS history_bytes,
        coalesce((SELECT sum(size_bytes) FROM files WHERE circle_id=c.id AND status='ready'),0)::float8 AS s3_bytes,
        ${sums}
      FROM circles c JOIN workspace_members wm ON wm.workspace_id=c.workspace_id AND wm.user_id=$4
@@ -204,14 +205,15 @@ export async function usageReport(db: Store, w: Workspace, user: User, billingEn
        AND d.day BETWEEN $2 AND $3
      WHERE c.workspace_id=$1 GROUP BY c.id,c.name,c.slug,m.user_id ORDER BY c.slug`,
     [...window, user.id]);
-  let postgres_bytes = 0, s3_bytes = 0;
+  let postgres_bytes = 0, history_bytes = 0, s3_bytes = 0;
   const by_circle = [];
   for (const { linked, ...row } of rows) {
     const bytes = sizes.get(row.circle_id) ?? 0;
     postgres_bytes += bytes;
+    history_bytes += row.history_bytes;
     s3_bytes += row.s3_bytes;
     if (w.role !== 'member' || linked)
-      by_circle.push({ ...row, postgres_bytes: bytes, storage_bytes: bytes + row.s3_bytes });
+      by_circle.push({ ...row, postgres_bytes: bytes, storage_bytes: bytes + row.history_bytes + row.s3_bytes });
   }
   const by_agent = await db.query(
     `SELECT u.email,d.token_id,d.agent_label,${sums},max(d.day)::text AS last_active_day
@@ -227,6 +229,8 @@ export async function usageReport(db: Store, w: Workspace, user: User, billingEn
     plan_source: w.plan_source,
     billing: {
       enabled: billingEnabled,
+      plans: PAID_PLANS.map(({ id, name, monthly_price_usd, monthly_ops_limit, storage_limit_bytes, max_upload_bytes }) =>
+        ({ id, name, monthly_price_usd, monthly_ops_limit, storage_limit_bytes, max_upload_bytes })),
       can_manage: w.role === 'owner' || w.role === 'admin',
       status: w.stripe_subscription_status,
       current_period_end: w.stripe_current_period_end,
@@ -235,7 +239,8 @@ export async function usageReport(db: Store, w: Workspace, user: User, billingEn
       has_live_subscription: hasLiveSubscription(w.stripe_subscription_status, w.has_stripe_subscription),
     },
     plan: w.plan, storage_limit_bytes: w.storage_limit_bytes, monthly_ops_limit: w.monthly_ops_limit,
-    postgres_bytes, s3_bytes, storage_bytes: postgres_bytes + s3_bytes, totals_30d,
+    max_upload_bytes: getPlan(w.plan).max_upload_bytes,
+    postgres_bytes, history_bytes, s3_bytes, storage_bytes: postgres_bytes + history_bytes + s3_bytes, totals_30d,
     monthly_ops: monthly.ops, by_circle, by_agent,
   };
 }

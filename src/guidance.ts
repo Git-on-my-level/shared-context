@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-29.5',
+    date: '2026-12-29',
+    title: 'Upload limits and history storage',
+    summary: 'Usage includes history_bytes and max_upload_bytes. Storage includes commit history. File uploads enforce 10 MiB on Free, 50 MiB on Pro, 100 MiB on Scale and 250 MiB on Swarm. Circle writers can also request and finalize uploads via POST /api/circles/:slug/files.',
+  },
+  {
     version: '2026-12-29.4',
     date: '2026-12-29',
     title: 'Cached polling',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-28',
     title: 'Workspace guidance priority',
     summary: 'Discover summaries limit tables and shorten circle details before omitting workspace guidance to fit the response budget.',
-  },
-  {
-    version: '2026-12-28.4',
-    date: '2026-12-28',
-    title: 'Workspace guidance in discover',
-    summary: 'Discover includes guidance for workspace tokens even when all circles are archived. Oversized responses can omit workspace notes with truncated: true. Filter by circle to read one workspace’s note. Saving guidance trims surrounding whitespace and clears blank notes.',
   },
 ] as const;
 

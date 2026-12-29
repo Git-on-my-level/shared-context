@@ -41,17 +41,22 @@ async function billing() {
   const account = () => f.sql.prepare('SELECT * FROM workspaces WHERE id=?').get(ws.id)!;
   const usage = () => f.a(base + '/usage');
   const post = (action: string, status = 200) => f.a(base + '/billing/' + action, 'POST', {}, status);
-  const calls: { path: string; form: URLSearchParams }[] = [];
+  const statements = f.calls;
+  const calls: { path: string; form: URLSearchParams; lookup: string | null }[] = [];
   f.stripe.reply = async (url, init) => {
     assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer test-key');
     const form = new URLSearchParams(String(init?.body ?? ''));
-    calls.push({ path: url.pathname, form });
+    calls.push({ path: url.pathname, form, lookup: url.searchParams.get('lookup_keys[]') });
     if (url.pathname === '/v1/prices') {
       assert.equal(init?.method, 'GET');
-      assert.equal(url.searchParams.get('lookup_keys[]'), f.env.STRIPE_PRO_PRICE_LOOKUP_KEY || 'ctx_pro_monthly');
       assert.equal(url.searchParams.get('active'), 'true');
       assert.equal(url.searchParams.get('limit'), '1');
       return Response.json({ data: [{ id: 'price_from_lookup' }] });
+    }
+    if (url.pathname.startsWith('/v1/subscriptions/')) {
+      assert.equal(url.searchParams.get('expand[]'), 'items.data.price');
+      assert.equal(statements.at(-1), 'COMMIT', 'Stripe lookup must run outside a transaction');
+      return Response.json(sub);
     }
     assert.equal(init?.method, 'POST');
     if (url.pathname === '/v1/customers') return Response.json({ id: 'cus_test' });
@@ -59,8 +64,9 @@ async function billing() {
     return Response.json({ url: 'https://stripe.test' + url.pathname });
   };
   const metadata = { app: 'shared-context', workspace_id: ws.id };
-  const sub = { metadata, id: 'sub_test', customer: 'cus_test', status: 'active' };
-  const checkout = { metadata, mode: 'subscription', payment_status: 'paid',
+  const sub = { metadata, id: 'sub_test', customer: 'cus_test', status: 'active',
+    items: { data: [{ price: { lookup_key: 'ctx_pro_monthly' } }] } };
+  const checkout = { metadata, mode: 'subscription', status: 'complete', payment_status: 'paid',
     subscription: { id: sub.id }, customer: { id: sub.customer } };
   async function event(type: string, object: object, id: string = crypto.randomUUID()) {
     const body = JSON.stringify({ type, id, data: { object } }, null, 2) + '\n';
@@ -108,7 +114,8 @@ test('checkout resolves the price each time and persists a reusable customer bef
   const f = await billing();
   assert.deepEqual(await f.post('portal', 400), { error: 'No Stripe billing account for this workspace' });
   assert.deepEqual(await f.post('checkout'), { url: 'https://stripe.test/v1/checkout/sessions' });
-  const [, customer, session] = f.calls;
+  const [price, customer, session] = f.calls;
+  assert.equal(price.lookup, 'ctx_pro_monthly');
   assert.deepEqual(Object.fromEntries(customer.form), {
     email: f.user.email, name: f.ws.name, 'metadata[app]': 'shared-context',
     'metadata[workspace_id]': f.ws.id, 'metadata[workspace_slug]': f.ws.slug,
@@ -118,10 +125,10 @@ test('checkout resolves the price each time and persists a reusable customer bef
     mode: 'subscription', customer: 'cus_test', 'line_items[0][price]': 'price_from_lookup',
     'line_items[0][quantity]': '1', client_reference_id: f.ws.id, 'metadata[app]': 'shared-context',
     'metadata[workspace_id]': f.ws.id, 'subscription_data[metadata][app]': 'shared-context',
+    'metadata[plan]': 'pro', 'subscription_data[metadata][plan]': 'pro',
     'subscription_data[metadata][workspace_id]': f.ws.id, allow_promotion_codes: 'true',
     success_url: url + '?billing=success', cancel_url: url + '?billing=canceled',
   });
-  f.env.STRIPE_PRO_PRICE_LOOKUP_KEY = 'custom_monthly';
   await f.post('checkout');
   assert.equal(f.calls.filter(c => c.path === '/v1/customers').length, 1);
   f.env.STRIPE_PORTAL_CONFIGURATION_ID = 'portal_config';
@@ -236,6 +243,17 @@ test('checkout stores references, upgrades only after payment and deduplicates a
   assert.equal(f.account().plan, 'free');
 });
 
+test('invoice status follows the current subscription even when a failed payment arrives late', async () => {
+  const f = await billing();
+  f.sub.items.data[0].price.lookup_key = 'ctx_scale_monthly';
+  await f.event('checkout.session.completed', f.checkout);
+  assert.equal(f.account().plan, 'scale');
+  assert.equal(f.account().stripe_subscription_status, 'active');
+  await f.event('invoice.payment_failed', { subscription: f.sub.id, status: 'open' });
+  assert.equal(f.account().plan, 'scale');
+  assert.equal(f.account().stripe_subscription_status, 'active');
+});
+
 test('a fresh incomplete subscription stays on Free with a live billing account', async () => {
   const f = await billing();
   assert.equal((await f.usage()).billing.has_live_subscription, false);
@@ -270,7 +288,7 @@ test('subscription transitions update advisory limits and preserve stored data',
   await f.commit('CREATE TABLE records(id int primary key); INSERT INTO records VALUES(42)');
   const end = 1800000000;
   for (const status of ['active', 'trialing', 'past_due', 'incomplete', 'unpaid', 'paused', 'canceled', 'incomplete_expired']) {
-    const pro = ['active', 'trialing', 'past_due', 'incomplete'].includes(status);
+    const pro = ['active', 'trialing'].includes(status);
     const plan = getPlan(pro ? 'pro' : 'free');
     await f.event(status === 'active' ? 'customer.subscription.created' : 'customer.subscription.updated', {
       ...f.sub, status, cancel_at_period_end: true, items: { data: [{ current_period_end: end }] },
@@ -280,9 +298,10 @@ test('subscription transitions update advisory limits and preserve stored data',
     assert.equal(report.plan_source, pro ? 'stripe' : 'default');
     assert.equal(report.monthly_ops_limit, plan.monthly_ops_limit);
     assert.equal(report.storage_limit_bytes, plan.storage_limit_bytes);
-    assert.deepEqual(report.billing, { enabled: true, can_manage: true, status, has_customer: true,
+    assert.deepEqual(report.billing.plans.map((p: { id: string }) => p.id), ['pro', 'scale', 'swarm']);
+    assert.deepEqual(report.billing, { plans: report.billing.plans, enabled: true, can_manage: true, status, has_customer: true,
       has_live_subscription: !['canceled', 'incomplete_expired'].includes(status),
-      current_period_end: new Date(end * 1000).toISOString(), cancel_at_period_end: pro });
+      current_period_end: new Date(end * 1000).toISOString(), cancel_at_period_end: pro || status === 'incomplete' });
   }
   const result = await f.run('query', { sql: 'SELECT id FROM records' });
   assert.deepEqual(result.rows, [{ id: 42 }]);
@@ -308,9 +327,11 @@ test('stale subscriptions cannot downgrade active Pro and invoices match by meta
     { subscription: f.sub.id },
   ]) {
     await f.event('customer.subscription.updated', f.sub);
-    await f.event('invoice.payment_failed', invoice);
+    f.sub.status = 'past_due';
+    await f.event('invoice.payment_failed', { ...invoice, status: 'open' });
+    f.sub.status = 'active';
     assert.equal(f.account().stripe_subscription_status, 'past_due');
-    assert.equal(f.account().plan, 'pro');
+    assert.equal(f.account().plan, 'free');
   }
   await f.event('customer.subscription.deleted', { id: f.sub.id });
   assert.equal(f.account().stripe_subscription_id, f.sub.id);
@@ -360,4 +381,45 @@ test('migration 021 backfills only the designated Pro workspace and preserves la
   } finally {
     await pg.close();
   }
+});
+
+test('checkout selects paid tiers and rejects invalid plans before calling Stripe', async () => {
+  const f = await billing();
+  const path = f.base + '/billing/checkout';
+  for (const plan of ['free', 'unknown', null, 1]) await f.a(path, 'POST', { plan }, 400);
+  assert.equal(f.calls.length, 0);
+  for (const plan of ['scale', 'swarm']) {
+    await f.a(path, 'POST', { plan });
+    assert.equal(f.calls.filter(c => c.path === '/v1/prices').at(-1)!.lookup, 'ctx_' + plan + '_monthly');
+    const form = f.calls.at(-1)!.form;
+    assert.equal(form.get('metadata[plan]'), plan);
+    assert.equal(form.get('subscription_data[metadata][plan]'), plan);
+  }
+});
+
+test('subscription prices override metadata and unknown prices preserve paid limits', async () => {
+  const f = await billing();
+  const update = (key: string) => f.event('customer.subscription.updated', {
+    ...f.sub, metadata: { ...f.metadata, plan: 'pro' }, items: { data: [{ price: { lookup_key: key } }] },
+  });
+  for (const tier of ['swarm', 'scale', 'pro', 'scale']) {
+    const plan = getPlan(tier);
+    await update('ctx_' + tier + '_monthly');
+    const report = await f.usage();
+    assert.equal(report.plan, tier);
+    assert.equal(report.monthly_ops_limit, plan.monthly_ops_limit);
+    assert.equal(report.storage_limit_bytes, plan.storage_limit_bytes);
+    assert.equal(report.max_upload_bytes, plan.max_upload_bytes);
+  }
+  const paid = f.account();
+  await update('unknown_price');
+  assert.deepEqual(f.account(), paid);
+  f.sub.status = 'past_due';
+  await f.event('invoice.payment_failed', { subscription: f.sub.id, status: 'open' });
+  assert.equal(f.account().plan, 'free');
+  f.sub.status = 'active';
+  await f.event('invoice.paid', { subscription: f.sub.id, status: 'paid' });
+  assert.equal(f.account().stripe_subscription_status, 'active');
+  assert.equal(f.account().plan, 'pro');
+  assert.equal(f.calls.at(-1)!.path, '/v1/subscriptions/' + f.sub.id);
 });

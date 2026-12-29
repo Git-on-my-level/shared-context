@@ -144,5 +144,24 @@ BEGIN
   END IF;
 END $$;
 RESET ROLE;
+SET LOCAL search_path=public;
+\ir ../migrations/021_subscriptions_billing.sql
+\ir ../migrations/023_billing_tiers_and_history_storage.sql
+DO $$
+BEGIN
+  IF (SELECT sum(history_bytes) FROM circles) <>
+     (SELECT sum(pg_column_size(t)) FROM commits t) + (SELECT sum(pg_column_size(t)) FROM commit_changes t) THEN
+    RAISE EXCEPTION 'Incorrect history backfill';
+  END IF;
+END $$;
+UPDATE commits SET message = message || ' (edited)';
+DELETE FROM commit_changes WHERE id = (SELECT min(id) FROM commit_changes);
+DO $$
+BEGIN
+  IF (SELECT sum(history_bytes) FROM circles) <>
+     (SELECT sum(pg_column_size(t)) FROM commits t) + (SELECT sum(pg_column_size(t)) FROM commit_changes t) THEN
+    RAISE EXCEPTION 'Incorrect incremental history accounting';
+  END IF;
+END $$;
 ROLLBACK;
 \echo 'PostgreSQL 18 smoke checks passed and rolled back.'

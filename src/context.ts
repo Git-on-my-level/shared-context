@@ -34,6 +34,7 @@ import {
   type query,
   type commit,
 } from './model.ts';
+import { getPlan } from './plans.ts';
 import { fileKey, gone, HASH_MAX_BYTES, ttl, type Storage } from './s3.ts';
 import { filesColumns, filesColumnsBySchema, freshness, registeredIds, registerSql, sweepExpiredPendingFiles } from './files.ts';
 import { listTrash, lockSchema, purgeExpiredTrash } from './schema-refactor.ts';
@@ -406,10 +407,19 @@ export async function context(
     await committed(c, done);
     return { registered: true as const, commit_id: done.commit_id, head: done.head, ...notes };
   }
+  async function checkUploadSize(c: Circle, size: number) {
+    const [workspace] = await q<{ plan: string }>('SELECT plan FROM workspaces WHERE id=$1', [c.workspace_id]);
+    const plan = getPlan(workspace.plan);
+    if (size > plan.max_upload_bytes)
+      throw new Problem(413, `File size exceeds the ${plan.max_upload_bytes / 1048576} MiB per-file upload limit on the ${plan.name} plan`,
+        { code: 'file_too_large' });
+  }
+
   async function files(input: FileAction) {
     if (input.action === 'request_upload') {
       const c = select(input.circle, true);
       assertNoSecrets(input.filename);
+      await checkUploadSize(c, input.size_bytes);
       await lockActiveCircle(q, c.id);
       const id = crypto.randomUUID();
       const { filename, mime_type, size_bytes } = input;
@@ -506,6 +516,7 @@ export async function context(
       return { ...tagged, status: 'ready', sha256: f.sha256, ...again };
     }
     check(f.status === 'pending', 409, 'Already finalized');
+    await checkUploadSize(c, f.size_bytes);
     const seen = await s3.verify(s3_key, f);
     if (!seen.ok)
       throw new Problem(409, 'Upload missing or metadata mismatch', {

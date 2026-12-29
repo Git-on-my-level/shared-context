@@ -1,4 +1,5 @@
 import { membershipChanged } from './head-cache.ts';
+import { getPlan } from './plans.ts';
 import { Problem, check, found, personName, slug, workspaceGuidance, type Principal, type Store, type User, type Workspace } from './model.ts';
 import { assertNoSecrets } from './secret-guard.ts';
 
@@ -103,8 +104,9 @@ export async function createWorkspace(db: Store, user: User, name: string, key?:
   membershipChanged(db.query, user.id);
   const id = crypto.randomUUID();
   const handle = await freeSlug(db, 'workspaces', key ?? makeSlug(name, 'workspace-' + id.slice(0, 8)), !!key);
-  await db.query('INSERT INTO workspaces(id,slug,name,created_by) VALUES($1,$2,$3,$4)',
-    [id, handle, name, user.id]);
+  const free = getPlan('free');
+  await db.query(`INSERT INTO workspaces(id,slug,name,created_by,monthly_ops_limit,storage_limit_bytes)
+    VALUES($1,$2,$3,$4,$5,$6)`, [id, handle, name, user.id, free.monthly_ops_limit, free.storage_limit_bytes]);
   await db.query(
     "INSERT INTO workspace_members(workspace_id,email,user_id,role,invited_by) VALUES($1,$2,$3,'owner',$3)",
     [id, user.email, user.id],

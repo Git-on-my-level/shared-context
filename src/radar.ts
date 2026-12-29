@@ -1,6 +1,6 @@
 import type { Hono } from 'hono';
 import { human, type Bindings, type Ctx } from './auth.ts';
-import { scheduleUsage } from './usage.ts';
+import { relationSizes, scheduleUsage } from './usage.ts';
 import { workspace } from './workspaces.ts';
 import { circleKey, found, resolveCircle, savepoint, slug, type Principal, type Store } from './model.ts';
 import { identifier as quote } from './schema-refactor.ts';
@@ -26,6 +26,7 @@ type CircleRow = {
   created_at: string;
   role: string | null;
   members_count: number;
+  history_bytes: number;
 };
 type CatalogRow = {
   schema_name: string;
@@ -163,7 +164,7 @@ async function radar(db: Store, scope: RadarScope) {
   const recent = new Date(now - RECENT_DAYS * DAY).toISOString();
   const month = new Date(now - TREND_DAYS * DAY).toISOString();
   const circles = await db.query<CircleRow>(
-    `SELECT c.id,c.slug,c.name,c.schema_name,c.allow_agent_ddl,c.created_at,m.role,
+    `SELECT c.id,c.slug,c.name,c.schema_name,c.allow_agent_ddl,c.created_at,m.role,c.history_bytes::float8 AS history_bytes,
        (SELECT count(*)::int FROM circle_members WHERE circle_id=c.id) members_count
      FROM circles c JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$1
      LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=w.user_id
@@ -178,6 +179,7 @@ async function radar(db: Store, scope: RadarScope) {
 
   if (ids.length) await db.query("SET LOCAL statement_timeout = '3000ms'");
   const tables = ids.length ? await catalog(db, circles.map((c) => c.schema_name)) : [];
+  const sizes = ids.length && scope.workspaceId ? await relationSizes(db, scope.workspaceId) : undefined;
   const commitStats = ids.length
     ? await db.query<Record<string, unknown>>(
         `SELECT circle_id,count(*)::float8 AS commits_total,max(created_at) AS last_commit_at,
@@ -302,7 +304,7 @@ async function radar(db: Store, scope: RadarScope) {
       };
     });
     const real = detail.filter((t) => t.kind === 'table');
-    const postgres = real.reduce((s, t) => s + t.bytes, 0);
+    const postgres = sizes?.get(c.id) ?? real.reduce((s, t) => s + t.bytes, 0);
     const reviewed = real.filter((t) => t.review);
     return {
       id: c.id,
@@ -313,7 +315,8 @@ async function radar(db: Store, scope: RadarScope) {
       allow_agent_ddl: !!c.allow_agent_ddl,
       members_count: n(c.members_count),
       created_at: iso(c.created_at),
-      bytes: postgres + fileBytes,
+      bytes: postgres + n(c.history_bytes) + fileBytes,
+      history_bytes: n(c.history_bytes),
       postgres_bytes: postgres,
       s3_bytes: fileBytes,
       rows: real.reduce((s, t) => s + (t.rows ?? 0), 0),
@@ -352,7 +355,7 @@ async function radar(db: Store, scope: RadarScope) {
   const result: Awaited<ReturnType<typeof build>>[] = [];
   for (const c of circles) result.push(await build(c));
   result.sort((a, b) => b.bytes - a.bytes || a.slug.localeCompare(b.slug));
-  const sum = (k: 'bytes' | 'postgres_bytes' | 's3_bytes' | 'rows' | 'tables_count' | 'commits_7d' | 'commits_30d' | 'rows_written_7d' | 'rows_written_30d') =>
+  const sum = (k: 'bytes' | 'postgres_bytes' | 'history_bytes' | 's3_bytes' | 'rows' | 'tables_count' | 'commits_7d' | 'commits_30d' | 'rows_written_7d' | 'rows_written_30d') =>
     result.reduce((s, c) => s + c[k], 0);
   const names = new Map(circles.map((c) => [c.id, c]));
   return {
@@ -362,6 +365,7 @@ async function radar(db: Store, scope: RadarScope) {
       circles: result.length,
       bytes: sum('bytes'),
       postgres_bytes: sum('postgres_bytes'),
+      history_bytes: sum('history_bytes'),
       s3_bytes: sum('s3_bytes'),
       rows: sum('rows'),
       tables: sum('tables_count'),

@@ -73,7 +73,8 @@ test('radar reports footprint, row counts, staleness, momentum and pulse per cir
   assert.equal(n.rows, 3);
   assert.equal(n.postgres_bytes, size(3) + 2 * size(0));
   assert.equal(n.s3_bytes, file.size_bytes);
-  assert.equal(n.bytes, n.postgres_bytes + file.size_bytes);
+  assert.ok(n.history_bytes > 0);
+  assert.equal(n.bytes, n.postgres_bytes + n.history_bytes + file.size_bytes);
   assert.deepEqual(n.files, { count: 1, bytes: file.size_bytes, kinds: [{ kind: 'images', count: 1, bytes: file.size_bytes }] });
   assert.equal(n.tables[0].name, 'items', 'largest table first');
 
@@ -114,6 +115,7 @@ test('radar reports footprint, row counts, staleness, momentum and pulse per cir
 
   assert.equal(r.totals.circles, 2);
   assert.equal(r.totals.bytes, n.bytes + old.bytes);
+  assert.equal(r.totals.history_bytes, n.history_bytes + old.history_bytes);
   assert.equal(r.totals.rows, 5);
   assert.equal(r.totals.files, 1);
   assert.equal(r.totals.stale_rows, 1);
