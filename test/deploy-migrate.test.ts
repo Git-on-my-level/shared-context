@@ -118,6 +118,15 @@ test('migration 022 upgrades existing stamps and shares a directory guard', asyn
       CREATE TABLE directory (id text PRIMARY KEY, tokens text[]);
       CREATE TABLE posts (id text PRIMARY KEY, actor text, author text);
       CREATE TABLE replies (id text PRIMARY KEY, actor text, author text);
+      CREATE TABLE archived (id text PRIMARY KEY, actor text, author text);
+      CREATE TRIGGER old_stamp BEFORE INSERT ON archived FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','author','missing','id','tokens');
+      ALTER TABLE archived RENAME TO __sc_trash_archived;
+      CREATE TRIGGER broken BEFORE INSERT ON __sc_trash_archived FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','author','directory','id','tokens');
+      CREATE TABLE renamed (id text PRIMARY KEY, actor text, author text);
+      CREATE TRIGGER stale BEFORE INSERT ON renamed FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','author','missing','id','tokens');
       CREATE TRIGGER binding_guard_1 AFTER INSERT ON directory FOR EACH ROW
         EXECUTE FUNCTION public.sc_tpl_handoff('posts','id','id','id','handoff','id','author');
       CREATE TRIGGER stamp BEFORE INSERT ON posts FOR EACH ROW
@@ -125,7 +134,11 @@ test('migration 022 upgrades existing stamps and shares a directory guard', asyn
       CREATE TRIGGER stamp BEFORE INSERT ON replies FOR EACH ROW
         EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','author','directory','id','tokens');
     `);
-    await pg.exec('BEGIN; ' + migrations.find(m => m.number === 21)!.sql + '; COMMIT;');
+    const migrate = () => pg.exec('BEGIN; ' + migrations.find(m => m.number === 21)!.sql + '; COMMIT;');
+    await migrate();
+    await migrate();
+    const skipped = await pg.query("SELECT tgname FROM pg_trigger WHERE tgname IN ('broken','old_stamp','stale') AND tgtype=7");
+    assert.equal(skipped.rows.length, 3);
     const { rows } = await pg.query<{ tgname: string; definition: string }>(`SELECT tgname, pg_get_triggerdef(oid) AS definition FROM pg_trigger
       WHERE tgrelid IN ('directory'::regclass, 'posts'::regclass, 'replies'::regclass) ORDER BY tgname`);
     assert.equal(rows.length, 4);

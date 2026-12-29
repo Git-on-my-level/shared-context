@@ -6,7 +6,7 @@ const qualified = (schema: string, name: string) => identifier(schema) + '.' + i
 const shared = 'shared_context_sql_exec';
 
 type Undo =
-  | (Refactor & { relationId?: string; columnId?: number })
+  | (Refactor & { relationId?: string; columnId?: number; restoreGuard?: string })
   | { kind: 'drop_trigger'; name: string; ifExists: false; relationId: string; expected: Trigger; createdGuard?: string }
   | { kind: 'restore_trash'; id: string }
   | { kind: 'set_not_null'; column: string; relationId: string; columnId: number }
@@ -242,17 +242,21 @@ export async function lockSchema(q: Query, circleId: string, sharedLock = false)
 
 // Read only platform triggers. The catalog definition is parsed back through the
 // same grammar before it can enter history or be replayed.
-async function templateTriggers(q: Query, schema: string) {
-  const rows = await q<{ table_name: string; definition: string }>(
-    `SELECT t.relname AS table_name,pg_get_triggerdef(g.oid) AS definition
+async function templateTriggers(q: Query, schema: string, authorshipOnly = false) {
+  const rows = await q<{ table_name: string; definition: string; insert_only: boolean }>(
+    `SELECT t.relname AS table_name,pg_get_triggerdef(g.oid) AS definition,g.tgtype=7 AS insert_only
      FROM pg_trigger g JOIN pg_class t ON t.oid=g.tgrelid JOIN pg_namespace n ON n.oid=t.relnamespace
      JOIN pg_proc f ON f.oid=g.tgfoid
-     WHERE n.nspname=$1 AND f.pronamespace='public'::regnamespace AND left(f.proname,7)='sc_tpl_'`, [schema],
+     WHERE n.nspname=$1 AND f.pronamespace='public'::regnamespace AND left(f.proname,7)='sc_tpl_'
+       AND (NOT $2::boolean OR f.proname IN ('sc_tpl_stamp_actor','sc_tpl_guard_binding'))`, [schema, authorshipOnly],
   );
-  return rows.map(({ table_name, definition }) => {
+  return rows.filter(row => !isTrashName(row.table_name)).map(({ table_name, definition, insert_only }) => {
     const sql = definition.replace(/"([a-z_][a-z0-9_]*)"/g, '$1').replace('INSERT OR DELETE OR UPDATE', 'INSERT OR UPDATE OR DELETE').replace(' ON ' + schema + '.', ' ON ').replace(' FUNCTION public.', ' FUNCTION ');
     const op = guardCommit(sql)[0].refactor;
     check(op?.kind === 'create_trigger', 409, 'Unexpected template trigger definition');
+    // The SQL guard normalizes legacy input. Keep the actual catalog events for repair.
+    if (op.trigger.fn === 'sc_tpl_stamp_actor' && insert_only)
+      op.trigger.events = 'before insert';
     return { table: table_name, trigger: op.trigger };
   });
 }
@@ -262,6 +266,15 @@ function triggerColumns(table: string, { fn, args: a }: Trigger): [string, strin
   if (fn === 'sc_tpl_guard_binding') return [[table, a]];
   if (fn === 'sc_tpl_handoff') return [[table, [a[2], a[3], a[5]]], [a[0], [a[1], a[6]]]];
   return [[table, [a[2], a[4], a[6], a[7]]], [a[0], [a[1], a[3], a[5]]]];
+}
+
+async function missingTriggerDependency(q: Query, schema: string, table: string, trigger: Trigger) {
+  for (const [relationName, names] of triggerColumns(table, trigger)) {
+    const rel = await relation(q, schema, relationName);
+    if (rel?.kind !== 'r') return 'Trigger requires a table named ' + relationName;
+    const cols = await columns(q, schema, relationName);
+    if (!names.every(n => cols.some(col => col.name === n))) return 'Missing trigger column on ' + relationName;
+  }
 }
 
 function guardsStamp(table: string, guard: Trigger, stamp: Trigger) {
@@ -274,6 +287,50 @@ async function installTrigger(q: Query, target: string, { name, events, fn, args
   // PostgreSQL checks EXECUTE at installation, then fires as the invoking role.
   const literals = args.map(arg => "'" + arg + "'").join(',');
   await q(`CREATE TRIGGER ${name} ${events} ON ${target} FOR EACH ROW EXECUTE FUNCTION public.${fn}(${literals})`);
+}
+
+type InstalledTrigger = { table: string; trigger: Trigger };
+
+function bindingGuard(triggers: InstalledTrigger[], stamp: Trigger) {
+  return triggers.find(t => guardsStamp(t.table, t.trigger, stamp));
+}
+
+async function installGuard(q: Query, schema: string, triggers: InstalledTrigger[], stamp: Trigger, restoreName?: string) {
+  const table = stamp.args[2];
+  const names = new Set(triggers.filter(t => t.table === table).map(t => t.trigger.name));
+  let suffix = 1;
+  while (names.has('binding_guard_' + suffix)) suffix++;
+  const name = restoreName ?? 'binding_guard_' + suffix;
+  check(!names.has(name), 409, 'Binding guard name is already in use: ' + name);
+  const trigger = {
+    name, events: 'before insert or update or delete',
+    fn: 'sc_tpl_guard_binding', args: stamp.args.slice(3),
+  };
+  await installTrigger(q, qualified(schema, table), trigger);
+  triggers.push({ table, trigger });
+  return name;
+}
+
+// An older Worker can still install a stamp after migration 021. Only take
+// the exclusive schema lock on the repair path, then recheck under that lock.
+export async function reconcileStamps(q: Query, c: Circle) {
+  const pending = (triggers: InstalledTrigger[]) => triggers.filter(({ trigger }) =>
+    trigger.fn === 'sc_tpl_stamp_actor' && (trigger.events === 'before insert' || !bindingGuard(triggers, trigger)));
+  if (!pending(await templateTriggers(q, c.schema_name, true)).length) return;
+  await lockSchema(q, c.id);
+  // Include other template triggers when choosing a free guard name.
+  const triggers = await templateTriggers(q, c.schema_name);
+  for (const { table, trigger } of pending(triggers)) {
+    // Migration 021 skips stale references. Leave those alone until an admin
+    // removes the broken stamp, so unrelated writes can still proceed.
+    if (await missingTriggerDependency(q, c.schema_name, table, trigger)) continue;
+    if (trigger.events === 'before insert') {
+      const target = qualified(c.schema_name, table);
+      await q(`DROP TRIGGER ${identifier(trigger.name)} ON ${target}`);
+      await installTrigger(q, target, { ...trigger, events: 'before insert or update' });
+    }
+    if (!bindingGuard(triggers, trigger)) await installGuard(q, c.schema_name, triggers, trigger);
+  }
 }
 
 async function applyTrigger(q: Query, schema: string, table: string, op: Extract<Undo, { kind: 'create_trigger' | 'drop_trigger' }>) {
@@ -292,38 +349,25 @@ async function applyTrigger(q: Query, schema: string, table: string, op: Extract
         (op.expected.fn === 'sc_tpl_stamp_actor' && op.expected.events === 'before insert')) &&
         existing.trigger.args.join(',') === op.expected.args.join(','), 409, 'Trigger has changed since this commit');
     await q(`DROP TRIGGER ${identifier(name)} ON ${target}`);
-    // Undo the companion installed by this creation, unless another stamp now uses it.
-    // Migration 022 supplied the companion for legacy insert-only history.
-    if ('expected' in op && (op.createdGuard || op.expected.events === 'before insert')) {
-      const guard = triggers.find(t => guardsStamp(t.table, t.trigger, existing.trigger) &&
-        (!op.createdGuard || t.trigger.name === op.createdGuard));
-      if (guard && !triggers.some(t => t !== existing && guardsStamp(guard.table, guard.trigger, t.trigger)))
-        await q(`DROP TRIGGER ${identifier(guard.trigger.name)} ON ${qualified(schema, guard.table)}`);
+    const guard = bindingGuard(triggers, existing.trigger);
+    let restoreGuard: string | undefined;
+    if (guard && !triggers.some(t => t !== existing && guardsStamp(guard.table, guard.trigger, t.trigger))) {
+      restoreGuard = guard.trigger.name;
+      await q(`DROP TRIGGER ${identifier(restoreGuard)} ON ${qualified(schema, guard.table)}`);
     }
-    return { table, undo: { kind: 'create_trigger' as const, trigger: existing.trigger } };
+    return { table, undo: { kind: 'create_trigger' as const, trigger: existing.trigger, restoreGuard } };
   }
-  const { fn, args } = op.trigger;
+  const { fn } = op.trigger;
   // History from migration 020 can still contain an insert-only definition.
   const events = fn === 'sc_tpl_stamp_actor' ? 'before insert or update' : op.trigger.events;
   check(!existing, 409, 'Trigger already exists: ' + name);
-  for (const [relationName, names] of triggerColumns(table, op.trigger)) {
-    const rel = await relation(q, schema, relationName);
-    check(rel?.kind === 'r', 400, 'Trigger requires a table named ' + relationName);
-    const cols = await columns(q, schema, relationName);
-    check(names.every(n => cols.some(col => col.name === n)), 400, 'Missing trigger column on ' + relationName);
-  }
+  const missing = await missingTriggerDependency(q, schema, table, op.trigger);
+  if (missing) throw new Problem(400, missing);
   let createdGuard: string | undefined;
-  if (fn === 'sc_tpl_stamp_actor' && !triggers.some(t => guardsStamp(t.table, t.trigger, op.trigger))) {
-    const directory = args[2];
-    const names = new Set(triggers.filter(t => t.table === directory).map(t => t.trigger.name));
-    if (table === directory) names.add(name);
-    let suffix = 1;
-    while (names.has('binding_guard_' + suffix)) suffix++;
-    createdGuard = 'binding_guard_' + suffix;
-    await installTrigger(q, qualified(schema, directory), {
-      name: createdGuard, events: 'before insert or update or delete',
-      fn: 'sc_tpl_guard_binding', args: args.slice(3),
-    });
+  if (fn === 'sc_tpl_stamp_actor' && !bindingGuard(triggers, op.trigger)) {
+    // Reserve the stamp name when both triggers live on the same table.
+    triggers.push({ table, trigger: op.trigger });
+    createdGuard = await installGuard(q, schema, triggers, op.trigger, op.restoreGuard);
   }
   const trigger = { ...op.trigger, events };
   await installTrigger(q, target, trigger);

@@ -257,6 +257,10 @@ test('only fixed row triggers and literal actor settings pass the guard', async 
   assert.throws(() => guardCommit('ALTER TABLE posts DISABLE TRIGGER stamp'), { status: 400 });
   assert.throws(() => guardQuery("SELECT current_setting('app.circle_admin')"), { status: 400 });
   assert.throws(() => guardCommit("UPDATE posts SET stamp=set_config('app.circle_admin','yes',true)"), { status: 400 });
+  for (const key of ['app.replaying', 'app.replay_table']) {
+    assert.throws(() => guardCommit(`UPDATE posts SET stamp=pg_catalog.set_config('${key}','yes',true)`), { status: 400 });
+    assert.throws(() => guardCommit(`SET LOCAL ${key} = 'yes'`), { status: 400 });
+  }
   guardCommit('DROP TRIGGER IF EXISTS stamp ON posts');
   for (const sql of [
     create.replace('BEFORE', 'AFTER'), create.replace('INSERT OR UPDATE', 'UPDATE'),

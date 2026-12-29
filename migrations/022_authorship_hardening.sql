@@ -16,6 +16,12 @@ BEGIN
     RAISE EXCEPTION 'Invalid actor trigger';
   END IF;
   IF TG_OP = 'UPDATE' THEN
+    -- Only the gateway's direct inverse UPDATE can restore an old audited value.
+    IF current_setting('app.replaying', true) = 'yes'
+       AND current_setting('app.replay_table', true) = TG_TABLE_NAME
+       AND pg_trigger_depth() = 1 THEN
+      RETURN NEW;
+    END IF;
     IF to_jsonb(NEW)->TG_ARGV[0] IS DISTINCT FROM to_jsonb(OLD)->TG_ARGV[0]
        OR to_jsonb(NEW)->TG_ARGV[1] IS DISTINCT FROM to_jsonb(OLD)->TG_ARGV[1] THEN
       RAISE EXCEPTION 'Actor stamp and claimed author are immutable' USING ERRCODE = '23514';
@@ -34,7 +40,7 @@ BEGIN
   RETURN NEW;
 END $$;
 
-CREATE FUNCTION public.sc_tpl_guard_binding() RETURNS trigger
+CREATE OR REPLACE FUNCTION public.sc_tpl_guard_binding() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
   token text := nullif(current_setting('app.token_id'), '');
@@ -81,18 +87,40 @@ DECLARE
   directory regclass;
 BEGIN
   FOR stamp IN
-    SELECT n.nspname AS schema_name, c.relname AS table_name, g.tgname, g.tgargs
+    SELECT n.nspname AS schema_name, c.relname AS table_name, g.tgrelid, g.tgname, g.tgargs, g.tgtype, g.tgnargs
     FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid
     JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE g.tgfoid = 'public.sc_tpl_stamp_actor()'::regprocedure
       AND n.nspname ~ '^c_[a-f0-9]{12}$'
+      AND left(c.relname, 11) <> '__sc_trash_'
     ORDER BY n.nspname, c.relname, g.tgname
   LOOP
     args := string_to_array(encode(stamp.tgargs, 'escape'), chr(92) || '000');
-    EXECUTE format('CREATE OR REPLACE TRIGGER %I BEFORE INSERT OR UPDATE ON %I.%I
-      FOR EACH ROW EXECUTE FUNCTION public.sc_tpl_stamp_actor(%L,%L,%L,%L,%L)',
-      stamp.tgname, stamp.schema_name, stamp.table_name, args[1], args[2], args[3], args[4], args[5]);
-    directory := format('%I.%I', stamp.schema_name, args[3])::regclass;
+    IF stamp.tgnargs <> 5 OR cardinality(args) <> 6 OR args[6] <> ''
+       OR EXISTS (SELECT FROM unnest(args[1:5]) a WHERE a !~ '^[a-zA-Z_][a-zA-Z0-9_]{0,62}$')
+       OR stamp.tgtype NOT IN (7, 23) THEN
+      RAISE EXCEPTION 'Invalid stamp definition %.%.%', stamp.schema_name, stamp.table_name, stamp.tgname;
+    END IF;
+    IF left(args[3], 11) = '__sc_trash_' THEN
+      CONTINUE;
+    END IF;
+    directory := to_regclass(format('%I.%I', stamp.schema_name, args[3]));
+    IF directory IS NULL OR NOT EXISTS (SELECT FROM pg_class WHERE oid = directory AND relkind = 'r')
+       OR EXISTS (
+         SELECT FROM (VALUES (stamp.tgrelid, args[1]), (stamp.tgrelid, args[2]),
+                             (directory::oid, args[4]), (directory::oid, args[5])) required(rel, col)
+         WHERE NOT EXISTS (SELECT FROM pg_attribute
+           WHERE attrelid = required.rel AND attname = required.col AND attnum > 0 AND NOT attisdropped)
+       ) THEN
+      RAISE WARNING 'Skipping stamp %.%.% with missing table or columns', stamp.schema_name, stamp.table_name, stamp.tgname;
+      CONTINUE;
+    END IF;
+    -- ROW | BEFORE | INSERT | UPDATE
+    IF stamp.tgtype <> 23 THEN
+      EXECUTE format('CREATE OR REPLACE TRIGGER %I BEFORE INSERT OR UPDATE ON %I.%I
+        FOR EACH ROW EXECUTE FUNCTION public.sc_tpl_stamp_actor(%L,%L,%L,%L,%L)',
+        stamp.tgname, stamp.schema_name, stamp.table_name, args[1], args[2], args[3], args[4], args[5]);
+    END IF;
     IF EXISTS (SELECT FROM pg_trigger WHERE tgrelid = directory
         AND tgfoid = 'public.sc_tpl_guard_binding()'::regprocedure
         AND string_to_array(encode(tgargs, 'escape'), chr(92) || '000') = ARRAY[args[4], args[5], '']) THEN

@@ -13,6 +13,18 @@ const entries = [
     summary: 'Workspace responses include plan_source and subscription status. Usage limits remain advisory. Workspace owners and admins manage optional Stripe billing in the browser.',
   },
   {
+    version: '2026-12-28.8',
+    date: '2026-12-28',
+    title: 'Stamp repair and history restoration',
+    summary: 'Commits upgrade legacy stamps and restore missing binding guards. Removing the last dependent stamp removes its guard. History can restore audited authorship changes from older commits.',
+  },
+  {
+    version: '2026-12-28.7',
+    date: '2026-12-28',
+    title: 'Immutable authorship and protected bindings',
+    summary: 'Guarded inserts stamp the gateway actor. Updates preserve the stamp and claimed author. Only admins can edit bindings or drop guarded triggers. Writers can register their own token on a new directory row.',
+  },
+  {
     version: '2026-12-28.6',
     date: '2026-12-28',
     title: 'Actor stamps and guarded row triggers',
@@ -59,12 +71,6 @@ const entries = [
     date: '2026-12-26',
     title: 'Admin scope, invite emails and DDL defaults',
     summary: 'Workspace owners/admins and circle owners can grant an opt-in admin scope (["read","write","admin"]) to trusted agents. Admin-scoped tokens unlock the admin tool to mint 10-minute read/write setup codes for other agents (never admin), list/revoke non-admin tokens, toggle allow_agent_ddl, archive/unarchive circles, and approve/decline workspace proposals. New circles start with allow_agent_ddl unlocked (locking is opt-in), and email-bound workspace invites send transactional invite emails automatically when Email Sending is configured.',
-  },
-  {
-    version: '2026-12-26.3',
-    date: '2026-12-26',
-    title: 'Core and CLI hardening',
-    summary: 'Projection revoke re-verifies owner/admin authorization under the schema lock; commits, trash restores and projections arm 5s statement timeouts before lock waits; s3 sha256, sc-mcp, ctx and md-sync bound HTTP/SSE/stdin reads; normalizeUrl rejects credentials in hub URLs; REST query stays strictly within 32 KiB at high row counts; export and search safely handle prototype-named tables and columns; and ctx/sc-mcp flag parsing avoids Object.prototype collisions.',
   },
 ] as const;
 

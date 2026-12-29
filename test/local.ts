@@ -302,13 +302,14 @@ export function local(legacy = false) {
         SELECT sc_stamping(0)`);
       // SQLite stamps via an internal UPDATE after inserting the row.
       install('UPDATE', `SELECT RAISE(ABORT,'Actor stamp and claimed author are immutable')
-        WHERE new."${a[1]}" IS NOT old."${a[1]}" OR (new."${a[0]}" IS NOT old."${a[0]}"
-          AND NOT sc_is_stamping())`);
+        WHERE current_setting('app.replay_table',true) IS NOT '${table}' AND
+          (new."${a[1]}" IS NOT old."${a[1]}" OR (new."${a[0]}" IS NOT old."${a[0]}"
+          AND NOT sc_is_stamping()))`);
     } else if (fn === 'sc_tpl_guard_binding') {
       const writer = "current_setting('app.circle_admin') IS NOT 'yes'";
       install('INSERT', `SELECT RAISE(ABORT,'Only admins can bind other tokens')
         WHERE ${writer} AND EXISTS (SELECT 1 FROM json_each(new."${a[1]}")
-          WHERE value IS NOT nullif(current_setting('app.token_id'),''))`);
+          WHERE value IS NULL OR value IS NOT nullif(current_setting('app.token_id'),''))`);
       install('UPDATE', `SELECT RAISE(ABORT,'Only admins can change directory keys or token bindings')
         WHERE ${writer} AND (new."${a[0]}" IS NOT old."${a[0]}" OR new."${a[1]}" IS NOT old."${a[1]}")`);
       install('DELETE', `SELECT RAISE(ABORT,'Only admins can delete directory rows') WHERE ${writer}`);
@@ -642,6 +643,9 @@ export function local(legacy = false) {
           throw Object.assign(e, { code: '23505' });
         if (e instanceof Error && e.message.includes('NOT NULL constraint'))
           throw Object.assign(e, { code: '23502' });
+        // SQLITE_CONSTRAINT_TRIGGER from RAISE(ABORT) in the emulated guards.
+        if (e instanceof Error && 'errcode' in e && e.errcode === 1811)
+          throw Object.assign(e, { code: '23514' });
         if (e instanceof Error && e.message.includes('no such table'))
           throw Object.assign(e, { code: '42P01' });
         if (e instanceof Error && e.message.includes('no such column'))
