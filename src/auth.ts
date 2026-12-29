@@ -28,6 +28,11 @@ import type { Storage, StorageConfig } from './s3.ts';
 import type { EmailEnv } from './email.ts';
 
 export interface Env extends StorageConfig, EmailEnv {
+  BILLING_ENABLED?: string;
+  STRIPE_SECRET_KEY?: string;
+  STRIPE_WEBHOOK_SECRET?: string;
+  STRIPE_PORTAL_CONFIGURATION_ID?: string;
+  STRIPE_PRO_PRICE_LOOKUP_KEY?: string;
   APP_ORIGIN: string;
   SESSION_SECRET: string;
   GOOGLE_CLIENT_ID: string;

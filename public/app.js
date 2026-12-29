@@ -749,6 +749,7 @@ function parseHash() {
   const path = qIndex >= 0 ? raw.slice(0, qIndex) : raw;
   const query = qIndex >= 0 ? raw.slice(qIndex + 1) : '';
   const parts = path.split('/').filter(Boolean).map(decodeURIComponent);
+  if (parts.length === 3 && parts[0] === 'w' && parts[2] === 'usage') parts.shift();
   return { ws: parts[0] || null, view: parts[1] || 'circles', sub: parts[2] || null, params: new URLSearchParams(query) };
 }
 // Rewrite the query-string portion of the hash in place without triggering hashchange or
@@ -1996,14 +1997,55 @@ function inviteCreated({ url, invite, email_sent, email_status }, payload, circl
 }
 
 /* Usage (Vercel-style meters + Stripe-style tables) */
+function billingAction(u, base) {
+  const billing = u.billing;
+  if (!billing?.enabled || !billing.can_manage || u.plan_source === 'comp') return;
+  const upgrade = u.plan === 'free';
+  if (!upgrade && !(u.plan_source === 'stripe' && billing.has_customer)) return;
+  const error = h('span', { class: 'form-error', role: 'alert', hidden: true });
+  const button = btn(upgrade ? 'Upgrade to Pro' : 'Manage billing', async () => {
+    button.disabled = true;
+    error.hidden = true;
+    try {
+      const res = await api(base + '/billing/' + (upgrade ? 'checkout' : 'portal'), 'POST', {});
+      window.location.assign(res.url);
+    } catch (e) {
+      error.textContent = e.message;
+      error.hidden = false;
+      button.disabled = false;
+    }
+  });
+  return h('div', { class: 'billing-action' }, button, error);
+}
+
+function billingNotice() {
+  const result = parseHash().params.get('billing');
+  if (result !== 'success' && result !== 'canceled') return null;
+  const message = result === 'success' ? 'Checkout complete. Your plan may take a moment to update.' : 'Checkout canceled.';
+  const notice = h('div', { class: 'callout billing-notice', role: 'status' }, message, btn('Dismiss', () => {
+    updateHashParams({ billing: null });
+    notice.remove();
+  }, 'small'));
+  return notice;
+}
+
 async function viewUsage(seq) {
   const sub = h('span', { class: 'meta-line' }, 'Last 30 days');
   const head = page('Usage', { subtitle: sub });
   mount(seq, head, skeleton(2, 'meters'), skeleton(4, 'tiles'), skeleton(5));
-  const base = 'workspaces/' + enc(state.ws.slug) + '/usage';
+  const workspace = 'workspaces/' + enc(state.ws.slug);
+  const base = workspace + '/usage';
   const [u, daily] = await Promise.all([api(base), api(base + '/daily').catch(() => null)]);
   if (!current(seq)) return;
-  sub.prepend(pill(capitalize(u.plan) + ' plan', 'accent'));
+  const comped = u.plan === 'pro' && u.plan_source === 'comp';
+  sub.prepend(pill(comped ? 'Pro (comped)' : capitalize(u.plan) + ' plan', 'accent'));
+  if (u.plan_source === 'stripe') {
+    if (u.billing?.status === 'past_due') sub.append(pill('Payment past due', 'warning'));
+    if (u.billing?.cancel_at_period_end && u.billing.current_period_end)
+      sub.append('Pro ends ' + date(u.billing.current_period_end));
+  }
+  const action = billingAction(u, workspace);
+  if (action) head.append(action);
   const meters = h('div', { class: 'meters' }, storageMeter(u), opsMeter(u));
   const t = u.totals_30d || {};
   const tiles = h(
@@ -2014,7 +2056,7 @@ async function viewUsage(seq) {
     tile('Commits', num(t.commits), 'Including reverts'),
     tile('Uploaded', bytes(t.bytes_uploaded), 'Files added'),
   );
-  const nodes = [head, meters, tiles, daily ? dailyCard(daily) : null, circleTable(u), agentTable(u)].filter(Boolean);
+  const nodes = [head, billingNotice(), meters, tiles, daily ? dailyCard(daily) : null, circleTable(u), agentTable(u)].filter(Boolean);
   mount(seq, ...nodes);
 }
 // Daily operations (people + agents) over the rolling 30 days: one series, CSP-safe inline SVG,

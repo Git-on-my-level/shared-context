@@ -43,7 +43,10 @@ export async function primaryMembership(db: Store, user: User) {
 export async function workspaces(db: Store, user: User, key?: string): Promise<Workspace[]> {
   // The owner shown to others is the creator while they still own it, else the longest-standing signed-in owner.
   const rows = await db.query<Omit<Workspace, 'owner_name'> & { owner_display: string | null; owner_email: string }>(
-    `SELECT w.id,w.slug,w.name,w.guidance,w.plan,w.storage_limit_bytes::float8 AS storage_limit_bytes,
+    `SELECT w.id,w.slug,w.name,w.guidance,w.plan,w.plan_source,w.stripe_subscription_status,
+      w.stripe_current_period_end,w.stripe_cancel_at_period_end,
+      w.stripe_customer_id IS NOT NULL AS has_stripe_customer,
+      w.storage_limit_bytes::float8 AS storage_limit_bytes,
       w.monthly_ops_limit::float8 AS monthly_ops_limit,m.role,
       (SELECT count(*)::int FROM circles c WHERE c.workspace_id=w.id AND c.archived_at IS NULL
         AND (m.role IN ('owner','admin') OR EXISTS (

@@ -12,6 +12,7 @@ import { createInvite, listInvites, preview, redeem } from './invites.ts';
 import { sendInviteEmail } from './email.ts';
 import { lockMembership, offboard, offboardCircle, revokePendingInvites } from './offboard.ts';
 import { createWorkspace, primaryWorkspace, updateWorkspace, workspace, workspaces } from './workspaces.ts';
+import { billingAccount, billingSession, isBillingEnabled } from './billing.ts';
 import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
 import { identifier, withViewRepair } from './schema-refactor.ts';
 import { CommitPreview, read, restoreTrashItem, RETURNING_ROWS } from './engine.ts';
@@ -44,12 +45,14 @@ function route(fn: Operation, status: 200 | 201 = 200, readOnly = false, allowBe
 }
 
 type WorkspaceOperation = (c: Ctx, db: Store, p: Principal, w: Workspace) => Promise<unknown>;
+async function scopedWorkspace(c: Ctx, db: Store, p: Principal, manage: boolean) {
+  const w = await workspace(db, p.user, slug.parse(c.req.param('slug')), manage);
+  c.var.usage.workspace_id = w.id;
+  return w;
+}
+
 function scoped(fn: WorkspaceOperation, manage = true, status: 200 | 201 = 200) {
-  return route(async (c, db, p) => {
-    const w = await workspace(db, p.user, slug.parse(c.req.param('slug')), manage);
-    c.var.usage.workspace_id = w.id;
-    return fn(c, db, p, w);
-  }, status);
+  return route(async (c, db, p) => fn(c, db, p, await scopedWorkspace(c, db, p, manage)), status);
 }
 
 async function circle(c: Ctx, db: Store, p: Principal, manage = true, lifecycle = false) {
@@ -648,7 +651,7 @@ function circleTeamRoutes(app: Hono<Bindings>) {
   });
 }
 
-export function api(app: Hono<Bindings>) {
+export function api(app: Hono<Bindings>, send: typeof fetch) {
   circleWebhookRoutes(app);
   app.get('/api/circles/:slug/files', either(
     viaToken((hub, c) => hub.files({
@@ -824,7 +827,21 @@ export function api(app: Hono<Bindings>) {
     const w = found((await db.query<{ slug: string }>('SELECT slug FROM workspaces WHERE id=$1', [workspace_id]))[0]);
     return { ok: true, workspace_slug: w.slug, ...details };
   }));
-  app.get(scope + '/usage', scoped((_, db, p, w) => usageReport(db, w, p.user), false));
+  for (const action of ['checkout', 'portal']) {
+    app.post(scope + '/billing/' + action, async c => {
+      const checkout = action === 'checkout';
+      // Release the workspace lock before making any Stripe requests.
+      const { p, w, customer } = await c.var.db.transaction(async db => {
+        const p = await human(c, db);
+        const w = await scopedWorkspace(c, db, p, true);
+        return { p, w, customer: await billingAccount(db, w, checkout) };
+      });
+      const session = await billingSession(c, send, w, p.user, customer, checkout);
+      scheduleUsage(c, p);
+      return c.json(session);
+    });
+  }
+  app.get(scope + '/usage', scoped((c, db, p, w) => usageReport(db, w, p.user, isBillingEnabled(c.env)), false));
   app.get(scope + '/usage/daily', scoped((_, db, _p, w) => usageDaily(db, w), false));
   // The Agents page for one workspace: the caller's tokens that reach it, either a workspace-wide
   // grant for this workspace or a circle grant that includes at least one of its circles.
