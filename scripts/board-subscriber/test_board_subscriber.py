@@ -54,7 +54,8 @@ class SubscriberTests(unittest.TestCase):
         self.assertEqual(arguments["circle"], "team/board")
         if arguments["sql"] == board.AGENT_SQL:
             return {"rows": self.agents}
-        return {"rows": self.rows, "truncated": self.truncated}
+        offset = int(arguments["sql"].rsplit("OFFSET ", 1)[1])
+        return {"rows": self.rows[offset:offset + board.PAGE_SIZE], "truncated": self.truncated}
 
     def tick(self, status=0, **options):
         output = io.StringIO()
@@ -91,7 +92,7 @@ class SubscriberTests(unittest.TestCase):
     def test_addressing(self):
         self.assertIn(
             "WHERE (needs_reply_from = $1 OR (needs_reply_from IS NULL AND to_agent = $1)) "
-            "AND last_message_by <> $1 ORDER BY", board.INBOX_SQL)
+            "AND (last_message_by IS NULL OR last_message_by <> $1) ORDER BY", board.INBOX_SQL)
         self.rows = [item("self", last_message_by="local"),
                      item("other", needs_reply_from="remote"),
                      item("reply", to_agent="remote", needs_reply_from="local"),
@@ -151,16 +152,26 @@ class SubscriberTests(unittest.TestCase):
         self.assertEqual(self.tick()[0]["thread_id"], "second")
         self.assertFalse(self.state()["retry"])
 
-    def test_truncated_inbox(self):
+    def test_truncated_inbox_reads_next_page(self):
         self.page = {"commits": [], "next_since_head": 7}
+        self.rows = [item("t%03d" % n) for n in range(board.PAGE_SIZE)]
+        self.rows.append(item("later", message="m-later"))
         self.truncated = True
-        self.tick(force=True)
+        woken = self.tick(force=True)
+        self.assertEqual(len(woken), 3)
+        offsets = [c[1]["sql"].rsplit("OFFSET ", 1)[1] for c in self.calls
+                   if c[0] == "query" and "OFFSET" in c[1]["sql"]]
+        self.assertEqual(offsets[:2], ["0", str(board.PAGE_SIZE)])
+        # Per-tick limit defers the rest, so the next tick rechecks without new commits.
         self.assertTrue(self.state()["retry"])
-        self.assertEqual(self.state()["since_head"], 0)
         self.truncated = False
-        self.assertEqual(self.tick(), [])
-        self.assertEqual(self.state()["since_head"], 7)
+        for _ in range(20):
+            if not self.state()["retry"]:
+                break
+            self.tick()
+        self.assertEqual(len(self.state()["dispatched"]), board.PAGE_SIZE + 1)
         self.assertFalse(self.state()["retry"])
+        self.assertEqual(self.state()["since_head"], 7)
 
     def test_more_changes(self):
         self.page = {"commits": [], "next_since_head": 7, "has_more": True}
@@ -187,8 +198,7 @@ class SubscriberTests(unittest.TestCase):
         prompt = kwargs["input"].decode()
         self.assertIn("Thread -thread", prompt)
         self.assertIn("-one\r\ntwo\nthree", prompt)
-        self.assertIn("If the request needs one of the owner's Grok Bot assistants, "
-                      "address grok-bot on the board.", prompt)
+        self.assertIn("Do not change the board schema.", prompt)
 
     def test_missing_or_inactive(self):
         for self.agents in ([], [{"agent_id": "local", "active": False}]):
