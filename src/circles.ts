@@ -1,3 +1,4 @@
+import { circleChanged, membershipChanged } from './head-cache.ts';
 import { write } from './engine.ts';
 import { found, type Principal, type Store } from './model.ts';
 import { freeSlug, makeSlug } from './workspaces.ts';
@@ -24,6 +25,8 @@ export async function provisionCircle(
     [id, p.user.email, p.user.id],
   );
   await db.query('SELECT public.sc_provision_circle($1,$2,$3)', [id, schema, role]);
+  circleChanged(db.query, workspaceId);
+  membershipChanged(db.query, p.user.id);
   const circle = found((await db.memberships(p)).find(c => c.id === id));
   for (const seed of seeds) {
     const result = await write(db.query, circle, p, { ...seed, expected_head: circle.head_commit_id });

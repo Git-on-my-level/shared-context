@@ -571,7 +571,7 @@ export function local(legacy = false) {
     const raw = s.includes('pk::text');
     s = s
       // Array overlap (a && $n::text[]) over JSON-encoded arrays.
-      .replaceAll(/(\w+) && (\$\d+)::text\[\]/g, 'EXISTS (SELECT 1 FROM json_each($1) a JOIN json_each($2) b ON a.value=b.value)')
+      .replaceAll(/(\w+) && (\$\d+)::(?:text|uuid)\[\]/g, 'EXISTS (SELECT 1 FROM json_each($1) a JOIN json_each($2) b ON a.value=b.value)')
       .replaceAll(/=ANY\((\$\d+)::\w+\[\]\)/g, ' IN (SELECT value FROM json_each($1))')
       .replaceAll("now() - interval '5 minutes'", "strftime('%Y-%m-%dT%H:%M:%fZ',now(),'-5 minutes')")
       .replaceAll(/ARRAY \[ ([^\]]*) \]/gi, 'json_array($1)')

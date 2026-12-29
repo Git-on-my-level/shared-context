@@ -1,3 +1,4 @@
+import { membershipChanged, tokenChanging } from './head-cache.ts';
 import type { Database, Store, Query, User, Token, Circle, Code, ClientInfo, Seen } from './model.ts';
 export interface SqlConnection {
   connect(): Promise<unknown>;
@@ -64,6 +65,11 @@ function store(query: Query, readOnly: boolean): Store {
     return (await query<T>(sql, params))[0];
   }
 
+  async function mutateToken(user: string, id: string, sql: string, params: unknown[]) {
+    await tokenChanging(query, user, id);
+    return one<Token>(sql, params);
+  }
+
   return {
     query,
     async login(u) {
@@ -82,6 +88,7 @@ function store(query: Query, readOnly: boolean): Store {
         user.id,
         u.email,
       ]);
+      membershipChanged(query, user.id);
       return user;
     },
     user: (id) => one<User & { session_epoch: number }>('SELECT id,email,display_name,avatar_url,session_epoch FROM users WHERE id=$1', [id]),
@@ -162,6 +169,7 @@ function store(query: Query, readOnly: boolean): Store {
         [user],
       ),
     async revoke(user, id) {
+      await tokenChanging(query, user, id);
       const token = await one<Pick<Token, 'allowed_circle_ids'>>(
         `UPDATE agent_tokens SET revoked_at=now() WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL
          RETURNING allowed_circle_ids`,
@@ -169,20 +177,20 @@ function store(query: Query, readOnly: boolean): Store {
       );
       return token?.allowed_circle_ids;
     },
-    rename: (user, id, label) =>
-      one<Token>(
+    rename: (user, id, label)  =>
+      mutateToken(user, id,
         `UPDATE agent_tokens SET label=$3 WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL
          RETURNING ${tokenFields}`,
         [user, id, label],
       ),
-    regrant: (user, id, g) =>
-      one<Token>(
+    regrant: (user, id, g)  =>
+      mutateToken(user, id,
         `UPDATE agent_tokens SET scopes=$3,allowed_circle_ids=$4,workspace_id=$5 WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL
          RETURNING ${tokenFields}`,
         [user, id, g.scopes, g.allowed_circle_ids, g.workspace_id],
       ),
-    rekey: (user, id, hash, prefix) =>
-      one<Token>(
+    rekey: (user, id, hash, prefix)  =>
+      mutateToken(user, id,
         `UPDATE agent_tokens SET token_hash=$3,token_prefix=COALESCE($4,token_prefix)
          WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL RETURNING ${tokenFields}`,
         [user, id, hash, prefix ?? null],

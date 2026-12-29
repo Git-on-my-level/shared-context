@@ -1,3 +1,4 @@
+import { circleChanged } from './head-cache.ts';
 import { hash, random } from './crypto.ts';
 import { exchangePath } from './bootstrap.ts';
 import {
@@ -233,6 +234,7 @@ export async function runAdmin(
       [c.id, p.user.id],
     );
     check(access?.allowed, 403, 'Circle owner or workspace admin required');
+    circleChanged(q, c.workspace_id, c.id);
     const archiving = input.action === 'archive_circle';
     await q(
       'UPDATE circles SET archived_at=CASE WHEN $2 THEN coalesce(archived_at,now()) ELSE NULL END WHERE id=$1',

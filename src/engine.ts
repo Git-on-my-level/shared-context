@@ -1,3 +1,4 @@
+import { recordHead } from './head-cache.ts';
 import { clipText, jsonBytes, LIST_BYTES, parseExact, previewText, takeWithin } from './bounds.ts';
 import {
   check,
@@ -1002,6 +1003,7 @@ async function advanceHead(q: Query, circleId: string, id: string, head_commit_i
     )[0],
   );
   await q('UPDATE circles SET head_commit_id=$1 WHERE id=$2', [id, circleId]);
+  recordHead(q, circleId, { head: Number(done.head), head_commit_id: id, tables_touched: done.tables_touched });
   return revertability({ ...done, head: Number(done.head) });
 }
 

@@ -1,3 +1,4 @@
+import { tokenChanging } from './head-cache.ts';
 import type { Hono } from 'hono';
 import { authorizeGrant, human, issue, type Bindings } from './auth.ts';
 import { hash, random } from './crypto.ts';
@@ -76,6 +77,7 @@ export function bootstrap(app: Hono<Bindings>) {
     const tokenId = uuid.parse(c.req.param('id'));
     const { result, p } = await c.var.db.transaction(async (db) => {
       const p = await human(c, db);
+      await tokenChanging(db.query, p.user.id, tokenId);
       const [locked] = await db.query(
         'SELECT id FROM agent_tokens WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL FOR UPDATE',
         [p.user.id, tokenId],

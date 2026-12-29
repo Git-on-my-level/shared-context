@@ -3,6 +3,12 @@ const entries = [
   {
     version: '2026-12-29.4',
     date: '2026-12-29',
+    title: 'Cached polling',
+    summary: 'Pass since_head or since_heads to changes and reuse the returned cursors. Use GET /api/circles/:id/head for a head check. Warm unchanged bearer polls use the Worker cache without waking Postgres.',
+  },
+  {
+    version: '2026-12-29.4',
+    date: '2026-12-29',
     title: 'Directory guards and previews',
     summary: 'Table DDL and trash restores install missing binding guards as soon as the directory and its columns exist. Dry runs preview the same repairs and roll them back. Create an actor stamp to install its guard automatically.',
   },
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-28',
     title: 'Workspace guidance in discover',
     summary: 'Discover includes guidance for workspace tokens even when all circles are archived. Oversized responses can omit workspace notes with truncated: true. Filter by circle to read one workspace’s note. Saving guidance trims surrounding whitespace and clears blank notes.',
-  },
-  {
-    version: '2026-12-28.3',
-    date: '2026-12-28',
-    title: 'Workspace guidance',
-    summary: 'Discover returns workspace_guidance by slug. Workspace owners and admins can update guidance with PATCH /api/workspaces/:slug or use admin set_workspace_guidance with a workspace-scoped admin token.',
   },
 ] as const;
 

@@ -115,7 +115,14 @@ export async function listFiles(q: Store['query'], s3: Storage, c: Circle, input
 }
 
 // outbox collects committed changes; the caller delivers webhooks only after the transaction commits.
-type HubOptions = { sessionSecret?: string; outbox?: CommitEvent[]; eventDelivery?: boolean; origin?: string };
+type HubOptions = {
+  onMemberships?: (circles: Circle[]) => Promise<void>;
+  headReader?: import('./webhooks.ts').HeadReader;
+  sessionSecret?: string;
+  outbox?: CommitEvent[];
+  eventDelivery?: boolean;
+  origin?: string;
+};
 const DISCOVER_BYTES = 64 * 1024;
 const clipping = 'When present, columns_total gives the full column count.';
 const paging = 'Pass tables_next_offset as tables_offset with the same circle, detail and tables filter.';
@@ -319,7 +326,7 @@ export async function context(
   s3: Storage,
   usage: Activity,
   labelHeader?: string | null,
-  { sessionSecret = '', outbox = [], eventDelivery = false, origin = '' }: HubOptions = {},
+  { sessionSecret = '', outbox = [], eventDelivery = false, origin = '', onMemberships, headReader }: HubOptions = {},
 ) {
   const q = db.query;
   const { agent } = p;
@@ -336,6 +343,7 @@ export async function context(
   };
   const actor = 'agent:' + agent.id;
   const memberships = await db.memberships(p, true);
+  await onMemberships?.(memberships);
   const circles = memberships.filter(
     (c) => agent.scopes.includes('read') && reaches(agent, c),
   );
@@ -648,10 +656,13 @@ export async function context(
     files,
     projections,
     webhooks,
+    head(key: string) {
+      return select(key);
+    },
     async changes(input: z.infer<typeof changesInput>) {
       check(validChangesSelection(input), 400, 'Use circle and since_head or circles and since_heads');
-      if (input.circles) return multiChanges(q, select, { ...input, circles: input.circles });
-      return changes(q, select(input.circle), input);
+      if (input.circles) return multiChanges(q, select, { ...input, circles: input.circles }, headReader);
+      return changes(q, select(input.circle), input, headReader);
     },
     async discover(key?: string, detail?: 'summary' | 'full', includeArchived = false, names?: string[], tablesOffset?: number) {
       const selected = key ? [select(key)] : circles.filter((c) => includeArchived || !c.archived_at);

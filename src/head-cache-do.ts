@@ -1,0 +1,37 @@
+import { DurableObject } from 'cloudflare:workers';
+import type { Env } from './auth.ts';
+import { HeadCacheStorage, type CacheSql } from './head-cache.ts';
+
+type State = {
+  storage: { sql: CacheSql; transactionSync<T>(fn: () => T): T };
+  blockConcurrencyWhile(fn: () => Promise<void>): Promise<void>;
+};
+
+export class HeadCacheDO extends DurableObject<Env> {
+  #cache!: HeadCacheStorage;
+  constructor(ctx: State, env: Env) {
+    super(ctx, env);
+    void ctx.blockConcurrencyWhile(async () => {
+      this.#cache = new HeadCacheStorage(ctx.storage.sql, fn => ctx.storage.transactionSync(fn));
+    });
+  }
+
+  getCircleHead() { return this.#cache.getCircleHead(); }
+  primeCircleHead(input: Parameters<HeadCacheStorage['primeCircleHead']>[0]) {
+    return this.#cache.primeCircleHead(input);
+  }
+  bumpCircleHead(input: Parameters<HeadCacheStorage['bumpCircleHead']>[0]) {
+    this.#cache.bumpCircleHead(input);
+  }
+  invalidateCircleHead() { this.#cache.invalidateCircleHead(); }
+  getAuth() { return this.#cache.getAuth(); }
+  primeAuth(input: Parameters<HeadCacheStorage['primeAuth']>[0]) { return this.#cache.primeAuth(input); }
+  invalidateAuth() { this.#cache.invalidateAuth(); }
+  recordCachedUsage(input: Parameters<HeadCacheStorage['recordCachedUsage']>[0]) {
+    return this.#cache.recordCachedUsage(input);
+  }
+  drainPendingUsage() { return this.#cache.drainPendingUsage(); }
+  requeuePendingUsage(rows: Parameters<HeadCacheStorage['requeuePendingUsage']>[0]) {
+    this.#cache.requeuePendingUsage(rows);
+  }
+}
