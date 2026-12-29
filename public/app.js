@@ -1010,7 +1010,7 @@ function openMenu() {
     };
     const row = [item];
     if (w.role !== 'member') {
-      row.push(h('button', { type: 'button', role: 'menuitem', class: 'icon-button sm', 'aria-label': 'Rename ' + w.name, title: 'Rename', onclick: () => {
+      row.push(h('button', { type: 'button', role: 'menuitem', class: 'icon-button sm', 'aria-label': 'Edit ' + w.name, title: 'Workspace settings', onclick: () => {
         closeMenu(true);
         renameWorkspace(w);
       } }, icon('edit')));
@@ -1099,22 +1099,31 @@ function newWorkspace() {
 function renameWorkspace(ws) {
   const name = input('name', { required: true, maxlength: 80, value: ws.name, autofocus: true });
   openModal({
-    title: 'Rename workspace',
-    body: field('Workspace name', name, 'Links and connected agents keep working.'),
+    title: 'Workspace settings',
+    body: [
+      field('Workspace name', name, 'Links and connected agents keep working.'),
+      field('Workspace guidance', h('textarea', {
+        name: 'guidance', maxlength: 4096, rows: 5, value: ws.guidance,
+      }), 'Agents see this note in discover.'),
+    ],
     footer: footer('Cancel', 'Save'),
     size: 'sm',
     onSubmit: async (data) => {
       const next = data.get('name').trim();
-      const changed = next !== ws.name;
+      const guidance = data.get('guidance');
+      const patch = {};
+      if (next !== ws.name) patch.name = next;
+      if (guidance !== ws.guidance) patch.guidance = guidance;
+      const changed = Object.keys(patch).length > 0;
       if (changed) {
-        await api('workspaces/' + enc(ws.slug), 'PATCH', { name: next });
+        await api('workspaces/' + enc(ws.slug), 'PATCH', patch);
         await loadWorkspaces();
         state.ws = state.workspaces.find((w) => w.id === state.ws.id) || state.ws;
       }
       modalBusy = false;
       closeModal();
       if (!changed) return;
-      toast('Renamed to ' + next);
+      toast(patch.name ? 'Renamed to ' + next : 'Workspace guidance saved');
       route();
     },
   });

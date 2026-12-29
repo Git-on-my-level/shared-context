@@ -56,7 +56,7 @@ import type { WebhookAction } from './model.ts';
 import type { z } from 'zod';
 
 export function visible(c: Circle, agent?: Principal['agent']) {
-  const { schema_name, role_name, shared_executor, workspace_id, head, head_created_at, ...info } = c;
+  const { schema_name, role_name, shared_executor, workspace_id, workspace_guidance, head, head_created_at, ...info } = c;
   return {
     ...info,
     permissions: {
@@ -159,7 +159,7 @@ export function fitSummary<T extends Summary>(value: T, offset: number, fits: (v
 export async function discoverCircles(
   q: Store['query'], circles: Circle[], agent: Principal['agent'], key?: string,
   detail: 'summary' | 'full' = key ? 'full' : 'summary', names?: string[], tablesOffset = 0,
-  readable = circles, caller?: DiscoverCaller,
+  readable = circles, caller?: DiscoverCaller, emptyWorkspace?: { slug: string; guidance: string },
 ) {
   const readableById = new Map(readable.map((c) => [c.id, c]));
   const catalog = await describeCatalog(q, circles, detail, names);
@@ -184,7 +184,13 @@ export async function discoverCircles(
     return { entry, tables, clipped };
   }
   const result: Awaited<ReturnType<typeof describeCircle>>['entry'][] = [];
+  const notes = new Map<string, string>();
+  for (const c of circles)
+    if (c.workspace_guidance) notes.set(c.workspace_slug, c.workspace_guidance);
+  // A workspace grant can discover its note before the first circle exists.
+  if (emptyWorkspace?.guidance) notes.set(emptyWorkspace.slug, emptyWorkspace.guidance);
   const response = {
+    ...(notes.size ? { workspace_guidance: Object.fromEntries(notes) } : {}),
     guidance_version: guidanceVersion,
     guidance_changelog: compactChangelog,
     detail,
@@ -616,10 +622,12 @@ export async function context(
         expires_at: agent.expires_at ? new Date(agent.expires_at).toISOString() : null,
       };
       if (agent.workspace_id) {
-        const [workspace] = await q<{ slug: string }>('SELECT slug FROM workspaces WHERE id=$1', [agent.workspace_id]);
+        const emptyWorkspace = circles.length ? undefined :
+          found((await q<{ slug: string; guidance: string }>(
+            'SELECT slug,guidance FROM workspaces WHERE id=$1', [agent.workspace_id]))[0]);
         return discoverCircles(q, selected, agent, key, detail, names, tablesOffset, circles, {
-          ...caller, reach: { workspace: found(workspace).slug },
-        });
+          ...caller, reach: { workspace: emptyWorkspace?.slug ?? circles[0].workspace_slug },
+        }, emptyWorkspace);
       }
       const workspaceIds = new Set(circles.map((c) => c.workspace_id));
       const count = memberships.filter((c) => !c.archived_at && workspaceIds.has(c.workspace_id) && !reaches(agent, c)).length;

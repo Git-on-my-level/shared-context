@@ -11,7 +11,7 @@ import {
 import { createInvite, listInvites, preview, redeem } from './invites.ts';
 import { sendInviteEmail } from './email.ts';
 import { lockMembership, offboard, offboardCircle, revokePendingInvites } from './offboard.ts';
-import { createWorkspace, primaryWorkspace, workspace, workspaces } from './workspaces.ts';
+import { createWorkspace, primaryWorkspace, updateWorkspace, workspace, workspaces } from './workspaces.ts';
 import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
 import { identifier, withViewRepair } from './schema-refactor.ts';
 import { CommitPreview, read, restoreTrashItem, RETURNING_ROWS } from './engine.ts';
@@ -23,16 +23,18 @@ import { templateList, templateName, templateSeed, templates } from './templates
 import { z } from 'zod';
 import {
   commit, discover, changesInput, validChangesSelection, circleInput, circleKey, reaches, resolveCircle, lockActiveCircle, savepoint, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
-  fileList, query, scopes, workspaceInput, workspaceMember, type Store, type Principal, type Workspace,
+  fileList, query, scopes, workspaceInput, workspacePatch, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
 type Operation = (c: Ctx, db: Store, p: Principal, outbox: CommitEvent[]) => Promise<unknown>;
-function route(fn: Operation, status: 200 | 201 = 200, readOnly = false) {
+function route(fn: Operation, status: 200 | 201 = 200, readOnly = false, allowBearer = false) {
   return async (c: Ctx) => {
     const outbox: CommitEvent[] = [];
     const { result, p } = await withViewRepair(c.var.db, async (db) => {
       outbox.length = 0;
-      const p = await human(c, db);
+      const p = allowBearer && !hasSessionCookie(c) && agentBearer(c)
+        ? await bearer(c, db)
+        : await human(c, db);
       return { result: await fn(c, db, p, outbox), p };
     }, readOnly);
     scheduleUsage(c, p);
@@ -693,18 +695,27 @@ export function api(app: Hono<Bindings>) {
       return decideProposal(db, p, id.parse(c.req.param('id')), action, c.var.usage);
     }));
   }
-  app.get(base, route(async (_, db, p) => ({ workspaces: await workspaces(db, p.user) })));
+  app.get(base, route(async (_, db, p) => {
+    const all = await workspaces(db, p.user);
+    const { agent } = p;
+    if (!agent) return { workspaces: all };
+    check(agent.scopes.includes('read'), 403, 'Read scope required');
+    if (agent.workspace_id) return { workspaces: all.filter(w => w.id === agent.workspace_id) };
+    const circles = (await db.memberships(p, true)).filter(c => reaches(agent, c));
+    return { workspaces: all.filter(w => circles.some(c => c.workspace_id === w.id)) };
+  }, 200, false, true));
   app.post(base, route(async (c, db, p) => {
     const { name, slug } = workspaceInput.parse(await c.req.json());
     const w = await createWorkspace(db, p.user, name, slug);
     c.var.usage.workspace_id = w.id;
     return { workspace: w };
   }, 201));
-  app.patch(scope, scoped(async (c, db, _, w) => {
-    const { name } = workspaceInput.pick({ name: true }).parse(await c.req.json());
-    await db.query('UPDATE workspaces SET name=$1 WHERE id=$2', [name, w.id]);
-    return { workspace: { ...w, name } };
-  }));
+  app.patch(scope, route(async (c, db, p) => {
+    const patch = workspacePatch.parse(await c.req.json());
+    const w = await updateWorkspace(db, p, slug.parse(c.req.param('slug')), patch);
+    c.var.usage.workspace_id = w.id;
+    return { workspace: w };
+  }, 200, false, true));
   app.get(members, scoped(async (c, db, _, w) => {
     const { limit, offset } = adminPage.parse(c.req.query());
     const members = await db.query(

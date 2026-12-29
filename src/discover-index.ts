@@ -27,7 +27,7 @@ export type DiscoverCaller = {
   other_circles_count?: number;
   hint?: string;
 };
-type DiscoverValue = { detail: 'summary' | 'full'; circles: Circ[]; caller?: DiscoverCaller; hint?: string };
+type DiscoverValue = { workspace_guidance?: Record<string, string>; detail: 'summary' | 'full'; circles: Circ[]; caller?: DiscoverCaller; hint?: string };
 
 const MAX_COLUMNS = 12;
 function staleText(f: NonNullable<Circ['freshness']>) {
@@ -59,6 +59,8 @@ export function discoverIndex(v: DiscoverValue) {
       (other_circles_count === undefined ? '' : ' other circles outside reach=' + other_circles_count) +
       (hint ? ' (' + hint + ')' : ''));
   }
+  for (const [slug, note] of Object.entries(v.workspace_guidance ?? {}))
+    out.push('Workspace guidance (' + slug + '): ' + JSON.stringify(note));
   for (const c of v.circles) {
     out.push(
       c.workspace_slug + '/' + c.slug + ' role=' + c.role + ' write=' + c.permissions.write +

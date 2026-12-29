@@ -16,7 +16,7 @@ import { lockMembership } from './offboard.ts';
 import { decideProposal } from './proposals.ts';
 import { assertNoSecrets } from './secret-guard.ts';
 import type { Activity } from './usage.ts';
-import { workspaces } from './workspaces.ts';
+import { updateWorkspace, workspaces } from './workspaces.ts';
 
 const BOOTSTRAP_TTL_SECONDS = 600;
 
@@ -66,6 +66,12 @@ export async function runAdmin(
   check(agent && agent.scopes.includes('admin'), 403, 'Admin scope required');
   const q = db.query;
   const reachableCircles = opts.memberships.filter((c) => reaches(agent, c));
+
+  if (input.action === 'set_workspace_guidance') {
+    const w = await updateWorkspace(db, p, input.workspace!, { guidance: input.guidance! });
+    usage.workspace_id = w.id;
+    return { workspace: w.slug, guidance: w.guidance };
+  }
 
   if (input.action === 'mint_setup_code') {
     assertNoSecrets(input.label);

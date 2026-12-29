@@ -63,6 +63,11 @@ export const circleInput = z.strictObject({
 const role = z.enum(['owner', 'editor', 'reader']);
 export const email = z.email().max(254).toLowerCase();
 export const membership = z.strictObject({ email, role });
+export const workspaceGuidance = z.string().max(4096);
+export const workspacePatch = z.strictObject({
+  name: label.optional(),
+  guidance: workspaceGuidance.optional(),
+}).refine(v => v.name !== undefined || v.guidance !== undefined, 'Supply name or guidance');
 export const workspaceInput = z.strictObject({ name: label, slug: slug.optional() });
 const workspaceRole = z.enum(['owner', 'admin', 'member']);
 export const workspaceMember = z.strictObject({ email, role: workspaceRole });
@@ -78,6 +83,7 @@ export type Workspace = {
   id: string;
   slug: string;
   name: string;
+  guidance: string;
   role: z.infer<typeof workspaceRole>;
   plan: string;
   storage_limit_bytes: number;
@@ -424,6 +430,7 @@ export const scopes = z
     'Include read (and write when granting admin) with unique scopes',
   );
 const adminFields = {
+  set_workspace_guidance: ['workspace', 'guidance'],
   mint_setup_code: ['label', 'scopes', 'workspace', 'circles', 'expires_at'],
   list_tokens: ['workspace'],
   revoke_token: ['token_id'],
@@ -435,6 +442,7 @@ const adminFields = {
 export const adminInput = z
   .strictObject({
     action: z.enum([
+      'set_workspace_guidance',
       'mint_setup_code',
       'list_tokens',
       'revoke_token',
@@ -444,6 +452,7 @@ export const adminInput = z
       'decide_proposal',
     ]),
     label: tokenLabel.min(1).max(80).optional(),
+    guidance: z.string().describe('Max 4096 characters').optional(),
     scopes: delegatedScopes.optional(),
     workspace: slug.optional(),
     circles: z.array(circleKey).min(1).max(100).optional(),
@@ -460,7 +469,10 @@ export const adminInput = z
       if (key !== 'action' && v[key] !== undefined && !allowed.includes(key))
         ctx.addIssue({ code: 'custom', path: [key], message: 'Field is unavailable for this action' });
     }
-    if (v.action === 'mint_setup_code') {
+    if (v.action === 'set_workspace_guidance') {
+      if (v.workspace === undefined) ctx.addIssue({ code: 'custom', path: ['workspace'], message: 'Required' });
+      if (v.guidance === undefined) ctx.addIssue({ code: 'custom', path: ['guidance'], message: 'Required' });
+    } else if (v.action === 'mint_setup_code') {
       if (v.label === undefined) ctx.addIssue({ code: 'custom', path: ['label'], message: 'Required' });
       const hasWs = v.workspace !== undefined;
       const hasCircles = v.circles !== undefined && v.circles.length > 0;
@@ -499,6 +511,7 @@ export type Circle = {
   workspace_id: string;
   workspace_slug: string;
   workspace_name: string;
+  workspace_guidance?: string;
   id: string;
   slug: string;
   name: string;

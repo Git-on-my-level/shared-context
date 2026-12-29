@@ -82,6 +82,7 @@ test('real Postgres: tracked migrations skip deferred 015, stay idempotent, and 
     const first = await applyMigrationsWithClient(pg);
     assert.ok(first.applied.includes('001_init.sql'));
     assert.ok(first.applied.includes('018_default_workspace_names.sql'));
+    assert.ok(first.applied.includes('019_workspace_guidance.sql'));
     assert.ok(!first.applied.includes('015_mcp_events.sql'));
     assert.deepEqual(first.skippedDeferred, ['015_mcp_events.sql']);
 
@@ -111,7 +112,7 @@ test('real Postgres: legacy pre-tracker database bootstraps schema_migrations vi
     // Simulate existing production DB: 001-014 and 016-018 applied directly, 015 skipped, no schema_migrations table.
     const all = listMigrations();
     for (const m of all) {
-      if (m.filename === '015_mcp_events.sql') continue;
+      if (m.filename === '015_mcp_events.sql' || m.number > 18) continue;
       await pg.exec('BEGIN;\n' + m.sql + '\nCOMMIT;');
     }
     const before = await pg.query<{ exists: boolean }>(
@@ -119,9 +120,9 @@ test('real Postgres: legacy pre-tracker database bootstraps schema_migrations vi
     );
     assert.equal(before.rows[0].exists, false);
 
-    // Bootstrapping detects all 17 applied migrations, applies 0 new ones, and keeps 015 deferred.
+    // Bootstrapping detects all 17 legacy migrations and applies 019 with 015 still deferred.
     const result = await applyMigrationsWithClient(pg);
-    assert.deepEqual(result.applied, []);
+    assert.deepEqual(result.applied, ['019_workspace_guidance.sql']);
     assert.deepEqual(result.skippedDeferred, ['015_mcp_events.sql']);
     assert.equal(result.totalTracked, all.length - 1);
 
