@@ -106,6 +106,39 @@ test('real Postgres: tracked migrations skip deferred 015, stay idempotent, and 
   }
 });
 
+test('migration 022 upgrades existing stamps and shares a directory guard', async () => {
+  const pg = new PGlite();
+  try {
+    const migrations = listMigrations();
+    await pg.exec('CREATE ROLE shared_context_sql_exec');
+    await pg.exec(migrations.find(m => m.number === 20)!.sql);
+    await pg.exec(`
+      CREATE SCHEMA c_123456abcdef;
+      SET search_path = c_123456abcdef;
+      CREATE TABLE directory (id text PRIMARY KEY, tokens text[]);
+      CREATE TABLE posts (id text PRIMARY KEY, actor text, author text);
+      CREATE TABLE replies (id text PRIMARY KEY, actor text, author text);
+      CREATE TRIGGER binding_guard_1 AFTER INSERT ON directory FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_handoff('posts','id','id','id','handoff','id','author');
+      CREATE TRIGGER stamp BEFORE INSERT ON posts FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','author','directory','id','tokens');
+      CREATE TRIGGER stamp BEFORE INSERT ON replies FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','author','directory','id','tokens');
+    `);
+    await pg.exec('BEGIN; ' + migrations.find(m => m.number === 21)!.sql + '; COMMIT;');
+    const { rows } = await pg.query<{ tgname: string; definition: string }>(`SELECT tgname, pg_get_triggerdef(oid) AS definition FROM pg_trigger
+      WHERE tgrelid IN ('directory'::regclass, 'posts'::regclass, 'replies'::regclass) ORDER BY tgname`);
+    assert.equal(rows.length, 4);
+    assert.deepEqual(rows.map(row => row.tgname), ['binding_guard_1', 'binding_guard_2', 'stamp', 'stamp']);
+    for (const row of rows.slice(2)) assert.match(String(row.definition), /BEFORE INSERT OR UPDATE/);
+    await pg.exec(`SET ctx.actor='original'; SET app.token_id='own'; INSERT INTO posts VALUES ('a','fake','name')`);
+    await assert.rejects(pg.exec("UPDATE posts SET actor='fake'"), /immutable/);
+    await assert.rejects(pg.exec("INSERT INTO directory VALUES ('name',ARRAY['other'])"), /Only admins/);
+  } finally {
+    await pg.close();
+  }
+});
+
 test('real Postgres: legacy pre-tracker database bootstraps schema_migrations via live schema markers without re-applying', { timeout: 30_000 }, async () => {
   const pg = new PGlite();
   try {
@@ -122,7 +155,7 @@ test('real Postgres: legacy pre-tracker database bootstraps schema_migrations vi
 
     // Bootstrapping detects all 17 legacy migrations and applies 019–021 with 015 still deferred.
     const result = await applyMigrationsWithClient(pg);
-    assert.deepEqual(result.applied, ['019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql']);
+    assert.deepEqual(result.applied, ['019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql', '022_authorship_hardening.sql']);
     assert.deepEqual(result.skippedDeferred, ['015_mcp_events.sql']);
     assert.equal(result.totalTracked, all.length - 1);
 

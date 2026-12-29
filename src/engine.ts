@@ -744,6 +744,7 @@ export async function write(
   const reverting = typeof input === 'string';
   await q("SET LOCAL statement_timeout = '5000ms'");
   const initial = await gate(q, c, p, expected, undefined, reverting);
+  let access = initial;
   if (reverting) await lockSchema(q, c.id);
   const revert = reverting ? await revertPlan(q, c, input, p, initial) : null;
   const { message, statements }: { message: string; statements: Statement[] } = typeof input === 'string'
@@ -757,6 +758,7 @@ export async function write(
     if (!reverting) await lockSchema(q, c.id, dryRun && !ddl && !c.shared_executor);
     // Re-read after waiting so a commit or settings change that landed meanwhile is seen before DDL runs.
     const current = await gate(q, c, p, expected, ddl, reverting);
+    access = current;
     if (revert) checkRevertAuthor(revert.author, p, current);
   }
   if (dryRun) {
@@ -788,6 +790,8 @@ export async function write(
     attribution,
   });
   const { schema, executeAs } = await beginExecution(q, c, p, id);
+  const circleAdmin = (access.role === 'owner' || access.admin) && (!p.agent || p.agent.scopes.includes('admin'));
+  await q("SELECT set_config('app.circle_admin',$1,true)", [circleAdmin ? 'yes' : 'no']);
   if (reverting) await q("SELECT set_config('app.replaying','yes',true),set_config('app.refresh_keys','[]',true)");
   const schemaChanges: SchemaMetadata = { operations: [], other_ddl: statements.some(s => s.ddl && !s.refactor) };
   if (!reverting && statements.some(s => s.refactor) && !dryRun) await purgeExpiredTrash(q, c);
@@ -800,6 +804,8 @@ export async function write(
     try {
       if (s.refactor) {
         await executeAs(undefined);
+        if (s.refactor.kind === 'drop_trigger')
+          check(circleAdmin, 403, 'Only circle owners or workspace admins can drop guarded triggers. Agents need admin scope.');
         const change = await applyRefactor(q, c, async (sql) => {
           await executeAs('raw');
           await q(sql, s.params);

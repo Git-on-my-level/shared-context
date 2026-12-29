@@ -132,6 +132,13 @@ export function local(legacy = false) {
     value === null ? null : String(value).replace(new RegExp(String(pattern)), String(replacement).replace('\\1', '$1')));
   // Transaction-local settings from set_config(...,true), read back by current_setting.
   const settings = new Map<string, string>();
+  // SQLite cannot assign NEW in a BEFORE trigger. Mark only the internal stamp update.
+  let stamping = false;
+  sql.function('sc_stamping', (value) => {
+    stamping = value === 1;
+    return 0;
+  });
+  sql.function('sc_is_stamping', () => stamping ? 1 : 0);
   sql.function('current_setting', { varargs: true }, (name, missing) => {
     const value = settings.get(String(name));
     if (value === undefined && !missing) throw Error('unrecognized configuration parameter ' + name);
@@ -290,7 +297,21 @@ export function local(legacy = false) {
       install('INSERT', `SELECT RAISE(ABORT,'Claimed name requires a bound token')
         WHERE EXISTS (SELECT 1 FROM "${a[2]}" WHERE "${a[3]}"=new."${a[1]}" AND json_array_length("${a[4]}")>0
           AND NOT EXISTS (SELECT 1 FROM json_each("${a[4]}") WHERE value=current_setting('app.token_id')));
-        UPDATE "${table}" SET "${a[0]}"=current_setting('ctx.actor') WHERE rowid=new.rowid AND "${a[0]}" IS NOT current_setting('ctx.actor')`);
+        SELECT sc_stamping(1);
+        UPDATE "${table}" SET "${a[0]}"=current_setting('ctx.actor') WHERE rowid=new.rowid AND "${a[0]}" IS NOT current_setting('ctx.actor');
+        SELECT sc_stamping(0)`);
+      // SQLite stamps via an internal UPDATE after inserting the row.
+      install('UPDATE', `SELECT RAISE(ABORT,'Actor stamp and claimed author are immutable')
+        WHERE new."${a[1]}" IS NOT old."${a[1]}" OR (new."${a[0]}" IS NOT old."${a[0]}"
+          AND NOT sc_is_stamping())`);
+    } else if (fn === 'sc_tpl_guard_binding') {
+      const writer = "current_setting('app.circle_admin') IS NOT 'yes'";
+      install('INSERT', `SELECT RAISE(ABORT,'Only admins can bind other tokens')
+        WHERE ${writer} AND EXISTS (SELECT 1 FROM json_each(new."${a[1]}")
+          WHERE value IS NOT nullif(current_setting('app.token_id'),''))`);
+      install('UPDATE', `SELECT RAISE(ABORT,'Only admins can change directory keys or token bindings')
+        WHERE ${writer} AND (new."${a[0]}" IS NOT old."${a[0]}" OR new."${a[1]}" IS NOT old."${a[1]}")`);
+      install('DELETE', `SELECT RAISE(ABORT,'Only admins can delete directory rows') WHERE ${writer}`);
     } else if (fn === 'sc_tpl_handoff') {
       install('INSERT', `UPDATE "${a[0]}" SET "${a[6]}"=new."${a[5]}"
         WHERE "${a[1]}"=new."${a[2]}" AND new."${a[3]}"='${a[4]}' AND new."${a[5]}" IS NOT NULL`);
@@ -312,6 +333,7 @@ export function local(legacy = false) {
     if (s.startsWith('BEGIN')) {
       schema = '';
       settings.clear();
+      stamping = false;
       s = 'BEGIN';
     }
     if (s === 'SET LOCAL search_path = public' || s === 'RESET search_path') schema = '';

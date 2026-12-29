@@ -98,6 +98,21 @@ test('PGlite: each token and human session gets its own unforgeable identity in 
     const hub = (p: Principal, fn: (h: Awaited<ReturnType<typeof context>>) => Promise<unknown>, label?: string) =>
       database.transaction(async (s) => fn(await context(s, p, s3, {}, label)));
 
+    const family = await circleFor(database, owner, 'family');
+    const change = (user: User, sql: string) =>
+      database.transaction(s => write(s.query, family, { user }, { circle: 'family', message: 'Directory change', sql }));
+    await change(owner, `
+      CREATE TABLE directory (name text PRIMARY KEY, tokens text[]);
+      CREATE TABLE posts (id text PRIMARY KEY, author text, actor text);
+      CREATE TRIGGER stamp BEFORE INSERT OR UPDATE ON posts FOR EACH ROW EXECUTE FUNCTION
+        sc_tpl_stamp_actor('actor','author','directory','name','tokens')
+    `);
+    await change(member, "INSERT INTO directory VALUES ('free',NULL),('empty',ARRAY[]::text[])");
+    await assert.rejects(change(member, "INSERT INTO directory VALUES ('bound',ARRAY['other'])"), /Only admins/);
+    await assert.rejects(change(member, 'DROP TRIGGER stamp ON posts'), /Only circle owners/);
+    await change(owner, "UPDATE directory SET tokens=ARRAY['other'] WHERE name='free'");
+    await change(owner, 'DROP TRIGGER stamp ON posts');
+
     // The agent creates the table; the column default stamps the gateway's name for the token.
     await hub(agent(owner, alpha), (h) =>
       h.commit({
@@ -112,7 +127,6 @@ test('PGlite: each token and human session gets its own unforgeable identity in 
       (h) => h.commit({ circle: 'family', message: 'Claim 2', sql: 'INSERT INTO claims (id) VALUES (2)', agent_label: 'Alpha bot' }),
       'Alpha bot',
     );
-    const family = await circleFor(database, owner, 'family');
     await database.transaction((s) =>
       write(s.query, family, { user: owner }, { message: 'Human claim', sql: 'INSERT INTO claims (id) VALUES (3)' }),
     );

@@ -7,7 +7,7 @@ const shared = 'shared_context_sql_exec';
 
 type Undo =
   | (Refactor & { relationId?: string; columnId?: number })
-  | { kind: 'drop_trigger'; name: string; ifExists: false; relationId: string; expected: Trigger }
+  | { kind: 'drop_trigger'; name: string; ifExists: false; relationId: string; expected: Trigger; createdGuard?: string }
   | { kind: 'restore_trash'; id: string }
   | { kind: 'set_not_null'; column: string; relationId: string; columnId: number }
   | { kind: 'restore_view'; expected: View | null; prior: View | null };
@@ -259,24 +259,52 @@ async function templateTriggers(q: Query, schema: string) {
 
 function triggerColumns(table: string, { fn, args: a }: Trigger): [string, string[]][] {
   if (fn === 'sc_tpl_stamp_actor') return [[table, [a[0], a[1]]], [a[2], [a[3], a[4]]]];
+  if (fn === 'sc_tpl_guard_binding') return [[table, a]];
   if (fn === 'sc_tpl_handoff') return [[table, [a[2], a[3], a[5]]], [a[0], [a[1], a[6]]]];
   return [[table, [a[2], a[4], a[6], a[7]]], [a[0], [a[1], a[3], a[5]]]];
 }
 
+function guardsStamp(table: string, guard: Trigger, stamp: Trigger) {
+  return guard.fn === 'sc_tpl_guard_binding' && stamp.fn === 'sc_tpl_stamp_actor' &&
+    table === stamp.args[2] && guard.args[0] === stamp.args[3] && guard.args[1] === stamp.args[4];
+}
+
+async function installTrigger(q: Query, target: string, { name, events, fn, args }: Trigger) {
+  // The runtime login owns the functions and inherits the table owner's privileges.
+  // PostgreSQL checks EXECUTE at installation, then fires as the invoking role.
+  const literals = args.map(arg => "'" + arg + "'").join(',');
+  await q(`CREATE TRIGGER ${name} ${events} ON ${target} FOR EACH ROW EXECUTE FUNCTION public.${fn}(${literals})`);
+}
+
 async function applyTrigger(q: Query, schema: string, table: string, op: Extract<Undo, { kind: 'create_trigger' | 'drop_trigger' }>) {
   const name = op.kind === 'create_trigger' ? op.trigger.name : op.name;
-  const existing = (await templateTriggers(q, schema)).find(t => t.table === table && t.trigger.name === name);
+  const triggers = await templateTriggers(q, schema);
+  const existing = triggers.find(t => t.table === table && t.trigger.name === name);
   const target = qualified(schema, table);
   if (op.kind === 'drop_trigger') {
     if (!existing && op.ifExists) return;
     check(existing, 409, 'Template trigger not found: ' + name);
+    if (existing.trigger.fn === 'sc_tpl_guard_binding')
+      check(!triggers.some(({ trigger }) => guardsStamp(table, existing.trigger, trigger)),
+        409, 'Drop the dependent stamp trigger first');
     if ('expected' in op)
-      check(existing.trigger.fn === op.expected.fn && existing.trigger.events === op.expected.events &&
+      check(existing.trigger.fn === op.expected.fn && (existing.trigger.events === op.expected.events ||
+        (op.expected.fn === 'sc_tpl_stamp_actor' && op.expected.events === 'before insert')) &&
         existing.trigger.args.join(',') === op.expected.args.join(','), 409, 'Trigger has changed since this commit');
     await q(`DROP TRIGGER ${identifier(name)} ON ${target}`);
+    // Undo the companion installed by this creation, unless another stamp now uses it.
+    // Migration 022 supplied the companion for legacy insert-only history.
+    if ('expected' in op && (op.createdGuard || op.expected.events === 'before insert')) {
+      const guard = triggers.find(t => guardsStamp(t.table, t.trigger, existing.trigger) &&
+        (!op.createdGuard || t.trigger.name === op.createdGuard));
+      if (guard && !triggers.some(t => t !== existing && guardsStamp(guard.table, guard.trigger, t.trigger)))
+        await q(`DROP TRIGGER ${identifier(guard.trigger.name)} ON ${qualified(schema, guard.table)}`);
+    }
     return { table, undo: { kind: 'create_trigger' as const, trigger: existing.trigger } };
   }
-  const { fn, args, events } = op.trigger;
+  const { fn, args } = op.trigger;
+  // History from migration 020 can still contain an insert-only definition.
+  const events = fn === 'sc_tpl_stamp_actor' ? 'before insert or update' : op.trigger.events;
   check(!existing, 409, 'Trigger already exists: ' + name);
   for (const [relationName, names] of triggerColumns(table, op.trigger)) {
     const rel = await relation(q, schema, relationName);
@@ -284,11 +312,22 @@ async function applyTrigger(q: Query, schema: string, table: string, op: Extract
     const cols = await columns(q, schema, relationName);
     check(names.every(n => cols.some(col => col.name === n)), 400, 'Missing trigger column on ' + relationName);
   }
-  // The runtime login owns the functions and inherits the table owner's privileges.
-  // PostgreSQL checks EXECUTE at installation, then fires as the invoking role.
-  const literals = args.map(arg => "'" + arg + "'").join(',');
-  await q(`CREATE TRIGGER ${name} ${events} ON ${target} FOR EACH ROW EXECUTE FUNCTION public.${fn}(${literals})`);
-  return { table, undo: { kind: 'drop_trigger' as const, name, ifExists: false, expected: op.trigger } };
+  let createdGuard: string | undefined;
+  if (fn === 'sc_tpl_stamp_actor' && !triggers.some(t => guardsStamp(t.table, t.trigger, op.trigger))) {
+    const directory = args[2];
+    const names = new Set(triggers.filter(t => t.table === directory).map(t => t.trigger.name));
+    if (table === directory) names.add(name);
+    let suffix = 1;
+    while (names.has('binding_guard_' + suffix)) suffix++;
+    createdGuard = 'binding_guard_' + suffix;
+    await installTrigger(q, qualified(schema, directory), {
+      name: createdGuard, events: 'before insert or update or delete',
+      fn: 'sc_tpl_guard_binding', args: args.slice(3),
+    });
+  }
+  const trigger = { ...op.trigger, events };
+  await installTrigger(q, target, trigger);
+  return { table, undo: { kind: 'drop_trigger' as const, name, ifExists: false, expected: trigger, createdGuard } };
 }
 
 async function moveTable(q: Query, c: Circle, run: Run, from: string, to: string) {
