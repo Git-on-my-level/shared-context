@@ -4,7 +4,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import { postgres } from '../src/postgres.ts';
-import { guardCommit, isTrashName } from '../src/sql-guard.ts';
+import { catalogTrigger, isTrashName } from '../src/sql-guard.ts';
 import { identifier } from '../src/schema-refactor.ts';
 
 function migrateBilling(sql: DatabaseSync) {
@@ -132,6 +132,13 @@ export function local(legacy = false) {
     value === null ? null : String(value).replace(new RegExp(String(pattern)), String(replacement).replace('\\1', '$1')));
   // Transaction-local settings from set_config(...,true), read back by current_setting.
   const settings = new Map<string, string>();
+  // SQLite cannot assign NEW in a BEFORE trigger. Mark only the internal stamp update.
+  let stamping = false;
+  sql.function('sc_stamping', (value) => {
+    stamping = value === 1;
+    return 0;
+  });
+  sql.function('sc_is_stamping', () => stamping ? 1 : 0);
   sql.function('current_setting', { varargs: true }, (name, missing) => {
     const value = settings.get(String(name));
     if (value === undefined && !missing) throw Error('unrecognized configuration parameter ' + name);
@@ -278,7 +285,7 @@ export function local(legacy = false) {
   function installTrigger(statement: string, target: string, table: string) {
     const definition = statement.replace(' ON "' + target + '"."' + table + '"', ' ON ' + table)
       .replace(' FUNCTION public.', ' FUNCTION ');
-    const op = guardCommit(definition)[0].refactor;
+    const op = catalogTrigger(definition);
     if (op?.kind !== 'create_trigger') throw Error('Expected a template trigger');
     const { name, fn, args: a } = op.trigger;
     const install = (event: string, body: string) => {
@@ -290,7 +297,22 @@ export function local(legacy = false) {
       install('INSERT', `SELECT RAISE(ABORT,'Claimed name requires a bound token')
         WHERE EXISTS (SELECT 1 FROM "${a[2]}" WHERE "${a[3]}"=new."${a[1]}" AND json_array_length("${a[4]}")>0
           AND NOT EXISTS (SELECT 1 FROM json_each("${a[4]}") WHERE value=current_setting('app.token_id')));
-        UPDATE "${table}" SET "${a[0]}"=current_setting('ctx.actor') WHERE rowid=new.rowid AND "${a[0]}" IS NOT current_setting('ctx.actor')`);
+        SELECT sc_stamping(1);
+        UPDATE "${table}" SET "${a[0]}"=current_setting('ctx.actor') WHERE rowid=new.rowid AND "${a[0]}" IS NOT current_setting('ctx.actor');
+        SELECT sc_stamping(0)`);
+      // SQLite stamps via an internal UPDATE after inserting the row.
+      install('UPDATE', `SELECT RAISE(ABORT,'Actor stamp and claimed author are immutable')
+        WHERE current_setting('app.replay_table',true) IS NOT '${table}' AND
+          (new."${a[1]}" IS NOT old."${a[1]}" OR (new."${a[0]}" IS NOT old."${a[0]}"
+          AND NOT sc_is_stamping()))`);
+    } else if (fn === 'sc_tpl_guard_binding') {
+      const writer = "current_setting('app.circle_admin') IS NOT 'yes'";
+      install('INSERT', `SELECT RAISE(ABORT,'Only admins can bind other tokens')
+        WHERE ${writer} AND EXISTS (SELECT 1 FROM json_each(new."${a[1]}")
+          WHERE value IS NULL OR value IS NOT nullif(current_setting('app.token_id'),''))`);
+      install('UPDATE', `SELECT RAISE(ABORT,'Only admins can change directory keys or token bindings')
+        WHERE ${writer} AND (new."${a[0]}" IS NOT old."${a[0]}" OR new."${a[1]}" IS NOT old."${a[1]}")`);
+      install('DELETE', `SELECT RAISE(ABORT,'Only admins can delete directory rows') WHERE ${writer}`);
     } else if (fn === 'sc_tpl_handoff') {
       install('INSERT', `UPDATE "${a[0]}" SET "${a[6]}"=new."${a[5]}"
         WHERE "${a[1]}"=new."${a[2]}" AND new."${a[3]}"='${a[4]}' AND new."${a[5]}" IS NOT NULL`);
@@ -312,6 +334,7 @@ export function local(legacy = false) {
     if (s.startsWith('BEGIN')) {
       schema = '';
       settings.clear();
+      stamping = false;
       s = 'BEGIN';
     }
     if (s === 'SET LOCAL search_path = public' || s === 'RESET search_path') schema = '';
@@ -324,6 +347,8 @@ export function local(legacy = false) {
     if (s.includes('a.attidentity') && s.includes('pg_attrdef')) return [];
     if (s === 'SET CONSTRAINTS ALL IMMEDIATE') return [];
     if (s.includes("FROM jsonb_array_elements(current_setting('app.refresh_keys')")) return [];
+    // SQLite fixtures only install normalized triggers through the current gateway.
+    if (s.startsWith('SELECT public.sc_repair_stamp(')) return [];
     if (s.startsWith('SELECT t.relname AS table_name,pg_get_triggerdef'))
       return sql.prepare('SELECT table_name,definition FROM template_triggers WHERE schema_name=?').all(String(params[0]));
     const createTrigger = /^CREATE TRIGGER .* ON "(c_[a-f0-9]+)"."(\w+)" FOR EACH ROW EXECUTE FUNCTION public.sc_tpl_/.exec(s);
@@ -620,6 +645,9 @@ export function local(legacy = false) {
           throw Object.assign(e, { code: '23505' });
         if (e instanceof Error && e.message.includes('NOT NULL constraint'))
           throw Object.assign(e, { code: '23502' });
+        // SQLITE_CONSTRAINT_TRIGGER from RAISE(ABORT) in the emulated guards.
+        if (e instanceof Error && 'errcode' in e && e.errcode === 1811)
+          throw Object.assign(e, { code: '23514' });
         if (e instanceof Error && e.message.includes('no such table'))
           throw Object.assign(e, { code: '42P01' });
         if (e instanceof Error && e.message.includes('no such column'))

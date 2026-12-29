@@ -251,11 +251,19 @@ test('guard blocks schema-qualified functions/casts, CREATE TABLE LIKE, and unqu
 });
 
 test('only fixed row triggers and literal actor settings pass the guard', async () => {
-  const create = "CREATE TRIGGER stamp BEFORE INSERT ON posts FOR EACH ROW EXECUTE FUNCTION sc_tpl_stamp_actor('actor','name','directory','key','tokens')";
+  const create = "CREATE TRIGGER stamp BEFORE INSERT OR UPDATE ON posts FOR EACH ROW EXECUTE FUNCTION sc_tpl_stamp_actor('actor','name','directory','key','tokens')";
   assert.equal(guardCommit(create)[0].ddl, true);
+  assert.deepEqual(guardCommit(create.replace('INSERT OR UPDATE', 'INSERT'))[0].refactor, guardCommit(create)[0].refactor);
+  assert.throws(() => guardCommit('ALTER TABLE posts DISABLE TRIGGER stamp'), { status: 400 });
+  assert.throws(() => guardQuery("SELECT current_setting('app.circle_admin')"), { status: 400 });
+  assert.throws(() => guardCommit("UPDATE posts SET stamp=set_config('app.circle_admin','yes',true)"), { status: 400 });
+  for (const key of ['app.replaying', 'app.replay_table']) {
+    assert.throws(() => guardCommit(`UPDATE posts SET stamp=pg_catalog.set_config('${key}','yes',true)`), { status: 400 });
+    assert.throws(() => guardCommit(`SET LOCAL ${key} = 'yes'`), { status: 400 });
+  }
   guardCommit('DROP TRIGGER IF EXISTS stamp ON posts');
   for (const sql of [
-    create.replace('BEFORE', 'AFTER'), create.replace('INSERT', 'INSERT OR UPDATE'),
+    create.replace('BEFORE', 'AFTER'), create.replace('INSERT OR UPDATE', 'UPDATE'),
     create.replace('FOR EACH ROW', 'FOR EACH STATEMENT'), create.replace('EXECUTE', 'WHEN (true) EXECUTE'),
     create.replace('CREATE', 'CREATE CONSTRAINT'), create.replace('posts', 'public.posts'),
     create.replace('sc_tpl_stamp_actor', 'sc_audit_trigger'), create.replace('sc_tpl_stamp_actor', 'public.sc_tpl_stamp_actor'),

@@ -17,7 +17,7 @@ import {
 } from './model.ts';
 import { assertNoSecrets, findSecret } from './secret-guard.ts';
 import { guardCommit, guardQuery, hasSchemaStatements, readTables } from './sql-guard.ts';
-import { applyRefactor, checkLegacyViews, identifier as quote, lockSchema, purgeExpiredTrash, relation, syncAddedColumns, validateViewDependencies, type SchemaChange } from './schema-refactor.ts';
+import { applyRefactor, checkLegacyViews, identifier as quote, lockSchema, purgeExpiredTrash, reconcileStamps, relation, stampsPending, syncAddedColumns, validateViewDependencies, type SchemaChange } from './schema-refactor.ts';
 import { sqlError } from './sql-errors.ts';
 import type { z } from 'zod';
 
@@ -419,6 +419,7 @@ type Statement = {
   ddl?: boolean;
   params?: unknown[];
   revertPk?: string;
+  replayUpdate?: boolean;
   refactor?: SchemaChange['undo'];
   createView?: { select: string; ifNotExists: boolean };
   index?: number;
@@ -464,6 +465,7 @@ function inverse(d: Delta): Statement {
   return {
     table: d.table_name,
     params,
+    replayUpdate: d.op === 'UPDATE',
     revertPk: d.pk,
     sql: `${undo}
     WHERE to_jsonb(t.*) @> $${start}::jsonb AND NOT EXISTS (
@@ -744,6 +746,7 @@ export async function write(
   const reverting = typeof input === 'string';
   await q("SET LOCAL statement_timeout = '5000ms'");
   const initial = await gate(q, c, p, expected, undefined, reverting);
+  let access = initial;
   if (reverting) await lockSchema(q, c.id);
   const revert = reverting ? await revertPlan(q, c, input, p, initial) : null;
   const { message, statements }: { message: string; statements: Statement[] } = typeof input === 'string'
@@ -752,13 +755,16 @@ export async function write(
   const indexErrors = dryRun || (typeof input !== 'string' && input.statements !== undefined);
   const ddl = statements.find((s) => s.ddl);
   if (ddl && indexErrors) ddl.index = statements.indexOf(ddl);
+  const sharedPreview = dryRun && !ddl && !c.shared_executor && !await stampsPending(q, c);
   if (ddl || c.shared_executor || dryRun) {
     // A preview on a dedicated executor shares this lock with other previews while excluding schema changes.
-    if (!reverting) await lockSchema(q, c.id, dryRun && !ddl && !c.shared_executor);
+    if (!reverting) await lockSchema(q, c.id, sharedPreview);
     // Re-read after waiting so a commit or settings change that landed meanwhile is seen before DDL runs.
     const current = await gate(q, c, p, expected, ddl, reverting);
+    access = current;
     if (revert) checkRevertAuthor(revert.author, p, current);
   }
+  await reconcileStamps(q, c);
   if (dryRun) {
     // PostgreSQL does not roll back calls to nextval on existing sequences. An existing default
     // can reach a sequence indirectly through a write or a foreign-key action in this circle.
@@ -788,7 +794,10 @@ export async function write(
     attribution,
   });
   const { schema, executeAs } = await beginExecution(q, c, p, id);
-  if (reverting) await q("SELECT set_config('app.replaying','yes',true),set_config('app.refresh_keys','[]',true)");
+  const circleAdmin = (access.role === 'owner' || access.admin) && (!p.agent || p.agent.scopes.includes('admin'));
+  await q("SELECT set_config('app.circle_admin',$1,true)", [circleAdmin ? 'yes' : 'no']);
+  await q("SELECT set_config('app.replaying',$1,true),set_config('app.replay_table','',true)", [reverting ? 'yes' : 'no']);
+  if (reverting) await q("SELECT set_config('app.refresh_keys','[]',true)");
   const schemaChanges: SchemaMetadata = { operations: [], other_ddl: statements.some(s => s.ddl && !s.refactor) };
   if (!reverting && statements.some(s => s.refactor) && !dryRun) await purgeExpiredTrash(q, c);
   let rowsLeft = RETURNING_ROWS,
@@ -800,6 +809,8 @@ export async function write(
     try {
       if (s.refactor) {
         await executeAs(undefined);
+        if (s.refactor.kind === 'drop_trigger')
+          check(circleAdmin, 403, 'Only circle owners or workspace admins can drop guarded triggers. Agents need admin scope.');
         const change = await applyRefactor(q, c, async (sql) => {
           await executeAs('raw');
           await q(sql, s.params);
@@ -837,10 +848,12 @@ export async function write(
       } else {
         const pk = s.revertPk;
         await executeAs(!s.ddl && pk === undefined ? 'visible' : 'raw');
+        if (s.replayUpdate) await q("SELECT set_config('app.replay_table',$1,true)", [s.table]);
         const rows = await q(s.sql, s.params, dryRun ? (n) => { count = n; } : undefined).catch((error) => {
           if (pk !== undefined && error?.code === '23505') throw revertConflict(s.table, pk);
           throw error;
         });
+        if (s.replayUpdate) await q("SELECT set_config('app.replay_table',$1,true)", ['']);
         if (pk !== undefined && rows.length !== 1) throw revertConflict(s.table, pk);
       }
       if (s.instrument) {

@@ -87,6 +87,9 @@ async function exerciseTemplates(f: ReturnType<typeof appFixture>) {
         INSERT INTO messages (message_id,thread_id,author_agent,kind,body,needs_reply_from,created_at) VALUES
         ('first','live','a','note','Old',NULL,'2000-01-01'),
         ('latest','live','a','question','${'x'.repeat(300)}','b',now())`);
+      await f.call(token, 'commit', { message: 'Reject null binding', sql: `
+        INSERT INTO agents (agent_id,display_name,owned_by,topics,wake_mechanism,wake_config,active,token_ids)
+        VALUES ('b','B','Team','[]','poll','{}',true,ARRAY[NULL])` }, 409);
       assert.deepEqual(await query('SELECT thread_id,latest_message_id,needs_reply_from,latest_preview FROM v_inbox'),
         [{ thread_id: 'live', latest_message_id: 'latest', needs_reply_from: 'b', latest_preview: 'x'.repeat(280) }]);
       assert.deepEqual(await query('SELECT thread_id FROM v_overdue'), [{ thread_id: 'expired' }]);
@@ -243,6 +246,8 @@ test('message board enforces token bindings, stamps inserts and maintains audite
       { label, scopes: ['read', 'write'], allowed_circle_ids: [circle.id] }, 201);
     const first = await issue('First');
     const second = await issue('Second');
+    const admin = await a('/tokens', 'POST',
+      { label: 'Admin', scopes: ['read', 'write', 'admin'], allowed_circle_ids: [circle.id] }, 201);
     const commit = (sql: string, status = 200, token = first.token) =>
       f.call(token, 'commit', { sql, message: 'Board change' }, status);
     const query = async (sql: string) => (await f.call(first.token, 'query', { sql })).rows;
@@ -253,6 +258,28 @@ test('message board enforces token bindings, stamps inserts and maintains audite
              ('empty','C','Team','[]','poll','{}',true,ARRAY[]::text[]);
       INSERT INTO threads (thread_id,topic,from_agent,subject,ref_keys,last_message_by,status) VALUES
       ('one','x','free','A','[]','initial','in_progress'), ('two','x','free','B','[]','initial','waiting')`);
+    const bind = "UPDATE agents SET token_ids=ARRAY[current_setting('app.token_id')] WHERE agent_id='bound'";
+    const remove = "DELETE FROM agents WHERE agent_id='bound'";
+    const register = `INSERT INTO agents (agent_id,display_name,owned_by,topics,wake_mechanism,wake_config,active,token_ids)
+      VALUES ('bound','A','Team','[]','poll','{}',true,ARRAY[current_setting('app.token_id')])`;
+    await commit(bind, 409, second.token);
+    await commit(register.replace("'bound'", "'other'").replace("current_setting('app.token_id')", "current_setting('app.token_id'),NULL"), 409);
+    await commit("UPDATE agents SET token_ids=NULL WHERE agent_id='bound'", 409);
+    await commit("UPDATE agents SET agent_id='other' WHERE agent_id='bound'", 409);
+    await commit(remove + ';' + register, 409, second.token);
+    await commit(register + ' ON CONFLICT (agent_id) DO UPDATE SET token_ids=excluded.token_ids', 409, second.token);
+    await commit(register.replace("'bound'", "'other'").replace("current_setting('app.token_id')", "'other'"), 409);
+    await commit('CREATE VIEW directory_view AS SELECT agent_id,token_ids FROM agents');
+    await commit(bind.replace('agents', 'directory_view'), 409, second.token);
+    await commit("UPDATE agents SET display_name='Updated' WHERE agent_id='bound'");
+    await commit(remove + ';' + register, 200, admin.token);
+    await commit(bind, 200, admin.token);
+    const binding = await commit(bind.replace("current_setting('app.token_id')", "'" + first.id + "'"), 200, admin.token);
+    await f.call(first.token, 'history', { action: 'revert', commit_id: binding.commit_id }, 409);
+    await commit('DROP TABLE agents', 409);
+    await commit('ALTER TABLE agents DROP COLUMN token_ids', 409);
+    await commit('DROP TRIGGER binding_guard_1 ON agents', 403);
+    await commit('DROP TRIGGER binding_guard_1 ON agents', 409, admin.token);
     const post = (id: string, author: string, kind = 'status') =>
       `INSERT INTO messages (message_id,thread_id,author_agent,kind,body,created_at,written_by,handoff_to)
        VALUES ('${id}','one','${author}','${kind}','text','2026-01-01','fake','new')`;
@@ -275,11 +302,17 @@ test('message board enforces token bindings, stamps inserts and maintains audite
     await revert(handoff.commit_id);
     assert.deepEqual((await inbox())[0], { thread_id: 'one', to_agent: null, last_message_by: 'empty', latest_message_id: 'b' });
     await commit('ALTER TABLE threads RENAME TO other', 409);
-    const update = await commit("UPDATE messages SET author_agent='unknown' WHERE message_id='b'");
-    assert.equal((await inbox())[0].last_message_by, 'unknown');
+    await commit('DROP TABLE messages', 409);
+    await commit('ALTER TABLE messages DROP COLUMN written_by', 409);
+    await commit("UPDATE messages SET written_by='fake' WHERE message_id='b'", 409);
+    await commit("UPDATE messages SET author_agent='unknown' WHERE message_id='b'", 409);
+    const update = await commit("UPDATE messages SET body='edited' WHERE message_id='b'");
+    assert.deepEqual(await query("SELECT body FROM messages WHERE message_id='b'"), [{ body: 'edited' }]);
     await revert(update.commit_id);
     assert.equal((await inbox())[0].last_message_by, 'empty');
-    const drop = await commit('DROP TRIGGER message_latest ON messages');
+    assert.deepEqual(await query("SELECT body FROM messages WHERE message_id='b'"), [{ body: 'text' }]);
+    await commit('DROP TRIGGER message_latest ON messages', 403);
+    const drop = await commit('DROP TRIGGER message_latest ON messages', 200, admin.token);
     await revert(drop.commit_id);
     await commit("UPDATE messages SET thread_id='two' WHERE message_id='b'");
     assert.deepEqual((await inbox()).map((r: { last_message_by: string }) => r.last_message_by), ['free', 'empty']);
@@ -311,10 +344,173 @@ test('documented board upgrade installs reversible triggers under the shared exe
     const { rows } = await f.call(token, 'query', { sql: "SELECT written_by=current_setting('ctx.actor') AS stamped FROM messages" });
     assert.deepEqual(rows, [{ stamped: true }]);
     const create = await commit("CREATE TRIGGER extra_stamp BEFORE INSERT ON messages FOR EACH ROW EXECUTE FUNCTION sc_tpl_stamp_actor('written_by','author_agent','agents','agent_id','token_ids')");
-    await f.call(token, 'history', { action: 'revert', commit_id: create.commit_id });
-    assert.equal((await commit('DROP TRIGGER IF EXISTS extra_stamp ON messages')).skipped, true);
+    // Pre-021 commits recorded an insert-only definition even after the catalog upgrade.
+    await pg.query("UPDATE commits SET schema_changes=replace(schema_changes::text,'before insert or update','before insert')::jsonb WHERE id=$1", [create.commit_id]);
+    const undo = { action: 'revert', commit_id: create.commit_id };
+    await f.call(token, 'history', undo, 403);
+    const admin = await a('/tokens', 'POST',
+      { label: 'Admin', scopes: ['read', 'write', 'admin'], allowed_circle_ids: [circle.id] }, 201);
+    const removed = await f.call(admin.token, 'history', undo);
+    await f.call(token, 'history', { action: 'revert', commit_id: removed.commit_id });
+    await f.call(token, 'commit', { sql: 'DROP TRIGGER extra_stamp ON messages', message: 'Remove' }, 403);
+    await f.call(admin.token, 'commit', { sql: 'DROP TRIGGER extra_stamp ON messages', message: 'Remove' });
+    await f.call(token, 'commit', { sql: "UPDATE messages SET author_agent='fake'", message: 'Change' }, 409);
     const { rows: privileges } = await pg.query("SELECT has_function_privilege('shared_context_sql_exec','public.sc_tpl_stamp_actor()','EXECUTE') AS allowed");
     assert.deepEqual(privileges, [{ allowed: false }]);
+  } finally {
+    await pg.close();
+  }
+});
+
+test('rollout stamps protect authorship immediately and a writer can replay an audited legacy edit', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = appFixture(database);
+    const a = f.api(await f.login());
+    const { circle } = await a('/circles', 'POST', { name: 'Rollout' }, 201);
+    const { token } = await a('/tokens', 'POST',
+      { label: 'Writer', scopes: ['read', 'write'], allowed_circle_ids: [circle.id] }, 201);
+    const commit = (sql: string, status = 200) => f.call(token, 'commit', { sql, message: 'Rollout' }, status);
+    const revert = (commit_id: string) => f.call(token, 'history', { action: 'revert', commit_id });
+    await commit(`CREATE TABLE directory (id text PRIMARY KEY, tokens text[]);
+      CREATE TABLE posts (id text PRIMARY KEY, actor text, claim text);
+      INSERT INTO posts VALUES ('a','original','first')`);
+    const edit = await commit("UPDATE posts SET actor='changed',claim='second'");
+    const { rows: [{ schema_name }] } = await pg.query<{ schema_name: string }>(
+      'SELECT schema_name FROM circles WHERE id=$1', [circle.id]);
+    // Simulate the old Worker installing a stamp after the migration finished.
+    await pg.exec(`BEGIN; CREATE TRIGGER stamp BEFORE INSERT ON ${schema_name}.posts FOR EACH ROW
+      EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','claim','directory','id','tokens')`);
+    const definitions = async () => (await pg.query<{ definition: string }>(
+      "SELECT pg_get_triggerdef(oid) AS definition FROM pg_trigger WHERE tgname IN ('stamp','binding_guard_1') ORDER BY tgname"
+    )).rows.map(row => row.definition);
+    const repaired = await definitions();
+    assert.equal(repaired.length, 2);
+    assert.match(repaired[0], /BEFORE INSERT OR DELETE OR UPDATE/);
+    assert.match(repaired[1], /BEFORE INSERT OR UPDATE/);
+    await pg.exec('COMMIT');
+    await a('/circles/' + circle.id, 'PATCH', { allow_agent_ddl: false });
+    await commit("INSERT INTO directory VALUES ('first',NULL)");
+    await commit("UPDATE posts SET actor='fake'", 409);
+    await commit("UPDATE posts SET claim='fake'", 409);
+    await commit("UPDATE directory SET tokens=ARRAY['other']", 409);
+    const restored = await revert(edit.commit_id);
+    const read = async () => (await f.call(token, 'query', { sql: 'SELECT actor,claim FROM posts' })).rows;
+    assert.deepEqual(await read(), [{ actor: 'original', claim: 'first' }]);
+    await revert(restored.commit_id);
+    assert.deepEqual(await read(), [{ actor: 'changed', claim: 'second' }]);
+    await commit("UPDATE posts SET actor='fake'", 409);
+    // A modern stamp with a missing guard needs only the companion.
+    await pg.exec(`DROP TRIGGER binding_guard_1 ON ${schema_name}.directory`);
+    await pg.exec(`CREATE TRIGGER unknown_stamp BEFORE INSERT ON ${schema_name}.posts FOR EACH ROW
+      EXECUTE FUNCTION public.sc_tpl_stamp_actor('invalid')`);
+    // Simulate an overlooked legacy stamp with a missing directory.
+    await pg.exec(`ALTER EVENT TRIGGER sc_stamp_created DISABLE;
+      CREATE TRIGGER stale BEFORE INSERT ON ${schema_name}.posts FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','claim','missing','id','tokens');
+      ALTER EVENT TRIGGER sc_stamp_created ENABLE`);
+    const staleEvents = async () => (await pg.query("SELECT tgtype FROM pg_trigger WHERE tgname='stale'")).rows;
+    await f.call(token, 'commit', { sql: 'UPDATE directory SET id=id WHERE false', message: 'Preview', dry_run: true });
+    assert.deepEqual(await staleEvents(), [{ tgtype: 7 }]);
+    assert.equal((await definitions()).length, 1);
+    const skipped = await commit('UPDATE directory SET id=id WHERE false');
+    assert.equal(skipped.skipped, true);
+    assert.deepEqual(await staleEvents(), [{ tgtype: 23 }]);
+    assert.deepEqual(await definitions(), repaired);
+    await commit("INSERT INTO directory VALUES ('second',NULL)");
+    assert.deepEqual(await definitions(), repaired);
+    await commit("DELETE FROM directory", 409);
+  } finally {
+    await pg.close();
+  }
+});
+
+test('legacy directory dependencies are guarded before the next statement and on trash restore', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = appFixture(database);
+    const a = f.api(await f.login());
+    const { circle } = await a('/circles', 'POST', { name: 'Dependencies', allow_agent_ddl: true }, 201);
+    const { token } = await a('/tokens', 'POST',
+      { label: 'Writer', scopes: ['read', 'write'], allowed_circle_ids: [circle.id] }, 201);
+    const commit = (sql: string, status = 200, dry_run = false) =>
+      f.call(token, 'commit', { sql, message: 'Dependencies', dry_run }, status);
+    const { rows: [{ schema_name }] } = await pg.query<{ schema_name: string }>(
+      'SELECT schema_name FROM circles WHERE id=$1', [circle.id]);
+    await commit(`CREATE TABLE posts (id text PRIMARY KEY, actor text, claim text);
+      INSERT INTO posts VALUES ('a','original','first');
+      CREATE TABLE partial_dir (id text PRIMARY KEY);
+      INSERT INTO partial_dir VALUES ('victim');
+      CREATE TABLE archived_dir (id text PRIMARY KEY, tokens text[]);
+      DROP TABLE archived_dir`);
+    const [trash] = (await f.call(token, 'history', { action: 'trash' })).trash;
+    await pg.exec(`ALTER EVENT TRIGGER sc_stamp_created DISABLE;
+      CREATE TRIGGER stale BEFORE INSERT ON ${schema_name}.posts FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','claim','missing','id','tokens');
+      ALTER EVENT TRIGGER sc_stamp_created ENABLE`);
+    await commit("UPDATE posts SET claim='fake'", 409, true);
+    assert.deepEqual((await pg.query("SELECT tgtype FROM pg_trigger WHERE tgname='stale'")).rows, [{ tgtype: 7 }]);
+    await commit("UPDATE posts SET claim='fake'", 409);
+    await pg.exec(`CREATE TRIGGER partial_stamp BEFORE INSERT ON ${schema_name}.posts FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','claim','partial_dir','id','tokens');
+      CREATE TRIGGER archived_stamp BEFORE INSERT ON ${schema_name}.posts FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','claim','archived_dir','id','tokens')`);
+    const create = 'CREATE TABLE missing (id text PRIMARY KEY, tokens text[])';
+    const foreign = create + "; INSERT INTO missing VALUES ('victim', ARRAY['other','another'])";
+    await commit(foreign, 409, true);
+    await commit(foreign, 409);
+    await commit("ALTER TABLE partial_dir ADD COLUMN tokens text[]; UPDATE partial_dir SET tokens=ARRAY['other']", 409);
+    const mixed = await commit("ALTER TABLE partial_dir ADD COLUMN tokens text[]; UPDATE posts SET id='b'");
+    const undone = await f.call(token, 'history', { action: 'revert', commit_id: mixed.commit_id });
+    assert.equal(undone.schema_not_reverted, true);
+    await commit("UPDATE partial_dir SET tokens=ARRAY['other']", 409);
+    await commit(create + "; INSERT INTO missing VALUES ('self', ARRAY[current_setting('app.token_id')])");
+    await commit("UPDATE missing SET tokens=NULL", 409);
+    await commit("CREATE TRIGGER arbitrary BEFORE INSERT OR UPDATE OR DELETE ON posts " +
+      "FOR EACH ROW EXECUTE FUNCTION sc_tpl_guard_binding('id','actor')", 400);
+    await a('/circles/' + circle.id + '/trash/' + trash.id + '/restore', 'POST', {});
+    const { rows } = await pg.query(`SELECT tgname FROM pg_trigger
+      WHERE tgrelid='${schema_name}.archived_dir'::regclass AND tgfoid='public.sc_tpl_guard_binding()'::regprocedure`);
+    assert.equal(rows.length, 1);
+  } finally {
+    await pg.close();
+  }
+});
+
+test('reverting a stamp installation removes only its unused companion and redo restores both', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = appFixture(database);
+    const a = f.api(await f.login());
+    const { circle } = await a('/circles', 'POST', { name: 'Directory' }, 201);
+    const { token } = await a('/tokens', 'POST',
+      { label: 'Admin', scopes: ['read', 'write', 'admin'], allowed_circle_ids: [circle.id] }, 201);
+    const commit = (sql: string) => f.call(token, 'commit', { sql, message: 'Directory schema' });
+    const revert = (commit_id: string) => f.call(token, 'history', { action: 'revert', commit_id });
+    await commit('CREATE TABLE directory (id text PRIMARY KEY, tokens text[], actor text, claim text)');
+    const installed = await commit(`CREATE TRIGGER binding_guard_1 BEFORE INSERT OR UPDATE ON directory
+      FOR EACH ROW EXECUTE FUNCTION sc_tpl_stamp_actor('actor','claim','directory','id','tokens')`);
+    const removed = await revert(installed.commit_id);
+    const { rows } = await pg.query("SELECT tgname FROM pg_trigger WHERE tgname IN ('binding_guard_1','binding_guard_2')");
+    assert.deepEqual(rows, []);
+    await revert(removed.commit_id);
+    await commit("INSERT INTO directory (id,claim) VALUES ('free','unknown')");
+    await f.call(token, 'commit', { sql: "UPDATE directory SET actor='fake'", message: 'Change' }, 409);
+    await f.call(token, 'commit', { sql: 'DROP TRIGGER binding_guard_2 ON directory', message: 'Remove' }, 409);
+    const shared = await commit(`CREATE TRIGGER extra BEFORE INSERT OR UPDATE ON directory
+      FOR EACH ROW EXECUTE FUNCTION sc_tpl_stamp_actor('actor','claim','directory','id','tokens')`);
+    const drop = await commit('DROP TRIGGER binding_guard_1 ON directory');
+    const guards = async () => (await pg.query("SELECT tgname FROM pg_trigger WHERE tgname='binding_guard_2'")).rows;
+    assert.equal((await guards()).length, 1);
+    const last = await revert(shared.commit_id);
+    assert.deepEqual(await guards(), []);
+    await revert(last.commit_id);
+    assert.equal((await guards()).length, 1);
+    await commit('DROP TRIGGER extra ON directory');
+    assert.deepEqual(await guards(), []);
+    await revert(drop.commit_id);
+    assert.equal((await guards()).length, 1);
+    await f.call(token, 'commit', { sql: 'DROP TRIGGER binding_guard_2 ON directory', message: 'Remove' }, 409);
   } finally {
     await pg.close();
   }

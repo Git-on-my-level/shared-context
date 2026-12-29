@@ -106,6 +106,80 @@ test('real Postgres: tracked migrations skip deferred 015, stay idempotent, and 
   }
 });
 
+test('migration 022 upgrades existing stamps and shares a directory guard', async () => {
+  const pg = new PGlite();
+  try {
+    const migrations = listMigrations();
+    await pg.exec('CREATE ROLE shared_context_sql_exec');
+    await pg.exec(migrations.find(m => m.number === 20)!.sql);
+    await pg.exec(`
+      CREATE SCHEMA c_123456abcdef;
+      SET search_path = c_123456abcdef;
+      CREATE TABLE directory (id text PRIMARY KEY, tokens text[]);
+      CREATE TABLE posts (id text PRIMARY KEY, actor text, author text);
+      CREATE TABLE replies (id text PRIMARY KEY, actor text, author text);
+      CREATE TABLE archived (id text PRIMARY KEY, actor text, author text);
+      CREATE TRIGGER old_stamp BEFORE INSERT ON archived FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','author','missing','id','tokens');
+      ALTER TABLE archived RENAME TO __sc_trash_archived;
+      CREATE TRIGGER broken BEFORE INSERT ON __sc_trash_archived FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','author','directory','id','tokens');
+      CREATE TABLE renamed (id text PRIMARY KEY, actor text, author text);
+      INSERT INTO renamed VALUES ('a','original','name');
+      CREATE TRIGGER stale BEFORE INSERT ON renamed FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','author','missing','id','tokens');
+      CREATE TRIGGER malformed BEFORE INSERT ON renamed FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor');
+      CREATE TRIGGER binding_guard_1 AFTER INSERT ON directory FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_handoff('posts','id','id','id','handoff','id','author');
+      CREATE TRIGGER stamp BEFORE INSERT ON posts FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','author','directory','id','tokens');
+      CREATE TRIGGER stamp BEFORE INSERT ON replies FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','author','directory','id','tokens');
+    `);
+    const migrate = () => pg.exec('BEGIN; ' + migrations.find(m => m.number === 22)!.sql + '; COMMIT;');
+    await migrate();
+    await migrate();
+    const privileges = await pg.query(`SELECT has_function_privilege(
+      'shared_context_sql_exec', 'public.sc_stamp_created()', 'EXECUTE') AS allowed`);
+    assert.deepEqual(privileges.rows, [{ allowed: false }]);
+    const skipped = await pg.query("SELECT tgname FROM pg_trigger WHERE tgname IN ('broken','old_stamp','malformed') AND tgtype=7");
+    assert.equal(skipped.rows.length, 3);
+    await pg.exec("SET ctx.actor='original'; SET app.token_id='own'");
+    await assert.rejects(pg.exec("UPDATE renamed SET actor='fake'"), /immutable/);
+    await pg.exec(`BEGIN;
+      CREATE TABLE incomplete (id text PRIMARY KEY);
+      CREATE TABLE fresh (id text PRIMARY KEY, actor text, author text);
+      CREATE TABLE fresh_directory (id text PRIMARY KEY, tokens text[]);
+      CREATE TRIGGER rollout BEFORE INSERT ON fresh FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','author','fresh_directory','id','tokens');
+      INSERT INTO fresh_directory VALUES ('name',ARRAY['own']);
+      INSERT INTO fresh VALUES ('a','fake','name');
+      CREATE TRIGGER missing_column BEFORE INSERT ON renamed FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','author','incomplete','id','tokens');
+      CREATE TRIGGER invalid_stamp BEFORE INSERT ON renamed FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('bad argument')`);
+    assert.deepEqual((await pg.query("SELECT tgtype FROM pg_trigger WHERE tgname='missing_column'")).rows, [{ tgtype: 23 }]);
+    for (const sql of ["UPDATE fresh SET actor='fake'", "UPDATE fresh SET author='fake'",
+      "UPDATE fresh_directory SET tokens=ARRAY['other']"]) {
+      await pg.exec('SAVEPOINT attempt');
+      await assert.rejects(pg.exec(sql), /immutable|Only admins/);
+      await pg.exec('ROLLBACK TO SAVEPOINT attempt');
+    }
+    await pg.exec('COMMIT');
+    const { rows } = await pg.query<{ tgname: string; definition: string }>(`SELECT tgname, pg_get_triggerdef(oid) AS definition FROM pg_trigger
+      WHERE tgrelid IN ('directory'::regclass, 'posts'::regclass, 'replies'::regclass) ORDER BY tgname`);
+    assert.equal(rows.length, 4);
+    assert.deepEqual(rows.map(row => row.tgname), ['binding_guard_1', 'binding_guard_2', 'stamp', 'stamp']);
+    for (const row of rows.slice(2)) assert.match(String(row.definition), /BEFORE INSERT OR UPDATE/);
+    await pg.exec(`SET ctx.actor='original'; SET app.token_id='own'; INSERT INTO posts VALUES ('a','fake','name')`);
+    await assert.rejects(pg.exec("UPDATE posts SET actor='fake'"), /immutable/);
+    await assert.rejects(pg.exec("INSERT INTO directory VALUES ('name',ARRAY['other'])"), /Only admins/);
+  } finally {
+    await pg.close();
+  }
+});
+
 test('real Postgres: legacy pre-tracker database bootstraps schema_migrations via live schema markers without re-applying', { timeout: 30_000 }, async () => {
   const pg = new PGlite();
   try {
@@ -122,7 +196,7 @@ test('real Postgres: legacy pre-tracker database bootstraps schema_migrations vi
 
     // Bootstrapping detects all 17 legacy migrations and applies 019–021 with 015 still deferred.
     const result = await applyMigrationsWithClient(pg);
-    assert.deepEqual(result.applied, ['019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql']);
+    assert.deepEqual(result.applied, ['019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql', '022_authorship_hardening.sql']);
     assert.deepEqual(result.skippedDeferred, ['015_mcp_events.sql']);
     assert.equal(result.totalTracked, all.length - 1);
 

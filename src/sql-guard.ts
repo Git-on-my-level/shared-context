@@ -188,10 +188,15 @@ function refactorCommand(parts: string[], w: string[]): { target: number; refact
 const triggerForms = {
   sc_tpl_sync_latest: { events: 'after insert or update or delete', count: 8 },
   sc_tpl_handoff: { events: 'after insert', count: 7 },
-  sc_tpl_stamp_actor: { events: 'before insert', count: 5 },
+  sc_tpl_stamp_actor: { events: 'before insert or update', count: 5 },
+  sc_tpl_guard_binding: { events: 'before insert or update or delete', count: 2 },
 };
 
-function guardTrigger(parts: string[]) {
+export function catalogTrigger(sql: string) {
+  return guardTrigger(split(sql)[0], true).refactor;
+}
+
+function guardTrigger(parts: string[], catalog = false) {
   const words = parts.map(word => word.toLowerCase());
   const valid = (name: string) => ident.test(name) && name.length <= 63 &&
     !blocked.test(name) && !forbidden.has(name) && !soft.has(name) && !['files', 'only'].includes(name);
@@ -208,8 +213,12 @@ function guardTrigger(parts: string[]) {
     refactor = { kind: 'drop_trigger', name, ifExists };
   } else {
     const fn = words[on + 7];
+    check(catalog || fn !== 'sc_tpl_guard_binding', 400, 'Binding guards are installed automatically by actor stamps');
     const form = triggerForms[fn as keyof typeof triggerForms];
-    check(Object.hasOwn(triggerForms, fn) && words.slice(3, on).join(' ') === form.events &&
+    const events = words.slice(3, on).join(' ');
+    // Accept legacy stamp SQL but always install the hardened form.
+    check(Object.hasOwn(triggerForms, fn) && (events === form.events ||
+      (fn === 'sc_tpl_stamp_actor' && events === 'before insert')) &&
       words.slice(on + 2, on + 7).join(' ') === 'for each row execute function' &&
       words[on + 8] === '(' && words.at(-1) === ')', 400, 'CREATE TRIGGER is not supported for this function or event list');
     const literals = parts.slice(on + 9, -1);
