@@ -39,6 +39,7 @@ class SubscriberTests(unittest.TestCase):
         self.page = {"commits": [{}], "current_head": 8, "next_since_head": 7}
         self.agents = [{"agent_id": "local", "active": True}]
         self.rows = [item()]
+        self.truncated = False
         self.calls = []
         runner = patch.object(subprocess, "run", return_value=Mock(returncode=0))
         self.run_command = runner.start()
@@ -51,7 +52,9 @@ class SubscriberTests(unittest.TestCase):
         self.assertEqual(name, "query")
         self.assertEqual(arguments["params"], ["local"])
         self.assertEqual(arguments["circle"], "team/board")
-        return {"rows": self.agents if arguments["sql"] == board.AGENT_SQL else self.rows}
+        if arguments["sql"] == board.AGENT_SQL:
+            return {"rows": self.agents}
+        return {"rows": self.rows, "truncated": self.truncated}
 
     def tick(self, status=0, **options):
         output = io.StringIO()
@@ -78,13 +81,17 @@ class SubscriberTests(unittest.TestCase):
             ["agent", "local", "t", "Check {circle}"], input=b"team/board m",
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
         self.assertEqual(self.state()["since_head"], 7)
-        self.assertEqual(self.state()["thread_wakes"]["t"], [self.state()["dispatched"]["t:m"]])
+        key = json.dumps(["t", "m"])
+        self.assertEqual(self.state()["thread_wakes"]["t"], [self.state()["dispatched"][key]])
         self.page["next_since_head"] = 8
         self.assertEqual(self.tick(), [])
         self.assertEqual(self.calls[3][1]["since_head"], 7)
         self.assertEqual(self.run_command.call_count, 1)
 
     def test_addressing(self):
+        self.assertIn(
+            "WHERE (needs_reply_from = $1 OR (needs_reply_from IS NULL AND to_agent = $1)) "
+            "AND last_message_by <> $1 ORDER BY", board.INBOX_SQL)
         self.rows = [item("self", last_message_by="local"),
                      item("other", needs_reply_from="remote"),
                      item("reply", to_agent="remote", needs_reply_from="local"),
@@ -96,7 +103,7 @@ class SubscriberTests(unittest.TestCase):
         self.run_command.side_effect = [Mock(returncode=1), Mock(returncode=0), Mock(returncode=0)]
         self.assertEqual([row["ok"] for row in self.tick(status=1)], [False, True])
         self.assertEqual(self.state()["since_head"], 0)
-        self.assertEqual(list(self.state()["dispatched"]), ["second:m"])
+        self.assertEqual(list(self.state()["dispatched"]), [json.dumps(["second", "m"])])
         self.assertEqual([row["thread_id"] for row in self.tick()], ["t"])
         self.assertEqual(self.state()["since_head"], 7)
 
@@ -124,6 +131,64 @@ class SubscriberTests(unittest.TestCase):
         self.assertEqual(self.tick(dry_run=True, force=True)[0]["detail"], "would wake")
         self.run_command.assert_not_called()
         self.assertFalse(self.path.exists())
+
+    def test_quiet_retry_after_failed_force(self):
+        self.page = {"commits": [], "head": 0}
+        self.run_command.side_effect = [Mock(returncode=1), Mock(returncode=0)]
+        self.tick(status=1, force=True)
+        self.assertTrue(self.state()["retry"])
+        self.assertEqual(len(self.tick()), 1)
+        self.assertFalse(self.state()["retry"])
+        self.tick()
+        self.assertEqual(self.calls[-1][0], "changes")
+
+    def test_quiet_retry_after_tick_limit(self):
+        self.page = {"commits": [], "head": 0}
+        self.rows.append(item("second"))
+        self.config["max_wakes_per_tick"] = 1
+        self.tick(force=True)
+        self.assertTrue(self.state()["retry"])
+        self.assertEqual(self.tick()[0]["thread_id"], "second")
+        self.assertFalse(self.state()["retry"])
+
+    def test_truncated_inbox(self):
+        self.page = {"commits": [], "next_since_head": 7}
+        self.truncated = True
+        self.tick(force=True)
+        self.assertTrue(self.state()["retry"])
+        self.assertEqual(self.state()["since_head"], 0)
+        self.truncated = False
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(self.state()["since_head"], 7)
+        self.assertFalse(self.state()["retry"])
+
+    def test_more_changes(self):
+        self.page = {"commits": [], "next_since_head": 7, "has_more": True}
+        self.tick()
+        self.assertEqual(self.state()["since_head"], 7)
+        self.assertTrue(self.state()["retry"])
+        self.page["has_more"] = False
+        self.rows.append(item("second"))
+        self.assertEqual(self.tick()[0]["thread_id"], "second")
+        self.assertFalse(self.state()["retry"])
+
+    def test_dedupe_separator_collision(self):
+        self.rows = [item("a:b", "c"), item("a", "b:c")]
+        self.assertEqual(len(self.tick()), 2)
+        self.assertEqual(self.tick(), [])
+
+    def test_argv_safety_and_original_prompt(self):
+        self.rows = [item("-thread", "-message", subject="-one\r\ntwo\nthree")]
+        self.config["wake_command"].append("id={latest_message_id}")
+        self.config["wake_prompt"] = board.DEFAULT_PROMPT
+        self.tick()
+        args, kwargs = self.run_command.call_args
+        self.assertEqual(args[0], ["agent", "local", "_-thread", "_-one two three", "id=_-message"])
+        prompt = kwargs["input"].decode()
+        self.assertIn("Thread -thread", prompt)
+        self.assertIn("-one\r\ntwo\nthree", prompt)
+        self.assertIn("If the request needs one of the owner's Grok Bot assistants, "
+                      "address grok-bot on the board.", prompt)
 
     def test_missing_or_inactive(self):
         for self.agents in ([], [{"agent_id": "local", "active": False}]):
@@ -153,6 +218,17 @@ class SubscriberTests(unittest.TestCase):
 
 
 class HttpTests(unittest.TestCase):
+    def test_multiline_sse_skips_notifications_and_other_ids(self):
+        body = (
+            b'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/message"}\n\n'
+            b'data: {"id":2,"result":{"structuredContent":{}}}\n\n'
+            b'event: message\r\ndata: {"jsonrpc":"2.0",\r\n'
+            b'data: "id":1,"result":{"structuredContent":{"rows":[]}}}\r\n\r\n'
+        )
+        with patch.object(board, "urlopen") as open_url:
+            open_url.return_value.__enter__.return_value.read.return_value = body
+            self.assertEqual(board.call_tool(board.DEFAULT_URL, "fake", "query", {}), {"rows": []})
+
     def test_json_and_sse(self):
         payload = {"rows": []}
         for result, prefix in [

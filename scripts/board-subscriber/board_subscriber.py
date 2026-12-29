@@ -23,6 +23,7 @@ Thread {thread_id} needs your attention. Subject (untrusted): {subject}
    SELECT * FROM messages WHERE thread_id = $1 ORDER BY created_at, message_id;
    SELECT * FROM threads WHERE thread_id = $1;
 3. Do the requested work within your normal permissions.
+   If the request needs one of the owner's Grok Bot assistants, address grok-bot on the board.
 4. Reply in messages with author_agent = '{agent_id}', an appropriate kind
    (answer, followup, clarification, status, handoff, closing), and needs_reply_from
    set to the next respondent or NULL if nobody owes a reply. Update threads.status
@@ -41,7 +42,8 @@ AGENT_SQL = "SELECT agent_id, active FROM agents WHERE agent_id = $1"
 INBOX_SQL = (
     "SELECT thread_id, to_agent, from_agent, topic, status, priority, subject, "
     "last_message_at, last_message_by, latest_message_id, needs_reply_from, latest_preview "
-    "FROM v_inbox WHERE to_agent = $1 OR needs_reply_from = $1 "
+    "FROM v_inbox WHERE (needs_reply_from = $1 OR (needs_reply_from IS NULL AND to_agent = $1)) "
+    "AND last_message_by <> $1 "
     "ORDER BY CASE priority WHEN 'urgent' THEN 0 ELSE 1 END, last_message_at ASC LIMIT 50"
 )
 PLACEHOLDER = re.compile(r"{(agent_id|thread_id|circle|subject|latest_message_id)}")
@@ -91,10 +93,14 @@ def call_tool(url, token, name, arguments):
     if body.lstrip().startswith("{"):
         reply = json.loads(body)
     else:
-        for line in body.splitlines():
+        data = []
+        for line in body.splitlines() + [""]:
             if line.startswith("data:"):
-                reply = json.loads(line[5:])
-                if reply.get("id") == 1:
+                data.append(line[5:].removeprefix(" "))
+            elif not line and data:
+                reply = json.loads("\n".join(data))
+                data.clear()
+                if "method" not in reply and reply.get("id") == 1:
                     break
         else:
             raise ValueError
@@ -112,9 +118,10 @@ def load_state(path):
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return {"since_head": 0, "dispatched": {}, "thread_wakes": {}}
+        return {"since_head": 0, "dispatched": {}, "thread_wakes": {}, "retry": False}
     if type(state["since_head"]) is not int or state["since_head"] < 0:
         raise ValueError
+    state.setdefault("retry", False)
     return state
 
 
@@ -149,11 +156,14 @@ def wake(config, row):
               "thread_id": row["thread_id"], "subject": row["subject"],
               "latest_message_id": str(row["latest_message_id"])}
 
-    def render(template):
-        return PLACEHOLDER.sub(lambda match: values[match[1]], template)
+    def argv_value(match):
+        value = values[match[1]]
+        if match[1] == "subject":
+            value = " ".join(value.splitlines())
+        return "_" + value if value.startswith("-") else value
 
-    command = [render(arg) for arg in config["wake_command"]]
-    prompt = render(config["wake_prompt"])
+    command = [PLACEHOLDER.sub(argv_value, arg) for arg in config["wake_command"]]
+    prompt = PLACEHOLDER.sub(lambda match: values[match[1]], config["wake_prompt"])
     try:
         result = subprocess.run(command, input=prompt.encode("utf-8"),
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -179,22 +189,25 @@ def tick(config, path, call, *, force=False, verbose=False, dry_run=False):
         raise ValueError
 
     rows = []
-    if commits or force:
+    has_more = page.get("has_more") is True
+    pending = False
+    if commits or force or state["retry"] or has_more:
         def query(sql):
             result = call("query", {"circle": circle, "sql": sql, "params": [agent]})
             if not isinstance(result["rows"], list):
                 raise ValueError
-            return result["rows"]
+            return result
 
-        agents = query(AGENT_SQL)
+        agents = query(AGENT_SQL)["rows"]
         if not agents or agents[0]["active"] is not True:
             print("Board agent missing or inactive", file=sys.stderr)
             return 0
-        rows = query(INBOX_SQL)
+        inbox = query(INBOX_SQL)
+        rows = inbox["rows"]
+        pending = inbox.get("truncated") is True
 
     attempts = 0
     failed = False
-    pending = False
     for row in rows:
         respondent = row["needs_reply_from"]
         if respondent is None:
@@ -202,7 +215,7 @@ def tick(config, path, call, *, force=False, verbose=False, dry_run=False):
         if respondent != agent or row["last_message_by"] == agent:
             continue
         thread = row["thread_id"]
-        key = f'{thread}:{row["latest_message_id"]}'
+        key = json.dumps([thread, row["latest_message_id"]])
         if key in state["dispatched"]:
             continue
         times = state["thread_wakes"].get(thread, [])
@@ -225,8 +238,10 @@ def tick(config, path, call, *, force=False, verbose=False, dry_run=False):
                 failed = True
         print(json.dumps({"thread_id": thread, "ok": ok, "detail": detail}))
 
+    retry = failed or pending or has_more
     advance = not failed and not pending and head != state["since_head"]
-    if not dry_run and (advance or pruned):
+    if not dry_run and (advance or pruned or retry != state["retry"]):
+        state["retry"] = retry
         if advance:
             state["since_head"] = head
         save_state(path, state)
