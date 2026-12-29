@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-29.3',
+    date: '2026-12-29',
+    title: 'Immediate stamp protection',
+    summary: 'Postgres upgrades insert-only stamps at creation and protects existing directory bindings. Dry runs skip repairs. History can restore earlier stamp and claim values from audited updates when the recorded after values still match.',
+  },
+  {
     version: '2026-12-29.2',
     date: '2026-12-29',
     title: 'Live subscriptions',
@@ -65,12 +71,6 @@ const entries = [
     date: '2026-12-27',
     title: 'Compact MCP guidance',
     summary: 'Initialize and discover show the latest three guidance titles. Discover keeps version, date and summary for each entry. See /agents.md for full release notes and tool recipes. Tool inputs are unchanged.',
-  },
-  {
-    version: '2026-12-26.4',
-    date: '2026-12-26',
-    title: 'Admin scope, invite emails and DDL defaults',
-    summary: 'Workspace owners/admins and circle owners can grant an opt-in admin scope (["read","write","admin"]) to trusted agents. Admin-scoped tokens unlock the admin tool to mint 10-minute read/write setup codes for other agents (never admin), list/revoke non-admin tokens, toggle allow_agent_ddl, archive/unarchive circles, and approve/decline workspace proposals. New circles start with allow_agent_ddl unlocked (locking is opt-in), and email-bound workspace invites send transactional invite emails automatically when Email Sending is configured.',
   },
 ] as const;
 

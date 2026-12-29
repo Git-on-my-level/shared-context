@@ -347,6 +347,8 @@ export function local(legacy = false) {
     if (s.includes('a.attidentity') && s.includes('pg_attrdef')) return [];
     if (s === 'SET CONSTRAINTS ALL IMMEDIATE') return [];
     if (s.includes("FROM jsonb_array_elements(current_setting('app.refresh_keys')")) return [];
+    // SQLite fixtures only install normalized triggers through the current gateway.
+    if (s.startsWith('SELECT public.sc_repair_stamp(')) return [];
     if (s.startsWith('SELECT t.relname AS table_name,pg_get_triggerdef'))
       return sql.prepare('SELECT table_name,definition FROM template_triggers WHERE schema_name=?').all(String(params[0]));
     const createTrigger = /^CREATE TRIGGER .* ON "(c_[a-f0-9]+)"."(\w+)" FOR EACH ROW EXECUTE FUNCTION public.sc_tpl_/.exec(s);

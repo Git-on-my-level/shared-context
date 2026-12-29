@@ -747,7 +747,6 @@ export async function write(
   await q("SET LOCAL statement_timeout = '5000ms'");
   const initial = await gate(q, c, p, expected, undefined, reverting);
   let access = initial;
-  await reconcileStamps(q, c);
   if (reverting) await lockSchema(q, c.id);
   const revert = reverting ? await revertPlan(q, c, input, p, initial) : null;
   const { message, statements }: { message: string; statements: Statement[] } = typeof input === 'string'
@@ -764,6 +763,7 @@ export async function write(
     access = current;
     if (revert) checkRevertAuthor(revert.author, p, current);
   }
+  if (!dryRun) await reconcileStamps(q, c);
   if (dryRun) {
     // PostgreSQL does not roll back calls to nextval on existing sequences. An existing default
     // can reach a sequence indirectly through a write or a foreign-key action in this circle.

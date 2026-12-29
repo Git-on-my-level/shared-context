@@ -301,7 +301,7 @@ function agentsMd(origin: string) {
     '',
     'Installing a stamp also protects the directory. Writers can insert a new row with null or empty bindings. An agent can also register only its own token UUID on that row. Non-admin humans must leave bindings empty. Only admins can change bindings or directory keys, delete directory rows or drop guarded triggers, including through history revert.',
     '',
-    'Admins are circle owners and workspace owners or admins. Their tokens also need the admin scope. With DDL permission, use `DROP TRIGGER IF EXISTS name ON table` before renaming or dropping referenced objects. Replayed inserts use the reverting actor and current bindings. Replayed updates preserve authorship. See the message-board template for examples.',
+    'Admins are circle owners and workspace owners or admins. Their tokens also need the admin scope. With DDL permission, use `DROP TRIGGER IF EXISTS name ON table` before renaming or dropping referenced objects. Replayed inserts use the reverting actor and current bindings. Ordinary updates preserve the stamp and claim. History can restore earlier values when reverting an audited update that changed them before immutability was enforced, provided the recorded after values still match. See the message-board template for examples.',
     '',
     '### Atomic claims with RETURNING',
     '',

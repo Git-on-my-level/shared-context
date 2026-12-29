@@ -362,7 +362,7 @@ test('documented board upgrade installs reversible triggers under the shared exe
   }
 });
 
-test('a writer repairs rollout stamps before writing and can replay an audited legacy edit', async () => {
+test('rollout stamps protect authorship immediately and a writer can replay an audited legacy edit', async () => {
   const { pg, database } = await openPglite();
   try {
     const f = appFixture(database);
@@ -379,10 +379,8 @@ test('a writer repairs rollout stamps before writing and can replay an audited l
     const { rows: [{ schema_name }] } = await pg.query<{ schema_name: string }>(
       'SELECT schema_name FROM circles WHERE id=$1', [circle.id]);
     // Simulate the old Worker installing a stamp after the migration finished.
-    await pg.exec(`CREATE TRIGGER stamp BEFORE INSERT ON ${schema_name}.posts FOR EACH ROW
+    await pg.exec(`BEGIN; CREATE TRIGGER stamp BEFORE INSERT ON ${schema_name}.posts FOR EACH ROW
       EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','claim','directory','id','tokens')`);
-    await a('/circles/' + circle.id, 'PATCH', { allow_agent_ddl: false });
-    await commit("INSERT INTO directory VALUES ('first',NULL)");
     const definitions = async () => (await pg.query<{ definition: string }>(
       "SELECT pg_get_triggerdef(oid) AS definition FROM pg_trigger WHERE tgname IN ('stamp','binding_guard_1') ORDER BY tgname"
     )).rows.map(row => row.definition);
@@ -390,6 +388,9 @@ test('a writer repairs rollout stamps before writing and can replay an audited l
     assert.equal(repaired.length, 2);
     assert.match(repaired[0], /BEFORE INSERT OR DELETE OR UPDATE/);
     assert.match(repaired[1], /BEFORE INSERT OR UPDATE/);
+    await pg.exec('COMMIT');
+    await a('/circles/' + circle.id, 'PATCH', { allow_agent_ddl: false });
+    await commit("INSERT INTO directory VALUES ('first',NULL)");
     await commit("UPDATE posts SET actor='fake'", 409);
     await commit("UPDATE posts SET claim='fake'", 409);
     await commit("UPDATE directory SET tokens=ARRAY['other']", 409);
@@ -401,6 +402,21 @@ test('a writer repairs rollout stamps before writing and can replay an audited l
     await commit("UPDATE posts SET actor='fake'", 409);
     // A modern stamp with a missing guard needs only the companion.
     await pg.exec(`DROP TRIGGER binding_guard_1 ON ${schema_name}.directory`);
+    await pg.exec(`CREATE TRIGGER unknown_stamp BEFORE INSERT ON ${schema_name}.posts FOR EACH ROW
+      EXECUTE FUNCTION public.sc_tpl_stamp_actor('invalid')`);
+    // Simulate an overlooked legacy stamp with a missing directory.
+    await pg.exec(`ALTER EVENT TRIGGER sc_stamp_created DISABLE;
+      CREATE TRIGGER stale BEFORE INSERT ON ${schema_name}.posts FOR EACH ROW
+        EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','claim','missing','id','tokens');
+      ALTER EVENT TRIGGER sc_stamp_created ENABLE`);
+    const staleEvents = async () => (await pg.query("SELECT tgtype FROM pg_trigger WHERE tgname='stale'")).rows;
+    await f.call(token, 'commit', { sql: 'UPDATE directory SET id=id WHERE false', message: 'Preview', dry_run: true });
+    assert.deepEqual(await staleEvents(), [{ tgtype: 7 }]);
+    assert.equal((await definitions()).length, 1);
+    const skipped = await commit('UPDATE directory SET id=id WHERE false');
+    assert.equal(skipped.skipped, true);
+    assert.deepEqual(await staleEvents(), [{ tgtype: 23 }]);
+    assert.deepEqual(await definitions(), repaired);
     await commit("INSERT INTO directory VALUES ('second',NULL)");
     assert.deepEqual(await definitions(), repaired);
     await commit("DELETE FROM directory", 409);

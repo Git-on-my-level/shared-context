@@ -242,13 +242,12 @@ export async function lockSchema(q: Query, circleId: string, sharedLock = false)
 
 // Read only platform triggers. The catalog definition is parsed back through the
 // same grammar before it can enter history or be replayed.
-async function templateTriggers(q: Query, schema: string, authorshipOnly = false) {
+async function templateTriggers(q: Query, schema: string) {
   const rows = await q<{ table_name: string; definition: string; insert_only: boolean }>(
     `SELECT t.relname AS table_name,pg_get_triggerdef(g.oid) AS definition,g.tgtype=7 AS insert_only
      FROM pg_trigger g JOIN pg_class t ON t.oid=g.tgrelid JOIN pg_namespace n ON n.oid=t.relnamespace
      JOIN pg_proc f ON f.oid=g.tgfoid
-     WHERE n.nspname=$1 AND f.pronamespace='public'::regnamespace AND left(f.proname,7)='sc_tpl_'
-       AND (NOT $2::boolean OR f.proname IN ('sc_tpl_stamp_actor','sc_tpl_guard_binding'))`, [schema, authorshipOnly],
+     WHERE n.nspname=$1 AND f.pronamespace='public'::regnamespace AND left(f.proname,7)='sc_tpl_'`, [schema],
   );
   return rows.filter(row => !isTrashName(row.table_name)).map(({ table_name, definition, insert_only }) => {
     const sql = definition.replace(/"([a-z_][a-z0-9_]*)"/g, '$1').replace('INSERT OR DELETE OR UPDATE', 'INSERT OR UPDATE OR DELETE').replace(' ON ' + schema + '.', ' ON ').replace(' FUNCTION public.', ' FUNCTION ');
@@ -311,26 +310,20 @@ async function installGuard(q: Query, schema: string, triggers: InstalledTrigger
   return name;
 }
 
-// An older Worker can still install a stamp after migration 021. Only take
-// the exclusive schema lock on the repair path, then recheck under that lock.
+// Repair platform invariants independently of the user's audited changes.
+// Recheck under the DDL lock. New stamps are protected at creation even if
+// they appear after the fast check. Never parse unrelated template SQL here.
 export async function reconcileStamps(q: Query, c: Circle) {
-  const pending = (triggers: InstalledTrigger[]) => triggers.filter(({ trigger }) =>
-    trigger.fn === 'sc_tpl_stamp_actor' && (trigger.events === 'before insert' || !bindingGuard(triggers, trigger)));
-  if (!pending(await templateTriggers(q, c.schema_name, true)).length) return;
+  const checkStamps = (repair: boolean) => q(
+    `SELECT public.sc_repair_stamp(g.oid, $2) AS pending
+     FROM pg_trigger g JOIN pg_class t ON t.oid=g.tgrelid
+     JOIN pg_namespace n ON n.oid=t.relnamespace
+     WHERE n.nspname=$1 AND g.tgfoid='public.sc_tpl_stamp_actor()'::regprocedure`,
+    [c.schema_name, repair],
+  );
+  if (!(await checkStamps(false)).some(row => row.pending)) return;
   await lockSchema(q, c.id);
-  // Include other template triggers when choosing a free guard name.
-  const triggers = await templateTriggers(q, c.schema_name);
-  for (const { table, trigger } of pending(triggers)) {
-    // Migration 021 skips stale references. Leave those alone until an admin
-    // removes the broken stamp, so unrelated writes can still proceed.
-    if (await missingTriggerDependency(q, c.schema_name, table, trigger)) continue;
-    if (trigger.events === 'before insert') {
-      const target = qualified(c.schema_name, table);
-      await q(`DROP TRIGGER ${identifier(trigger.name)} ON ${target}`);
-      await installTrigger(q, target, { ...trigger, events: 'before insert or update' });
-    }
-    if (!bindingGuard(triggers, trigger)) await installGuard(q, c.schema_name, triggers, trigger);
-  }
+  await checkStamps(true);
 }
 
 async function applyTrigger(q: Query, schema: string, table: string, op: Extract<Undo, { kind: 'create_trigger' | 'drop_trigger' }>) {

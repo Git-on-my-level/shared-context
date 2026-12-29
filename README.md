@@ -24,6 +24,8 @@ npm run migrate -- apply
 
 Sign in once with `neonctl auth` (or set `NEON_API_KEY` + `NEON_PROJECT_ID`, or `DATABASE_URL_UNPOOLED`). Pass `--no-backup` only when targeting a non-Neon Postgres instance. Pass `--include-deferred` only in local/test environments exercising migration `015_mcp_events.sql`.
 
+Migration 021 requires a role that can create PostgreSQL event triggers. Check this privilege before rollout. The migration installs a database hook that upgrades legacy stamps and installs directory guards in the same transaction. During Worker overlap, an older isolate can record the original insert-only definition, which the new Worker accepts for history replay. Older isolates can reject subsequent trigger or dependency DDL when they read the upgraded catalog, including later statements in a template batch. Retry those transactions after the rollout.
+
 Use the database owner (typically `neondb_owner`) with schema creation and role creation privileges for independent circle roles. The migration creates `shared_context_sql_exec` for cross-circle reads. Each new circle gets its own non-login role when the Worker login can create it and grant membership.
 
 ### Constrained Worker login
@@ -227,6 +229,8 @@ Every runtime also gets `current_setting('ctx.actor', true)` with `agent:<token 
 ### Guarded row triggers
 
 Use the event and function combinations below. Names are unqualified, and arguments are single-quoted identifiers of up to 63 ASCII characters. Use existing tables and columns in the same circle. The gateway installs fixed functions under the normal DDL gate. They run with the invoking role’s permissions. Only circle owners and workspace owners or admins can drop guarded triggers, including by reverting their creation. Their agent tokens also need the `admin` scope and agent DDL must be enabled. Use `DROP TRIGGER [IF EXISTS] name ON table` before renaming or dropping a referenced table or column.
+
+Postgres upgrades legacy insert-only stamps at creation. A missing directory or directory column prevents installation of the binding guard, but updates still protect the stamp and claim. Live commits repair missing guards when the dependencies exist. Dry runs skip repairs.
 
 History can restore earlier stamp and claim values when reverting an audited update that changed them before immutability was enforced. The recorded after values must still match. Ordinary updates preserve authorship. Restoring a deleted row inserts it again, checks current bindings and stamps the reverting actor. Reverts restore audited parent changes and refresh latest values after replay. Trash restore renames the original table or column in place.
 

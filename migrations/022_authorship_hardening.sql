@@ -78,63 +78,124 @@ REVOKE EXECUTE ON FUNCTION public.sc_tpl_guard_binding() FROM PUBLIC, shared_con
 
 -- lock-checked: replace installed triggers in place, without scanning or rewriting data.
 -- The catalog stores five NUL-terminated ASCII identifiers per guarded stamp.
-DO $$
+-- A check-only call lets the gateway avoid taking a schema lock on ordinary writes.
+CREATE OR REPLACE FUNCTION public.sc_repair_stamp(stamp_oid oid, repair boolean)
+RETURNS boolean LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
   stamp record;
   args text[];
   guard_name text;
-  suffix integer;
+  suffix integer := 1;
   directory regclass;
 BEGIN
-  FOR stamp IN
-    SELECT n.nspname AS schema_name, c.relname AS table_name, g.tgrelid, g.tgname, g.tgargs, g.tgtype, g.tgnargs
+  SELECT n.nspname AS schema_name, c.relname AS table_name, g.*
+    INTO stamp
     FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid
     JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE g.tgfoid = 'public.sc_tpl_stamp_actor()'::regprocedure
+    WHERE g.oid = stamp_oid AND g.tgfoid = 'public.sc_tpl_stamp_actor()'::regprocedure
       AND n.nspname ~ '^c_[a-f0-9]{12}$'
-      AND left(c.relname, 11) <> '__sc_trash_'
-    ORDER BY n.nspname, c.relname, g.tgname
+      AND left(c.relname, 11) <> '__sc_trash_';
+  IF NOT FOUND THEN RETURN false; END IF;
+
+  args := string_to_array(encode(stamp.tgargs, 'escape'), chr(92) || '000');
+  IF stamp.tgnargs <> 5 OR cardinality(args) <> 6 OR args[6] <> ''
+     OR EXISTS (SELECT FROM unnest(args[1:5]) a WHERE a !~ '^[a-zA-Z_][a-zA-Z0-9_]{0,62}$')
+     OR stamp.tgtype NOT IN (7, 23) OR stamp.tgqual IS NOT NULL
+     OR stamp.tgconstraint <> 0 OR stamp.tgisinternal OR stamp.tgparentid <> 0
+     OR stamp.tgoldtable IS NOT NULL OR stamp.tgnewtable IS NOT NULL
+     OR stamp.tgenabled <> 'O' OR cardinality(stamp.tgattr) <> 0 THEN
+    IF repair THEN
+      RAISE WARNING 'Skipping unsupported stamp %.%.%', stamp.schema_name, stamp.table_name, stamp.tgname;
+    END IF;
+    RETURN false;
+  END IF;
+
+  -- UPDATE checks only the row. A missing directory must never weaken them.
+  IF stamp.tgtype = 7 THEN
+    IF NOT repair THEN RETURN true; END IF;
+    EXECUTE format('CREATE OR REPLACE TRIGGER %I BEFORE INSERT OR UPDATE ON %I.%I
+      FOR EACH ROW EXECUTE FUNCTION public.sc_tpl_stamp_actor(%L,%L,%L,%L,%L)',
+      stamp.tgname, stamp.schema_name, stamp.table_name, args[1], args[2], args[3], args[4], args[5]);
+  END IF;
+  IF left(args[3], 11) = '__sc_trash_' THEN RETURN false; END IF;
+  directory := to_regclass(format('%I.%I', stamp.schema_name, args[3]));
+  IF directory IS NULL OR NOT EXISTS (SELECT FROM pg_class WHERE oid = directory AND relkind = 'r')
+     OR EXISTS (
+       SELECT FROM (VALUES (directory::oid, args[4]), (directory::oid, args[5])) required(rel, col)
+       WHERE NOT EXISTS (SELECT FROM pg_attribute
+         WHERE attrelid = required.rel AND attname = required.col AND attnum > 0 AND NOT attisdropped)
+     ) THEN
+    IF repair THEN
+      RAISE WARNING 'Skipping guard for %.%.% with missing directory or columns', stamp.schema_name, stamp.table_name, stamp.tgname;
+    END IF;
+    RETURN false;
+  END IF;
+  IF EXISTS (SELECT FROM pg_trigger WHERE tgrelid = directory
+      AND tgfoid = 'public.sc_tpl_guard_binding()'::regprocedure
+      AND tgtype = 31 AND tgenabled = 'O' AND tgqual IS NULL AND cardinality(tgattr) = 0
+      AND string_to_array(encode(tgargs, 'escape'), chr(92) || '000') = ARRAY[args[4], args[5], '']) THEN
+    RETURN false;
+  END IF;
+  IF NOT repair THEN RETURN true; END IF;
   LOOP
-    args := string_to_array(encode(stamp.tgargs, 'escape'), chr(92) || '000');
-    IF stamp.tgnargs <> 5 OR cardinality(args) <> 6 OR args[6] <> ''
-       OR EXISTS (SELECT FROM unnest(args[1:5]) a WHERE a !~ '^[a-zA-Z_][a-zA-Z0-9_]{0,62}$')
-       OR stamp.tgtype NOT IN (7, 23) THEN
-      RAISE EXCEPTION 'Invalid stamp definition %.%.%', stamp.schema_name, stamp.table_name, stamp.tgname;
+    guard_name := 'binding_guard_' || suffix;
+    EXIT WHEN NOT EXISTS (SELECT FROM pg_trigger
+      WHERE tgrelid = directory AND tgname = guard_name);
+    suffix := suffix + 1;
+  END LOOP;
+  EXECUTE format('CREATE TRIGGER %I BEFORE INSERT OR UPDATE OR DELETE ON %I.%I
+    FOR EACH ROW EXECUTE FUNCTION public.sc_tpl_guard_binding(%L,%L)',
+    guard_name, stamp.schema_name, args[3], args[4], args[5]);
+  RETURN true;
+END $$;
+
+-- CREATE OR REPLACE fires this hook again. The replacement already has both
+-- events, and the companion uses a different function, so recursion stops.
+CREATE OR REPLACE FUNCTION public.sc_stamp_created() RETURNS event_trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE
+  stamp_oid oid;
+BEGIN
+  FOR stamp_oid IN
+    SELECT cmd.objid FROM pg_event_trigger_ddl_commands() cmd
+    JOIN pg_trigger g ON g.oid = cmd.objid
+    WHERE cmd.classid = 'pg_trigger'::regclass
+      AND g.tgfoid = 'public.sc_tpl_stamp_actor()'::regprocedure
+  LOOP
+    PERFORM public.sc_repair_stamp(stamp_oid, true);
+  END LOOP;
+END $$;
+
+REVOKE EXECUTE ON FUNCTION public.sc_repair_stamp(oid, boolean), public.sc_stamp_created()
+  FROM PUBLIC, shared_context_sql_exec;
+DROP EVENT TRIGGER IF EXISTS sc_stamp_created;
+CREATE EVENT TRIGGER sc_stamp_created ON ddl_command_end
+  WHEN TAG IN ('CREATE TRIGGER') EXECUTE FUNCTION public.sc_stamp_created();
+
+-- Match lockSchema before inspecting each circle. Standalone schemas used
+-- without the hub catalog have no gateway writers to serialize with.
+DO $$
+DECLARE
+  circle_schema text;
+  circle_id uuid;
+  stamp_oid oid;
+BEGIN
+  FOR circle_schema IN
+    SELECT nspname FROM pg_namespace WHERE nspname ~ '^c_[a-f0-9]{12}$' ORDER BY nspname
+  LOOP
+    IF to_regclass('public.circles') IS NOT NULL THEN
+      SELECT id INTO circle_id FROM public.circles c WHERE c.schema_name = circle_schema;
+      IF circle_id IS NOT NULL THEN
+        PERFORM pg_advisory_xact_lock(hashtext('sc_schema:' || circle_id));
+      END IF;
     END IF;
-    IF left(args[3], 11) = '__sc_trash_' THEN
-      CONTINUE;
-    END IF;
-    directory := to_regclass(format('%I.%I', stamp.schema_name, args[3]));
-    IF directory IS NULL OR NOT EXISTS (SELECT FROM pg_class WHERE oid = directory AND relkind = 'r')
-       OR EXISTS (
-         SELECT FROM (VALUES (stamp.tgrelid, args[1]), (stamp.tgrelid, args[2]),
-                             (directory::oid, args[4]), (directory::oid, args[5])) required(rel, col)
-         WHERE NOT EXISTS (SELECT FROM pg_attribute
-           WHERE attrelid = required.rel AND attname = required.col AND attnum > 0 AND NOT attisdropped)
-       ) THEN
-      RAISE WARNING 'Skipping stamp %.%.% with missing table or columns', stamp.schema_name, stamp.table_name, stamp.tgname;
-      CONTINUE;
-    END IF;
-    -- ROW | BEFORE | INSERT | UPDATE
-    IF stamp.tgtype <> 23 THEN
-      EXECUTE format('CREATE OR REPLACE TRIGGER %I BEFORE INSERT OR UPDATE ON %I.%I
-        FOR EACH ROW EXECUTE FUNCTION public.sc_tpl_stamp_actor(%L,%L,%L,%L,%L)',
-        stamp.tgname, stamp.schema_name, stamp.table_name, args[1], args[2], args[3], args[4], args[5]);
-    END IF;
-    IF EXISTS (SELECT FROM pg_trigger WHERE tgrelid = directory
-        AND tgfoid = 'public.sc_tpl_guard_binding()'::regprocedure
-        AND string_to_array(encode(tgargs, 'escape'), chr(92) || '000') = ARRAY[args[4], args[5], '']) THEN
-      CONTINUE;
-    END IF;
-    suffix := 1;
+    FOR stamp_oid IN
+      SELECT g.oid FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = circle_schema AND g.tgfoid = 'public.sc_tpl_stamp_actor()'::regprocedure
+      ORDER BY c.relname, g.tgname
     LOOP
-      guard_name := 'binding_guard_' || suffix;
-      EXIT WHEN NOT EXISTS (SELECT FROM pg_trigger
-        WHERE tgrelid = directory AND tgname = guard_name);
-      suffix := suffix + 1;
+      PERFORM public.sc_repair_stamp(stamp_oid, true);
     END LOOP;
-    EXECUTE format('CREATE TRIGGER %I BEFORE INSERT OR UPDATE OR DELETE ON %I.%I
-      FOR EACH ROW EXECUTE FUNCTION public.sc_tpl_guard_binding(%L,%L)',
-      guard_name, stamp.schema_name, args[3], args[4], args[5]);
   END LOOP;
 END $$;
