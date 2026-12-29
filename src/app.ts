@@ -1,3 +1,5 @@
+import { cacheTransactions } from './head-cache.ts';
+import { cachedPrincipal, preparePoll } from './poll.ts';
 import { Hono } from 'hono';
 import { getMimeType } from 'hono/utils/mime';
 import { bodyLimit } from 'hono/body-limit';
@@ -57,18 +59,19 @@ export function createApp(
     // The bootstrap exchange is called by curl and authenticated only by its scb_ code.
     const form = (path === '/oauth/authorize' || path === '/auth/logout' || path.startsWith('/api/')) &&
       path !== exchangePath;
-    const db = connect(c.env);
+    const db = cacheTransactions(connect(c.env), c.env.HEAD_CACHE);
     c.set('db', db);
     if (path === webhookPath && c.req.method === 'POST') return next();
     const agentRequest = path.startsWith('/api/') && path !== exchangePath && !hasSessionCookie(c);
     const token = agentRequest && agentBearer(c);
     const method = c.req.method;
+    if (path !== '/mcp') await preparePoll(c);
     const originAllowed = origin === c.env.APP_ORIGIN || (!origin && (!form || method === 'GET'));
     if ((path === '/mcp' || form) && !originAllowed) {
       // A token-shaped string alone never exempts a request from the browser origin check.
       const attemptBearer = token || (agentRequest && !origin &&
         /^Bearer(?:\s|$)/i.test(c.req.header('authorization') ?? ''));
-      const principal = attemptBearer ? await db.transaction((store) => bearer(c, store), true).catch((error) => {
+      const principal = attemptBearer ? cachedPrincipal(c) ?? await db.transaction((store) => bearer(c, store), true).catch((error) => {
         if (origin && error instanceof Problem && error.status === 401) return undefined;
         throw error;
       }) : undefined;

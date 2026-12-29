@@ -1,3 +1,5 @@
+import { cachedPoll, databaseHead, primeAuth } from './poll.ts';
+import { circleChanged, membershipChanged } from './head-cache.ts';
 import type { Hono } from 'hono';
 import { agentBearer, authorizeGrant, bearer, hasSessionCookie, human, issue, type Bindings, type Ctx } from './auth.ts';
 import { clipText, jsonBytes, largestFit, LIST_BYTES } from './bounds.ts';
@@ -13,7 +15,7 @@ import { sendInviteEmail } from './email.ts';
 import { lockMembership, offboard, offboardCircle, revokePendingInvites } from './offboard.ts';
 import { createWorkspace, primaryWorkspace, updateWorkspace, workspace, workspaces } from './workspaces.ts';
 import { billingAccount, billingSession, isBillingEnabled } from './billing.ts';
-import { scheduleUsage, usageDaily, usageReport } from './usage.ts';
+import { scheduleUsage, usageDaily, usageReport, withUsageDrain } from './usage.ts';
 import { identifier, withViewRepair } from './schema-refactor.ts';
 import { CommitPreview, read, restoreTrashItem, RETURNING_ROWS } from './engine.ts';
 import { browse } from './browse.ts';
@@ -49,6 +51,22 @@ async function scopedWorkspace(c: Ctx, db: Store, p: Principal, manage: boolean)
   const w = await workspace(db, p.user, slug.parse(c.req.param('slug')), manage);
   c.var.usage.workspace_id = w.id;
   return w;
+}
+
+function usageRoute(fn: WorkspaceOperation) {
+  return async (c: Ctx) => {
+    const { result, p } = await withUsageDrain(c, async (db, drain) => {
+      const p = await human(c, db);
+      const w = await scopedWorkspace(c, db, p, false);
+      if (c.env.HEAD_CACHE) {
+        const circles = await db.query<{ id: string }>('SELECT id FROM circles WHERE workspace_id=$1', [w.id]);
+        await drain(circles.map(circle => circle.id));
+      }
+      return { result: await fn(c, db, p, w), p };
+    });
+    scheduleUsage(c, p);
+    return c.json(result);
+  };
 }
 
 function scoped(fn: WorkspaceOperation, manage = true, status: 200 | 201 = 200) {
@@ -115,7 +133,7 @@ async function createCircle(c: Ctx, db: Store, p: Principal) {
 
 // Circle routes that agents may also call with their bearer token (curl pollers, webhook setup).
 // Token requests run through the same hub, and therefore the same checks, as the MCP tools.
-function viaToken(run: (hub: Hub, c: Ctx) => Promise<unknown>, { createPipe = false } = {}) {
+function viaToken(run: (hub: Hub, c: Ctx, db: Store) => Promise<unknown>, { createPipe = false } = {}) {
   return async (c: Ctx) => {
     const outbox: CommitEvent[] = [];
     let principal: Principal | undefined;
@@ -125,10 +143,12 @@ function viaToken(run: (hub: Hub, c: Ctx) => Promise<unknown>, { createPipe = fa
         const p = await bearer(c, db, undefined, createPipe);
         principal = p;
         const hub = await context(db, p, c.var.s3, c.var.usage, c.req.header('x-agent-label'), {
+          onMemberships: c.var.poll && (rows => primeAuth(c, rows, p)),
+          headReader: c.var.poll ? databaseHead(c, db.query) : undefined,
           sessionSecret: c.env.SESSION_SECRET,
           outbox, eventDelivery: !!c.var.eventTransport,
         });
-        return run(hub, c);
+        return run(hub, c, db);
       });
       scheduleUsage(c, principal);
       scheduleWebhooks(c, outbox);
@@ -139,7 +159,7 @@ function viaToken(run: (hub: Hub, c: Ctx) => Promise<unknown>, { createPipe = fa
     }
   };
 }
-const either = (token: ReturnType<typeof viaToken>, session: ReturnType<typeof route>) => (c: Ctx) =>
+const either = (token: (c: Ctx) => Promise<Response>, session: ReturnType<typeof route>) => (c: Ctx) =>
   /^Bearer /i.test(c.req.header('authorization') ?? '') ? token(c) : session(c);
 
 type CircleAccess = { id: string; slug: string; workspace_slug: string; workspace_id: string; schema_name: string; role: string | null; admin: string | null };
@@ -188,25 +208,48 @@ function circleWebhookRoutes(app: Hono<Bindings>) {
       historyDiff(db, await memberCircle(c, db, p), id.parse(c.req.param('commitId'))),
     ),
   ));
-  app.get('/api/circles/:id/changes', either(
-    viaToken((hub, c) => hub.changes({ circle: key(c), ...changesArgs(c) })),
+  const pollRoute = (parse: (c: Ctx) => Promise<z.infer<typeof changesInput>>) => async (c: Ctx) => {
+    if (c.var.poll?.auth?.hit && (c.req.method === 'POST' || c.req.query('since_head'))) {
+      const input = await parse(c);
+      const hit = await cachedPoll(c, input);
+      if (hit) return c.json(hit);
+    }
+    return viaToken(async (hub, c) => hub.changes(await parse(c)))(c);
+  };
+  app.get('/api/circles/:id/head', either(
+    async c => {
+      const ref = circleKey.parse(key(c));
+      const hit = await cachedPoll(c, { key: ref });
+      if (hit) return c.json(hit);
+      return viaToken(async (hub, c, db) => {
+        const row = hub.head(ref);
+        return { circle: row.slug, circle_id: row.id, ...await databaseHead(c, db.query)(row, { limit: 1 }) };
+      })(c);
+    },
     route(async (c, db, p) => {
       const row = reader(await circleAccess(c, db, p));
-      return changes(db.query, row, changesArgs(c));
+      return { circle: row.slug, circle_id: row.id, ...await databaseHead(c, db.query)(row, { limit: 1 }) };
+    }, 200, true),
+  ));
+  app.get('/api/circles/:id/changes', either(
+    pollRoute(async c => ({ circle: key(c), ...changesArgs(c) })),
+    route(async (c, db, p) => {
+      const row = reader(await circleAccess(c, db, p));
+      return changes(db.query, row, changesArgs(c), databaseHead(c, db.query));
     }),
   ));
   // A JSON body carries the per-circle cursor map. The single-circle GET stays unchanged.
   app.post('/api/changes', either(
-    viaToken(async (hub, c) => {
+    pollRoute(async c => {
       const input = changesInput.parse(await c.req.json());
       check(input.circles, 400, 'Supply circles');
-      return hub.changes(input);
+      return input;
     }),
     route(async (c, db, p) => {
       const input = changesInput.parse(await c.req.json());
       check(input.circles && validChangesSelection(input), 400, 'Use circles and since_heads');
       return multiChanges(db.query, async (key) => reader(await circleAccess(c, db, p, key)),
-        { ...input, circles: input.circles });
+        { ...input, circles: input.circles }, databaseHead(c, db.query));
     }),
   ));
   app.get(hooks, either(
@@ -736,10 +779,11 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
     }).parse(await c.req.json());
     check(w.role === 'owner' || input.role !== 'owner', 403, 'Only owners can grant ownership');
     await lockMembership(db, input.email);
-    const [member] = await db.query(
+    const [member] = await db.query<{ user_id: string | null }>(
       `INSERT INTO workspace_members(workspace_id,email,user_id,role,invited_by)
         VALUES($1,$2,(SELECT id FROM users WHERE email=$2),$3,$4) RETURNING ${memberFields}`,
       [w.id, input.email, input.role, p.user.id]);
+    membershipChanged(db.query, member.user_id);
     return { member };
   }, true, 201));
   app.on(['PATCH', 'DELETE'], [members, members + '/:email'], scoped(async (c, db, _, w) => {
@@ -763,6 +807,7 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
     check((await db.query(
       "SELECT 1 FROM workspace_members WHERE workspace_id=$1 AND role='owner' AND user_id IS NOT NULL",
       [w.id])).length, 409, 'Keep at least one signed-in owner');
+    membershipChanged(db.query, current.user_id);
     if (remove) {
       await db.query(
         `DELETE FROM circle_members WHERE email=$2 AND user_id IS NULL
@@ -841,8 +886,8 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
       return c.json(session);
     });
   }
-  app.get(scope + '/usage', scoped((c, db, p, w) => usageReport(db, w, p.user, isBillingEnabled(c.env)), false));
-  app.get(scope + '/usage/daily', scoped((_, db, _p, w) => usageDaily(db, w), false));
+  app.get(scope + '/usage', usageRoute((c, db, p, w) => usageReport(db, w, p.user, isBillingEnabled(c.env))));
+  app.get(scope + '/usage/daily', usageRoute((_, db, _p, w) => usageDaily(db, w)));
   // The Agents page for one workspace: the caller's tokens that reach it, either a workspace-wide
   // grant for this workspace or a circle grant that includes at least one of its circles.
   app.get(scope + '/tokens', scoped(async (_, db, p, w) => {
@@ -889,7 +934,8 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
   app.get('/api/circle-templates', either(viaToken(circleTemplates), route(circleTemplates)));
   for (const action of ['archive', 'unarchive']) {
     app.post('/api/circles/:slug/' + action, route(async (c, db, p) => {
-      const { id } = await circle(c, db, p, true, true);
+      const { id, workspace_id } = await circle(c, db, p, true, true);
+      circleChanged(db.query, workspace_id, id);
       await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['circle_archive:' + id]);
       await db.query(
         'UPDATE circles SET archived_at=CASE WHEN $2 THEN coalesce(archived_at,now()) ELSE NULL END WHERE id=$1',
@@ -1021,6 +1067,7 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
          VALUES($1,$2,$3,'member',$4) ON CONFLICT(workspace_id,email) DO NOTHING`,
         [workspace_id, input.email, member.user_id, p.user.id],
       );
+      membershipChanged(db.query, member.user_id);
       return { member };
     }, 201),
   );
@@ -1042,6 +1089,7 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
             [id, who, membership.pick({ role: true }).parse(await c.req.json()).role],
           );
       found(member);
+      membershipChanged(db.query, member.user_id);
       check(
         (
           await db.query(

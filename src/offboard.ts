@@ -1,3 +1,4 @@
+import { membershipChanged } from './head-cache.ts';
 import type { Store } from './model.ts';
 
 // Share the email lock with sign-in and direct adds, including addresses that have no user ID yet.
@@ -19,6 +20,7 @@ async function pruneCircleTokens(db: Store, circleIds: Set<string>, userId: stri
 }
 
 export async function offboardCircle(db: Store, circleId: string, userId: string) {
+  membershipChanged(db.query, userId);
   await pruneCircleTokens(db, new Set([circleId]), userId);
   await db.query('DELETE FROM circle_webhooks WHERE circle_id=$1 AND created_by_user_id=$2', [circleId, userId]);
 }
@@ -33,6 +35,7 @@ export async function revokePendingInvites(db: Store, workspaceId: string, userI
 }
 
 export async function offboard(db: Store, workspaceId: string, userId: string) {
+  membershipChanged(db.query, userId);
   const circles = await db.query<{ id: string }>('SELECT id FROM circles WHERE workspace_id=$1', [workspaceId]);
   await db.query(
     'DELETE FROM circle_members WHERE user_id=$2 AND circle_id IN (SELECT id FROM circles WHERE workspace_id=$1)',

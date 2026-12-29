@@ -33,6 +33,7 @@ export interface Env extends StorageConfig, EmailEnv {
   STRIPE_WEBHOOK_SECRET?: string;
   STRIPE_PORTAL_CONFIGURATION_ID?: string;
   STRIPE_PRO_PRICE_LOOKUP_KEY?: string;
+  HEAD_CACHE?: import('./head-cache.ts').HeadCacheNamespace;
   APP_ORIGIN: string;
   SESSION_SECRET: string;
   GOOGLE_CLIENT_ID: string;
@@ -45,7 +46,14 @@ export interface Env extends StorageConfig, EmailEnv {
 // deliver is the fetch used for outbound webhooks, injectable so tests never reach the internet.
 export type Bindings = {
   Bindings: Env;
-  Variables: { db: Database; s3: Storage; usage: Activity; deliver: (url: string, init: RequestInit) => Promise<Response>; eventTransport?: import('./mcp-event-webhook.ts').VerifiedEventTransport };
+  Variables: {
+    poll?: import('./poll.ts').Poll;
+    db: Database;
+    s3: Storage;
+    usage: Activity;
+    deliver: (url: string, init: RequestInit) => Promise<Response>;
+    eventTransport?: import('./mcp-event-webhook.ts').VerifiedEventTransport;
+  };
 };
 export type Ctx = Context<Bindings>;
 const cookie = '__Host-sc';

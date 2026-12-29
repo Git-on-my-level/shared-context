@@ -1,3 +1,4 @@
+import { cachedPoll, databaseHead, preparePoll, primeAuth } from './poll.ts';
 import { withViewRepair } from './schema-refactor.ts';
 import { largestFit, LIST_BYTES } from './bounds.ts';
 import { boundRow, CommitPreview, RETURNING_BYTES } from './engine.ts';
@@ -259,6 +260,8 @@ export function mcp(app: Hono<Bindings>) {
       modern ||= request?.method === 'server/discover' || typeof bodyVersion === 'string' || (!!version && !versions.includes(version));
       const args = request?.params?.arguments;
       const name = request?.params?.name;
+      const polling = request?.method === 'tools/call' && name === 'changes';
+      if (polling) await preparePoll(c);
       const action = typeof args === 'object' && args !== null && 'action' in args ? args.action : undefined;
       const readOnly = request?.method === 'events/poll' || request?.method === 'events/list' ||
         request?.method === 'server/discover' || request?.method === 'initialize' ||
@@ -284,6 +287,21 @@ export function mcp(app: Hono<Bindings>) {
       const caps=typeof meta==='object'&&meta!==null&&'io.modelcontextprotocol/clientCapabilities' in meta ? meta['io.modelcontextprotocol/clientCapabilities'] : undefined;
       const ext=typeof caps==='object'&&caps!==null&&'extensions' in caps ? caps.extensions : undefined;
       const profile:EventProfile=!modern|| (!!c.var.eventTransport && !(typeof ext==='object'&&ext!==null&&EVENT_EXTENSION in ext)) ? 'dot-draft':'sep-3415';
+      const validHeaders = () => {
+        const method = request!.method;
+        const params = request!.params ?? {};
+        const named = method === 'tools/call' || method === 'events/poll' || method === 'events/subscribe' || method === 'events/unsubscribe' || method === 'events/stream';
+        return version === modernVersion && bodyVersion === modernVersion && c.req.header('Mcp-Method') === method &&
+          (!named || (typeof params.name === 'string' && !!params.name && c.req.header('Mcp-Name') === params.name));
+      };
+      if (request?.id !== undefined && polling &&
+          (!modern || validHeaders()) && !containsNul(args) && c.var.poll?.auth?.hit) {
+        const input = changesInput.safeParse(args ?? {});
+        if (input.success) {
+          const hit = await cachedPoll(c, input.data);
+          if (hit) return c.json(wire(result(request.id, hit)));
+        }
+      }
       const response = await withViewRepair(c.var.db, async (db) => {
         outbox.length = 0;
         refreshCircles.length = 0;
@@ -301,11 +319,9 @@ export function mcp(app: Hono<Bindings>) {
             ? null
             : failure(null, -32600, 'Request ID required');
         if (modern) {
-          const named = method === 'tools/call' || method === 'events/poll' || method === 'events/subscribe' || method === 'events/unsubscribe' || method === 'events/stream';
           if (typeof bodyVersion === 'string' && version === bodyVersion && version !== modernVersion)
             return { jsonrpc: '2.0', id, error: { code: -32022, message: 'Unsupported protocol version', data: { supported: [modernVersion, ...versions], requested: version } } };
-          if (version !== modernVersion || bodyVersion !== modernVersion || c.req.header('Mcp-Method') !== method ||
-              (named && (typeof params.name !== 'string' || !params.name || c.req.header('Mcp-Name') !== params.name)))
+          if (!validHeaders())
             return failure(id, -32020, 'Header mismatch or missing modern MCP protocol metadata');
         }
         switch (method) {
@@ -377,6 +393,8 @@ export function mcp(app: Hono<Bindings>) {
             const t = tools.find((t) => t.definition.name === params.name);
             if (!t) return failure(id, -32602, 'Unknown tool');
             const hub = await context(db, p, c.var.s3, c.var.usage, c.req.header('x-agent-label'), {
+              onMemberships: c.var.poll && (rows => primeAuth(c, rows, p)),
+              headReader: polling ? databaseHead(c, db.query) : undefined,
               sessionSecret: c.env.SESSION_SECRET,
               outbox, eventDelivery: !!c.var.eventTransport,
               origin: originOf(c.env, c.req.url),

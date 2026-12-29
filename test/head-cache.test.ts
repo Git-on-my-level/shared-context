@@ -1,0 +1,457 @@
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from './runner.ts';
+import { appFixture, fixture, googleEmail, json, setupAgent } from './fixture.ts';
+import { authCache, circleCache, HeadCacheStorage, USAGE_FLUSH_THRESHOLD,
+  type CacheSql, type HeadCacheNamespace, type HeadCacheStub } from '../src/head-cache.ts';
+import { hash } from '../src/crypto.ts';
+
+function storage() {
+  const db = new DatabaseSync(':memory:');
+  const sql: CacheSql = {
+    exec<T>(statement: string, ...params: (string | number | null)[]) {
+      const rows = db.prepare(statement).all(...params);
+      return { toArray: () => rows as T[] };
+    },
+  };
+  return new HeadCacheStorage(sql, fn => {
+    db.exec('BEGIN');
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  });
+}
+
+function namespace(): HeadCacheNamespace {
+  const objects = new Map<string, HeadCacheStub>();
+  return {
+    getByName(name) {
+      if (!objects.has(name)) {
+        const cache = storage();
+        const stub = {} as HeadCacheStub;
+        for (const key of Object.getOwnPropertyNames(HeadCacheStorage.prototype)) {
+          if (key === 'constructor') continue;
+          Object.defineProperty(stub, key, {
+            writable: true,
+            value: async (...args: unknown[]) => structuredClone(Reflect.apply(
+              cache[key as keyof HeadCacheStorage], cache, structuredClone(args))),
+          });
+        }
+        objects.set(name, stub);
+      }
+      return objects.get(name)!;
+    },
+  };
+}
+
+async function setup(enabled = true) {
+  const f = fixture();
+  const ns = namespace();
+  if (enabled) f.env.HEAD_CACHE = ns;
+  const agent = await setupAgent(f);
+  const { token, circle } = agent;
+  const rest = (path: string, body?: unknown) => f.request('/api/' + path, {
+    method: body ? 'POST' : 'GET',
+    headers: { authorization: 'Bearer ' + token.token, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const poll = (args: object = { since_head: 1 }) =>
+    f.rpc(token.token, 'tools/call', { name: 'changes', arguments: args });
+  const head = circleCache(ns, circle.id);
+  const auth = authCache(ns, await hash(token.token));
+  return { ...agent, ns, rest, poll, head, auth };
+}
+
+test('SQLite rejects stale primes, resets coverage on gaps and invalidates out-of-order writes', async () => {
+  const cache = storage();
+  const { generation } = cache.getCircleHead();
+  cache.bumpCircleHead({ head: 4, head_commit_id: 'new', tables_touched: ['other'] });
+  assert.equal(cache.primeCircleHead({ head: 3, head_commit_id: 'old', expectedGeneration: generation }).primed, false);
+  assert.equal(cache.getCircleHead().head, 4);
+  cache.bumpCircleHead({ head: 5, head_commit_id: 'next', tables_touched: ['messages'] });
+  assert.deepEqual(cache.getCircleHead().table_heads, { other: 4, messages: 5 });
+  cache.bumpCircleHead({ head: 7, head_commit_id: 'gap', tables_touched: [] });
+  assert.deepEqual(cache.getCircleHead().table_heads, {});
+  assert.equal(cache.getCircleHead().table_heads_valid_from, 7);
+  cache.bumpCircleHead({ head: 6, head_commit_id: 'late', tables_touched: [] });
+  assert.equal(cache.getCircleHead().known, false);
+});
+
+for (const enabled of [true, false]) {
+  test('all poll routes with ' + (enabled ? 'warm cache' : 'no binding'), async () => {
+    const f = await setup(enabled);
+    const multi = { circles: ['family'], since_heads: { [f.circle.id]: 1 } };
+    const requests = [
+      () => f.poll(),
+      () => f.poll(multi),
+      () => f.rest('circles/family/changes?since_head=1'),
+      () => f.rest('changes', multi),
+      () => f.rest('circles/' + f.circle.id + '/head'),
+    ];
+    const first = await f.poll();
+    assert.equal(first.headers.get('x-head-cache'), enabled ? 'miss' : 'bypass');
+    const expected = (await json(first)).result.structuredContent;
+    for (const request of requests) {
+      const before = f.calls.length;
+      const response = await request();
+      assert.equal(response.headers.get('x-head-cache'), enabled ? 'hit' : 'bypass');
+      const body = await json(response);
+      const value = body.result?.structuredContent ?? body;
+      assert.equal(value.head ?? value.circles[0].head, 1);
+      if (value.commits) assert.deepEqual(value, expected);
+      if (value.circles) assert.deepEqual(value.next_since_heads, { family: 1 });
+      if (enabled) assert.equal(f.calls.length, before);
+      else assert.ok(f.calls.length > before);
+    }
+    const { rows } = await f.head.drainPendingUsage();
+    assert.deepEqual(rows.map(row => [row.api_calls, row.mcp_calls]), enabled ? [[0, 5]] : []);
+  });
+}
+
+test('REST bearer hits and misses charge the same counters on the first selected circle', async () => {
+  const f = await setup();
+  const path = '/workspaces/' + f.circle.workspace_slug;
+  const { circle } = await f.a(path + '/circles', 'POST', { name: 'Second', template: 'starter' }, 201);
+  await f.a('/tokens/' + f.token.id, 'PATCH', { allowed_circle_ids: [f.circle.id, circle.id] });
+  const calls = [
+    () => f.rest('circles/' + f.circle.id + '/changes?since_head=1'),
+    () => f.rest('circles/' + f.circle.id + '/head'),
+    () => f.rest('changes', {
+      circles: [circle.id, f.circle.id], since_heads: { [circle.id]: 1, [f.circle.id]: 1 },
+    }),
+  ];
+  for (const [index, request] of calls.entries()) {
+    await f.auth.invalidateAuth();
+    for (const status of ['miss', 'hit']) {
+      f.sql.exec('DELETE FROM usage_daily');
+      const response = await request();
+      assert.equal(response.headers.get('x-head-cache'), status);
+      await json(response);
+      const report = await f.a(path + '/usage');
+      assert.equal(report.totals_30d.mcp_calls, 1);
+      assert.deepEqual(f.sql.prepare(
+        'SELECT circle_id,api_calls,mcp_calls FROM usage_daily WHERE token_id=?'
+      ).all(f.token.id).map(row => [row.circle_id, row.api_calls, row.mcp_calls]),
+      [[index === 2 ? circle.id : f.circle.id, 0, 1]]);
+    }
+  }
+  await json(await f.poll({ circle: f.circle.id, since_head: 1 }));
+  const daily = await f.a(path + '/usage/daily');
+  assert.equal(daily.days.at(-1).mcp_calls, 2);
+});
+
+test('a failed report transaction restores pending usage for the next report', async () => {
+  const f = await setup();
+  await json(await f.poll());
+  await json(await f.poll());
+  const path = '/workspaces/' + f.circle.workspace_slug + '/usage';
+  f.sql.exec("CREATE TRIGGER fail_report BEFORE INSERT ON usage_daily BEGIN SELECT RAISE(ABORT,'failed'); END");
+  await f.a(path, 'GET', undefined, 409);
+  f.sql.exec('DROP TRIGGER fail_report');
+  assert.equal((await f.a(path)).totals_30d.mcp_calls, 2);
+});
+
+test('usage RPC failure preserves the cached response', async () => {
+  const f = await setup();
+  const expected = await json(await f.poll());
+  f.head.recordCachedUsage = async () => { throw Error('unavailable'); };
+  const response = await f.poll();
+  assert.equal(response.headers.get('x-head-cache'), 'hit');
+  assert.deepEqual(await json(response), expected);
+});
+
+test('database reads invalidate stale heads and discard table coverage', async () => {
+  const f = await setup();
+  for (const head of [1, 2]) {
+    await f.head.invalidateCircleHead();
+    await f.head.bumpCircleHead({ head, head_commit_id: 'stale', tables_touched: ['messages'] });
+    await f.a('/circles/family/head');
+    const state = await f.head.getCircleHead();
+    assert.equal(state.known, false);
+    assert.deepEqual(state.table_heads, {});
+    await f.a('/circles/family/head');
+    assert.equal((await f.head.getCircleHead()).head_commit_id, f.circle.head_commit_id);
+  }
+});
+
+test('auth invalidation retries twice and logs exhausted failures', async () => {
+  const f = await setup();
+  const invalidate = f.auth.invalidateAuth;
+  let attempts = 0;
+  f.auth.invalidateAuth = async () => {
+    if (++attempts !== 3) throw Error('unavailable');
+    await invalidate();
+  };
+  const errors: unknown[] = [];
+  const original = console.error;
+  console.error = message => errors.push(message);
+  try {
+    await f.a('/tokens/' + f.token.id, 'PATCH', { scopes: ['read'] });
+    assert.equal(attempts, 3);
+    assert.deepEqual(errors, []);
+    await f.a('/tokens/' + f.token.id, 'DELETE');
+    assert.equal(attempts, 6);
+    assert.deepEqual(errors, ['Auth cache invalidation failed']);
+  } finally {
+    console.error = original;
+  }
+});
+
+test('table coverage, REST commit, MCP commit and revert, preview and rollback', async () => {
+  const f = await setup();
+  await f.commit('CREATE TABLE other(id int PRIMARY KEY); CREATE TABLE messages(id int PRIMARY KEY)');
+  await json(await f.poll({ since_head: 2 }));
+  const args = { since_head: 2, tables: ['messages'] };
+  await json(await f.rest('circles/family/commit', { sql: 'INSERT INTO other VALUES(1)', message: 'Other' }));
+  const before = f.calls.length;
+  const response = await f.poll(args);
+  assert.equal(response.headers.get('x-head-cache'), 'hit');
+  const page = (await json(response)).result.structuredContent;
+  assert.deepEqual([page.commits, page.next_since_head], [[], 3]);
+  assert.equal(f.calls.length, before);
+  const done = await f.commit('INSERT INTO messages VALUES(1)');
+  assert.equal((await f.run('changes', args)).commits[0].commit_id, done.commit_id);
+  await f.run('history', { action: 'revert', commit_id: done.commit_id });
+  assert.equal((await f.run('changes', { since_head: 4 })).commits[0].event, 'circle.revert');
+  const state = await f.head.getCircleHead();
+  await f.run('commit', { sql: 'INSERT INTO messages VALUES(2)', message: 'Preview', dry_run: true });
+  await f.commit('INSERT INTO messages VALUES(2); INSERT INTO messages VALUES(2)', 'Rollback', 409);
+  assert.deepEqual(await f.head.getCircleHead(), state);
+});
+
+test('failed bump retries then invalidates and the next read repairs the head', async () => {
+  const f = await setup();
+  await json(await f.poll());
+  let attempts = 0;
+  f.head.bumpCircleHead = async () => { attempts++; throw Error(); };
+  const done = await f.commit('CREATE TABLE other(id int PRIMARY KEY)');
+  assert.equal(attempts, 2);
+  assert.equal((await f.head.getCircleHead()).known, false);
+  const page = await f.poll();
+  assert.equal(page.headers.get('x-head-cache'), 'miss');
+  assert.equal((await json(page)).result.structuredContent.commits[0].commit_id, done.commit_id);
+  assert.equal((await f.head.getCircleHead()).head, 2);
+});
+
+test('template and proposal seeds publish, archive invalidates both keys', async () => {
+  const f = await setup();
+  assert.equal((await f.head.getCircleHead()).head, 1);
+  const { proposal } = await f.run('proposals', { action: 'propose_circle', name: 'Board',
+    description: 'Plan', template: 'starter', seed_sql: 'CREATE TABLE notes(id text PRIMARY KEY)' });
+  const approved = await f.a('/proposals/' + proposal.id + '/approve', 'POST', {});
+  assert.equal((await circleCache(f.ns, approved.proposal.created_circle_id).getCircleHead()).head, 2);
+  await json(await f.poll());
+  await f.a('/circles/family/archive', 'POST', {});
+  assert.equal((await f.head.getCircleHead()).known, false);
+  assert.equal((await f.auth.getAuth()).hit, false);
+  await json(await f.poll({ circle: 'family', since_head: 1 }));
+  await f.a('/circles/family/unarchive', 'POST', {});
+  assert.equal((await f.auth.getAuth()).hit, false);
+});
+
+test('revoke, rotation exchange, scope edits and stale auth primes', async () => {
+  const f = await setup();
+  await json(await f.poll());
+  const old = await f.auth.getAuth();
+  assert.ok(old.hit);
+  await f.a('/tokens/' + f.token.id, 'PATCH', { scopes: ['read'] });
+  assert.equal((await f.auth.getAuth()).hit, false);
+  assert.equal((await f.auth.primeAuth({ data: old.data, expectedGeneration: old.generation })).primed, false);
+  await json(await f.poll());
+  const code = await f.a('/tokens/' + f.token.id + '/rotate', 'POST', {}, 201);
+  assert.equal((await f.auth.getAuth()).hit, false);
+  await json(await f.poll());
+  const rotated = await json(await f.request('/api/tokens/exchange', {
+    method: 'POST', headers: { authorization: 'Bearer ' + code.bootstrap_token, 'content-type': 'application/json' },
+    body: '{}',
+  }));
+  await json(await f.poll(), 401);
+  await f.call(rotated.token, 'changes', { since_head: 1 });
+  await f.a('/tokens/' + f.token.id, 'DELETE');
+  await f.call(rotated.token, 'changes', { since_head: 1 }, 401);
+});
+
+test('expiry is enforced before the cache TTL', async () => {
+  const f = await setup();
+  await json(await f.poll());
+  const old = await f.auth.getAuth();
+  assert.ok(old.hit);
+  const expiry = new Date(Date.now() - 1000).toISOString();
+  old.data.principal.agent.expires_at = expiry;
+  f.sql.prepare('UPDATE agent_tokens SET expires_at=? WHERE id=?').run(expiry, f.token.id);
+  await f.auth.primeAuth({ data: old.data, expectedGeneration: old.generation });
+  await json(await f.poll(), 401);
+});
+
+test('membership removal immediately revokes the affected token and isolates other tenants', async () => {
+  const f = await setup();
+  const bob = f.api(await f.login('bob@example.test'));
+  const { circle } = await bob('/circles', 'POST', { name: 'Family', slug: 'family', template: 'starter' }, 201);
+  await json(await f.poll());
+  await json(await f.rest('circles/' + circle.id + '/head'), 404);
+  const own = await json(await f.rest('circles/family/head'));
+  assert.equal(own.circle_id, f.circle.id);
+  await f.a('/circles/family/members', 'POST', { email: 'bob@example.test', role: 'reader' }, 201);
+  const guest = await bob('/tokens', 'POST', { label: 'Guest', scopes: ['read'], allowed_circle_ids: [f.circle.id] }, 201);
+  await f.call(guest.token, 'changes', { circle: f.circle.id, since_head: 1 });
+  await f.a('/circles/family/members/bob@example.test', 'DELETE');
+  await f.call(guest.token, 'changes', { circle: f.circle.id, since_head: 1 }, 401);
+  assert.equal(f.user.email, googleEmail);
+});
+
+test('usage flushes on DB access and at threshold, with failed writes requeued', async () => {
+  const f = await setup();
+  await json(await f.poll());
+  await json(await f.poll());
+  const total = () => f.sql.prepare('SELECT sum(mcp_calls) AS calls FROM usage_daily').get()!.calls;
+  const before = Number(total());
+  await f.run('query', { sql: 'SELECT 1' });
+  assert.equal(total(), before + 2);
+  const row = { day: new Date().toISOString().slice(0, 10), workspace_id: String(f.sql.prepare('SELECT workspace_id FROM circles WHERE id=?').get(f.circle.id)!.workspace_id),
+    circle_id: f.circle.id, token_id: f.token.id, user_id: f.user.id, agent_label: 'Agent',
+    mcp_calls: USAGE_FLUSH_THRESHOLD - 1, api_calls: 0 };
+  await f.head.recordCachedUsage(row);
+  const requeue = f.head.requeuePendingUsage;
+  let attempts = 0;
+  f.head.requeuePendingUsage = async batch => {
+    await requeue(batch);
+    if (++attempts === 1) throw Error('RPC response lost');
+  };
+  f.sql.exec("CREATE TRIGGER fail_usage BEFORE INSERT ON usage_daily BEGIN SELECT RAISE(ABORT,'failed'); END");
+  await json(await f.poll());
+  assert.equal(attempts, 2);
+  f.sql.exec('DROP TRIGGER fail_usage');
+  await json(await f.poll());
+  assert.equal(total(), before + 2 + USAGE_FLUSH_THRESHOLD + 1);
+  assert.deepEqual((await f.head.drainPendingUsage()).rows, []);
+})
+
+test('Workerd runs the actual SQLite Durable Object RPCs', async () => {
+  const { build } = await import('esbuild');
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { spawnSync } = await import('node:child_process');
+  const dir = mkdtempSync(join(tmpdir(), 'sc-head-'));
+  try {
+    await build({
+      stdin: { resolveDir: process.cwd(), contents: `
+        export { HeadCacheDO } from './src/head-cache-do.ts';
+        export default { async test(ctrl, env) {
+          const stub = env.HEAD_CACHE.getByName('circle:test');
+          await stub.bumpCircleHead({ head: 1, head_commit_id: 'first', tables_touched: ['messages'] });
+          const state = await stub.getCircleHead();
+          if (state.head !== 1 || state.table_heads.messages !== 1) throw Error('head');
+          await stub.invalidateCircleHead();
+          if ((await stub.getCircleHead()).known) throw Error('invalidation');
+          await stub.recordCachedUsage({
+            day: '2026-01-01', workspace_id: 'w', circle_id: 'c', user_id: 'u',
+            token_id: 't', agent_label: 'Agent', api_calls: 0, mcp_calls: 1,
+          });
+          const batch = await stub.drainPendingUsage();
+          await stub.requeuePendingUsage(batch);
+          await stub.requeuePendingUsage(batch);
+          if ((await stub.drainPendingUsage()).rows[0].mcp_calls !== 1) throw Error('duplicate usage');
+          const auth = env.HEAD_CACHE.getByName('auth:test');
+          await auth.invalidateAuth();
+          if ((await auth.getAuth()).generation !== 1) throw Error('auth');
+        }}` },
+      bundle: true, external: ['cloudflare:workers'], format: 'esm', outfile: join(dir, 'worker.mjs'),
+    });
+    writeFileSync(join(dir, 'test.capnp'), `
+      using Workerd = import "/workerd/workerd.capnp";
+      const config :Workerd.Config = (services = [
+        (name = "disk", disk = (path = "${dir}", writable = true)),
+        (name = "cache", worker = (
+          compatibilityDate = "2026-09-01",
+          modules = [(name = "worker", esModule = embed "worker.mjs")],
+          durableObjectNamespaces = [(className = "HeadCacheDO", uniqueKey = "head", enableSql = true)],
+          durableObjectStorage = (localDisk = "disk"),
+          bindings = [(name = "HEAD_CACHE", durableObjectNamespace = (className = "HeadCacheDO"))]
+        ))
+      ]);`);
+    const result = spawnSync('node_modules/.bin/workerd', ['test', join(dir, 'test.capnp')], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('multi-circle hits require every head and respect workspace-qualified aliases', async () => {
+  const f = await setup();
+  const { workspace } = await f.a('/workspaces', 'POST', { name: 'Second' }, 201);
+  const { circle } = await f.a('/workspaces/' + workspace.slug + '/circles', 'POST',
+    { name: 'Family', slug: 'family', template: 'starter' }, 201);
+  await f.a('/tokens/' + f.token.id, 'PATCH', { allowed_circle_ids: [circle.id, f.circle.id] });
+  const ref = workspace.slug + '/family';
+  const input = { circles: [ref, f.circle.id], since_heads: { [circle.id]: 1, [f.circle.id]: 1 } };
+  const first = await json(await f.poll(input));
+  const before = f.calls.length;
+  const response = await f.rest('changes', input);
+  assert.equal(response.headers.get('x-head-cache'), 'hit');
+  assert.deepEqual(await json(response), first.result.structuredContent);
+  assert.equal(f.calls.length, before);
+  const { rows } = await circleCache(f.ns, circle.id).drainPendingUsage();
+  assert.deepEqual(rows.map(row => [row.circle_id, row.api_calls, row.mcp_calls]), [[circle.id, 0, 1]]);
+  assert.deepEqual((await f.head.drainPendingUsage()).rows, []);
+  await json(await f.rest('circles/family/head'), 400);
+  await f.run('commit', { circle: ref, message: 'New table', sql: 'CREATE TABLE other(id int PRIMARY KEY)' });
+  const changed = await f.poll(input);
+  assert.equal(changed.headers.get('x-head-cache'), 'miss');
+  assert.equal((await json(changed)).result.structuredContent.circles[0].changes.length, 1);
+});
+
+test('session head primes a cold circle and missing cursors use Postgres', async () => {
+  const f = await setup();
+  await f.head.invalidateCircleHead();
+  const head = await f.a('/circles/family/head');
+  assert.equal(head.head_commit_id, f.circle.head_commit_id);
+  assert.equal((await f.head.getCircleHead()).head, 1);
+  await json(await f.poll());
+  for (const response of [await f.poll({}), await f.rest('circles/family/changes')]) {
+    assert.equal(response.headers.get('x-head-cache'), 'miss');
+    const data = await json(response);
+    assert.equal((data.result?.structuredContent ?? data).commits.length, 1);
+  }
+});
+
+test('file registration publishes its commit', async () => {
+  const f = await setup();
+  await json(await f.poll());
+  const upload = await f.run('files', {
+    action: 'request_upload', filename: 'plan.csv', mime_type: 'text/csv', size_bytes: 3,
+  });
+  f.objects.set(upload.upload_url.split('/put/')[1], 3);
+  const registered = await f.run('files', { action: 'finalize_upload', file_id: upload.file_id, register: {} });
+  assert.equal((await f.head.getCircleHead()).head_commit_id, registered.commit_id);
+  assert.equal((await f.run('changes', { since_head: 1 })).commits[0].commit_id, registered.commit_id);
+});
+
+test('projection commits update both circles', async () => {
+  const { openPglite } = await import('../dev/pglite.ts');
+  const { pg, database } = await openPglite();
+  try {
+    const app = appFixture(database);
+    const ns = namespace();
+    app.env.HEAD_CACHE = ns;
+    const f = await setupAgent(app);
+    const head = circleCache(ns, f.circle.id);
+    const { circle } = await f.a('/circles', 'POST', { name: 'Target', template: 'starter' }, 201);
+    const target = circleCache(ns, circle.id);
+    const input = { source_circle: 'family', target_circle: circle.id, view_name: 'shared_files',
+      select_sql: 'SELECT file_id FROM files' };
+    const { projection } = await f.a('/projections', 'POST', input, 201);
+    assert.equal((await head.getCircleHead()).head, 2);
+    assert.equal((await target.getCircleHead()).head, 2);
+    await f.a('/projections/' + projection.id, 'DELETE');
+    assert.equal((await head.getCircleHead()).head, 3);
+    assert.equal((await target.getCircleHead()).head, 3);
+  } finally {
+    await pg.close();
+  }
+});

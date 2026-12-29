@@ -1,3 +1,4 @@
+import { membershipChanged } from './head-cache.ts';
 import { hash, random } from './crypto.ts';
 import { lockActiveCircle, lockCircleArchive, check, found, inviteInput, personName, type Store, type User, type Workspace } from './model.ts';
 import type { z } from 'zod';
@@ -103,6 +104,7 @@ export async function activeInvite(db: Store, token: string, lock = false) {
 export async function redeem(db: Store, token: string, user: User) {
   await lockMembership(db, user.email);
   const i = await activeInvite(db, token, true);
+  membershipChanged(db.query, user.id);
   check(!i.email || i.email === user.email, 403, 'Invite is for a different account');
   // A weaker invitation must never demote an existing member or the last owner.
   await db.query(

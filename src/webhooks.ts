@@ -1,3 +1,4 @@
+import type { Head } from './head-cache.ts';
 import { dispatchEvents } from './mcp-event-webhook.ts';
 import { clipText, jsonBytes, LIST_BYTES, takeWithin } from './bounds.ts';
 // Agent-to-agent change notification: a pull feed (changes) and push webhooks on every commit.
@@ -189,25 +190,30 @@ function formatCommit(r: CommitRow) {
 }
 type ChangesInput = { since_head?: number; limit: number; tables?: string[] };
 type ChangesCircle = Pick<Circle, 'id' | 'slug'> & Partial<Pick<Circle, 'workspace_slug'>>;
-export async function changes(q: Query, c: ChangesCircle, input: ChangesInput) {
-  const page = await changePage(q, c, input, LIST_BYTES, true);
+export type HeadReader = (circle: ChangesCircle, input: ChangesInput) => Promise<Head>;
+export async function readHead(q: Query, c: ChangesCircle): Promise<Head> {
+  const [state] = await q<{ head: number | string; head_commit_id: string | null }>(
+    'SELECT coalesce(h.seq,0) AS head,c.head_commit_id FROM circles c LEFT JOIN commits h ON h.id=c.head_commit_id WHERE c.id=$1',
+    [c.id],
+  );
+  return { head: Number(found(state).head), head_commit_id: state.head_commit_id };
+}
+
+export async function changes(q: Query | undefined, c: ChangesCircle, input: ChangesInput, reader?: HeadReader) {
+  const page = await changePage(q, c, input, LIST_BYTES, true, reader);
   return { ...page, head: page.current_head, changes: page.commits };
 }
 
-async function changePage(q: Query, c: ChangesCircle, input: ChangesInput, byteBudget: number, single = false) {
+async function changePage(q: Query | undefined, c: ChangesCircle, input: ChangesInput, byteBudget: number, single = false, reader?: HeadReader) {
   const sinceHead = input.since_head ?? 0;
   // Pin the page to the head read first, so a commit landing mid-request is never skipped.
-  const [state] = await q<{ head: number | string }>(
-    'SELECT coalesce(h.seq,0) AS head FROM circles c LEFT JOIN commits h ON h.id=c.head_commit_id WHERE c.id=$1',
-    [c.id],
-  );
-  const current = Number(found(state).head);
+  const { head: current } = reader ? await reader(c, input) : await readHead(q!, c);
   if (sinceHead > current)
     throw new Problem(400, `since_head exceeds the current head for circle "${c.workspace_slug ? c.workspace_slug + "/" : ""}${c.slug}" (current_head: ${current})`, { current_head: current, since_head: sinceHead });
   const params: unknown[] = [c.id, sinceHead, current, input.limit + 1];
   const tables = input.tables?.length ? input.tables : undefined;
   if (tables) params.push(tables);
-  const rows = await q<ChangeRow & { author_token_id: string | null }>(
+  const rows = !q ? [] : await q<ChangeRow & { author_token_id: string | null }>(
     `SELECT ${commitFields},author_token_id,row_changes_count,sql_text FROM commits WHERE circle_id=$1 AND seq>$2 AND seq<=$3` +
       (tables ? ' AND tables_touched && $5::text[]' : '') +
       ' ORDER BY seq LIMIT $4',
@@ -261,9 +267,10 @@ async function changePage(q: Query, c: ChangesCircle, input: ChangesInput, byteB
 }
 
 export async function multiChanges(
-  q: Query,
+  q: Query | undefined,
   resolve: (key: string) => Pick<Circle, 'id' | 'slug' | 'workspace_slug'> | Promise<Pick<Circle, 'id' | 'slug' | 'workspace_slug'>>,
   input: ChangesInput & { circles: string[]; since_heads?: Record<string, number> },
+  reader?: HeadReader,
 ) {
   const requested = new Map<string, { key: string; circle: Pick<Circle, 'id' | 'slug' | 'workspace_slug'> }>();
   for (const key of new Set(input.circles)) {
@@ -289,7 +296,7 @@ export async function multiChanges(
   for (const { key, circle } of requested.values()) {
     const since_head = cursors.get(circle.id) ?? 0;
     const pageBudget = budget - 64 - 2 * jsonBytes(key);
-    const { commits, ...page } = await changePage(q, circle, { ...input, since_head }, pageBudget);
+    const { commits, ...page } = await changePage(q, circle, { ...input, since_head }, pageBudget, false, reader);
     circles.push({ ...page, circle: key, head: page.current_head, changes: commits });
   }
   return {

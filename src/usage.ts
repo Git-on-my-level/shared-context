@@ -1,3 +1,4 @@
+import { circleCache, USAGE_FLUSH_THRESHOLD, type Readable, type PendingUsage, type UsageBatch, type HeadCacheStub } from './head-cache.ts';
 import type { Ctx } from './auth.ts';
 import { hasLiveSubscription } from './billing.ts';
 import { savepoint, type Principal, type Seen, type Store, type User, type Workspace } from './model.ts';
@@ -7,6 +8,7 @@ import { primaryMembership } from './workspaces.ts';
 export type Activity = {
   workspace_id?: string;
   circle_id?: string;
+  circleIds?: Set<string>;
   tokenCircles?: string[];
   seen?: Seen & { hash: string };
   commits?: number;
@@ -65,6 +67,13 @@ async function record(db: Store, p: Principal | undefined, event: Activity, day:
       event.workspace_id = (await primaryMembership(db, p.user))?.id;
   }
   if (!event.workspace_id) return;
+  await addUsage(db, {
+    day, workspace_id: event.workspace_id, circle_id: event.circle_id ?? '', user_id: p?.user.id ?? '',
+    token_id: agent?.id ?? '', agent_label: agent?.label ?? '', api_calls: agent ? 0 : 1, mcp_calls: agent ? 1 : 0,
+  }, event.commits, event.bytes_uploaded);
+}
+
+async function addUsage(db: Store, row: PendingUsage, commits = 0, bytes = 0) {
   await db.query(
     `INSERT INTO usage_daily(day,workspace_id,circle_id,user_id,token_id,agent_label,
        api_calls,mcp_calls,commits,bytes_uploaded)
@@ -75,9 +84,56 @@ async function record(db: Store, p: Principal | undefined, event: Activity, day:
        mcp_calls=usage_daily.mcp_calls+excluded.mcp_calls,
        commits=usage_daily.commits+excluded.commits,
        bytes_uploaded=usage_daily.bytes_uploaded+excluded.bytes_uploaded`,
-    [day, event.workspace_id, event.circle_id ?? '', p?.user.id ?? '', agent?.id ?? '',
-      agent?.label ?? '', agent ? 0 : 1, agent ? 1 : 0, event.commits ?? 0, event.bytes_uploaded ?? 0],
+    [row.day, row.workspace_id, row.circle_id, row.user_id, row.token_id, row.agent_label,
+      row.api_calls, row.mcp_calls, commits, bytes],
   );
+}
+
+export async function withUsageDrain<T>(
+  c: Ctx, run: (db: Store, drain: (ids: Iterable<string>) => Promise<void>) => Promise<T>,
+) {
+  const ns = c.env.HEAD_CACHE;
+  const drained = new Map<HeadCacheStub, UsageBatch>();
+  try {
+    return await c.var.db.transaction(db => run(db, async ids => {
+      if (!ns) return;
+      for (const id of ids) {
+        const stub = circleCache(ns, id);
+        const batch = await stub.drainPendingUsage().catch(() => {
+          console.warn('Cached usage drain failed');
+        });
+        if (!batch?.rows.length) continue;
+        drained.set(stub, batch);
+        for (const row of batch.rows) await addUsage(db, row);
+      }
+    }));
+  } catch (error) {
+    await Promise.all([...drained].map(async ([stub, batch]) => {
+      try { await stub.requeuePendingUsage(batch); }
+      catch { await stub.requeuePendingUsage(batch); }
+    }));
+    throw error;
+  }
+}
+
+export async function cachedUsage(c: Ctx, p: Principal, circle: Readable) {
+  const agent = p.agent!;
+  const day = new Date().toISOString().slice(0, 10);
+  try {
+    const stub = circleCache(c.env.HEAD_CACHE!, circle.id);
+    const { totalPending } = await stub.recordCachedUsage({
+      day, workspace_id: circle.workspace_id, circle_id: circle.id, user_id: p.user.id,
+      token_id: agent.id, agent_label: agent.label, api_calls: 0, mcp_calls: 1,
+    });
+    if (totalPending >= USAGE_FLUSH_THRESHOLD) {
+      const task = withUsageDrain(c, (_, drain) => drain([circle.id]))
+        .catch(() => console.warn('Cached usage flush failed'));
+      try { c.executionCtx.waitUntil(task); }
+      catch { await task; }
+    }
+  } catch {
+    console.warn('Cached usage recording failed');
+  }
 }
 
 // Called only after the business transaction commits, including read-only MCP queries.
@@ -85,8 +141,11 @@ export function scheduleUsage(c: Ctx, p?: Principal) {
   const day = new Date().toISOString().slice(0, 10);
   const event = c.var.usage;
   const { seen, tables } = event;
+  const ids = event.circleIds ?? new Set<string>();
+  if (event.circle_id) ids.add(event.circle_id);
   const task = Promise.resolve()
-    .then(() => c.var.db.transaction(async db => {
+    .then(() => withUsageDrain(c, async (db, drain) => {
+      await drain(ids);
       // No savepoint needed when usage is the only operation.
       if (!tables?.size && !seen) return record(db, p, event, day);
       await savepoint(db.query, 'record_usage', () => record(db, p, event, day))
