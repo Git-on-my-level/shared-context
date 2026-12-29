@@ -1,0 +1,180 @@
+import contextlib
+import fcntl
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import board_subscriber as board
+
+
+def item(thread="t", message="m", **fields):
+    return {"thread_id": thread, "latest_message_id": message, "subject": "Check {circle}",
+            "to_agent": "local", "needs_reply_from": None, "last_message_by": "remote",
+            **fields}
+
+
+class SubscriberTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "state.json"
+        config = self.path.with_name("config.json")
+        config.write_text(json.dumps({
+            "agent_id": "local", "circle": "team/board", "token_file": "token",
+            "wake_command": ["agent", "{agent_id}", "{thread_id}", "{subject}"],
+            "wake_prompt": "{circle} {latest_message_id}",
+        }))
+        self.config = board.load_config(config)
+        self.config.update(state_file=str(self.path), token_file=str(self.path.with_name("token")))
+        config.write_text(json.dumps(self.config))
+        Path(self.config["token_file"]).write_text("fake-token")
+        self.argv = ["board_subscriber.py", "--config", str(config)]
+        self.page = {"commits": [{}], "current_head": 8, "next_since_head": 7}
+        self.agents = [{"agent_id": "local", "active": True}]
+        self.rows = [item()]
+        self.calls = []
+        runner = patch.object(subprocess, "run", return_value=Mock(returncode=0))
+        self.run_command = runner.start()
+        self.addCleanup(runner.stop)
+
+    def call(self, name, arguments):
+        self.calls.append((name, arguments))
+        if name == "changes":
+            return self.page
+        self.assertEqual(name, "query")
+        self.assertEqual(arguments["params"], ["local"])
+        self.assertEqual(arguments["circle"], "team/board")
+        return {"rows": self.agents if arguments["sql"] == board.AGENT_SQL else self.rows}
+
+    def tick(self, status=0, **options):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = board.tick(self.config, self.path, self.call, **options)
+        self.assertEqual(result, status)
+        return [json.loads(line) for line in output.getvalue().splitlines()]
+
+    def state(self):
+        return json.loads(self.path.read_text())
+
+    def test_quiet_tick(self):
+        self.page = {"changes": [], "head": 5}
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(self.calls, [("changes", {
+            "circle": "team/board", "since_head": 0, "tables": ["threads", "messages"], "limit": 50,
+        })])
+        self.assertEqual(self.state()["since_head"], 5)
+        self.run_command.assert_not_called()
+
+    def test_wake_and_dedupe(self):
+        self.assertEqual(self.tick(), [{"thread_id": "t", "ok": True, "detail": "exit 0"}])
+        self.run_command.assert_called_once_with(
+            ["agent", "local", "t", "Check {circle}"], input=b"team/board m",
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        self.assertEqual(self.state()["since_head"], 7)
+        self.assertEqual(self.state()["thread_wakes"]["t"], [self.state()["dispatched"]["t:m"]])
+        self.page["next_since_head"] = 8
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(self.calls[3][1]["since_head"], 7)
+        self.assertEqual(self.run_command.call_count, 1)
+
+    def test_addressing(self):
+        self.rows = [item("self", last_message_by="local"),
+                     item("other", needs_reply_from="remote"),
+                     item("reply", to_agent="remote", needs_reply_from="local"),
+                     item("empty", None)]
+        self.assertEqual([row["thread_id"] for row in self.tick()], ["reply", "empty"])
+
+    def test_failed_wake_retried_without_repeating_success(self):
+        self.rows.append(item("second"))
+        self.run_command.side_effect = [Mock(returncode=1), Mock(returncode=0), Mock(returncode=0)]
+        self.assertEqual([row["ok"] for row in self.tick(status=1)], [False, True])
+        self.assertEqual(self.state()["since_head"], 0)
+        self.assertEqual(list(self.state()["dispatched"]), ["second:m"])
+        self.assertEqual([row["thread_id"] for row in self.tick()], ["t"])
+        self.assertEqual(self.state()["since_head"], 7)
+
+    def test_circuit_breaker_and_pruning(self):
+        now = int(time.time())
+        self.path.write_text(json.dumps({
+            "since_head": 2, "dispatched": {"old:m": now - 3 * board.DAY},
+            "thread_wakes": {"t": [now] * 6, "old": [now - 3 * board.DAY]},
+        }))
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(self.state()["dispatched"], {})
+        self.assertEqual(list(self.state()["thread_wakes"]), ["t"])
+        with patch.object(time, "time", return_value=now + board.DAY):
+            self.assertEqual(len(self.tick(force=True)), 1)
+
+    def test_tick_limit_keeps_pending_work(self):
+        self.rows = [item(str(n)) for n in range(4)]
+        self.assertEqual(len(self.tick()), 3)
+        self.assertEqual(self.state()["since_head"], 0)
+        self.assertEqual(len(self.tick()), 1)
+        self.assertEqual(self.state()["since_head"], 7)
+
+    def test_dry_run_forced_on_quiet_board(self):
+        self.page = {"commits": [], "current_head": 4}
+        self.assertEqual(self.tick(dry_run=True, force=True)[0]["detail"], "would wake")
+        self.run_command.assert_not_called()
+        self.assertFalse(self.path.exists())
+
+    def test_missing_or_inactive(self):
+        for self.agents in ([], [{"agent_id": "local", "active": False}]):
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(self.tick(), [])
+            self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.run_command.assert_not_called()
+        self.assertFalse(self.path.exists())
+
+    def test_overlapping_tick_skips_http(self):
+        with self.path.with_suffix(".json.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with patch.object(sys, "argv", self.argv), patch.object(board, "call_tool") as call:
+                self.assertEqual(board.main(), 0)
+                call.assert_not_called()
+
+    def test_network_failure_preserves_state_and_redacts_error(self):
+        self.tick()
+        before = self.path.read_bytes()
+        errors = io.StringIO()
+        with patch.object(sys, "argv", self.argv), contextlib.redirect_stderr(errors):
+            with patch.object(board, "call_tool", side_effect=TimeoutError("fake-token")):
+                self.assertEqual(board.main(), 1)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertNotIn("fake-token", errors.getvalue())
+
+
+class HttpTests(unittest.TestCase):
+    def test_json_and_sse(self):
+        payload = {"rows": []}
+        for result, prefix in [
+            ({"structuredContent": payload}, ""),
+            ({"content": [{"text": json.dumps(payload)}]}, "event: message\ndata: "),
+        ]:
+            body = prefix + json.dumps({"jsonrpc": "2.0", "id": 1, "result": result})
+            with patch.object(board, "urlopen") as open_url:
+                open_url.return_value.__enter__.return_value.read.return_value = body.encode()
+                self.assertEqual(board.call_tool(board.DEFAULT_URL, "fake", "query", {}), payload)
+                request = open_url.call_args.args[0]
+                self.assertEqual(request.get_header("Authorization"), "Bearer fake")
+                self.assertEqual(open_url.call_args.kwargs["timeout"], 30)
+                self.assertEqual(json.loads(request.data)["params"], {"name": "query", "arguments": {}})
+
+    def test_tool_error(self):
+        with patch.object(board, "urlopen") as open_url:
+            open_url.return_value.__enter__.return_value.read.return_value = (
+                b'{"id":1,"result":{"isError":true,"structuredContent":{}}}')
+            with self.assertRaises(ValueError):
+                board.call_tool(board.DEFAULT_URL, "fake", "changes", {})
+
+
+if __name__ == "__main__":
+    unittest.main()
