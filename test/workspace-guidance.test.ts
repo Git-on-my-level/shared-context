@@ -55,6 +55,39 @@ test('discover groups guidance by reachable workspace, including a workspace wit
   assert.equal((await f.call(reader, 'discover')).workspace_guidance, undefined);
 });
 
+test('discover caps tables across circles before dropping workspace guidance from JSON', async () => {
+  const f = await setup();
+  const [ws] = (await f.a('/workspaces')).workspaces;
+  const guidance = 'Check the source before editing. '.repeat(120).trim();
+  await f.a('/workspaces/' + ws.slug, 'PATCH', { guidance });
+  const circles = [f.circle];
+  for (const slug of ['garden', 'home', 'studio', 'office', 'shop'])
+    circles.push((await f.a('/circles', 'POST', { name: slug, slug, template: 'starter' }, 201)).circle);
+  const { token } = await f.a('/tokens', 'POST', {
+    label: 'All', scopes: ['read', 'write'], allowed_circle_ids: circles.map(c => c.id),
+  }, 201);
+  const sql = Array.from({ length: 24 }, (_, i) =>
+    'CREATE TABLE monthly_inventory_and_purchase_history_by_location_' + i + ' (id int primary key)'
+  ).join('; ');
+  for (const circle of circles)
+    await f.call(token, 'commit', { circle: circle.slug, message: 'Seed', sql });
+
+  const response = await f.rpc(token, 'tools/call', { name: 'discover', arguments: { format: 'json' } });
+  const raw = await response.text();
+  assert.ok(Buffer.byteLength(raw) <= 32 * 1024);
+  const { content, structuredContent: value } = JSON.parse(raw).result;
+  assert.deepEqual(JSON.parse(content[0].text), value);
+  assert.deepEqual(value.workspace_guidance, { [ws.slug]: guidance });
+  assert.equal(value.truncated, true);
+  assert.equal(value.circles.length, circles.length);
+  const cap = value.circles[0].tables.length;
+  assert.ok(cap > 0 && cap < 24);
+  for (const circle of value.circles) {
+    assert.equal(circle.tables.length, cap);
+    assert.equal(circle.tables_next_offset, cap);
+  }
+});
+
 test('discover bounds large workspace notes across the complete MCP envelope', async () => {
   const f = await setup();
   const [ws] = (await f.a('/workspaces')).workspaces;

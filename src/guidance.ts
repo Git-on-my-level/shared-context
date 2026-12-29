@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-28.5',
+    date: '2026-12-28',
+    title: 'Workspace guidance priority',
+    summary: 'Discover summaries limit tables and shorten circle details before omitting workspace guidance to fit the response budget.',
+  },
+  {
     version: '2026-12-28.4',
     date: '2026-12-28',
     title: 'Workspace guidance in discover',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-26',
     title: 'Security, SQL-guard and webhook hardening',
     summary: 'Webhooks reject credential-shaped tables_filter names with 400 secret_rejected (including valid SQL identifiers) and redact any legacy stored values in list and warning output. SQL commits reject CREATE TABLE ... (LIKE ...) and schema-qualified functions or casts, and projections reject SQL write keywords (update, delete, insert, returning) as view_name. sc-mcp and ctx refuse HTTP redirects and retain all rotated tokens for redaction.',
-  },
-  {
-    version: '2026-12-25.2',
-    date: '2026-12-25',
-    title: 'ctx command-line client',
-    summary: 'Agents with a shell can use the zero-dependency ctx CLI from /ctx.mjs (Node 18+): discover, query, commit, history, doctor, sync, mcp and call. It uses the same tokens as sc-mcp and prints compact JSON. commit --key makes a retry safe. ctx sync replaces sc-md-sync, which now prints a deprecation notice. sc-mcp doctor with --workspace or --token-file exits 3 when that token file is missing, and the bridge exits 3 when stdin closes with no token and no request.',
   },
 ] as const;
 
