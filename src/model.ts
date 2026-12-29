@@ -86,6 +86,12 @@ export type Workspace = {
   guidance: string;
   role: z.infer<typeof workspaceRole>;
   plan: string;
+  plan_source: import('./plans.ts').PlanSource;
+  stripe_subscription_status: string | null;
+  stripe_current_period_end: string | null;
+  stripe_cancel_at_period_end: boolean;
+  has_stripe_customer: boolean;
+  has_stripe_subscription: boolean;
   storage_limit_bytes: number;
   monthly_ops_limit: number;
   circles_count: number;

@@ -100,11 +100,17 @@ export function appFixture(db: Database) {
     deliveries.push({ url, headers: Object.fromEntries(new Headers(init.headers).entries()), body: String(init.body) });
     return webhook.reply(url, init);
   };
+  const stripe = {
+    reply: async (_url: URL, _init?: RequestInit): Promise<Response> => {
+      throw new Error('Unexpected Stripe request');
+    },
+  };
   const profile = { email: googleEmail, email_verified: true };
   const app = createApp(
     () => db,
     () => s3,
-    async (url) => {
+    async (url, init) => {
+      if (String(url).startsWith('https://api.stripe.com/')) return stripe.reply(new URL(String(url)), init);
       if (url === 'https://oauth2.googleapis.com/token')
         return Response.json({ access_token: 'mock' });
       assert.equal(url, 'https://openidconnect.googleapis.com/v1/userinfo');
@@ -182,7 +188,7 @@ export function appFixture(db: Database) {
     } else assert.deepEqual(JSON.parse(content[0].text), structuredContent);
     return structuredContent;
   };
-  return { request, login, api, rpc, call, db, objects, contents, mimes, deleted, deleteStatus, profile, env, deliveries, webhook };
+  return { request, login, api, rpc, call, db, objects, contents, mimes, deleted, deleteStatus, profile, env, deliveries, webhook, stripe };
 }
 export function setup() {
   return setupAgent(fixture());

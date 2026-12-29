@@ -120,9 +120,9 @@ test('real Postgres: legacy pre-tracker database bootstraps schema_migrations vi
     );
     assert.equal(before.rows[0].exists, false);
 
-    // Bootstrapping detects all 17 legacy migrations and applies 019–020 with 015 still deferred.
+    // Bootstrapping detects all 17 legacy migrations and applies 019–021 with 015 still deferred.
     const result = await applyMigrationsWithClient(pg);
-    assert.deepEqual(result.applied, ['019_workspace_guidance.sql', '020_template_triggers.sql']);
+    assert.deepEqual(result.applied, ['019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql']);
     assert.deepEqual(result.skippedDeferred, ['015_mcp_events.sql']);
     assert.equal(result.totalTracked, all.length - 1);
 

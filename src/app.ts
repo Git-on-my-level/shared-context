@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { getMimeType } from 'hono/utils/mime';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
+import { billingWebhook, isBillingEnabled, webhookPath } from './billing.ts';
 import { api } from './api.ts';
 import { agentBearer, auth, bearer, hasSessionCookie, type Bindings, type Env } from './auth.ts';
 import { mcp } from './mcp.ts';
@@ -49,12 +50,16 @@ export function createApp(
     c.header('Referrer-Policy', 'no-referrer');
     c.header('X-Content-Type-Options', 'nosniff');
     const path = c.req.path;
+    const billing = c.req.method === 'POST' &&
+      (path === webhookPath || /^\/api\/workspaces\/[^/]+\/billing\/(checkout|portal)$/.test(path));
+    if (billing && !isBillingEnabled(c.env)) return c.json({ error: 'Billing is not enabled' }, 404);
     const origin = c.req.header('origin');
     // The bootstrap exchange is called by curl and authenticated only by its scb_ code.
     const form = (path === '/oauth/authorize' || path === '/auth/logout' || path.startsWith('/api/')) &&
       path !== exchangePath;
     const db = connect(c.env);
     c.set('db', db);
+    if (path === webhookPath && c.req.method === 'POST') return next();
     const agentRequest = path.startsWith('/api/') && path !== exchangePath && !hasSessionCookie(c);
     const token = agentRequest && agentBearer(c);
     const method = c.req.method;
@@ -211,7 +216,8 @@ export function createApp(
     return staticAsset(shell, 'text/html; charset=utf-8', 'no-store');
   });
   auth(app, send);
-  api(app);
+  app.post(webhookPath, billingWebhook);
+  api(app, send);
   bootstrap(app);
   radarRoutes(app);
   mcp(app);

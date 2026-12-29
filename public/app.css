@@ -1705,6 +1705,20 @@ details.inactive[open] > .card {
 }
 
 /* ---------- usage ---------- */
+.billing-label {
+  display: grid;
+  justify-items: center;
+}
+.billing-label > * {
+  grid-area: 1 / 1;
+}
+.billing-button:not([aria-busy='true']) .billing-label > :last-child,
+.billing-button[aria-busy='true'] .billing-label > :first-child {
+  visibility: hidden;
+}
+.billing-button[aria-busy='true'] {
+  opacity: 0.75;
+}
 .plan {
   margin-bottom: 4px;
 }
@@ -2163,6 +2177,23 @@ dialog::backdrop {
 }
 .callout strong {
   font-weight: 650;
+}
+.billing-notice {
+  align-items: center;
+  padding-block: 6px;
+  padding-right: 6px;
+  background: var(--sunken);
+  color: var(--ink-2);
+}
+.billing-notice > .ic {
+  margin-top: 0;
+}
+.billing-notice > .icon-button {
+  margin-left: auto;
+  color: inherit;
+}
+.billing-notice .icon-button .ic {
+  margin-top: 0;
 }
 .reveal {
   display: flex;

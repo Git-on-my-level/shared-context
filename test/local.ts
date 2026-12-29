@@ -7,6 +7,15 @@ import { postgres } from '../src/postgres.ts';
 import { guardCommit, isTrashName } from '../src/sql-guard.ts';
 import { identifier } from '../src/schema-refactor.ts';
 
+function migrateBilling(sql: DatabaseSync) {
+  sql.exec(readFileSync('migrations/021_subscriptions_billing.sql', 'utf8')
+    .replaceAll('public.', '')
+    .replace(/ALTER TABLE workspaces\s+/, '')
+    .replace(/ADD COLUMN IF NOT EXISTS (.*)[,;]/g, 'ALTER TABLE workspaces ADD COLUMN $1;')
+    .replace(/REVOKE ALL .*;/, '')
+    .replace('DEFAULT now()', 'DEFAULT (now())'));
+}
+
 // Execute 002's actual DDL and backfill, translating only PostgreSQL syntax.
 export function migrateWorkspaces(sql: DatabaseSync) {
   const added = sql.prepare("SELECT 1 FROM pragma_table_info('circles') WHERE name='workspace_id'").get();
@@ -146,6 +155,7 @@ export function local(legacy = false) {
   sql.exec(readFileSync('migrations/013_session_epoch.sql', 'utf8').replace('ADD COLUMN IF NOT EXISTS', 'ADD COLUMN'));
   if (!legacy) {
     migrateWorkspaces(sql);
+    migrateBilling(sql);
     sql.exec(readFileSync('migrations/019_workspace_guidance.sql', 'utf8').replace('SET LOCAL search_path = public;', ''));
   sql.exec('ALTER TABLE circles ADD COLUMN archived_at text; CREATE UNIQUE INDEX circles_workspace_id_slug_key ON circles(workspace_id,slug);');
     migrateTemplates(sql);
@@ -573,7 +583,7 @@ export function local(legacy = false) {
     return rows.map((row) => {
       for (const k of [...arrays, ...(raw ? [] : json)])
         if (row[k]) row[k] = JSON.parse(String(row[k]));
-      for (const k of ['truncated', 'shared_executor', 'allow_agent_ddl', 'ignore_self', 'enabled', 'writer', 'was_not_null', 'expired', 'has_seed_sql', 'seed_sql_truncated', 'admin'])
+      for (const k of ['stripe_cancel_at_period_end', 'has_stripe_customer', 'has_stripe_subscription', 'truncated', 'shared_executor', 'allow_agent_ddl', 'ignore_self', 'enabled', 'writer', 'was_not_null', 'expired', 'has_seed_sql', 'seed_sql_truncated', 'admin'])
         if (k in row) Object.assign(row, { [k]: !!row[k] });
       return row;
     });

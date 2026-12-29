@@ -1,4 +1,5 @@
 import type { Ctx } from './auth.ts';
+import { hasLiveSubscription } from './billing.ts';
 import { savepoint, type Principal, type Seen, type Store, type User, type Workspace } from './model.ts';
 import { recordTokenSeen } from './postgres.ts';
 import { primaryMembership } from './workspaces.ts';
@@ -123,7 +124,7 @@ const sums = `coalesce(sum(api_calls),0)::float8 AS api_calls,
   coalesce(sum(commits),0)::float8 AS commits,
   coalesce(sum(bytes_uploaded),0)::float8 AS bytes_uploaded`;
 
-export async function usageReport(db: Store, w: Workspace, user: User) {
+export async function usageReport(db: Store, w: Workspace, user: User, billingEnabled = false) {
   const today = new Date().toISOString().slice(0, 10);
   const since = new Date(Date.parse(today) - 29 * 86400000).toISOString().slice(0, 10);
   const month = today.slice(0, 7) + '-01';
@@ -164,6 +165,16 @@ export async function usageReport(db: Store, w: Workspace, user: User) {
      GROUP BY u.email,d.token_id,d.agent_label ORDER BY last_active_day DESC,d.token_id`,
     [...window, w.role, user.id]);
   return {
+    plan_source: w.plan_source,
+    billing: {
+      enabled: billingEnabled,
+      can_manage: w.role === 'owner' || w.role === 'admin',
+      status: w.stripe_subscription_status,
+      current_period_end: w.stripe_current_period_end,
+      cancel_at_period_end: w.stripe_cancel_at_period_end,
+      has_customer: w.has_stripe_customer,
+      has_live_subscription: hasLiveSubscription(w.stripe_subscription_status, w.has_stripe_subscription),
+    },
     plan: w.plan, storage_limit_bytes: w.storage_limit_bytes, monthly_ops_limit: w.monthly_ops_limit,
     postgres_bytes, s3_bytes, storage_bytes: postgres_bytes + s3_bytes, totals_30d,
     monthly_ops: monthly.ops, by_circle, by_agent,

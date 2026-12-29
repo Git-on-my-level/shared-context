@@ -51,6 +51,14 @@ Migration 015 creates the native MCP event subscription store (additive, re-runn
 
 The Worker adds a strict Content-Security-Policy to every HTML response, including ones served from static assets, and exposes `GET /api/health` (`{ ok, db, version? }`, 503 when the database is unreachable) for uptime checks and post-deploy verification. `GET /` serves `public/landing.html` to visitors without a session cookie and the app to everyone else. `public/robots.txt` lets crawlers index the landing page and agent docs, and keeps them out of `/api/`, `/auth/`, `/invite/`, `/oauth/` and `/mcp`.
 
+## Optional Stripe billing
+
+Billing is off by default. Self-hosters can leave it off. To enable Pro subscriptions, set `BILLING_ENABLED=true` and store `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` as Worker secrets. Set `STRIPE_PRO_PRICE_LOOKUP_KEY` to the lookup key of your active monthly Pro price (default `ctx_pro_monthly`). Optionally set `STRIPE_PORTAL_CONFIGURATION_ID` for a custom customer portal.
+
+Grant the restricted Stripe key write access to Checkout Sessions, Customers and Billing Portal Sessions, and read access to Subscriptions and Prices. Configure the webhook at `/api/billing/webhook` on your app origin for `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted` and `invoice.payment_failed`.
+
+Workspace owners and admins can upgrade or manage billing from Usage. Limits are advisory and downgrades preserve workspace data.
+
 ## Workspaces and invites
 
 A workspace is the trust boundary for its circles. Each circle grants access to its own data. Adding someone to a circle also adds them to its workspace if needed. Workspace owners and admins can see and manage every circle and join any of them. Other workspace members see and count only the circles they belong to. Collaborators are free and unlimited.
