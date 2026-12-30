@@ -6,9 +6,17 @@ export interface SqlConnection {
   end(): Promise<unknown>;
 }
 
+export type SqlTags = { route: 'api' | 'auth' | 'mcp' | 'health'; tool?: string };
+
+function sqlComment(tags?: SqlTags) {
+  if (!tags) return '';
+  // Only the server's fixed route and tool names enter this comment.
+  return tags.tool ? `/*route='${tags.route}',tool='${tags.tool}'*/ ` : `/*route='${tags.route}'*/ `;
+}
+
 // Client is request-local. Interactive transactions keep authorization, locks,
 // snapshots, metadata and batch writes on one connection until commit.
-export function postgres(open: () => SqlConnection, { simpleQuery = false } = {}): Database {
+export function postgres(open: () => SqlConnection, { simpleQuery = false, tags }: { simpleQuery?: boolean; tags?: SqlTags } = {}): Database {
   return {
     async transaction(fn, readOnly = false) {
       const client = open();
@@ -17,7 +25,7 @@ export function postgres(open: () => SqlConnection, { simpleQuery = false } = {}
         await client.connect();
         const begin = readOnly ? 'BEGIN TRANSACTION READ ONLY' : 'BEGIN';
         if (simpleQuery) {
-          // Neon sends parameterless text via the simple protocol. Ignore the array of command results.
+          // Both drivers send parameterless text via the simple protocol. Ignore the array of command results.
           began = true; // A later SET could fail after BEGIN succeeded.
           await client.query(begin + '; SET LOCAL search_path = public; SET LOCAL standard_conforming_strings = on');
         } else {
@@ -26,7 +34,7 @@ export function postgres(open: () => SqlConnection, { simpleQuery = false } = {}
           await client.query("SELECT pg_catalog.set_config('search_path','public',true), pg_catalog.set_config('standard_conforming_strings','on',true)");
         }
         const query: Query = async <T>(sql: string, params?: unknown[], count?: (rowCount: number) => void) => {
-          const result = await client.query(sql, params);
+          const result = await client.query(sqlComment(tags) + sql, params);
           count?.(result.rowCount ?? 0);
           return result.rows as T[];
         };

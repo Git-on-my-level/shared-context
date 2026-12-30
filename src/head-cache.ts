@@ -61,7 +61,7 @@ export interface CacheSql {
 export class HeadCacheStorage {
   #sql: CacheSql;
   #atomic: <T>(fn: () => T) => T;
-  constructor(sql: CacheSql, atomic: <T>(fn: () => T) => T) {
+  constructor(sql: CacheSql, atomic: <T>(fn: () => T) => T, epoch = '0') {
     this.#sql = sql;
     this.#atomic = atomic;
     sql.exec(`CREATE TABLE IF NOT EXISTS circle_head (
@@ -78,6 +78,17 @@ export class HeadCacheStorage {
       id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL, payload_json TEXT, expires_at_ms INTEGER)`);
     sql.exec('INSERT OR IGNORE INTO circle_head VALUES(1,0,NULL,NULL,0,NULL,?)', Date.now());
     sql.exec('INSERT OR IGNORE INTO auth_cache VALUES(1,0,NULL,NULL)');
+    sql.exec('CREATE TABLE IF NOT EXISTS cache_epoch (id INTEGER PRIMARY KEY CHECK(id=1), epoch TEXT NOT NULL)');
+    atomic(() => {
+      const stored = sql.exec<{ epoch: string }>('SELECT epoch FROM cache_epoch').toArray()[0];
+      // Pre-epoch objects belong to epoch 0. Advance generations to reject
+      // stale in-flight primes. Usage and its deduplication ledger survive.
+      if ((stored?.epoch ?? '0') !== epoch) {
+        this.#setHead(null, null, true);
+        this.invalidateAuth();
+      }
+      if (stored?.epoch !== epoch) sql.exec('INSERT OR REPLACE INTO cache_epoch VALUES(1,?)', epoch);
+    });
   }
 
   #head() {

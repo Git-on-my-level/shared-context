@@ -369,3 +369,15 @@ export function findNeonProjectId(projectsJson, projectName = DEFAULT_NEON_PROJE
     `No Neon project named "${projectName}" found (available: ${available}). Pass NEON_PROJECT_ID or --project-id.`,
   );
 }
+
+export function migrationProvider(url, requested) {
+  if (requested !== undefined && !['neon', 'planetscale'].includes(requested))
+    throw new Error('Expected --provider=neon|planetscale');
+  const host = url ? new URL(url).hostname : '';
+  const detected = /\.psdb\.cloud$/i.test(host) ? 'planetscale' : isNeonUrl(url) ? 'neon' : undefined;
+  if (requested && detected && requested !== detected)
+    throw new Error('Database URL does not match the requested provider');
+  if (requested === 'planetscale' && !url)
+    throw new Error('PlanetScale requires a direct --url or DATABASE_URL_UNPOOLED');
+  return requested ?? detected ?? 'neon';
+}

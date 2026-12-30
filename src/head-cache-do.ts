@@ -12,7 +12,7 @@ export class HeadCacheDO extends DurableObject<Env> {
   constructor(ctx: State, env: Env) {
     super(ctx, env);
     void ctx.blockConcurrencyWhile(async () => {
-      this.#cache = new HeadCacheStorage(ctx.storage.sql, fn => ctx.storage.transactionSync(fn));
+      this.#cache = new HeadCacheStorage(ctx.storage.sql, fn => ctx.storage.transactionSync(fn), env.CACHE_EPOCH);
     });
   }
 

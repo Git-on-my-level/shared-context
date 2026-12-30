@@ -6,8 +6,7 @@ import { authCache, circleCache, HeadCacheStorage, USAGE_FLUSH_THRESHOLD,
   type CacheSql, type HeadCacheNamespace, type HeadCacheStub } from '../src/head-cache.ts';
 import { hash } from '../src/crypto.ts';
 
-function storage() {
-  const db = new DatabaseSync(':memory:');
+function storage(db = new DatabaseSync(':memory:'), epoch = '0') {
   const sql: CacheSql = {
     exec<T>(statement: string, ...params: (string | number | null)[]) {
       const rows = db.prepare(statement).all(...params);
@@ -24,7 +23,7 @@ function storage() {
       db.exec('ROLLBACK');
       throw error;
     }
-  });
+  }, epoch);
 }
 
 function namespace(): HeadCacheNamespace {
@@ -454,4 +453,30 @@ test('projection commits update both circles', async () => {
   } finally {
     await pg.close();
   }
+});
+
+test('epoch changes clear cached heads and auth while retaining usage and replay protection', async () => {
+  const db = new DatabaseSync(':memory:');
+  const cache = storage(db);
+  cache.bumpCircleHead({ head: 1, head_commit_id: 'a', tables_touched: ['posts'] });
+  cache.bumpCircleHead({ head: 2, head_commit_id: 'b', tables_touched: ['posts'] });
+  db.exec("UPDATE auth_cache SET payload_json='{}',expires_at_ms=1");
+  cache.recordCachedUsage({ day: '2026-12-30', workspace_id: 'w', circle_id: 'c', user_id: 'u',
+    token_id: 't', agent_label: 'Agent', api_calls: 5, mcp_calls: 10 });
+  const batch = cache.drainPendingUsage();
+  cache.requeuePendingUsage(batch);
+  assert.equal(storage(db).getCircleHead().head, 2);
+  const next = storage(db, 'cutover');
+  assert.equal(next.getCircleHead().known, false);
+  assert.deepEqual(next.getCircleHead().table_heads, {});
+  assert.equal(next.getAuth().hit, false);
+  assert.equal(db.prepare('SELECT payload_json FROM auth_cache').get()?.payload_json, null);
+  assert.equal(next.getAuth().generation, 1);
+  assert.equal(next.primeCircleHead({ head: 3, head_commit_id: 'c', expectedGeneration: 2 }).primed, false);
+  assert.equal(storage(db, 'cutover').getAuth().generation, 1);
+  const rollback = storage(db, 'rollback');
+  assert.equal(rollback.getAuth().generation, 2);
+  rollback.requeuePendingUsage(batch);
+  assert.deepEqual(rollback.drainPendingUsage().rows, batch.rows);
+  db.close();
 });

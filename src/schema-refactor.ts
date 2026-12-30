@@ -193,8 +193,10 @@ async function repairWritableViewDependents(q: Query, schema: string, tables: st
 type MirrorSource = { id: string; schema_name: string; tables: string[] };
 
 class LegacyViews extends Error {
-  constructor(readonly sources: MirrorSource[]) {
+  readonly sources: MirrorSource[];
+  constructor(sources: MirrorSource[]) {
     super('Legacy writable view dependencies');
+    this.sources = sources;
   }
 }
 

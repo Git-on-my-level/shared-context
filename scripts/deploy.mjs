@@ -30,6 +30,13 @@ export function parseArgs(argv) {
     else if (arg === '--skip-checks') args.skipChecks = true;
     else if (arg === '--skip-migration-check') args.skipMigrationCheck = true;
     else if (arg === '--migrate') args.migrate = true;
+    else if (arg.startsWith('--expect-provider=')) {
+      args.expectProvider = arg.slice('--expect-provider='.length);
+      if (!['neon', 'planetscale'].includes(args.expectProvider)) throw new Error('Expected --expect-provider=neon|planetscale');
+    } else if (arg.startsWith('--expect-db=')) {
+      args.expectDb = arg.slice('--expect-db='.length);
+      if (!args.expectDb) throw new Error('Missing --expect-db name');
+    }
     else if (arg.startsWith('--message=')) args.message = arg.slice('--message='.length);
     else if (arg === '--message' || arg === '-m') args.message = argv[++i] ?? '';
     else if (arg.startsWith('--origin=')) args.origin = arg.slice('--origin='.length);
@@ -70,7 +77,9 @@ function usage() {
     '',
     'Options:',
     '  --dry-run                Run checks and migration verification without deploying',
-    '  --migrate                Apply pending migrations (with Neon backup) before deploying',
+    '  --expect-provider=<name>  Require neon or planetscale on the deployed version',
+    '  --expect-db=<name>       Require this database on the deployed version',
+    '  --migrate                Apply pending migrations (with provider backup) before deploying',
     '  --message <text>         Custom Cloudflare deployment message (defaults to "<sha>: <subject>")',
     '  --origin <url>           Origin to verify /api/health against (default: APP_ORIGIN or https://ctx.scalingforever.com)',
     '  --allow-dirty            Allow deploying with uncommitted working-tree changes',
@@ -104,10 +113,13 @@ function runCapture(cmd, cmdArgs) {
   return res.stdout.trim();
 }
 
+class DatabaseMismatch extends Error {}
+
 export async function verifyLiveHealth(origin, expectedVersionId, {
   attempts = 30,
   intervalMs = 2000,
   fetchImpl = fetch,
+  expectProvider = '', expectDb = '',
 } = {}) {
   const url = origin.replace(/\/+$/, '') + '/api/health';
   let lastError = 'no response';
@@ -119,6 +131,10 @@ export async function verifyLiveHealth(origin, expectedVersionId, {
       const body = await response.json().catch(() => null);
       if (response.ok && body?.ok === true && body?.db === 'ok') {
         if (!expectedVersionId || body.version === expectedVersionId) {
+          if (expectProvider && body.db_provider !== expectProvider)
+            throw new DatabaseMismatch(`Database provider mismatch: expected ${expectProvider}, got ${body.db_provider ?? 'unset'}`);
+          if (expectDb && body.db_name !== expectDb)
+            throw new DatabaseMismatch(`Database name mismatch: expected ${expectDb}, got ${body.db_name ?? 'unset'}`);
           return { url, status: response.status, body, attempt };
         }
         lastError = `version mismatch: live=${body.version ?? 'unset'} expected=${expectedVersionId}`;
@@ -126,6 +142,7 @@ export async function verifyLiveHealth(origin, expectedVersionId, {
         lastError = `HTTP ${response.status}: ${JSON.stringify(body)}`;
       }
     } catch (error) {
+      if (error instanceof DatabaseMismatch) throw error;
       lastError = error instanceof Error ? error.message : String(error);
     }
     if (attempt < attempts) {
@@ -172,15 +189,16 @@ async function main() {
     runInherited('npm', ['run', 'build'], 'Wrangler dry-run build');
   }
 
-  // 3. Database migration gate (migrate.mjs auto-resolves Neon via neonctl when DATABASE_URL_UNPOOLED is unset)
+  // 3. Use the expected provider for the migration gate as well.
+  const provider = args.expectProvider ? ['--provider=' + args.expectProvider] : [];
   if (args.skipMigrationCheck) {
     console.log('\n==> Skipping migration check (--skip-migration-check)');
   } else if (args.migrate) {
-    const migrateArgs = ['scripts/migrate.mjs', 'apply'];
+    const migrateArgs = ['scripts/migrate.mjs', 'apply', ...provider];
     if (args.dryRun) migrateArgs.push('--dry-run');
     runInherited('node', migrateArgs, args.dryRun ? 'Migration apply (dry-run)' : 'Apply pending migrations');
   } else {
-    runInherited('node', ['scripts/migrate.mjs', 'status', '--check'], 'Verify database migrations are current');
+    runInherited('node', ['scripts/migrate.mjs', 'status', '--check', ...provider], 'Verify database migrations are current');
   }
 
   if (args.dryRun) {
@@ -214,6 +232,8 @@ async function main() {
   const origin = args.origin || DEFAULT_ORIGIN;
   console.log(`\n==> Verify live /api/health at ${origin} (expecting version ${versionId})`);
   const verified = await verifyLiveHealth(origin, versionId, {
+    expectProvider: args.expectProvider,
+    expectDb: args.expectDb,
     attempts: args.verifyAttempts,
     intervalMs: args.verifyIntervalMs,
   });

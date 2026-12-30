@@ -39,7 +39,11 @@ export interface Env extends StorageConfig, EmailEnv {
   GOOGLE_CLIENT_SECRET: string;
   ALLOWED_EMAILS?: string;
   ASSETS: { fetch: (r: Request) => Promise<Response> };
-  DATABASE_URL: string;
+  DATABASE_URL?: string;
+  HYPERDRIVE?: { connectionString: string };
+  DB_PROVIDER?: string;
+  MAINTENANCE_FREEZE?: string;
+  CACHE_EPOCH?: string;
   CF_VERSION_METADATA?: { id: string; tag?: string; timestamp?: string };
 }
 // deliver is the fetch used for outbound webhooks, injectable so tests never reach the internet.
@@ -48,6 +52,7 @@ export type Bindings = {
   Variables: {
     poll?: import('./poll.ts').Poll;
     db: Database;
+    sqlTags: import('./postgres.ts').SqlTags;
     s3: Storage;
     usage: Activity;
     deliver: (url: string, init: RequestInit) => Promise<Response>;
