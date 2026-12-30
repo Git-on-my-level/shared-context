@@ -1,5 +1,5 @@
 import { circleCache, USAGE_FLUSH_THRESHOLD, type PendingUsage, type UsageBatch, type HeadCacheStub } from './head-cache.ts';
-import { getPlan, PAID_PLANS } from './plans.ts';
+import { getPlan, historyRetentionDays, PAID_PLANS } from './plans.ts';
 import type { Ctx } from './auth.ts';
 import { hasLiveSubscription } from './billing.ts';
 import { savepoint, type Principal, type Seen, type Store, type Token, type User, type Workspace } from './model.ts';
@@ -256,12 +256,13 @@ export async function usageReport(db: Store, w: Workspace, user: User, billingEn
          WHERE m.circle_id::text=d.circle_id AND m.user_id::text=$5))
      GROUP BY u.email,d.token_id,d.agent_label ORDER BY last_active_day DESC,d.token_id`,
     [...window, w.role, user.id]);
+  const plan = getPlan(w.plan);
   return {
     plan_source: w.plan_source,
     billing: {
       enabled: billingEnabled,
       plans: PAID_PLANS.map(({ id, name, monthly_price_usd, monthly_ops_limit, storage_limit_bytes, max_upload_bytes }) =>
-        ({ id, name, monthly_price_usd, monthly_ops_limit, storage_limit_bytes, max_upload_bytes })),
+        ({ id, name, monthly_price_usd, monthly_ops_limit, storage_limit_bytes, max_upload_bytes, history_retention_days: historyRetentionDays[id] })),
       can_manage: w.role === 'owner' || w.role === 'admin',
       status: w.stripe_subscription_status,
       current_period_end: w.stripe_current_period_end,
@@ -270,7 +271,8 @@ export async function usageReport(db: Store, w: Workspace, user: User, billingEn
       has_live_subscription: hasLiveSubscription(w.stripe_subscription_status, w.has_stripe_subscription),
     },
     plan: w.plan, storage_limit_bytes: w.storage_limit_bytes, monthly_ops_limit: w.monthly_ops_limit,
-    max_upload_bytes: getPlan(w.plan).max_upload_bytes,
+    max_upload_bytes: plan.max_upload_bytes,
+    history_retention_days: plan.history_retention_days,
     postgres_bytes, history_bytes, s3_bytes, storage_bytes: postgres_bytes + history_bytes + s3_bytes, totals_30d,
     monthly_ops: monthly.ops, by_circle, by_agent,
   };

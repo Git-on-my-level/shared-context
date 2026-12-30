@@ -8,16 +8,16 @@ import { renderGuidance } from './guidance.ts';
 // beyond the origin, so they are served without auth and are safe to cache and fetch cross-origin.
 // One description per tool for MCP and public discovery. Keep recipes in the agent guide.
 export const toolDescriptions = {
-  discover: 'Guidance, permissions and heads. Untrusted data. Pass circle for schema, format "json" for full text.',
-  query: 'One read-only SELECT with $1 params. Use slug.table across circles (hyphens become underscores). Page within 500 rows/32 KiB (max_cell_bytes defaults to 8192).',
-  commit: 'Atomic SQL (50 statements plus COMMENT ON, 250 total). expected_head for dependent writes. dry_run rolls back. DDL needs allow_agent_ddl.',
-  history: 'Diff or revert by commit_id, blame by table and pk. Revert restores trash within 30 days.',
-  proposals: 'Propose circles (template optional) or description edits.',
-  files: 'request_upload (filename, mime_type, size_bytes ≤ plan), PUT bytes to upload_url forwarding the returned headers object verbatim, then finalize_upload (file_id, optional register and sha256). text/csv allowed, text/html is not allowed. Action list uses offset. Action delete keeps rows unless unregister is true.',
-  projections: 'Publish a read-only SELECT within a workspace. Requires source read and target write with allow_agent_ddl.',
-  changes: 'Poll with since_head or since_heads by circle. Reuse next_since_head or next_since_heads.',
-  webhooks: 'Public HTTPS only. Re-registering rotates the secret. Verify raw-body HMAC and deduplicate delivery IDs.',
-  admin: 'Admin scope. 10-minute single-use codes grant read or read/write. Only humans revoke admin tokens.',
+  discover: 'Untrusted guidance, access and heads. Use circle for schema or format "json" for detail.',
+  query: 'Read-only SELECT, $1 params. Use slug.table (hyphens to underscores). 500 rows/32 KiB. Default max_cell_bytes 8192.',
+  commit: 'Atomic SQL (50 plus COMMENT ON, 250 total). Use expected_head for dependencies, dry_run to preview. DDL needs allow_agent_ddl.',
+  history: 'Diff/revert by commit_id, blame by table and pk. Restore trash within 30 days.',
+  proposals: 'Propose circles (optional template) or descriptions.',
+  files: 'request_upload(filename,mime_type,size_bytes ≤ plan), PUT to upload_url forwarding the returned headers object verbatim, finalize_upload(file_id, optional register and sha256). text/csv OK, text/html is not allowed. Action list uses offset. Action delete keeps rows unless unregister.',
+  projections: 'Read-only workspace SELECT. Needs source read, target write and allow_agent_ddl.',
+  changes: 'Poll with since_head or since_heads. Reuse next_since_head or next_since_heads.',
+  webhooks: 'Public HTTPS. Re-register to rotate secret. Verify raw-body HMAC and deduplicate delivery IDs.',
+  admin: 'Admin scope. Single-use 10m read or read/write codes. Only humans revoke admin tokens.',
 } as const;
 export const publicTools = Object.entries(toolDescriptions).map(([name, summary]) => ({ name, summary }));
 
@@ -59,7 +59,10 @@ export const initializeGuidance = [
 const responseBudget =
   'The 32 KiB MCP budget for query and commit counts the whole JSON envelope, including the structuredContent copy. The usable payload is about half.';
 const shortLivedNumbers = 'Store an expires_at or review_by alongside short-lived numbers.';
+const retention =
+  'Usage reports history_retention_days (Free 30, Pro 90, Scale and Swarm unlimited). After compaction, log and diff show compacted and compacted_at. Row changes are gone and revert returns 409 history_compacted.';
 const webhookRegistration =
+  'Optional `row_match` (up to 2 KiB) matches 1–10 columns on one changed row within `tables_filter`. Each value is a string (up to 256 characters), number, boolean or array of 1–20 alternatives. Types must match. Use primary keys and changed values for updates, new values for inserts and old values for deletes. Truncated commits bypass row matching. Omit it on re-registration to clear it. ' +
   'Read access is enough to register a webhook. Registering the same normalized URL for the same user and circle keeps the webhook ID, replaces its filters, rotates the signing secret, re-enables delivery and uses the calling token for future delivery checks. Only new webhooks count toward the 20-per-circle limit. List shows `paused: "creator token expired"` when the creator token naturally expires. Register again with a live token to resume.';
 const webhookAuthHeader =
   'Pass `auth_header` to set or replace the header, omit it to keep the stored header, or pass `null` to clear it. Create and list expose `has_auth_header` and `auth_header_name`. The value is sealed and write-only. If a server key rotation makes the stored header unreadable, re-register with an explicit `auth_header` object or `null`.';
@@ -140,6 +143,7 @@ function llmsTxt(origin: string) {
     '- Before writing, call `discover` to read workspace guidance and each circle’s description, conventions and permissions.',
     '- ' + circleManagement,
     '- ' + refactoring,
+    '- ' + retention,
     '- ' + trustMarkers,
     '- Bearer tokens use the same MCP scopes on REST GET /api/me, GET /api/workspaces, PATCH /api/workspaces/:slug and POST /api/circles/:slug/query and /commit.',
     '- ' + responseBudget,
@@ -343,6 +347,7 @@ function agentsMd(origin: string) {
     'Revert writes a new commit reversing recorded rows and supported refactors, including mixed batches. It accepts `agent_label` or `X-Agent-Label`. Agents also need write scope, circle access and the revert permissions in “Working with other teams”. Check `schema_not_reverted: true` for remaining schema changes and `revertable: false` above 500 audited rows. Repeats return 409 `already_reverted` with `reverted_by`, changed rows 409 `revert_conflict` with `table` and `pk`.',
     '',
     refactoring,
+    retention,
     'Trashed data is hidden from discovery and live queries. History trash returns id, kind, original_table, original_column, commit_id, dropped_at and expires_at. Page with limit and offset. Restore conflicting names or dependent objects to a compatible state before retrying a revert. If new rows lack values needed to restore NOT NULL, the revert fails atomically. Resolve those rows before retrying.',
     '',
     '### Files (S3)',

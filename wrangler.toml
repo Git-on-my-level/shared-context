@@ -27,6 +27,7 @@ EMAIL_FROM = "invites@notify.scalingforever.com"
 DB_PROVIDER = "planetscale"
 CACHE_EPOCH = "1"
 MAINTENANCE_FREEZE = "0"
+AUTO_COMPACT_HISTORY = "0"
 IRREVERSIBLE_COMMIT_GUARD = "warn"
 
 [[hyperdrive]]

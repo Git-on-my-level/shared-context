@@ -332,7 +332,10 @@ async function checkAmbiguousTables(q: Query, circles: Circle[], statement: stri
 }
 
 type History = z.infer<typeof history>;
-function revertability<T extends { truncated: boolean }>(commit: T) {
+const compactedReason = 'History compacted past workspace plan retention window';
+function revertability<T extends { truncated: boolean; compacted_at?: Date | string | null }>(commit: T) {
+  if (commit.compacted_at)
+    return { ...commit, compacted: true, revertable: false as const, warning: compactedReason };
   return commit.truncated
     ? { ...commit, revertable: false as const, warning: 'Row changes exceeded the 500-row capture limit. This commit cannot be reverted.' }
     : commit;
@@ -389,7 +392,7 @@ export async function log(q: Query, c: Circle, input: History, metadata: Record<
   if (input.agent !== undefined) await q(readTimeout);
   try {
     const commits = await q<Record<string, unknown> & { truncated: boolean; head: number | string }>(
-      `SELECT seq AS head,${summary} FROM commits h WHERE circle_id=$1 AND ($2::text IS NULL OR author_email=$2 OR lower(author_agent_label)=lower($2))
+      `SELECT seq AS head,compacted_at,${summary} FROM commits h WHERE circle_id=$1 AND ($2::text IS NULL OR author_email=$2 OR lower(author_agent_label)=lower($2))
       ${agentFilter}
       AND ($5::uuid IS NULL OR author_token_id=$5)
       ${blame ? 'AND EXISTS (SELECT 1 FROM commit_changes d WHERE d.circle_id=$1 AND d.commit_id=h.id AND d.table_name=$6 AND (d.pk=$7::jsonb OR d.pk=$8::jsonb))' : ''}
@@ -426,7 +429,7 @@ type DiffChange = { payload: string | null };
 export async function diff(q: Query, c: Circle, id: string, provenance: Record<string, unknown> = {}, byteBudget = RETURNING_BYTES) {
   const commit = found(
     (await q<Record<string, unknown> & { truncated: boolean; head: number | string }>(
-      `SELECT seq AS head,${summary.replace('tables_touched', boundedColumn('to_json(tables_touched)') + ' AS tables_touched')},
+      `SELECT seq AS head,compacted_at,${summary.replace('tables_touched', boundedColumn('to_json(tables_touched)') + ' AS tables_touched')},
         ${boundedColumn('to_json(sql_text)')} AS sql_text,
         ${boundedColumn('to_json(schema_changes)')} AS schema_changes
        FROM commits WHERE circle_id=$1 AND id=$2`,
@@ -559,13 +562,14 @@ async function revertPlan(q: Query, c: Circle, target: string, p: Principal, acc
   // foreign key checks by other commits. Read for a later revert after any lock wait.
   const meta = found(
     (
-      await q<{ message: string; truncated: boolean; author_user_id: string | null; sql_text: string; seq: number | string; schema_changes: SchemaMetadata | null }>(
-        'SELECT message,truncated,author_user_id,sql_text,seq,schema_changes FROM commits WHERE circle_id=$1 AND id=$2 FOR NO KEY UPDATE',
+      await q<{ message: string; truncated: boolean; compacted_at: Date | null; author_user_id: string | null; sql_text: string; seq: number | string; schema_changes: SchemaMetadata | null }>(
+        'SELECT message,truncated,compacted_at,author_user_id,sql_text,seq,schema_changes FROM commits WHERE circle_id=$1 AND id=$2 FOR NO KEY UPDATE',
         [c.id, target],
       )
     )[0],
   );
   checkRevertAuthor(meta.author_user_id, p, access);
+  if (meta.compacted_at) throw new Problem(409, compactedReason, { code: 'history_compacted' });
   const [later] = await q<{ id: string }>(
     'SELECT id FROM commits WHERE circle_id=$1 AND reverts_commit_id=$2 AND seq>$3 ORDER BY seq LIMIT 1',
     [c.id, target, meta.seq],

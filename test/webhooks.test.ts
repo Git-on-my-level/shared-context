@@ -3,7 +3,7 @@ import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { PGlite } from '@electric-sql/pglite';
 import { test } from './runner.ts';
-import { fixture, json, origin, setup } from './fixture.ts';
+import { appFixture, fixture, json, origin, setup, setupAgent } from './fixture.ts';
 import { local, migrateWebhooks } from './local.ts';
 import { migrations, openPglite } from '../dev/pglite.ts';
 import { seed } from '../dev/seed.ts';
@@ -760,7 +760,7 @@ test('007 migrates on Postgres: seq backfill, trigger, idempotent re-run and cir
   const cols = sql.prepare("SELECT name FROM pragma_table_info('circle_webhooks') ORDER BY cid").all().map((c) => c.name);
   assert.deepEqual(cols, ['id', 'circle_id', 'workspace_id', 'url', 'signing_secret', 'tables_filter', 'ignore_self',
     'created_by_token_id', 'created_by_user_id', 'enabled', 'last_delivered_at', 'last_status', 'last_error', 'failure_count', 'created_at',
-    'auth_header_name', 'auth_header_sealed']);
+    'auth_header_name', 'auth_header_sealed', 'row_match']);
   const ddl = readFileSync('migrations/007_webhooks.sql', 'utf8');
   for (const line of ddl.split('\n').filter((l) => /^(CREATE (TABLE|INDEX|UNIQUE)|ALTER TABLE \w+ ADD)/.test(l)))
     assert.match(line, /IF NOT EXISTS/, line);
@@ -964,4 +964,93 @@ test('webhook IPv6 guard blocks benchmarking/ORCHID/RFC9637 ranges, delivery enf
   f.sql.prepare('UPDATE agent_tokens SET scopes=? WHERE id=?').run(JSON.stringify(['write']), watcher.id);
   await f.commit('CREATE TABLE read_scope_after(id int PRIMARY KEY)');
   assert.ok(!f.deliveries.some((d) => d.url === 'https://hooks.example.com/watcher'));
+});
+
+test('row_match validates both APIs and replaces or clears the normalized registration', async () => {
+  const f = await setup();
+  const url = 'https://receiver.example.com/filtered';
+  const create = (row_match: unknown, status = 200) =>
+    f.run('webhooks', { action: 'create', url, row_match }, status);
+  for (const row_match of [
+    null, [], {}, 'plain', { 'bad.name': 1 }, { '1bad': 1 }, { ['a'.repeat(64)]: 1 },
+    { id: null }, { id: {} }, { id: [] }, { id: [1, null] }, { id: [[1]] }, { id: Array(21).fill(1) },
+    { k: 'a'.repeat(257) }, { k: Array(5).fill('é'.repeat(256)) },
+    Object.fromEntries(Array.from({ length: 11 }, (_, i) => ['key' + i, i])),
+    JSON.parse('{"__proto__":1,"id":2}'),
+  ]) {
+    assert.match((await create(row_match, 400)).error, /row_match/);
+    assert.match((await f.a('/circles/family/webhooks', 'POST', { url, row_match }, 400)).error, /row_match/);
+  }
+  for (const row_match of [{ key: [f.token.token] }, { [f.token.token]: 1 }]) {
+    const error = await create(row_match, 400);
+    assert.equal(error.code, 'secret_rejected');
+    assert.ok(!JSON.stringify(error).includes(f.token.token));
+  }
+  const filter = { id: Array.from({ length: 20 }, (_, i) => i), active: true, code: 'x'.repeat(256) };
+  const { webhook } = await create(filter);
+  assert.deepEqual(webhook.row_match, filter);
+  const changed = await f.a('/circles/family/webhooks', 'POST', {
+    url: 'https://Receiver.example.com.:443/filtered#ignored', row_match: { id: 3 },
+  }, 201);
+  assert.equal(changed.webhook.id, webhook.id);
+  assert.deepEqual((await f.run('webhooks', { action: 'list' })).webhooks[0].row_match, { id: 3 });
+  assert.equal((await create(undefined)).webhook.row_match, null);
+  assert.deepEqual((await f.a('/circles/family/webhooks')).webhooks.map((w: any) => w.row_match), [null]);
+});
+
+test('row_match checks a single audited row in scope, sends only metadata and bypasses truncated images', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    let loads = 0;
+    const f = await setupAgent(appFixture({
+      transaction: (fn, options) => database.transaction(store => fn({
+        ...store, query: (sql, params, count) => {
+          if (sql.includes('FROM commit_changes')) loads++;
+          return store.query(sql, params, count);
+        },
+      }), options),
+    }));
+    const register = (name: string, row_match?: object, tables_filter?: string[], ignore_self = false) =>
+      f.run('webhooks', { action: 'create', url: 'https://receiver.example.com/' + name, row_match, tables_filter, ignore_self });
+    const delivered = () => f.deliveries.splice(0).map(({ body, url }) => {
+      assert.deepEqual(Object.keys(JSON.parse(body)).sort(),
+        ['agent', 'at', 'circle', 'circle_id', 'commit_id', 'event', 'head', 'summary', 'tables_touched']);
+      assert.doesNotMatch(body, /private-value|row_match|after_diff|before_diff/);
+      return new URL(url).pathname.slice(1);
+    }).sort();
+    await register('all');
+    await register('self', { id: 1 }, [], true);
+    await register('other', { id: 1 }, ['second_table']);
+    await f.commit('CREATE TABLE items (id integer PRIMARY KEY, label text, active boolean)');
+    assert.deepEqual(delivered(), ['all']);
+    assert.equal(loads, 0);
+    await register('either', { label: ['private-value', 'changed'], id: 1 }, ['items']);
+    await register('pk', { id: 1 });
+    await register('typed', { id: '1' });
+    await register('both', { active: true, label: 'private-value' });
+    await f.commit("INSERT INTO items VALUES (1,'private-value',true)");
+    assert.deepEqual(delivered(), ['all', 'both', 'either', 'pk']);
+    assert.equal(loads, 1);
+    await f.commit("UPDATE items SET label='changed' WHERE id=1");
+    assert.deepEqual(delivered(), ['all', 'either', 'pk']);
+    await f.commit("UPDATE items SET label='private-value' WHERE id=1");
+    assert.deepEqual(delivered(), ['all', 'either', 'pk']); // unchanged active is absent
+    await f.commit("UPDATE items SET label='outside' WHERE id=1");
+    assert.deepEqual(delivered(), ['all', 'pk']);
+    await f.commit("INSERT INTO items VALUES (2,'private-value',false),(3,'outside',true)");
+    assert.deepEqual(delivered(), ['all']); // no combining fields across rows
+    await f.commit("CREATE TABLE second_table (id integer PRIMARY KEY, label text); INSERT INTO second_table VALUES (1,'changed'); UPDATE items SET label='changed' WHERE id=2");
+    assert.deepEqual(delivered(), ['all', 'other', 'pk']); // matching id and label only on second_table
+    await f.commit("UPDATE items SET label='changed' WHERE id=1");
+    delivered();
+    await f.commit('DELETE FROM items WHERE id=1');
+    assert.deepEqual(delivered(), ['all', 'either', 'pk']);
+    const before = loads;
+    const large = await f.commit("INSERT INTO items SELECT i,'outside',false FROM generate_series(4,504) i");
+    assert.equal(large.truncated, true);
+    assert.deepEqual(delivered(), ['all', 'both', 'either', 'pk', 'typed']);
+    assert.equal(loads, before);
+  } finally {
+    await pg.close();
+  }
 });

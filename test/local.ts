@@ -192,13 +192,15 @@ export function local(legacy = false) {
       .replace(/^SET LOCAL .*;$/gm, '')
       .replaceAll('ADD COLUMN IF NOT EXISTS', 'ADD COLUMN')
       .replace(/^REVOKE .*;$/gm, ''));
+    sql.exec(readFileSync('migrations/026_webhook_row_match_and_compaction.sql', 'utf8')
+      .replaceAll('public.', '').replaceAll('ADD COLUMN IF NOT EXISTS', 'ADD COLUMN'));
   }
   const calls: string[] = [];
   let schema = '',
     cid = '',
     revision = '';
   const arrays = ['allowed_circle_ids', 'scopes', 'redirect_uris', 'tables_touched', 'tables_filter'];
-  const json = ['pk', 'before_diff', 'after_diff', 'circle_ids', 'schema_changes'];
+  const json = ['pk', 'before_diff', 'after_diff', 'circle_ids', 'schema_changes', 'row_match'];
   function reviewFlags(columns: Record<string, unknown>[]) {
     return {
       has_review_by: columns.some(c => c.name === 'review_by' && /^(date|timestamp|timestamptz)$/i.test(String(c.type))),

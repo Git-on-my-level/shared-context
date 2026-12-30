@@ -368,6 +368,27 @@ export const validChangesSelection = (input: z.infer<typeof changesInput>) =>
 export function isWebhookTable(name: string) {
   return name.length <= 63 && /^[a-z_][a-z0-9_]*$/i.test(name);
 }
+const matchScalar = z.union([z.string().max(256), z.number(), z.boolean()]);
+// Keep the MCP schema small by using JSON Schema type arrays for the same scalar union.
+const scalarSchema = { type: ['string', 'number', 'boolean'], maxLength: 256 };
+const rowMatch = z.preprocess((input, ctx) => {
+  // Zod records silently discard __proto__. Never drop a predicate from a filter.
+  if (input && typeof input === 'object' && Object.hasOwn(input, '__proto__'))
+    ctx.addIssue({ code: 'custom', message: 'Unsupported column name __proto__' });
+  return input;
+}, z.record(z.string(), z.union([matchScalar, z.array(matchScalar).min(1).max(20)]))).superRefine((filter, ctx) => {
+  assertNoSecrets(filter);
+  const keys = Object.keys(filter);
+  if (!keys.length || keys.length > 10)
+    ctx.addIssue({ code: 'custom', message: 'Supply between 1 and 10 columns' });
+  if (!keys.every(isWebhookTable))
+    ctx.addIssue({ code: 'custom', message: 'Column names must be SQL identifiers up to 63 characters' });
+  if (new TextEncoder().encode(JSON.stringify(filter)).length > 2048)
+    ctx.addIssue({ code: 'custom', message: 'Serialized row_match must be at most 2 KiB' });
+}).meta({
+  propertyNames: undefined,
+  additionalProperties: { type: [...scalarSchema.type, 'array'], maxLength: 256, items: scalarSchema, minItems: 1, maxItems: 20 },
+});
 const blockedWebhookHeaders = new Set([
   'host', 'content-length', 'content-type', 'transfer-encoding', 'connection', 'keep-alive', 'upgrade', 'te', 'trailer',
   'content-encoding', 'expect',
@@ -379,6 +400,7 @@ export const webhookInput = z.strictObject({
     if (!isWebhookTable(name))
       ctx.addIssue({ code: 'custom', message: 'Invalid SQL identifier ' + JSON.stringify(name.slice(0, 80)) });
   })).max(50).optional(),
+  row_match: rowMatch.optional(),
   ignore_self: z.boolean().optional(),
   auth_header: z.strictObject({
     name: z.string().regex(/^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/, 'Use an HTTP header name up to 64 characters')
@@ -391,7 +413,7 @@ export const webhookInput = z.strictObject({
 export type WebhookInput = z.infer<typeof webhookInput>;
 const webhookFields = {
   list: [],
-  create: ['url', 'tables_filter', 'ignore_self', 'auth_header'],
+  create: ['url', 'tables_filter', 'row_match', 'ignore_self', 'auth_header'],
   delete: ['webhook_id'],
 } as const;
 export const webhookAction = z
@@ -412,7 +434,7 @@ export const webhookAction = z
   })
   .transform((v): WebhookAction =>
     v.action === 'create'
-      ? { action: 'create', circle: v.circle, url: v.url!, tables_filter: v.tables_filter, ignore_self: v.ignore_self, auth_header: v.auth_header }
+      ? { action: 'create', circle: v.circle, url: v.url!, tables_filter: v.tables_filter, row_match: v.row_match, ignore_self: v.ignore_self, auth_header: v.auth_header }
       : v.action === 'delete'
         ? { action: 'delete', circle: v.circle, webhook_id: v.webhook_id! }
         : { action: 'list', circle: v.circle },
