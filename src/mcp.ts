@@ -224,9 +224,10 @@ function page(id: RpcId, value: Awaited<ReturnType<Hub['query']>>) {
   const full = result(id, value);
   if (fits(full)) return full;
   check(value.rows.length, 400, 'Query metadata exceeds 32 KiB');
+  const { rows: original, ...metadata } = value;
   const render = (rows: unknown[]) => result(id, {
-    ...value, rows, truncated: true, truncated_by: 'bytes', returned: rows.length,
-    matched_at_least: value.matched_at_least ?? value.rows.length,
+    ...metadata, truncated: true, truncated_by: 'bytes', returned: rows.length,
+    matched_at_least: value.matched_at_least ?? original.length, rows,
   });
   const prefix = (extra: number) => render(value.rows.slice(0, extra + 1));
   if (fits(prefix(0))) return prefix(largest(value.rows.length - 1, prefix));

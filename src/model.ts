@@ -590,8 +590,9 @@ export interface Store {
   rekey(user: string, id: string, hash: string, prefix?: string): Promise<Token | undefined>;
   memberships(p: Principal, includeArchived?: boolean): Promise<Circle[]>;
 }
+export type TransactionOptions = boolean | { readOnly?: boolean; repeatableRead?: boolean };
 export interface Database {
-  transaction<T>(fn: (db: Store) => Promise<T>, readOnly?: boolean): Promise<T>;
+  transaction<T>(fn: (db: Store) => Promise<T>, options?: TransactionOptions): Promise<T>;
 }
 
 // Optional self-reported name for the bot behind a shared token. Plain text only, so it cannot forge

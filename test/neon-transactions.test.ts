@@ -76,9 +76,9 @@ test('Postgres accepts the read-only MCP handlers and keeps mutations writable',
   try {
     const modes: boolean[] = [];
     const f = await setupAgent(appFixture({
-      transaction(fn, readOnly = false) {
-        modes.push(readOnly);
-        return database.transaction(fn, readOnly);
+      transaction(fn, options = false) {
+        modes.push(typeof options === 'boolean' ? options : !!options.readOnly);
+        return database.transaction(fn, options);
       },
     }));
     async function checkMode(readOnly: boolean, run: () => Promise<unknown>) {

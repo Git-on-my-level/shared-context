@@ -199,6 +199,12 @@ export function local(legacy = false) {
     revision = '';
   const arrays = ['allowed_circle_ids', 'scopes', 'redirect_uris', 'tables_touched', 'tables_filter'];
   const json = ['pk', 'before_diff', 'after_diff', 'circle_ids', 'schema_changes'];
+  function reviewFlags(columns: Record<string, unknown>[]) {
+    return {
+      has_review_by: columns.some(c => c.name === 'review_by' && /^(date|timestamp|timestamptz)$/i.test(String(c.type))),
+      has_status: columns.some(c => c.name === 'status' && /^(text|varchar)/i.test(String(c.type))),
+    };
+  }
   function instrument(target = schema) {
     for (const row of sql.prepare("SELECT name FROM temp.sqlite_schema WHERE type='trigger' AND name LIKE ?").all('audit_' + target + '_%'))
       sql.exec('DROP TRIGGER temp.' + identifier(String(row.name)));
@@ -497,7 +503,7 @@ export function local(legacy = false) {
       return targets.flatMap(target => {
         const views = sql.prepare("SELECT name,sql AS definition FROM " + target + ".sqlite_schema WHERE type='view'").all();
         return [
-          ...instrument(target).map((t) => ({ schema_name: target, ...t, kind: 'table' })),
+          ...instrument(target).map((t) => ({ schema_name: target, ...t, ...reviewFlags(t.columns), kind: 'table' })),
           ...views.map(({ name, definition }) => ({ schema_name: target, name, kind: 'view',
             definition: String(definition).replace(/^.*?\sAS\s/is, ''), columns: [] })),
         ];
@@ -643,7 +649,7 @@ export function local(legacy = false) {
     return schemas.filter((x) => attached.has(x)).sort().flatMap((x) =>
       sql.prepare(`SELECT name,type FROM "${x}".sqlite_schema WHERE type IN ('table','view')
         AND name NOT LIKE 'sqlite_%' AND lower(name) NOT LIKE '__sc_trash_%' ORDER BY name`).all().map(({ name, type }) => {
-        const columns = sql.prepare(`PRAGMA "${x}".table_info("${name}")`).all().map((c) => c.name);
+        const columns = sql.prepare(`PRAGMA "${x}".table_info("${name}")`).all();
         const rows = Number(sql.prepare(`SELECT count(*) n FROM "${x}"."${name}"`).get()?.n);
         const table = type === 'table';
         return {
@@ -652,8 +658,7 @@ export function local(legacy = false) {
           kind: table ? 'table' : 'view',
           bytes: table ? 8192 + 100 * rows : 0,
           approx_rows: table ? rows : null,
-          has_review_by: columns.includes('review_by'),
-          has_status: columns.includes('status'),
+          ...reviewFlags(columns),
         };
       }));
   }
@@ -684,8 +689,8 @@ export function local(legacy = false) {
   // models Postgres row locks for tests that race two requests.
   let queue: Promise<unknown> = Promise.resolve();
   const serial: typeof db = {
-    transaction(fn, readOnly) {
-      const run = queue.then(() => db.transaction(fn, readOnly));
+    transaction(fn, options) {
+      const run = queue.then(() => db.transaction(fn, options));
       queue = run.catch(() => {});
       return run;
     },

@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-30.1',
+    date: '2026-12-30',
+    title: 'Paged exports and queries, review deadlines and board replies',
+    summary: 'Exports page up to 16 MiB. Query truncation precedes rows. Use ctx query --all --key or ctx revert. Discover includes freshness.review_due. New boards keep answered threads visible and track unanswered requests in v_waiting_on.',
+  },
+  {
     version: '2026-12-29.5',
     date: '2026-12-29',
     title: 'Upload limits and history storage',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-28',
     title: 'Actor stamps and guarded row triggers',
     summary: 'Read ctx.actor and ctx.actor_label in SQL. Guarded triggers stamp inserts, check token bindings, apply handoffs and sync latest child values. New message boards use all three.',
-  },
-  {
-    version: '2026-12-28.5',
-    date: '2026-12-28',
-    title: 'Workspace guidance priority',
-    summary: 'Discover summaries limit tables and shorten circle details before omitting workspace guidance to fit the response budget.',
   },
 ] as const;
 

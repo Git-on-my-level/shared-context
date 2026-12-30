@@ -324,21 +324,64 @@ async function discover() {
 }
 
 type Result = { rows: Json[]; truncated?: boolean; truncated_by?: string; matched_at_least?: number };
+async function queryAll(circle: string, sql: string, key: string) {
+  if (!has('all') || has('limit')) throw usage('Use --key with --all and omit --limit');
+  if (!/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(key)) throw usage('--key must be a single column name');
+  const hub = connect();
+  const source = sql.trim().replace(/;$/, '');
+  const column = `"${key}"`;
+  const head = async () => (await hub.call<Discovery>('discover', { circle, detail: 'summary', tables: [] })).circles[0]?.head;
+  const start = await head();
+  const rows: Json[] = [];
+  const seen = new Set<string | number>();
+  let cursor: string | number | undefined;
+  const fail = (message: string) => new CliError('failed', message, 'ctx help query', { code: 'pagination_failed' });
+  for (let page = 0; page < 10000; page++) {
+    const where = cursor === undefined ? '' : ` WHERE ${column} > $1`;
+    const result = await hub.call<Result>('query', {
+      circle, sql: `SELECT * FROM (\n${source}\n) AS _sc_q${where} ORDER BY ${column} ASC NULLS FIRST`,
+      ...(cursor === undefined ? {} : { params: [cursor] }),
+    });
+    if (!result.rows.length && result.truncated) throw fail('Truncated page returned no cursor');
+    for (const row of result.rows) {
+      const value = row[key];
+      if (typeof value !== 'string' && typeof value !== 'number')
+        throw fail('--key must select a non-null string or number on every row');
+      // PostgreSQL determines text order (including collations and bigint strings).
+      if (seen.has(value) || (typeof value === 'number' && typeof cursor === 'number' && value <= cursor))
+        throw fail('Pagination key did not advance. Use a unique key');
+      if (Object.values(row).some(v => v && typeof v === 'object' && '$truncated_bytes' in v))
+        throw fail('A cell was truncated. Select smaller columns or use circle export');
+      seen.add(value);
+      cursor = value;
+      rows.push(row);
+    }
+    if (!result.truncated) {
+      const end = await head();
+      const warning = start === undefined || end === undefined ? 'Could not verify circle head during pagination'
+        : start !== end ? `Circle head moved from ${start} to ${end} during pagination. Rows may be inconsistent` : undefined;
+      return show('rows', { ...(warning ? { warning } : {}), rows });
+    }
+  }
+  throw fail('Pagination exceeded 10000 pages. Narrow the query');
+}
+
 async function query() {
   const circle = required(0, '<circle>');
   let sql = required(1, '"<sql>"');
   if (sql === '-') sql = await input('-', 'sql');
   if (!sql.trim()) throw usage('The SQL is empty');
   integer('limit', 1, HUB_ROWS, DEFAULT_ROWS);
+  if (has('key')) return queryAll(circle, sql, options.values.key!);
   const { rows, truncated, truncated_by, matched_at_least } = await connect().call<Result>('query', { circle, sql });
   const page = pageOf(rows);
   const cut = page.length < rows.length;
   show('rows', {
-    rows: page,
     ...(cut || truncated ? {
       truncated: true, truncated_by: cut ? (page.length === integer('limit', 1, HUB_ROWS, DEFAULT_ROWS) ? 'limit' : 'default 4 KB') : truncated_by,
       returned: page.length, matched_at_least: matched_at_least ?? rows.length,
     } : {}),
+    rows: page,
   });
 }
 
@@ -378,6 +421,13 @@ async function commit() {
 
 type Commit = { id: string; head: number; message: string; author_email?: string; author_agent_label?: string; created_at: string;
   tables_touched?: string[]; row_changes_count?: number };
+async function revert() {
+  const circle = required(0, '<circle>');
+  const commit_id = required(1, '<commit_id>');
+  const agent_label = options.values.agent;
+  print(await connect().call('history', { circle, action: 'revert', commit_id, agent_label }));
+}
+
 async function history() {
   const circle = required(0, '<circle>');
   const limit = integer('limit', 1, HUB_ROWS, DEFAULT_ROWS);
@@ -531,7 +581,7 @@ async function update() {
 }
 
 const run: Record<string, () => unknown> = {
-  discover, query, commit, history, doctor, sync, mcp, call, update,
+  discover, query, commit, history, revert, doctor, sync, mcp, call, update,
   version: () => print(has('text') ? 'ctx ' + VERSION + ' (build ' + buildId() + ')' : { version: VERSION, build: buildId() }),
 };
 

@@ -112,7 +112,7 @@ async function hub() {
     assert.equal(response.status, 200, text);
     const body = JSON.parse(text);
     assert.ok(body.result, text);
-    return { size: Buffer.byteLength(text), isError: body.result.isError as boolean, value: body.result.structuredContent };
+    return { content: body.result.content[0].text, size: Buffer.byteLength(text), isError: body.result.isError as boolean, value: body.result.structuredContent };
   }
   async function call(name: string, args: Record<string, unknown>, status?: number) {
     const { isError, value } = await raw(name, args);
@@ -348,7 +348,9 @@ test('query truncation reports row limits and MCP envelope byte limits', async (
   const { raw, close } = await hub();
   try {
     const page = async (sql: string) => {
-      const { isError, size, value } = await raw('query', { circle: 'family', sql });
+      const { isError, size, value, content } = await raw('query', { circle: 'family', sql });
+      for (const result of [value, JSON.parse(content)])
+        assert.deepEqual(Object.keys(result).slice(-5), ['truncated', 'truncated_by', 'returned', 'matched_at_least', 'rows']);
       assert.equal(isError, false);
       assert.ok(size <= 32768);
       assert.equal(value.truncated, true);

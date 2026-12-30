@@ -62,6 +62,7 @@ test('three-circle discovery batches metadata and isolates failing probes', asyn
           'untrusted_content', 'tables_total', 'freshness', 'tables', ...(detail === 'full' ? ['commits'] : []),
         ].sort());
         assert.deepEqual(c.freshness, {
+          review_due: { total: 0, by_table: {} },
           last_commit_at: new Date(members[i].head_created_at!).toISOString(), unregistered_files_count: 1,
           ...(i === 1 ? { stale_count: null, stale_reason: 'unavailable',
             files_table_issue: 'extra is NOT NULL without a default' } : { stale_count: 1 }),
@@ -105,4 +106,44 @@ test('standalone describe and freshness distinguish absent and null head timesta
     assert.deepEqual(await read(undefined), known);
     assert.ok(f.calls.slice(start).includes('SAVEPOINT fresh_commit'));
   }, true);
+});
+
+test('review_due spans tables independently of the stale queue and discover filters', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = await setupAgent(appFixture(database));
+    await f.commit(`CREATE TABLE decisions (id int PRIMARY KEY, review_by date, status text);
+      CREATE TABLE tasks (id int PRIMARY KEY, review_by timestamp);
+      CREATE TABLE other (id int PRIMARY KEY, review_by text);
+      INSERT INTO decisions VALUES (1,'2000-01-01','accepted'), (2,'2000-01-01',NULL),
+        (3,'2000-01-01','Archived'), (4,'2000-01-01','CLOSED'), (5,'2000-01-01','retired'),
+        (6,'2000-01-01','superseded'), (7,'2000-01-01','revoked'), (8,'2999-01-01','accepted');
+      INSERT INTO tasks VALUES (1,'2000-01-01'), (2,NULL);
+      INSERT INTO other VALUES (1,'not a date')`);
+    // Push the review tables beyond both the discover and radar detail pages.
+    await f.commit(Array.from({ length: 41 }, (_, i) => `CREATE TABLE a${i} (id int PRIMARY KEY)`).join(';'));
+    const due = { total: 3, by_table: { decisions: 2, tasks: 1 } };
+    const summary = (await f.run('discover', {})).circles[0].freshness;
+    assert.deepEqual(summary.review_due, due);
+    assert.equal(summary.stale_reason, 'no_v_stale_queue');
+    await f.commit('CREATE VIEW v_stale_queue AS SELECT id FROM tasks WHERE id < 0');
+    const full = (await f.run('discover', { circle: 'family', tables: ['other'] })).circles[0];
+    assert.deepEqual(full.tables.map((t: { name: string }) => t.name), ['other']);
+    assert.deepEqual(full.freshness.review_due, due);
+    assert.equal(full.freshness.stale_count, 0);
+    assert.equal((await f.a('/circles/family/summary')).circle.review.stale, due.total);
+
+    // Simulate a failed scan inside PostgreSQL so the next probe needs a rollback.
+    await database.transaction(async db => {
+      const members = await db.memberships({ user: f.user });
+      const result = await discoverCircles((sql, params) =>
+        sql.includes('review_by<now()') ? db.query('SELECT 1/0') : db.query(sql, params), members, undefined);
+      const fresh = result.circles[0].freshness;
+      assert.equal(fresh.review_due, null);
+      assert.equal(fresh.stale_count, 0);
+      assert.equal(fresh.unregistered_files_count, 0);
+    }, true);
+  } finally {
+    await pg.close();
+  }
 });

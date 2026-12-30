@@ -1,3 +1,4 @@
+import { reviewColumn, reviewFlags, type ReviewTable } from './review.ts';
 import { recordHead } from './head-cache.ts';
 import { clipText, jsonBytes, LIST_BYTES, parseExact, previewText, takeWithin } from './bounds.ts';
 import {
@@ -32,9 +33,7 @@ const commitsComment =
 const projectionComment = 'Read-only cross-circle projection';
 // The most tables and views one summary page lists. The caller's byte budget can lower it.
 export const SUMMARY_TABLES = 30;
-type Described = {
-  name: string;
-  kind: string;
+type Described = ReviewTable & {
   approx_rows: number | null;
   definition?: string | null;
   columns: { comment?: string }[];
@@ -51,6 +50,7 @@ export async function describeCatalog(q: Query, circles: Circle[], detail: 'summ
   const visible = "a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped AND left(lower(a.attname),11)<>'__sc_trash_'";
   const rows = await q<Described & { schema_name: string }>(
     `SELECT t.relname AS name,CASE t.relkind WHEN 'v' THEN 'view' ELSE 'table' END AS kind,
+    ${reviewFlags},
     n.nspname AS schema_name,obj_description(t.oid,'pg_class') AS comment,cp.source_circle_id AS projection_source_id,
     ${full ? `CASE WHEN t.relkind='v' AND t.relname<>'_commits' AND cp.id IS NULL THEN pg_get_viewdef(t.oid,true) END AS definition,` : ''}
     greatest(0,t.reltuples,coalesce(s.n_live_tup,0))::bigint::float8 AS approx_rows
@@ -64,7 +64,7 @@ export async function describeCatalog(q: Query, circles: Circle[], detail: 'summ
     LEFT JOIN pg_stat_user_tables s ON s.relid=t.oid
     LEFT JOIN public.circle_projections cp ON cp.target_circle_id=c.id AND cp.view_name=t.relname
     WHERE n.nspname=ANY($1::text[]) AND t.relkind IN ('r','v') AND left(lower(t.relname),11)<>'__sc_trash_'
-      AND ($2::text[] IS NULL OR t.relname=ANY($2::text[]))
+      AND ($2::text[] IS NULL OR t.relname=ANY($2::text[]) OR (t.relkind='r' AND ${reviewColumn}))
     ${full ? 'GROUP BY n.nspname,t.oid,t.relname,t.relkind,t.reltuples,s.n_live_tup,cp.id'
       : `AND EXISTS (SELECT 1 FROM pg_attribute a WHERE ${visible})`}
     ORDER BY n.nspname,t.relname`,
@@ -83,7 +83,7 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
   readable: ReadonlyMap<string, Circle> = new Map(), prefetched?: Described[], run = timedProbe,
 ) {
   const catalog = prefetched ?? (await describeCatalog(q, [c], detail, names)).get(c.schema_name) ?? [];
-  const freshnessTables = catalog.filter(t => t.name === 'files' || t.name === 'v_stale_queue');
+  const freshnessTables = catalog.filter(t => t.name === 'files' || t.name === 'v_stale_queue' || (t.kind === 'table' && t.has_review_by));
   const matches = names ? catalog.filter(t => names.includes(t.name)) : catalog;
   const tables_total = matches.length;
   const tables = matches.slice(offset);
@@ -138,7 +138,7 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
       if (typeof col.comment === 'string') col.comment = clipComment(col.comment);
   }
   const recent = await log(q, c, { action: 'log', limit: 5 });
-  return { tables: tables.map(({ projection_source_id, ...table }) => {
+  return { tables: tables.map(({ projection_source_id, has_review_by, has_status, ...table }) => {
     if (!projection_source_id) return table;
     const source = readable.get(projection_source_id);
     return {
@@ -234,11 +234,77 @@ export async function read(
     await tick(() => checkLegacyViews(q, selected.map(c => c.schema_name), readTables(sql).map(ref => ref.table)));
     await tick(() => identify(q, p, mirror ? { readIds: selected.map(c => c.id).join(',') } : undefined));
     await tick(() => enter(q, mirror ? shared : first.role_name, (mirror ? 'r_' : '') + first.schema_name, !mirror));
-    const { bytes: _, row_count, ...result } = await tick(() => boundRows(q, statement, params,
+    const { bytes: _, row_count, rows, ...result } = await tick(() => boundRows(q, statement, params,
       { cellBytes: maxCellBytes, ...(byteBudget !== undefined ? { bytes: byteBudget } : {}) }));
-    return { ...result, ...(result.truncated ? { matched_at_least: row_count } : {}) };
+    return { ...result, ...(result.truncated ? { matched_at_least: row_count } : {}), rows };
   } finally {
     // Release role and schema search_path so a later read() in the same transaction starts clean.
+    await resetSession(q, mirror).catch(() => {});
+  }
+}
+
+// The caller owns a repeatable-read, read-only transaction and one savepoint per relation so multi-page
+// keyed exports stay on a single database snapshot. Keep rows encoded in pages so a 16 MiB export never
+// needs a second, expanded JS object tree.
+export async function exportRows(
+  q: Query, p: Principal, c: Circle, table: string, columns: string[], keys: string[], budget: number, deadline: number,
+) {
+  const mirror = c.shared_executor;
+  const pageSize = 512;
+  const pageBytes = 512 * 1024;
+  const pages: Uint8Array<ArrayBuffer>[] = [];
+  const encoder = new TextEncoder();
+  const order = keys.map(quote).join(',');
+  // Preserve PostgreSQL cursor precision (including bigint and sub-millisecond timestamps).
+  const key = keys.length ? 'json_build_array(' + keys.map(k => 'r.' + quote(k) + '::text').join(',') + ')' : 'NULL';
+  const source = `SELECT ${columns.map(quote).join(',')} FROM ${quote(table)}`;
+  let cursor: string[] = [];
+  let bytes = 0;
+  let truncated = false;
+  try {
+    await q(readTimeout);
+    await checkLegacyViews(q, [c.schema_name], [table]);
+    await identify(q, p, mirror ? { readIds: c.id } : undefined);
+    await enter(q, mirror ? shared : c.role_name, (mirror ? 'r_' : '') + c.schema_name, !mirror);
+    // A forward-only portal keeps one stable order for views and keyless relations.
+    if (!keys.length) await q(`DECLARE sc_export NO SCROLL CURSOR FOR
+      SELECT CASE WHEN sum(octet_length(payload)+1) OVER (ROWS UNBOUNDED PRECEDING) <= ${budget + 1}
+        THEN payload END AS payload FROM (SELECT row_to_json(r.*)::text AS payload FROM (${source}) r) s`);
+    while (true) {
+      if (Date.now() >= deadline) { truncated = true; break; }
+      const where = cursor.length ? ` WHERE (${order}) > (${cursor.map((_, i) => '$' + (i + 1)).join(',')})` : '';
+      // Bound the wire result before transferring large values to the Worker.
+      const remaining = budget - bytes + Number(!pages.length);
+      // For keyed tables, a page may end early at 512 KiB. Always allow one
+      // larger row if it fits the export, then resume from its exact key.
+      const rows = await q<{ payload: string | null; next_key: string[]; page_full?: boolean }>(keys.length ? `
+        SELECT CASE WHEN used <= ${remaining} AND (used <= ${pageBytes} OR used = octet_length(payload)+1)
+          THEN payload END AS payload, next_key, used > ${pageBytes} AND used <= ${remaining} AS page_full FROM (
+          SELECT payload,next_key,sum(octet_length(payload)+1) OVER (ROWS UNBOUNDED PRECEDING) AS used
+          FROM (SELECT row_to_json(r.*)::text AS payload, ${key} AS next_key
+            FROM (${source}${where} ORDER BY ${order} LIMIT ${pageSize}) r) s
+        ) bounded` : `FETCH FORWARD ${pageSize} FROM sc_export`, cursor);
+      const batch: string[] = [];
+      let pageFull = false;
+      for (const row of rows) {
+        if (row.payload === null) {
+          pageFull = !!row.page_full;
+          truncated = !pageFull;
+          break;
+        }
+        const text = JSON.stringify(parseExact(row.payload));
+        const size = encoder.encode(text).length + Number(bytes > 0);
+        if (bytes + size > budget) { truncated = true; break; }
+        bytes += size;
+        batch.push(text);
+        if (keys.length) cursor = row.next_key;
+      }
+      if (batch.length) pages.push(encoder.encode((pages.length ? ',' : '') + batch.join(',')));
+      if (truncated || (!pageFull && rows.length < pageSize)) break;
+    }
+    if (!keys.length) await q('CLOSE sc_export');
+    return { pages, bytes, truncated };
+  } finally {
     await resetSession(q, mirror).catch(() => {});
   }
 }

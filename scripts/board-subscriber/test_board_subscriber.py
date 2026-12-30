@@ -40,6 +40,7 @@ class SubscriberTests(unittest.TestCase):
         self.agents = [{"agent_id": "local", "active": True}]
         self.rows = [item()]
         self.truncated = False
+        self.views = []
         self.calls = []
         runner = patch.object(subprocess, "run", return_value=Mock(returncode=0))
         self.run_command = runner.start()
@@ -49,6 +50,9 @@ class SubscriberTests(unittest.TestCase):
         self.calls.append((name, arguments))
         if name == "changes":
             return self.page
+        if name == "discover":
+            self.assertEqual(arguments["tables"], ["v_waiting_on"])
+            return {"circles": [{"tables": self.views}]}
         self.assertEqual(name, "query")
         self.assertEqual(arguments["params"], ["local"])
         self.assertEqual(arguments["circle"], "team/board")
@@ -86,8 +90,19 @@ class SubscriberTests(unittest.TestCase):
         self.assertEqual(self.state()["thread_wakes"]["t"], [self.state()["dispatched"][key]])
         self.page["next_since_head"] = 8
         self.assertEqual(self.tick(), [])
-        self.assertEqual(self.calls[3][1]["since_head"], 7)
+        self.assertEqual(self.calls[4][1]["since_head"], 7)
         self.assertEqual(self.run_command.call_count, 1)
+
+    def test_prefers_outstanding_requests_and_falls_back_on_old_boards(self):
+        self.views = [{"name": "v_waiting_on", "kind": "view"}]
+        self.rows = [item(message="ask", needs_reply_from="local", to_agent="other")]
+        self.assertEqual(len(self.tick()), 1)
+        self.assertIn("FROM v_waiting_on WHERE needs_reply_from = $1", self.calls[-1][1]["sql"])
+        self.assertEqual(self.run_command.call_args.kwargs["input"], b"team/board ask")
+        self.views = []
+        self.assertEqual(self.tick(), [])
+        self.assertNotIn("v_waiting_on", self.calls[-1][1]["sql"])
+        self.assertIn("FROM v_inbox", self.calls[-1][1]["sql"])
 
     def test_addressing(self):
         self.assertIn(

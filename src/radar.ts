@@ -1,9 +1,9 @@
+import { reviewCounts, reviewFlags } from './review.ts';
 import type { Hono } from 'hono';
 import { human, type Bindings, type Ctx } from './auth.ts';
 import { relationSizes, scheduleUsage } from './usage.ts';
 import { workspace } from './workspaces.ts';
 import { circleKey, found, resolveCircle, savepoint, slug, type Principal, type Store } from './model.ts';
-import { identifier as quote } from './schema-refactor.ts';
 
 // High-level, read-only "disk usage tree" for humans: footprint, momentum and
 // freshness per circle and table. Never returns row contents. Table names,
@@ -96,12 +96,7 @@ function catalog(db: Store, schemas: string[]) {
         CASE t.relkind WHEN 'v' THEN 'view' ELSE 'table' END AS kind,
         (CASE WHEN t.relkind='r' THEN pg_total_relation_size(t.oid) ELSE 0 END)::float8 AS bytes,
         (CASE WHEN t.relkind='r' THEN greatest(t.reltuples,coalesce(s.n_live_tup,0),0) END)::float8 AS approx_rows,
-        EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid=t.oid AND a.attname='review_by'
-          AND a.attnum>0 AND NOT a.attisdropped
-          AND a.atttypid IN ('timestamptz'::regtype,'timestamp'::regtype,'date'::regtype)) AS has_review_by,
-        EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid=t.oid AND a.attname='status'
-          AND a.attnum>0 AND NOT a.attisdropped
-          AND a.atttypid IN ('text'::regtype,'varchar'::regtype)) AS has_status
+        ${reviewFlags}
        FROM pg_namespace n JOIN pg_class t ON t.relnamespace=n.oid AND t.relkind IN ('r','v')
        LEFT JOIN pg_stat_user_tables s ON s.relid=t.oid
        WHERE n.nspname=ANY($1::text[]) AND t.relname<>'_commits' AND left(lower(t.relname),11)<>'__sc_trash_'
@@ -111,26 +106,19 @@ function catalog(db: Store, schemas: string[]) {
   );
 }
 
-// Exact row and review counts for ordinary-sized tables, one statement per circle.
+// Exact row and review counts for ordinary-sized tables and tables with review deadlines, one statement per circle.
 async function counts(db: Store, schema: string, tables: CatalogRow[]) {
-  const small = tables.filter((t) => t.kind === 'table' && n(t.approx_rows) <= EXACT_ROWS_LIMIT);
-  if (!small.length) return new Map<string, Counts>();
-  const sql = small
-    .map((t, i) => {
-      const active = t.has_status ? " AND status='active'" : '';
-      return `SELECT ${i} AS i,count(*)::float8 AS n,
-        ${t.has_review_by ? 'sum(CASE WHEN review_by IS NOT NULL' + active + ' THEN 1 ELSE 0 END)::float8' : 'NULL::float8'} AS tracked,
-        ${t.has_review_by ? 'sum(CASE WHEN review_by<now()' + active + ' THEN 1 ELSE 0 END)::float8' : 'NULL::float8'} AS stale,
-        ${t.has_status ? "sum(CASE WHEN status='active' THEN 1 ELSE 0 END)::float8" : 'NULL::float8'} AS active
-        FROM ${quote(schema)}.${quote(t.name)}`;
-    })
-    .join(' UNION ALL ');
+  // Limit row-count work for the detail page, but count review deadlines beyond it.
+  const counted = tables.filter((t, i) => t.kind === 'table' &&
+    (t.has_review_by || (i < MAX_TABLES && n(t.approx_rows) <= EXACT_ROWS_LIMIT)));
+  if (!counted.length) return new Map<string, Counts>();
+  const sql = reviewCounts(schema, counted);
   const rows = await guarded(db, 'radar_counts', [] as (Counts & { i: number })[], () =>
     db.query<Counts & { i: number }>(sql),
   );
   return new Map(
     rows.map((r) => [
-      small[n(r.i)].name,
+      counted[n(r.i)].name,
       {
         n: n(r.n),
         tracked: r.tracked == null ? null : n(r.tracked),
@@ -262,7 +250,7 @@ async function radar(db: Store, scope: RadarScope) {
     const full = data.has(c.id);
     const all = tablesBySchema.get(c.schema_name) ?? [];
     const own = all.slice(0, MAX_TABLES);
-    const exact = await counts(db, c.schema_name, own);
+    const exact = await counts(db, c.schema_name, all);
     // Only names that exist in the catalog count, so CTE aliases or dropped tables never show.
     const circleActivity = all
       .reduce((sum, t) => addActivity(sum, activity.get(c.id + '\0' + t.name) ?? emptyActivity()), emptyActivity());
@@ -305,7 +293,7 @@ async function radar(db: Store, scope: RadarScope) {
     });
     const real = detail.filter((t) => t.kind === 'table');
     const postgres = sizes?.get(c.id) ?? real.reduce((s, t) => s + t.bytes, 0);
-    const reviewed = real.filter((t) => t.review);
+    const reviewed = [...exact.values()].filter(t => t.tracked != null);
     return {
       id: c.id,
       slug: c.slug,
@@ -335,8 +323,8 @@ async function radar(db: Store, scope: RadarScope) {
       trend: trend(n(stats.commits_7d), n(stats.commits_30d), time(c.created_at), now),
       review: reviewed.length
         ? {
-            tracked: reviewed.reduce((s, t) => s + t.review!.tracked, 0),
-            stale: reviewed.reduce((s, t) => s + t.review!.stale, 0),
+            tracked: reviewed.reduce((s, t) => s + (t.tracked ?? 0), 0),
+            stale: reviewed.reduce((s, t) => s + (t.stale ?? 0), 0),
           }
         : null,
       tables: full ? detail.sort((a, b) => b.bytes - a.bytes || (b.rows ?? 0) - (a.rows ?? 0)) : null,
