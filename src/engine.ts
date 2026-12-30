@@ -582,9 +582,13 @@ async function revertPlan(q: Query, c: Circle, target: string, p: Principal, acc
   const statements: Statement[] = [];
   let undone = 0;
   for (const change of [...operations].reverse()) {
+    const stmt: Statement = { table: change.table, refactor: change.undo, ddl: true, instrument: true,
+      sql: 'ALTER TABLE ' + quote(change.table) + ' /* schema revert */' };
+    // Relax newly added constraints before restoring legacy rows that may violate a NOT VALID check or FK.
+    const relaxFirst = change.undo.kind === 'drop_constraint' || change.undo.kind === 'drop_not_null';
+    if (relaxFirst) statements.push(stmt);
     while (changes.length - undone > change.at) statements.push(inverse(changes[undone++]));
-    statements.push({ table: change.table, refactor: change.undo, ddl: true, instrument: true,
-      sql: 'ALTER TABLE ' + quote(change.table) + ' /* schema revert */' });
+    if (!relaxFirst) statements.push(stmt);
   }
   statements.push(...changes.slice(undone).map(inverse));
   return {
@@ -973,6 +977,7 @@ export async function write(
     for (const { table_name, column_name, keys } of groups) {
       const fk = quote(column_name);
       const child = schema + '.' + quote(table_name);
+      await q("SELECT set_config('app.refreshing_latest','yes',true)");
       await executeAs('raw');
       // A no-op UPDATE fires the same sync logic without adding an audit delta.
       await q(`UPDATE ${child} SET ${fk}=${fk} WHERE ctid IN (
@@ -980,6 +985,7 @@ export async function write(
         FROM jsonb_populate_recordset(NULL::${child},$1::jsonb) k)`,
         [JSON.stringify(keys.map(key => ({ [column_name]: key })))]);
       await executeAs(undefined);
+      await q("SELECT set_config('app.refreshing_latest','no',true)");
     }
   }
   if (schemaChanges.operations.length)

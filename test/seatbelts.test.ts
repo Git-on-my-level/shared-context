@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { openPglite } from '../dev/pglite.ts';
 import { guardCommit } from '../src/sql-guard.ts';
+import { templates } from '../src/templates.ts';
 import { appFixture, json, setupAgent } from './fixture.ts';
 import { test } from './runner.ts';
 
@@ -229,6 +230,41 @@ test('only direct inverses bypass protection, and audit overflow during replay s
     assert.equal(undone.row_changes_count, 501);
     assert.equal(undone.revertable, false);
     assert.equal(undone.warning, undefined);
+  } finally {
+    await pg.close();
+  }
+});
+
+test('revert drops new NOT VALID constraints before restoring legacy rows, refreshes append-only children, and ignores no-op upserts', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = await setupAgent(appFixture(database));
+    f.env.IRREVERSIBLE_COMMIT_GUARD = 'enforce';
+    // 1. NOT VALID CHECK + repair in the same commit reverts cleanly.
+    await f.commit("CREATE TABLE labels(id int PRIMARY KEY, label text NOT NULL); INSERT INTO labels VALUES (1, '')");
+    const tighten = await f.commit(
+      "ALTER TABLE labels ADD CONSTRAINT non_empty CHECK (length(label) > 0) NOT VALID; UPDATE labels SET label = 'ok' WHERE id = 1",
+    );
+    await f.run('history', { action: 'revert', commit_id: tighten.commit_id });
+    assert.deepEqual((await f.run('query', { sql: 'SELECT id, label FROM labels' })).rows, [{ id: 1, label: '' }]);
+
+    // 2. Append-only sc_tpl_protect() on message-board messages still allows reverting an insert with sibling refresh.
+    await f.commit(templates['message-board'].statements.slice(1).join(';\n'));
+    await f.commit('CREATE TRIGGER messages_append_only BEFORE UPDATE OR DELETE ON messages FOR EACH ROW EXECUTE FUNCTION sc_tpl_protect()');
+    await f.commit(`INSERT INTO threads(thread_id,topic,from_agent,subject,ref_keys,last_message_by) VALUES ('t1','ops','a','Hi','[]','a');
+      INSERT INTO messages(message_id,thread_id,author_agent,kind,body,created_at) VALUES ('m1','t1','a','question','first','2026-01-01T00:00:00Z')`);
+    const second = await f.commit(`INSERT INTO messages(message_id,thread_id,author_agent,kind,body,created_at) VALUES ('m2','t1','b','answer','second','2026-01-01T00:01:00Z')`);
+    assert.deepEqual((await f.run('query', { sql: "SELECT last_message_by FROM threads WHERE thread_id='t1'" })).rows, [{ last_message_by: 'b' }]);
+    await f.run('history', { action: 'revert', commit_id: second.commit_id });
+    assert.deepEqual((await f.run('query', { sql: "SELECT last_message_by FROM threads WHERE thread_id='t1'" })).rows, [{ last_message_by: 'a' }]);
+
+    // 3. No-op ON CONFLICT DO UPDATE rows during a >500-row insert do not trigger the irreversible destructive guard.
+    await f.commit('CREATE TABLE bulk(id int PRIMARY KEY, v int NOT NULL); INSERT INTO bulk VALUES (1, 10)');
+    const upsertNoop = await f.commit(
+      'INSERT INTO bulk SELECT i, CASE WHEN i=1 THEN 10 ELSE i END FROM generate_series(1,502) i ON CONFLICT(id) DO UPDATE SET v=EXCLUDED.v',
+    );
+    assert.equal(upsertNoop.truncated, true);
+    assert.equal(upsertNoop.warning, undefined);
   } finally {
     await pg.close();
   }

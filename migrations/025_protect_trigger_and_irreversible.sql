@@ -12,10 +12,15 @@ BEGIN
     RAISE EXCEPTION 'Invalid protection trigger';
   END IF;
 
-  -- Exempt only the direct inverse statement, never a nested trigger write.
-  IF current_setting('app.replaying', true) = 'yes'
-     AND current_setting('app.replay_table', true) = TG_TABLE_NAME
-     AND pg_trigger_depth() = 1 THEN
+  -- Exempt only the direct inverse statement, or the gateway's no-op latest-child
+  -- refresh on revert (which leaves every column unchanged), never a nested trigger write.
+  IF pg_trigger_depth() = 1 AND (
+    (current_setting('app.replaying', true) = 'yes'
+      AND current_setting('app.replay_table', true) = TG_TABLE_NAME)
+    OR (TG_OP = 'UPDATE'
+      AND current_setting('app.refreshing_latest', true) = 'yes'
+      AND to_jsonb(NEW) IS NOT DISTINCT FROM prior)
+  ) THEN
     IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
     RETURN NEW;
   END IF;
@@ -49,14 +54,14 @@ DECLARE
   image jsonb := coalesce(following,prior);
   row_key jsonb;
 BEGIN
-  IF TG_OP IN ('UPDATE','DELETE') THEN
-    PERFORM set_config('app.commit_destructive','yes',true);
-  END IF;
   IF TG_OP='UPDATE' THEN
     SELECT jsonb_object_agg(k,prior->k),jsonb_object_agg(k,following->k)
     INTO prior,following FROM jsonb_object_keys(prior) k
     WHERE prior->k IS DISTINCT FROM following->k;
     IF prior IS NULL THEN RETURN NULL; END IF;
+  END IF;
+  IF TG_OP IN ('UPDATE','DELETE') THEN
+    PERFORM set_config('app.commit_destructive','yes',true);
   END IF;
   n := n+1;
   PERFORM set_config('app.commit_change_count',n::text,true);
