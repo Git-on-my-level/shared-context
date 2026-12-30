@@ -477,6 +477,8 @@ test('PlanetScale backup waits for the created ID and fails closed', async () =>
   assert.deepEqual(commands, [
     ['backup', 'create', 'test', 'main', '--org', 'org', '--name', result.name, '--format', 'json'], show, show,
   ]);
+  const pgBackup = await createPlanetScaleBackup(target, { intervalMs: 0, run: () => ({ id: 'pg1', state: 'success' }) });
+  assert.equal(pgBackup.state, 'success');
   await assert.rejects(createPlanetScaleBackup(target, { run: () => ({}) }), /Missing/);
   await assert.rejects(createPlanetScaleBackup(target, { run: () => ({ id: 'abc', state: 'failed' }) }), /failed/);
   await assert.rejects(createPlanetScaleBackup(target, { timeoutMs: 0 }), /timed out/);
