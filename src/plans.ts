@@ -26,6 +26,10 @@ const plans = {
   },
 } as const;
 
+export const historyRetentionDays: Record<PlanId, number | null> = {
+  free: 30, pro: 90, scale: null, swarm: null,
+};
+
 export const PAID_PLANS = [plans.pro, plans.scale, plans.swarm] as const;
 
 export function isPaidPlan(id: string): id is PaidPlanId {
@@ -36,8 +40,10 @@ export function planByLookupKey(lookupKey: string) {
   return PAID_PLANS.find(plan => plan.stripe_lookup_key === lookupKey);
 }
 
-export function getPlan<T extends PlanId>(id: T): typeof plans[T];
-export function getPlan(id: string): typeof plans[PlanId];
+type Plan<T extends PlanId> = typeof plans[T] & { history_retention_days: number | null };
+export function getPlan<T extends PlanId>(id: T): Plan<T>;
+export function getPlan(id: string): Plan<PlanId>;
 export function getPlan(id: string) {
-  return isPaidPlan(id) ? plans[id] : plans.free;
+  const plan = isPaidPlan(id) ? plans[id] : plans.free;
+  return { ...plan, history_retention_days: historyRetentionDays[plan.id] };
 }

@@ -60,21 +60,21 @@ const tools = [
   ),
   tool(
     'query',
-    'Query circle data', readOnly,
+    'Query data', readOnly,
     query,
     (h, s) => h.query(s),
     page,
   ),
   tool(
     'commit',
-    'Commit SQL changes', { ...mutation, destructiveHint: false },
+    'Commit SQL', { ...mutation, destructiveHint: false },
     commit,
     (h, s) => h.commit(s),
     fitCommit,
   ),
   tool(
     'history',
-    'Inspect or revert history', destructive,
+    'Inspect or undo', destructive,
     history,
     (h, s, id) => {
       const envelope = diffReply(id, null);
@@ -109,7 +109,7 @@ const tools = [
   ),
   tool(
     'changes',
-    'Read change feed', readOnly,
+    'Poll changes', readOnly,
     changesInput,
     (h, s) => h.changes(s),
   ),
@@ -121,7 +121,7 @@ const tools = [
   ),
   tool(
     'admin',
-    'Administer agents and circles', destructive,
+    'Administration', destructive,
     adminInput,
     (h, s) => h.admin(s),
   ),
@@ -400,6 +400,10 @@ export function mcp(app: Hono<Bindings>) {
             try{return reply(id,await unsubscribe(db,p,profile,params));}
             catch(error){if(error instanceof EventProtocolError)return failure(id,error.code,error.message);const e=eventRpcError(error);return failure(id,e.code,e.message);}
           case 'tools/call': {
+            if (makeWebhook && 'row_match' in args) {
+              const parsed = webhookInput.shape.row_match.safeParse(args.row_match);
+              if (!parsed.success) throw new Problem(400, 'row_match: ' + parsed.error.issues[0].message);
+            }
             if (makeWebhook && 'auth_header' in args) {
               check(webhookInput.shape.auth_header.safeParse(args.auth_header).success, 400,
                 'Invalid auth_header. Use an allowed HTTP header name and 1 to 2048 Latin-1 characters without control characters or leading or trailing whitespace, or null to clear it');

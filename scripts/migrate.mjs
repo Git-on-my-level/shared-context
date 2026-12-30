@@ -320,7 +320,7 @@ export async function createPlanetScaleBackup({ db, branch, org }, {
   for (;;) {
     const backup = command('show', [id, '--org', org]);
     if (backup.id !== id || !backup.state) throw new Error('Invalid PlanetScale backup status');
-    if (backup.state === 'completed') return { provider: 'planetscale', id, name, state: backup.state };
+    if (backup.state === 'completed' || backup.state === 'success') return { provider: 'planetscale', id, name, state: backup.state };
     if (['failed', 'canceled', 'cancelled', 'errored', 'expired', 'deleted'].includes(backup.state))
       throw new Error(`PlanetScale backup ${backup.state}`);
     await new Promise(resolve => setTimeout(resolve, Math.min(intervalMs, deadline - Date.now())));

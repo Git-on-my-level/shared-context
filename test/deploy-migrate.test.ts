@@ -199,9 +199,9 @@ test('real Postgres: legacy pre-tracker database bootstraps schema_migrations vi
     );
     assert.equal(before.rows[0].exists, false);
 
-    // Bootstrapping detects all 17 legacy migrations and applies 019–025 with 015 still deferred.
+    // Bootstrapping detects all 17 legacy migrations and applies 019–026 with 015 still deferred.
     const result = await applyMigrationsWithClient(pg);
-    assert.deepEqual(result.applied, ['019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql', '022_authorship_hardening.sql', '023_billing_tiers_and_history_storage.sql', '024_runtime_role_separation.sql', '025_protect_trigger_and_irreversible.sql']);
+    assert.deepEqual(result.applied, ['019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql', '022_authorship_hardening.sql', '023_billing_tiers_and_history_storage.sql', '024_runtime_role_separation.sql', '025_protect_trigger_and_irreversible.sql', '026_webhook_row_match_and_compaction.sql']);
     assert.deepEqual(result.skippedDeferred, ['015_mcp_events.sql']);
     assert.equal(result.totalTracked, all.length - 1);
 
@@ -477,6 +477,8 @@ test('PlanetScale backup waits for the created ID and fails closed', async () =>
   assert.deepEqual(commands, [
     ['backup', 'create', 'test', 'main', '--org', 'org', '--name', result.name, '--format', 'json'], show, show,
   ]);
+  const pgBackup = await createPlanetScaleBackup(target, { intervalMs: 0, run: () => ({ id: 'pg1', state: 'success' }) });
+  assert.equal(pgBackup.state, 'success');
   await assert.rejects(createPlanetScaleBackup(target, { run: () => ({}) }), /Missing/);
   await assert.rejects(createPlanetScaleBackup(target, { run: () => ({ id: 'abc', state: 'failed' }) }), /failed/);
   await assert.rejects(createPlanetScaleBackup(target, { timeoutMs: 0 }), /timed out/);

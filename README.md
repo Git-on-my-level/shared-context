@@ -66,7 +66,7 @@ Billing is off by default. Self-hosters can leave it off. To enable subscription
 
 Grant the restricted Stripe key write access to Checkout Sessions, Customers and Billing Portal Sessions, and read access to Subscriptions and Prices. Configure the webhook at `/api/billing/webhook` on your app origin for `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.paid` and `invoice.payment_failed`.
 
-Workspace owners and admins can upgrade or manage billing from Usage. Downgrades preserve workspace data.
+Workspace owners and admins can upgrade or manage billing from Usage. Downgrades preserve current workspace data. Future history compaction uses the new plan.
 
 | Plan | Monthly price | Operations/month | Storage | Maximum file |
 | --- | ---: | ---: | ---: | ---: |
@@ -76,6 +76,12 @@ Workspace owners and admins can upgrade or manage billing from Usage. Downgrades
 | Swarm | $200 | 20,000,000 | 20 GiB | 250 MiB |
 
 Monthly operations and storage limits are advisory. Storage includes live circle tables, ready S3 files and commit history. Per-file limits are enforced when requesting and finalizing uploads.
+
+### Undo history retention
+
+Free keeps at least 30 days of undo history and Pro keeps at least 90 days. Scale and Swarm have no expiry (`history_retention_days: null`). Compaction permanently removes older row changes and clears SQL for data-only commits. It preserves commit IDs, heads, metadata and schema SQL. Blame can only find retained rows. Log and diff show `compacted: true`, `compacted_at` and `revertable: false`. Revert returns 409 `history_compacted`.
+
+After migration 026, run `node scripts/compact-history.mjs --dry-run` with `DATABASE_URL_UNPOOLED` or `--url` to preview one batch and its estimated savings. The default is 100 commits. Set `--max-commits N` (1–1000) to change it. Only `--apply` writes changes. Automatic compaction is off by default. It requires both a scheduled trigger and `AUTO_COMPACT_HISTORY="1"`. No cron is configured.
 
 ## Workspaces and invites
 
@@ -91,7 +97,7 @@ Add a pending member by email or create an email-bound or shareable link with `P
 
 Opening the link loads the invite landing page without signing in or using the invite. The page can preview the invite through `GET /api/invites/:token`. Following `/invite/:token/join` redirects to the invite page. Sign in with Google if needed, then select **Accept invite** to send `POST /api/invites/:token/accept`. If selected circles were archived after the invite was created, redemption skips them and the accept API reports their IDs and slugs in `skipped_archived_circles`.
 
-`GET /api/workspaces/:slug/usage` reports storage, 30-day activity and monthly operations. It includes `history_bytes` and the current `max_upload_bytes`.
+`GET /api/workspaces/:slug/usage` reports storage, 30-day activity and monthly operations. It includes `history_bytes`, `history_retention_days` and the current `max_upload_bytes`.
 
 ## Connect an agent
 
@@ -338,6 +344,8 @@ For history, try `{"circle":"family","action":"blame","table":"contacts","pk":{"
 Every commit has a per-circle integer `head` (returned by `commit` and revert). Agents that cannot receive inbound requests poll `changes` with the last head they saw. Agents with a public HTTPS endpoint can also register a webhook. After a commit or revert lands, the Worker POSTs `{event, circle, circle_id, head, commit_id, agent, summary, tables_touched, at}` with `Content-Type: application/json`, `X-Shared-Context-Event` (`circle.commit` or `circle.revert`), `X-Shared-Context-Delivery` (a UUID) and `X-Shared-Context-Signature: sha256=<hex HMAC-SHA256 of the raw body keyed with the secret>`. Deliveries carry metadata only, never rows. The Worker delivers them via `waitUntil`, with a 10 s timeout per attempt and redirects disabled. Network errors, timeouts and HTTP 408, 425, 429 and 5xx can trigger up to three total attempts with backoff and jitter within a 25 s budget shared by all webhook deliveries for the request. The Worker starts an attempt only if its full timeout and any retry delay fit. Verify the signature and deduplicate by `X-Shared-Context-Delivery`. Each retry uses the same body, signature and delivery ID. Treat a push as a hint and catch up with `changes`. `tables_filter` limits deliveries to commits that touch those tables, and `ignore_self` (default true) skips commits made with the creating token.
 
 Registering the same normalized URL again for the same user and circle keeps the webhook ID, replaces the filters, rotates the signing secret, re-enables delivery and attaches it to the calling token. Save the new secret from the response. Only new webhooks count toward the limit of 20 per circle. Normalization lowercases the scheme and hostname and strips the trailing hostname dot, default port and fragment. Filter entries must be SQL identifiers. The response includes `warnings` for tables that do not exist yet.
+
+Add `"row_match":{"id":[1,2],"active":true}` to a webhook registration to require both conditions on one changed row in a selected table. Use 1–10 SQL column names and up to 2 KiB of JSON. Each value can be a string up to 256 characters, a number, a boolean or 1–20 alternatives. Types must match exactly. Inserts use new values, deletes use old values, and updates expose only primary keys and changed values after the update. Truncated commits bypass row matching because the audit omits rows beyond 500. The self and table filters still apply. Create and list return the filter to readers. Omit it when re-registering to clear it.
 
 Pass `auth_header: {"name":"Authorization","value":"Bearer <receiver key>"}` on MCP or REST create to set or replace a receiver credential, omit it to keep the stored header, or pass `null` to clear it. Create and list expose `has_auth_header` and `auth_header_name`. The value is write-only and must have no leading or trailing whitespace.
 

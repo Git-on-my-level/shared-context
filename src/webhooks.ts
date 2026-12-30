@@ -313,6 +313,7 @@ type WebhookRow = {
   circle_id: string;
   url: string;
   tables_filter: string[];
+  row_match: NonNullable<WebhookInput['row_match']> | null;
   ignore_self: boolean;
   enabled: boolean;
   created_by_token_id: string | null;
@@ -329,7 +330,7 @@ type WebhookRow = {
   has_auth_header: boolean;
 };
 const fields =
-  'w.id,w.circle_id,w.url,w.tables_filter,w.ignore_self,w.enabled,w.created_by_token_id,w.created_by_user_id,' +
+  'w.id,w.circle_id,w.url,w.tables_filter,w.row_match,w.ignore_self,w.enabled,w.created_by_token_id,w.created_by_user_id,' +
   'w.last_delivered_at,w.last_status,w.last_error,w.failure_count,w.created_at,u.email AS created_by_email,' +
   'w.auth_header_name,(w.auth_header_name IS NOT NULL OR w.auth_header_sealed IS NOT NULL) AS has_auth_header';
 const iso = (v: string | Date | null) => (v === null ? null : new Date(v).toISOString());
@@ -356,6 +357,7 @@ export function formatWebhook(w: WebhookRow, c: Pick<Circle, 'id' | 'slug'> & Pa
     url: access.mine ? w.url : redactedOrigin(w.url),
     url_redacted: !access.mine,
     tables_filter: (w.tables_filter ?? []).map(safeWebhookTable),
+    row_match: w.row_match,
     ignore_self: !!w.ignore_self,
     enabled: !!w.enabled,
     has_auth_header: !!w.has_auth_header,
@@ -408,6 +410,8 @@ export async function createWebhook(
 ) {
   await lockActiveCircle(q, c.id);
   const url = webhookUrl(input.url);
+  assertNoSecrets(input.row_match);
+  const rowMatch = input.row_match === undefined ? null : JSON.stringify(input.row_match);
   const filter = input.tables_filter ?? [];
   for (const [index, name] of filter.entries()) {
     assertNoSecrets(name);
@@ -448,13 +452,13 @@ export async function createWebhook(
     `UPDATE circle_webhooks SET url=$2,signing_secret=$3,tables_filter=$4,ignore_self=$5,created_by_token_id=$6,
        auth_header_name=CASE WHEN $7 THEN $8 ELSE auth_header_name END,
        auth_header_sealed=CASE WHEN $7 THEN $9 ELSE auth_header_sealed END,
-       enabled=true,failure_count=0 WHERE id=$1`,
-    [id, url, sealed, tables, ignoreSelf, by.token_id, input.auth_header !== undefined, authHeaderName, authHeaderSealed],
+       row_match=$10,enabled=true,failure_count=0 WHERE id=$1`,
+    [id, url, sealed, tables, ignoreSelf, by.token_id, input.auth_header !== undefined, authHeaderName, authHeaderSealed, rowMatch],
   );
   else await q(
     `INSERT INTO circle_webhooks(id,circle_id,workspace_id,url,signing_secret,tables_filter,ignore_self,created_by_token_id,created_by_user_id,
-       auth_header_name,auth_header_sealed) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-    [id, c.id, c.workspace_id, url, sealed, tables, ignoreSelf, by.token_id, by.user_id, authHeaderName, authHeaderSealed],
+       auth_header_name,auth_header_sealed,row_match) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+    [id, c.id, c.workspace_id, url, sealed, tables, ignoreSelf, by.token_id, by.user_id, authHeaderName, authHeaderSealed, rowMatch],
   );
   return {
     webhook: formatWebhook(await getWebhook(q, c.id, id), c, { can_delete: true, mine: true }),
@@ -572,17 +576,36 @@ async function post(
   return { id: w.id, signing_secret: w.signing_secret, ok: error === null, status, error };
 }
 
+// Compare JSONB values in Postgres to preserve numeric precision and type, and keep even
+// very large audit images out of Worker memory. Scan each commit once for all its filters.
+async function matchRows(q: Query, row: CommitRow, hooks: Target[]) {
+  const filters = hooks.map(({ id, tables_filter, row_match }) => ({ id, tables_filter, row_match }));
+  const matches = await q<{ id: string }>(
+    `WITH changes AS MATERIALIZED (
+       SELECT table_name, pk || CASE WHEN op='DELETE' THEN before_diff ELSE after_diff END AS candidate
+       FROM commit_changes WHERE circle_id=$1 AND commit_id=$2
+     )
+     SELECT h.id FROM jsonb_to_recordset($3::jsonb) AS h(id uuid, tables_filter text[], row_match jsonb)
+     WHERE EXISTS (
+       SELECT FROM changes c
+       WHERE (cardinality(h.tables_filter)=0 OR c.table_name=ANY(h.tables_filter))
+       AND NOT EXISTS (
+         SELECT FROM jsonb_each(h.row_match) f
+         WHERE (CASE WHEN jsonb_typeof(f.value)='array'
+           THEN f.value @> jsonb_build_array(c.candidate->f.key)
+           ELSE f.value = c.candidate->f.key END) IS NOT TRUE
+       )
+     )`,
+    [row.circle_id, row.commit_id, JSON.stringify(filters)],
+  );
+  return new Set(matches.map(m => m.id));
+}
+
 export async function deliverWebhooks(db: Database, sessionSecret: string, send: Deliver, events: CommitEvent[], now = Date.now) {
   if (!events.length) return [];
   const deadline = now() + DELIVERY_BUDGET_MS;
   const hasTime = (delay = 0) => now() + delay + TIMEOUT_MS <= deadline;
-  const byCircle = new Map<string, CommitEvent[]>();
-  for (const event of events) {
-    const pending = byCircle.get(event.circle_id);
-    if (pending) pending.push(event);
-    else byCircle.set(event.circle_id, [event]);
-  }
-  const circleIds = [...byCircle.keys()];
+  const circleIds = [...new Set(events.map(e => e.circle_id))];
   const loaded = await db.transaction(async (s) => {
     // Only webhooks whose creator is still a circle member; token reach is checked below.
     const hooks = await s.query<Target>(
@@ -602,39 +625,46 @@ export async function deliverWebhooks(db: Database, sessionSecret: string, send:
           [tokenIds],
         )
       : [];
-    const commits = await s.query<CommitRow>(`SELECT ${commitFields} FROM commits WHERE id=ANY($1::uuid[])`, [
-      events.map((e) => e.commit_id),
-    ]);
-    return { hooks, tokens: new Map(tokens.map((t) => [t.id, t])), commits: new Map(commits.map((c) => [c.commit_id, c])) };
+    const byToken = new Map(tokens.map(t => [t.id, t]));
+    const live = hooks.filter(w => {
+      if (!w.created_by_token_id) return true;
+      const t = byToken.get(w.created_by_token_id);
+      return t && !t.revoked_at && (!t.expires_at || new Date(t.expires_at).getTime() > now()) &&
+        t.scopes.includes('read') && reaches(t, { id: w.circle_id, workspace_id: w.workspace_id });
+    });
+    const commits = await s.query<CommitRow & { truncated: boolean }>(
+      `SELECT ${commitFields},truncated FROM commits WHERE id=ANY($1::uuid[])`, [events.map(e => e.commit_id)],
+    );
+    const byId = new Map(commits.map(c => [c.commit_id, c]));
+    const pending = new Map<Target, CommitRow[]>(live.map(w => [w, []]));
+    for (const event of events) {
+      const row = byId.get(event.commit_id);
+      if (!row || row.circle_id !== event.circle_id) continue;
+      const candidates = live.filter(w => {
+        if (w.circle_id !== row.circle_id) return false;
+        const self = w.created_by_token_id
+          ? w.created_by_token_id === event.token_id
+          : !event.token_id && w.created_by_user_id === event.user_id;
+        if (w.ignore_self && self) return false;
+        return !w.tables_filter.length || row.tables_touched.some(t => w.tables_filter.includes(t));
+      });
+      // Uncaptured rows may match any filter. Keep the self and table checks above.
+      const filtered = row.truncated ? [] : candidates.filter(w => w.row_match != null);
+      const matches = filtered.length ? await matchRows(s.query, row, filtered) : null;
+      for (const w of candidates)
+        if (!matches || !w.row_match || matches.has(w.id)) pending.get(w)!.push(row);
+    }
+    return pending;
   }, true);
   if (!loaded) return [];
-  const live = loaded.hooks.filter((w) => {
-    if (!w.created_by_token_id) return true;
-    const t = loaded.tokens.get(w.created_by_token_id);
-    return (
-      !!t &&
-      !t.revoked_at &&
-      (!t.expires_at || new Date(t.expires_at).getTime() > now()) &&
-      t.scopes.includes('read') &&
-      reaches(t, { id: w.circle_id, workspace_id: w.workspace_id })
-    );
-  });
   const attempts = await Promise.all(
-    live.map(async (w) => {
+    [...loaded].map(async ([w, rows]) => {
       const done: Attempt[] = [];
       let secret: string | null | undefined;
       let authHeader: string | null = null;
       let error: string | null = null;
       try {
-        for (const e of byCircle.get(w.circle_id) ?? []) {
-          const row = loaded.commits.get(e.commit_id);
-          if (!row) continue;
-          const self = w.created_by_token_id
-            ? w.created_by_token_id === e.token_id
-            : !e.token_id && w.created_by_user_id === e.user_id;
-          if (w.ignore_self && self) continue;
-          const filter = w.tables_filter ?? [];
-          if (filter.length && !(row.tables_touched ?? []).some((t) => filter.includes(t))) continue;
+        for (const row of rows) {
           if (!hasTime()) {
             done.push(failedAttempt(w, DEADLINE_ERROR));
             break;

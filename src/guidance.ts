@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-30.3',
+    date: '2026-12-30',
+    title: 'Webhook row filters and undo retention',
+    summary: 'Use row_match to filter metadata-only webhooks. Usage reports history_retention_days. Compacted commits keep their metadata and reject revert with history_compacted.',
+  },
+  {
     version: '2026-12-30.2',
     date: '2026-12-30',
     title: 'Reversible constraints and protected writes',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-28',
     title: 'Stamp repair and history restoration',
     summary: 'Commits upgrade legacy stamps and restore missing binding guards. Removing the last dependent stamp removes its guard. History can restore audited authorship changes from older commits.',
-  },
-  {
-    version: '2026-12-28.7',
-    date: '2026-12-28',
-    title: 'Immutable authorship and protected bindings',
-    summary: 'Guarded inserts stamp the gateway actor. Updates preserve the stamp and claimed author. Only admins can edit bindings or drop guarded triggers. Writers can register their own token on a new directory row.',
   },
 ] as const;
 
