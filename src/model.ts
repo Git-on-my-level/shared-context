@@ -576,7 +576,7 @@ export interface Store {
   query: Query;
   login(profile: Omit<User, 'id'>): Promise<User & { session_epoch: number }>;
   user(id: string): Promise<(User & { session_epoch: number }) | undefined>;
-  authenticate(hash: string, seen?: Seen, lockToken?: boolean): Promise<(Token & { seen_due?: boolean }) | undefined>;
+  authenticate(hash: string, seen?: Seen, lockToken?: boolean): Promise<(Token & { user: User; seen_due?: boolean }) | undefined>;
   register(c: ClientInfo): Promise<void>;
   client(id: string): Promise<ClientInfo | undefined>;
   grant(hash: string, code: Code): Promise<void>;

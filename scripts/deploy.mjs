@@ -2,13 +2,26 @@
 // Gated production deploy lever for Shared Context.
 // Runs local verification, checks migration state, deploys to Cloudflare Workers with a git SHA message,
 // and verifies the live /api/health endpoint reports the newly uploaded Worker version ID.
+import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { REPO_ROOT } from './lib/migrations.mjs';
 
 const DEFAULT_ORIGIN = 'https://ctx.scalingforever.com';
 
-export function parseArgs(argv) {
+function configuredProvider(toml) {
+  let vars = false;
+  for (const line of toml.split(/\r?\n/)) {
+    if (/^\s*\[/.test(line)) vars = /^\s*\[\s*vars\s*\]\s*(?:#.*)?$/.test(line);
+    if (vars) {
+      const match = /^\s*DB_PROVIDER\s*=\s*(["'])(neon|planetscale)\1\s*(?:#.*)?$/.exec(line);
+      if (match) return match[2];
+    }
+  }
+}
+
+export function parseArgs(argv, toml = readFileSync(new URL('../wrangler.toml', import.meta.url), 'utf8')) {
   const args = {
+    expectProvider: configuredProvider(toml),
     dryRun: false,
     allowDirty: false,
     allowBranch: false,
@@ -77,7 +90,7 @@ function usage() {
     '',
     'Options:',
     '  --dry-run                Run checks and migration verification without deploying',
-    '  --expect-provider=<name>  Require neon or planetscale on the deployed version',
+    '  --expect-provider=<name>  Require neon or planetscale (default: wrangler.toml [vars] DB_PROVIDER)',
     '  --expect-db=<name>       Require this database on the deployed version',
     '  --migrate                Apply pending migrations (with provider backup) before deploying',
     '  --message <text>         Custom Cloudflare deployment message (defaults to "<sha>: <subject>")',

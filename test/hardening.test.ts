@@ -458,7 +458,10 @@ test('Pass 5 core audit: postgres connect cleanup, timeout/session resets, legac
     assert.deepEqual(sharedRead.out.rows, [{ id: 1 }]);
     assert.ok(sharedRead.calls.includes('SET LOCAL search_path = public'));
     assert.ok(sharedRead.calls.includes('RESET statement_timeout'));
-    assert.ok(sharedRead.calls.filter((s) => s.startsWith("SELECT set_config('app.read_ids'")).length >= 2);
+    const readSettings = sharedRead.calls.filter(s => s.includes("set_config('app.read_ids'"));
+    assert.equal(readSettings.length, 2);
+    assert.ok(readSettings[0].includes("set_config('app.agent_name'"));
+    assert.equal(readSettings[1], "SELECT set_config('app.read_ids',$1,true)");
     await pg.query('UPDATE circles SET shared_executor=false WHERE id=$1', [f.circle.id]);
 
     // Reverting a legacy commit whose message holds a credential still succeeds without re-persisting the secret.

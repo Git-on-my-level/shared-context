@@ -109,7 +109,9 @@ export function createApp(
     const method = c.req.method;
     if (path !== '/mcp') await preparePoll(c);
     const originAllowed = origin === c.env.APP_ORIGIN || (!origin && (!form || method === 'GET'));
-    if ((path === '/mcp' || form) && !originAllowed) {
+    const tokenRoute = token && tokenRoutes.some(route => route.method === method && route.path.test(path));
+    const verifyOrigin = async () => {
+      if (!(path === '/mcp' || form) || originAllowed) return;
       // A token-shaped string alone never exempts a request from the browser origin check.
       const attemptBearer = token || (agentRequest && !origin &&
         /^Bearer(?:\s|$)/i.test(c.req.header('authorization') ?? ''));
@@ -118,8 +120,11 @@ export function createApp(
         throw error;
       }) : undefined;
       check(principal, 403, 'Invalid origin');
-    }
-    if (token && !tokenRoutes.some((route) => route.method === method && route.path.test(path)))
+    };
+    // Every allowlisted token route authenticates before accessing data, with the
+    // appropriate lock for that operation. Keep preflight for early rejections.
+    if (!tokenRoute) await verifyOrigin();
+    if (token && !tokenRoute)
       throw new Problem(403, tokenRouteMessage, { code: 'use_mcp_or_token_route' });
     // A bare curl -X POST to the exchange or archive lifecycle sends no body; any body it does send must be JSON.
     const emptyPost = method === 'POST' && (
@@ -127,17 +132,23 @@ export function createApp(
       (path === exchangePath && !c.req.header('content-type')) ||
       (/^\/api\/circles\/[^/]+\/(archive|unarchive)$/.test(path) && !isJsonContentType(c.req.header('content-type')))
     ) && !(await c.req.text());
-    if (path.startsWith('/api/') && ['POST', 'PATCH'].includes(method) && !emptyPost)
-      check(isJsonContentType(c.req.header('content-type')), 415, 'JSON required');
+    if (path.startsWith('/api/') && ['POST', 'PATCH'].includes(method) && !emptyPost &&
+        !isJsonContentType(c.req.header('content-type'))) {
+      if (tokenRoute) await verifyOrigin();
+      throw new Problem(415, 'JSON required');
+    }
     const url = new URL(c.req.url);
-    if (url.pathname.includes('%00') || [...url.searchParams].some(containsNul))
+    const rejectNul = async () => {
+      if (tokenRoute) await verifyOrigin();
       return c.json({ error: nulInput }, 400);
+    };
+    if (url.pathname.includes('%00') || [...url.searchParams].some(containsNul)) return rejectNul();
     // Some existing DELETE routes accept JSON without a Content-Type.
     if (path !== '/mcp' && (isJsonContentType(c.req.header('content-type')) ||
         (path.startsWith('/api/') && c.req.method === 'DELETE'))) {
       const text = await c.req.text();
       const parsed: unknown = await c.req.json().catch(() => undefined);
-      if (text.includes('\0') || containsNul(parsed)) return c.json({ error: nulInput }, 400);
+      if (text.includes('\0') || containsNul(parsed)) return rejectNul();
     }
     c.set('usage', {});
     c.set('s3', objects(c.env));

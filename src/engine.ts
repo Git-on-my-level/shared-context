@@ -159,10 +159,13 @@ async function enter(q: Query, role: string, schema: string, visibleColumns = fa
 // current_setting('app.agent_name', true) (also app.token_id, app.actor_type); the guard blocks
 // set_config and every other setting, so a statement can never forge or widen it. Agents are named
 // by their token's server-side label, never the self-reported agent_label.
-async function identify(q: Query, p: Principal) {
+async function identify(q: Query, p: Principal, scope?: { readIds: string } | { circleId: string; commitId: string }) {
+  const settings = !scope ? '' : 'readIds' in scope ? ",set_config('app.read_ids',$5,true)" :
+    ",set_config('app.circle_id',$5,true),set_config('app.commit_id',$6,true),set_config('app.commit_change_count','0',true)";
+  const values = !scope ? [] : 'readIds' in scope ? [scope.readIds] : [scope.circleId, scope.commitId];
   await q(
-    "SELECT set_config('app.agent_name',$1,true),set_config('app.token_id',$2,true),set_config('app.actor_type',$3,true),set_config('ctx.actor',$4,true),set_config('ctx.actor_label',$1,true)",
-    [p.agent ? p.agent.label : p.user.email, p.agent?.id ?? '', p.agent ? 'agent' : 'human', p.agent ? 'agent:' + p.agent.id : 'user:' + p.user.id],
+    "SELECT set_config('app.agent_name',$1,true),set_config('app.token_id',$2,true),set_config('app.actor_type',$3,true),set_config('ctx.actor',$4,true),set_config('ctx.actor_label',$1,true)" + settings,
+    [p.agent ? p.agent.label : p.user.email, p.agent?.id ?? '', p.agent ? 'agent' : 'human', p.agent ? 'agent:' + p.agent.id : 'user:' + p.user.id, ...values],
   );
 }
 async function leave(q: Query) {
@@ -229,9 +232,7 @@ export async function read(
     if (multi) await tick(() => checkAmbiguousTables(q, selected, statement));
     if (deadlineMs === undefined) await q(readTimeout);
     await tick(() => checkLegacyViews(q, selected.map(c => c.schema_name), readTables(sql).map(ref => ref.table)));
-    if (mirror)
-      await tick(() => q("SELECT set_config('app.read_ids',$1,true)", [selected.map((c) => c.id).join(',')]));
-    await tick(() => identify(q, p));
+    await tick(() => identify(q, p, mirror ? { readIds: selected.map(c => c.id).join(',') } : undefined));
     await tick(() => enter(q, mirror ? shared : first.role_name, (mirror ? 'r_' : '') + first.schema_name, !mirror));
     const { bytes: _, row_count, ...result } = await tick(() => boundRows(q, statement, params,
       { cellBytes: maxCellBytes, ...(byteBudget !== undefined ? { bytes: byteBudget } : {}) }));
@@ -796,9 +797,11 @@ export async function write(
   });
   const { schema, executeAs } = await beginExecution(q, c, p, id);
   const circleAdmin = (access.role === 'owner' || access.admin) && (!p.agent || p.agent.scopes.includes('admin'));
-  await q("SELECT set_config('app.circle_admin',$1,true)", [circleAdmin ? 'yes' : 'no']);
-  await q("SELECT set_config('app.replaying',$1,true),set_config('app.replay_table','',true)", [reverting ? 'yes' : 'no']);
-  if (reverting) await q("SELECT set_config('app.refresh_keys','[]',true)");
+  await q(
+    "SELECT set_config('app.circle_admin',$1,true),set_config('app.replaying',$2,true),set_config('app.replay_table','',true)" +
+      (reverting ? ",set_config('app.refresh_keys','[]',true)" : ''),
+    [circleAdmin ? 'yes' : 'no', reverting ? 'yes' : 'no'],
+  );
   const schemaChanges: SchemaMetadata = { operations: [], other_ddl: statements.some(s => s.ddl && !s.refactor) };
   if (!reverting && statements.some(s => s.refactor) && !dryRun) await purgeExpiredTrash(q, c);
   let rowsLeft = RETURNING_ROWS,
@@ -1025,11 +1028,7 @@ export async function recordMetaCommit(q: Query, circleId: string, p: Principal,
 }
 
 async function beginExecution(q: Query, c: Circle, p: Principal, commitId: string) {
-  await q(
-    "SELECT set_config('app.circle_id',$1,true),set_config('app.commit_id',$2,true),set_config('app.commit_change_count','0',true)",
-    [c.id, commitId],
-  );
-  await identify(q, p);
+  await identify(q, p, { circleId: c.id, commitId });
   await q("SET LOCAL statement_timeout = '5000ms'");
   const schema = quote(c.schema_name);
   // Uncommitted GRANTs are invisible to concurrent sessions. On failure the

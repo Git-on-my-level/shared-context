@@ -112,6 +112,115 @@ for (const enabled of [true, false]) {
   });
 }
 
+test('stateless MCP methods prime on miss and preserve the wire response without SQL on hits', async () => {
+  const f = await setup();
+  const version = '2026-07-28';
+  const call = (method: string) => method === 'server/discover'
+    ? f.rpc(f.token.token, method, { _meta: { 'io.modelcontextprotocol/protocolVersion': version } }, 1,
+      { 'MCP-Protocol-Version': version, 'Mcp-Method': method })
+    : f.rpc(f.token.token, method);
+  for (const method of ['initialize', 'ping', 'tools/list', 'server/discover']) {
+    await f.auth.invalidateAuth();
+    f.calls.length = 0;
+    const miss = await call(method);
+    assert.equal(miss.headers.get('x-head-cache'), 'miss');
+    const expected = await json(miss);
+    assert.ok(expected.result);
+    assert.ok(f.calls.some(s => s.includes('FROM agent_tokens JOIN users') && !s.includes('FOR SHARE')));
+    f.calls.length = 0;
+    const hit = await call(method);
+    assert.equal(hit.headers.get('x-head-cache'), 'hit');
+    assert.deepEqual(await json(hit), expected);
+    assert.equal(f.calls.length, 0);
+  }
+  const mismatch = await f.rpc(f.token.token, 'server/discover');
+  assert.equal((await json(mismatch, 400)).error.code, -32020);
+  assert.equal(f.calls.length, 0);
+  const report = await f.a('/workspaces/' + f.circle.workspace_slug + '/usage');
+  assert.equal(report.totals_30d.mcp_calls, 9);
+  for (const operation of [() => f.run('query', { sql: 'SELECT 1' }), () => f.commit('CREATE TABLE notes(id int PRIMARY KEY)')]) {
+    f.calls.length = 0;
+    await operation();
+    assert.ok(f.calls.some(s => s.includes('FROM agent_tokens JOIN users')));
+  }
+  // A stateless prime has no memberships. A DB poll must be able to fill them.
+  await json(await f.poll({ since_head: 2 }));
+  f.calls.length = 0;
+  await json(await f.poll({ since_head: 2 }));
+  assert.equal(f.calls.length, 0);
+  await f.a('/tokens/' + f.token.id, 'DELETE');
+  await json(await call('ping'), 401);
+});
+
+test('cached initialize falls through for missing or changed client and host, then reuses the update', async () => {
+  const f = await setup();
+  await json(await f.poll());
+  for (const [name, host] of [['CLI', 'one'], ['Editor', 'one'], ['Editor', 'two']]) {
+    const initialize = () => f.rpc(f.token.token, 'initialize',
+      { clientInfo: { name, version: '1' } }, 1, { 'x-agent-host': host });
+    f.calls.length = 0;
+    await json(await initialize());
+    assert.ok(f.calls.some(s => s.startsWith('UPDATE agent_tokens SET last_used_at')));
+    const row = f.sql.prepare('SELECT last_client,last_host FROM agent_tokens WHERE id=?').get(f.token.id)!;
+    assert.deepEqual([row.last_client, row.last_host], [name + ' 1', host]);
+    f.calls.length = 0;
+    await json(await initialize());
+    assert.equal(f.calls.length, 0);
+  }
+  // A DB-backed request from another host must invalidate the comparison value.
+  await f.call(f.token.token, 'query', { sql: 'SELECT 1' }, 200, { 'x-agent-host': 'three' });
+  await json(await f.rpc(f.token.token, 'initialize', {}, 1, { 'x-agent-host': 'two' }));
+  assert.equal(f.sql.prepare('SELECT last_host FROM agent_tokens WHERE id=?').get(f.token.id)!.last_host, 'two');
+});
+
+test('workspace and multi-circle cache hits keep usage at workspace scope', async () => {
+  const f = await setup();
+  const workspace_id = f.sql.prepare('SELECT workspace_id FROM circles WHERE id=?').get(f.circle.id)!.workspace_id;
+  const { circle } = await f.a('/circles', 'POST', { name: 'Second', template: 'starter' }, 201);
+  for (const allowed_circle_ids of [[], [f.circle.id, circle.id]]) {
+    const token = await f.a('/tokens', 'POST', { label: 'Test', scopes: ['read'], allowed_circle_ids,
+      ...(allowed_circle_ids.length ? {} : { workspace_id }) }, 201);
+    await json(await f.rpc(token.token, 'ping'));
+    f.calls.length = 0;
+    await json(await f.rpc(token.token, 'ping'));
+    assert.equal(f.calls.length, 0);
+    await f.a('/workspaces/' + f.circle.workspace_slug + '/usage');
+    const rows = f.sql.prepare('SELECT circle_id,mcp_calls FROM usage_daily WHERE token_id=?').all(token.id);
+    assert.deepEqual(rows.map(row => [row.circle_id, row.mcp_calls]), [['', 2]]);
+  }
+});
+
+test('report drains and retries outside transactions and upserts all usage keys once', async () => {
+  const f = await setup();
+  const workspace_id = String(f.sql.prepare('SELECT workspace_id FROM circles WHERE id=?').get(f.circle.id)!.workspace_id);
+  const row = { day: new Date().toISOString().slice(0, 10), workspace_id, circle_id: f.circle.id,
+    token_id: f.token.id, user_id: f.user.id, agent_label: 'First', mcp_calls: 1, api_calls: 0 };
+  await f.head.recordCachedUsage(row);
+  await f.head.recordCachedUsage({ ...row, agent_label: 'Renamed', mcp_calls: 2 });
+  await f.head.recordCachedUsage({ ...row, token_id: crypto.randomUUID(), mcp_calls: 4 });
+  const rpc: boolean[] = [];
+  const { drainPendingUsage, requeuePendingUsage } = f.head;
+  f.head.drainPendingUsage = async () => {
+    rpc.push(f.sql.isTransaction);
+    return drainPendingUsage();
+  };
+  f.head.requeuePendingUsage = async batch => {
+    rpc.push(f.sql.isTransaction);
+    return requeuePendingUsage(batch);
+  };
+  const path = '/workspaces/' + f.circle.workspace_slug + '/usage';
+  f.sql.exec("CREATE TRIGGER fail_usage BEFORE INSERT ON usage_daily BEGIN SELECT RAISE(ABORT,'failed'); END");
+  await f.a(path, 'GET', undefined, 409);
+  f.sql.exec('DROP TRIGGER fail_usage');
+  f.calls.length = 0;
+  assert.equal((await f.a(path)).totals_30d.mcp_calls, 7);
+  assert.deepEqual(rpc, [false, false, false]);
+  const inserts = f.calls.slice(0, f.calls.lastIndexOf('BEGIN')).filter(s => s.startsWith('INSERT INTO usage_daily'));
+  assert.equal(inserts.length, 1);
+  assert.match(inserts[0], /FROM unnest\(/);
+  assert.equal(f.sql.prepare('SELECT mcp_calls FROM usage_daily WHERE token_id=?').get(f.token.id)!.mcp_calls, 3);
+});
+
 test('REST bearer hits and misses charge the same counters on the first selected circle', async () => {
   const f = await setup();
   const path = '/workspaces/' + f.circle.workspace_slug;
@@ -429,6 +538,32 @@ test('file registration publishes its commit', async () => {
   const registered = await f.run('files', { action: 'finalize_upload', file_id: upload.file_id, register: {} });
   assert.equal((await f.head.getCircleHead()).head_commit_id, registered.commit_id);
   assert.equal((await f.run('changes', { since_head: 1 })).commits[0].commit_id, registered.commit_id);
+});
+
+test('Postgres merges cached calls across circles in the report transaction', async () => {
+  const { openPglite } = await import('../dev/pglite.ts');
+  const { pg, database } = await openPglite();
+  try {
+    const app = appFixture(database);
+    const ns = namespace();
+    app.env.HEAD_CACHE = ns;
+    const f = await setupAgent(app);
+    const { circle } = await f.a('/circles', 'POST', { name: 'Second', template: 'starter' }, 201);
+    const workspace = (await f.a('/workspaces')).workspaces[0];
+    const day = new Date().toISOString().slice(0, 10);
+    const row = { day, workspace_id: workspace.id, circle_id: f.circle.id,
+      user_id: f.user.id, token_id: f.token.id, agent_label: 'Before', api_calls: 0, mcp_calls: 1 };
+    const first = circleCache(ns, f.circle.id);
+    await first.recordCachedUsage(row);
+    await first.recordCachedUsage({ ...row, agent_label: 'After', mcp_calls: 2 });
+    await circleCache(ns, circle.id).recordCachedUsage({ ...row, circle_id: circle.id, mcp_calls: 4 });
+    const report = await f.a('/workspaces/' + workspace.slug + '/usage');
+    assert.equal(report.totals_30d.mcp_calls, 7);
+    const totals = await pg.query('SELECT mcp_calls::int AS n FROM usage_daily WHERE token_id=$1 ORDER BY 1', [f.token.id]);
+    assert.deepEqual(totals.rows, [{ n: 3 }, { n: 4 }]);
+  } finally {
+    await pg.close();
+  }
 });
 
 test('projection commits update both circles', async () => {
