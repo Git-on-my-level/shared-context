@@ -6,13 +6,13 @@
 
 A private MCP hub for people who work through AI assistants. Each circle has a Postgres schema, a linear commit history and a private file namespace in Neon S3. Agents define tables, query shared data and make reversible row changes. Humans sign in, manage circles and connect agents.
 
-The Cloudflare Worker serves a small control plane and a Streamable HTTP JSON-RPC endpoint at `/mcp`. It uses Hono, Zod, the Neon serverless driver and Web Crypto.
+The Cloudflare Worker serves a small control plane and a Streamable HTTP JSON-RPC endpoint at `/mcp`. It uses Hono, Zod, Web Crypto and either the Neon serverless driver or node-postgres through Hyperdrive.
 
 ## Set up Postgres 18
 
-Use a **fresh dedicated database** for a new installation (migration `001_init.sql` tightens `public` schema privileges). Use the same trusted login for migrations and Worker transactions, and keep its credentials out of agent configuration.
+Use a **fresh dedicated database** for a new installation (migration `001_init.sql` tightens `public` schema privileges). Use separate migration and runtime logins and keep both credentials out of agent configuration.
 
-Migrations are tracked in `public.schema_migrations` and applied via `npm run migrate`. When `DATABASE_URL_UNPOOLED` is unset, `npm run migrate` automatically resolves the direct connection string for Neon project `shared-context` / database `shared_context` via `neonctl`. Before mutating a Neon database, `npm run migrate -- apply` auto-prunes old backup branches if needed, creates an expiring zero-compute backup branch via `neonctl` (`--no-compute --no-secrets --expires-at`), wraps each migration in a transaction with `lock_timeout = '5s'`, and holds deferred migrations (`015_mcp_events.sql` while native MCP push is deferred). On an existing pre-tracker database it probes real schema markers once to seed `schema_migrations` idempotently.
+Migrations are tracked in `public.schema_migrations` and applied via `npm run migrate`. For Neon (the default), when `DATABASE_URL_UNPOOLED` is unset, `npm run migrate` automatically resolves the direct connection string for Neon project `shared-context` / database `shared_context` via `neonctl`. Before mutating a Neon database, `npm run migrate -- apply` auto-prunes old backup branches if needed, creates an expiring zero-compute backup branch via `neonctl` (`--no-compute --no-secrets --expires-at`), wraps each migration in a transaction with `lock_timeout = '5s'`, and holds deferred migrations (`015_mcp_events.sql` while native MCP push is deferred). On an existing pre-tracker database it probes real schema markers once to seed `schema_migrations` idempotently.
 
 ```sh
 # Inspect migration state (read-only):
@@ -22,36 +22,43 @@ npm run migrate -- status
 npm run migrate -- apply
 ```
 
-Sign in once with `neonctl auth` (or set `NEON_API_KEY` + `NEON_PROJECT_ID`, or `DATABASE_URL_UNPOOLED`). Pass `--no-backup` only when targeting a non-Neon Postgres instance. Pass `--include-deferred` only in local/test environments exercising migration `015_mcp_events.sql`.
+Sign in once with `neonctl auth` (or set `NEON_API_KEY` + `NEON_PROJECT_ID`, or `DATABASE_URL_UNPOOLED`). Pass `--no-backup` only for local tests or an already backed-up database. Pass `--include-deferred` only in local/test environments exercising migration `015_mcp_events.sql`.
 
-Migration 021 requires a role that can create PostgreSQL event triggers. Check this privilege before rollout. The migration installs a database hook that upgrades legacy stamps and installs directory guards in the same transaction. During Worker overlap, an older isolate can record the original insert-only definition, which the new Worker accepts for history replay. Older isolates can reject subsequent trigger or dependency DDL when they read the upgraded catalog, including later statements in a template batch. They can also reject admin changes to directory bindings, directory row deletes and reverts of legacy authorship edits. Retry those transactions after the rollout.
+Migration 022 requires a role that can create PostgreSQL event triggers. Check this privilege before rollout. The migration installs a database hook that upgrades legacy stamps and installs directory guards in the same transaction. During Worker overlap, an older isolate can record the original insert-only definition, which the new Worker accepts for history replay. Older isolates can reject subsequent trigger or dependency DDL when they read the upgraded catalog, including later statements in a template batch. They can also reject admin changes to directory bindings, directory row deletes and reverts of legacy authorship edits. Retry those transactions after the rollout.
 
-Use the database owner (typically `neondb_owner`) with schema creation and role creation privileges for independent circle roles. The migration creates `shared_context_sql_exec` for cross-circle reads. Each new circle gets its own non-login role when the Worker login can create it and grant membership.
+### Runtime role and PlanetScale cutover
 
-### Constrained Worker login
-
-If the Worker login lacks `CREATEROLE`, an administrator must bootstrap the shared role before migration. Use an isolated database owned by the Worker login so it can manage the default `public` schema. For a database named `shared_context` and an existing login named `hub_runtime`, run the following as the administrator. Create the shared role only once per Postgres cluster.
+Run migrations as a database owner with role creation and event trigger privileges. Migration 024 grants the runtime group access to existing circles. Its restricted definer creates dedicated circle roles. A definer without `CREATEROLE` falls back to the shared executor for new circles. Keep the executor free of other memberships and grants. Give a dedicated unprivileged login only the runtime group, never migration ownership or event trigger privileges.
 
 ```sql
-CREATE ROLE shared_context_sql_exec NOLOGIN NOINHERIT;
-GRANT shared_context_sql_exec TO hub_runtime WITH INHERIT TRUE;
-GRANT shared_context_sql_exec TO hub_runtime WITH SET TRUE;
-GRANT CONNECT, CREATE ON DATABASE shared_context TO hub_runtime;
+GRANT shared_context_app TO worker_runtime WITH INHERIT TRUE, SET TRUE;
 ```
 
-Run the migration as `hub_runtime`. The fallback grants the shared executor access to exactly one base schema inside each write transaction and revokes it before commit. Reads use filtered views. Keep the executor free of other memberships and grants. The two membership options let the Worker manage objects created by the executor and switch into its role. See [Postgres role grants](https://www.postgresql.org/docs/18/sql-grant.html) and [Neon roles](https://neon.com/docs/manage/roles).
+For PlanetScale PG18, export the direct migration URL as `DATABASE_URL_UNPOOLED` and set `DB_PROVIDER=planetscale` locally. Confirm `PLANETSCALE_ORG`, `PLANETSCALE_DB` and `PLANETSCALE_BRANCH` match that URL (defaults `david-scalingforever`, `shared-context`, `main`). `npm run migrate -- apply --provider=planetscale` waits for a completed `pscale` backup before connecting, even on a no-op apply. The default two-day retention stays in effect. Use `status` or `apply --dry-run` for read-only planning.
+
+On Workers Paid, configure Hyperdrive externally with the runtime login, TLS to the direct origin on port 5432, `caching.disabled = true` and `origin_connection_limit = 10`. Add this binding to `wrangler.toml` once the real resource exists.
+
+```toml
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "<actual Hyperdrive ID>"
+```
+
+1. Before freezing, migrate both sides through 024, preserve circle object ownership and grants during copy, sync the data and rehearse the switch and rollback. Stage the Worker with `npm run deploy` and the appropriate `--expect-provider=neon|planetscale` and `--expect-db=<name>`. Keep Neon credentials available for rollback. Worker variables are managed separately from the migration shell.
+2. Target a freeze of at most 30 seconds. Set Worker `MAINTENANCE_FREEZE=1`, confirm `frozen: true` on `/api/health`, drain in-flight writes and finish replication. Run `node scripts/cutover-verify.mjs --source "$SOURCE_URL" --target "$TARGET_URL"` with direct read access. Require JSON `ok: true`. The verifier times out after 20 seconds and compares metadata and counts, not row contents.
+3. While frozen, switch Worker `DB_PROVIDER` to `planetscale` and change `CACHE_EPOCH` from its default `0` to a fresh value. Confirm the version, provider, database and freeze on `/api/health` before clearing the freeze. On failure or insufficient time, restore `neon` with another fresh epoch, verify and unfreeze there. Once target writes resume, reconcile those writes before switching back.
 
 Migration 015 creates the native MCP event subscription store (additive, re-runnable). Hosted callback delivery remains disabled until approved, verified egress is supplied; see [MCP Events compatibility](docs/mcp-events.md).
 
 ## Run the Worker
 
 1. Use Node 22.13+ and install dependencies with `npm install`. Copy `.dev.vars.example` to `.dev.vars` for local secrets.
-2. Set `DATABASE_URL`, a random `SESSION_SECRET` of at least 32 characters, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Register `${APP_ORIGIN}/auth/google/callback` with Google. Set `APP_ORIGIN` without a trailing slash. The local default is `http://localhost:8787`.
+2. Set `DATABASE_URL` for Neon (or bind Hyperdrive as above), a random `SESSION_SECRET` of at least 32 characters, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Register `${APP_ORIGIN}/auth/google/callback` with Google. Set `APP_ORIGIN` without a trailing slash. The local default is `http://localhost:8787`.
 3. Signups are open: any verified Google account can sign in. A new user gets a workspace named `<name>’s workspace` unless they already belong to one or are following an invite. `ALLOWED_EMAILS` no longer has any effect and can be left unset.
 4. Configure a private Neon S3 bucket. Set `S3_ENDPOINT` to its HTTPS endpoint before the bucket path, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`. The Worker signs path-style PUT, HEAD and GET requests.
 5. Run `npm run dev`. For production, set `APP_ORIGIN` in the Cloudflare dashboard (it is deliberately absent from `wrangler.toml`, which also sets `keep_vars = true`, so a deploy cannot overwrite it) and store sensitive values with `wrangler secret put`. Deploy with `npm run deploy` (pass `--migrate` to apply pending migrations first, or `--dry-run` to preview). It runs typecheck, tests, dry-run build, migration verification, deploys with the git SHA message, and verifies `/api/health` reports the uploaded Cloudflare version ID. Roll back any release instantly with `npx wrangler rollback`.
 
-The Worker adds a strict Content-Security-Policy to every HTML response, including ones served from static assets, and exposes `GET /api/health` (`{ ok, db, version? }`, 503 when the database is unreachable) for uptime checks and post-deploy verification. `GET /` serves `public/landing.html` to visitors without a session cookie and the app to everyone else. `public/robots.txt` lets crawlers index the landing page and agent docs, and keeps them out of `/api/`, `/auth/`, `/invite/`, `/oauth/` and `/mcp`.
+The Worker adds a strict Content-Security-Policy to every HTML response, including ones served from static assets, and exposes `GET /api/health` (`{ ok, db, db_provider, db_name, frozen, version }`, 503 when the database is unreachable) for uptime checks and post-deploy verification. `GET /api/live` skips the database. `GET /` serves `public/landing.html` to visitors without a session cookie and the app to everyone else. `public/robots.txt` lets crawlers index the landing page and agent docs, and keeps them out of `/api/`, `/auth/`, `/invite/`, `/oauth/` and `/mcp`.
 
 ## Optional Stripe billing
 

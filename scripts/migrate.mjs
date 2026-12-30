@@ -13,6 +13,7 @@ import {
   isNeonUrl,
   isPooledNeonUrl,
   listMigrations,
+  migrationProvider,
   planMigrations,
   sqlLiteral,
   wrapMigrationSql,
@@ -34,6 +35,12 @@ function parseArgs(argv) {
     projectId: process.env.NEON_PROJECT_ID || '',
     projectName: process.env.NEON_PROJECT_NAME || DEFAULT_NEON_PROJECT_NAME,
     databaseName: process.env.NEON_DATABASE_NAME || DEFAULT_NEON_DATABASE_NAME,
+    provider: process.env.DB_PROVIDER || undefined,
+    pscale: {
+      org: process.env.PLANETSCALE_ORG || 'david-scalingforever',
+      db: process.env.PLANETSCALE_DB || 'shared-context',
+      branch: process.env.PLANETSCALE_BRANCH || 'main',
+    },
     url: process.env.DATABASE_URL_UNPOOLED || '',
     help: false,
   };
@@ -55,7 +62,14 @@ function parseArgs(argv) {
     else if (arg === '--project-id') args.projectId = argv[++i] ?? '';
     else if (arg.startsWith('--database-name=')) args.databaseName = arg.split('=')[1];
     else if (arg === '--database-name') args.databaseName = argv[++i] ?? '';
-    else if (arg.startsWith('--url=')) args.url = arg.split('=')[1];
+    else if (arg.startsWith('--provider=')) args.provider = arg.slice('--provider='.length);
+    else if (/^--pscale-(org|db|branch)(=|$)/.test(arg)) {
+      const key = arg.split('=')[0].slice('--pscale-'.length);
+      const value = arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : argv[++i];
+      if (!value || value.startsWith('-')) throw new Error('Missing PlanetScale ' + key);
+      args.pscale[key] = value;
+    }
+    else if (arg.startsWith('--url=')) args.url = arg.slice('--url='.length);
     else if (arg === '--url') args.url = argv[++i] ?? '';
     else if (arg.startsWith('-')) throw new Error(`Unknown flag: ${arg}`);
     else positional.push(arg);
@@ -83,13 +97,13 @@ function usage() {
     '',
     'Commands:',
     '  status    Inspect applied, pending, and deferred migrations (read-only)',
-    '  apply     Create a Neon backup branch (via neonctl) and apply pending migrations',
+    '  apply     Create a provider backup and apply pending migrations',
     '',
     'Options:',
     '  --check               (status) Exit non-zero if pending migrations or checksum drift exist',
-    '  --dry-run             (apply) Print planned migrations without modifying Neon or Postgres',
+    '  --dry-run             (apply) Print planned migrations without backups or changes',
     '  --include-deferred    Include deferred migrations (e.g. 015_mcp_events.sql)',
-    '  --no-backup           Skip neonctl backup branch creation (for non-Neon or already-backed-up DBs)',
+    '  --no-backup           Skip provider backup (local or already-backed-up DBs)',
     '  --backup-days=<n>     Expiration in days for Neon backup branch (default: 14)',
     '  --keep-backups=<n>    Max pre-migrate-* backup branches to retain (default: 3)',
     '  --max-branches=<n>    Branch quota ceiling before pruning oldest backup-* branches (default: 10)',
@@ -97,7 +111,11 @@ function usage() {
     '  --statement-timeout=<dur>  Postgres statement_timeout per migration (default: 60s)',
     '  --project-id=<id>     Neon project ID (auto-resolved from project "shared-context" via neonctl)',
     '  --database-name=<db>  Neon database name when resolving via neonctl (default: shared_context)',
-    '  --url=<connstr>       Direct Postgres URL (defaults to DATABASE_URL_UNPOOLED, else resolved via neonctl)',
+    '  --provider=<name>     neon or planetscale (default DB_PROVIDER, then detect from URL)',
+    '  --pscale-org=<org>    Defaults to PLANETSCALE_ORG or david-scalingforever',
+    '  --pscale-db=<db>      Defaults to PLANETSCALE_DB or shared-context',
+    '  --pscale-branch=<br>  Defaults to PLANETSCALE_BRANCH or main',
+    '  --url=<connstr>       Direct Postgres URL (defaults to DATABASE_URL_UNPOOLED, required for PlanetScale)',
     '  --json                Emit compact JSON output',
   ].join('\n');
 }
@@ -108,7 +126,7 @@ function runPsql(url, sql, { tuples = false } = {}) {
   const res = spawnSync('psql', psqlArgs, {
     input: sql,
     encoding: 'utf8',
-    env: { ...process.env, PGCONNECT_TIMEOUT: '15' },
+    env: { ...process.env, PGCONNECT_TIMEOUT: '15', PGAPPNAME: 'shared-context-migrate' },
   });
   if (res.error) throw new Error(`Failed to run psql: ${res.error.message}`);
   if (res.status !== 0) {
@@ -279,6 +297,36 @@ function createNeonBackupBranch({ projectId, projectName, backupDays, keepBackup
   }
 }
 
+function runPscale(args, timeout) {
+  const result = spawnSync('pscale', args, { encoding: 'utf8', timeout });
+  if (result.error || result.status !== 0)
+    throw new Error(`pscale backup ${args[1]} failed (${result.error?.code ?? result.status})`);
+  return JSON.parse(result.stdout);
+}
+
+export async function createPlanetScaleBackup({ db, branch, org }, {
+  run = runPscale, intervalMs = 5000, timeoutMs = 15 * 60_000,
+} = {}) {
+  const deadline = Date.now() + timeoutMs;
+  const name = 'pre-migrate-' + new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+  const command = (action, args) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error('PlanetScale backup timed out');
+    return run(['backup', action, db, branch, ...args, '--format', 'json'], remaining);
+  };
+  const created = command('create', ['--org', org, '--name', name]);
+  const id = created.id;
+  if (!id || typeof id !== 'string') throw new Error('Missing PlanetScale backup ID');
+  for (;;) {
+    const backup = command('show', [id, '--org', org]);
+    if (backup.id !== id || !backup.state) throw new Error('Invalid PlanetScale backup status');
+    if (backup.state === 'completed') return { provider: 'planetscale', id, name, state: backup.state };
+    if (['failed', 'canceled', 'cancelled', 'errored', 'expired', 'deleted'].includes(backup.state))
+      throw new Error(`PlanetScale backup ${backup.state}`);
+    await new Promise(resolve => setTimeout(resolve, Math.min(intervalMs, deadline - Date.now())));
+  }
+}
+
 function inspectDatabase(url, migrations) {
   const probe = runPsql(
     url,
@@ -325,7 +373,9 @@ function emit(payload, { json }) {
     if (payload.backup.pruned?.length) {
       console.log(`Pruned old Neon backup branch(es): ${payload.backup.pruned.join(', ')}`);
     }
-    console.log(`Neon backup branch: ${payload.backup.name} (expires ${payload.backup.expires_at})`);
+    if (payload.backup.provider === 'planetscale')
+      console.log(`PlanetScale backup: ${payload.backup.name} (${payload.backup.state})`);
+    else console.log(`Neon backup branch: ${payload.backup.name} (expires ${payload.backup.expires_at})`);
   }
   if (payload.bootstrapped_tracker) {
     console.log(
@@ -370,6 +420,7 @@ async function main() {
     console.log(usage());
     return;
   }
+  const provider = migrationProvider(args.url, args.provider);
   const target = resolveDirectDatabaseTarget({
     url: args.url,
     projectId: args.projectId,
@@ -380,6 +431,11 @@ async function main() {
   args.projectId = target.projectId || args.projectId;
 
   const migrations = listMigrations();
+  // A real PlanetScale apply waits for backup completion before even the
+  // first psql probe. Status and dry-run remain strictly read-only.
+  const pscaleBackup = provider === 'planetscale' && !args.noBackup;
+  let backup = pscaleBackup && args.command === 'apply' && !args.dryRun
+    ? await createPlanetScaleBackup(args.pscale) : null;
   const state = inspectDatabase(args.url, migrations);
   const plan = planMigrations(migrations, state.appliedRows, { includeDeferred: args.includeDeferred });
 
@@ -417,7 +473,7 @@ async function main() {
         tracker_present: state.hasTracker,
         bootstrapped_tracker: false,
         bootstrapped_count: 0,
-        backup: null,
+        backup,
         applied: plan.applied.map((m) => m.filename),
         pending: [],
         newly_applied: [],
@@ -438,7 +494,8 @@ async function main() {
         tracker_present: state.hasTracker,
         bootstrapped_tracker: needsTrackerBootstrap,
         bootstrapped_count: needsTrackerBootstrap ? state.appliedRows.length : 0,
-        backup: !args.noBackup && isNeonUrl(args.url) ? { name: '(would create via neonctl)', expires_at: `+${args.backupDays}d` } : null,
+        backup: pscaleBackup ? { provider, name: '(would create via pscale)', state: 'dry-run' }
+          : !args.noBackup && isNeonUrl(args.url) ? { name: '(would create via neonctl)', expires_at: `+${args.backupDays}d` } : null,
         applied: plan.applied.map((m) => m.filename),
         pending: plan.pending.map((m) => m.filename),
         newly_applied: [],
@@ -451,7 +508,6 @@ async function main() {
   }
 
   // Create a Neon backup branch before mutating any Neon database.
-  let backup = null;
   if (!args.noBackup && isNeonUrl(args.url)) {
     backup = createNeonBackupBranch({
       projectId: args.projectId,

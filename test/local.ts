@@ -126,6 +126,7 @@ function migrateProposalsTrash(sql: DatabaseSync) {
 export function local(legacy = false) {
   const sql = new DatabaseSync(':memory:');
   let seq = 0;
+  sql.function('current_database', () => 'test');
   sql.function('gen_random_uuid', () => crypto.randomUUID());
   sql.function('now', () => new Date().toISOString());
   sql.function('regexp_replace', (value, pattern, replacement) =>

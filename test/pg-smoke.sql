@@ -1,4 +1,4 @@
--- Run against a fresh database as its owner with CREATEROLE:
+-- Run against a fresh database as its owner with CREATEROLE and event trigger privileges:
 -- psql -X "$DATABASE_URL_UNPOOLED" -f test/pg-smoke.sql
 \set ON_ERROR_STOP on
 BEGIN;
@@ -145,12 +145,20 @@ BEGIN
 END $$;
 RESET ROLE;
 SET LOCAL search_path=public;
+\ir ../migrations/020_template_triggers.sql
 \ir ../migrations/021_subscriptions_billing.sql
+\ir ../migrations/022_authorship_hardening.sql
 \ir ../migrations/023_billing_tiers_and_history_storage.sql
+-- Match 023's grouped whole-row representation. A plain aggregate may
+-- measure a different tuple representation on PostgreSQL 18.
+CREATE TEMP VIEW history_mismatch AS
+  SELECT c.id FROM circles c
+  LEFT JOIN (SELECT circle_id, sum(pg_column_size(t)) AS bytes FROM commits t GROUP BY circle_id) a ON a.circle_id=c.id
+  LEFT JOIN (SELECT circle_id, sum(pg_column_size(t)) AS bytes FROM commit_changes t GROUP BY circle_id) b ON b.circle_id=c.id
+  WHERE c.history_bytes <> coalesce(a.bytes,0) + coalesce(b.bytes,0);
 DO $$
 BEGIN
-  IF (SELECT sum(history_bytes) FROM circles) <>
-     (SELECT sum(pg_column_size(t)) FROM commits t) + (SELECT sum(pg_column_size(t)) FROM commit_changes t) THEN
+  IF EXISTS (SELECT FROM history_mismatch) THEN
     RAISE EXCEPTION 'Incorrect history backfill';
   END IF;
 END $$;
@@ -158,9 +166,48 @@ UPDATE commits SET message = message || ' (edited)';
 DELETE FROM commit_changes WHERE id = (SELECT min(id) FROM commit_changes);
 DO $$
 BEGIN
-  IF (SELECT sum(history_bytes) FROM circles) <>
-     (SELECT sum(pg_column_size(t)) FROM commits t) + (SELECT sum(pg_column_size(t)) FROM commit_changes t) THEN
+  IF EXISTS (SELECT FROM history_mismatch) THEN
     RAISE EXCEPTION 'Incorrect incremental history accounting';
+  END IF;
+END $$;
+
+\ir ../migrations/024_runtime_role_separation.sql
+CREATE ROLE worker_runtime LOGIN NOCREATEROLE NOCREATEDB NOBYPASSRLS;
+GRANT shared_context_app TO worker_runtime WITH INHERIT TRUE, SET TRUE;
+SET LOCAL ROLE worker_runtime;
+SELECT sc_instrument(id) FROM circles;
+INSERT INTO circles(slug,name,schema_name,role_name,workspace_id)
+  SELECT 'three','Three','c_333333333333','role_c_333333333333',workspace_id FROM circles WHERE slug='one';
+SELECT sc_provision_circle(id,schema_name,role_name) FROM circles WHERE slug='three';
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_event_trigger WHERE evtname='sc_stamp_created' AND evtenabled='O')
+     OR NOT EXISTS (SELECT FROM circles WHERE slug='three' AND NOT shared_executor)
+     OR EXISTS (SELECT FROM circles WHERE NOT pg_has_role(current_user,role_name,'SET')
+                                      OR NOT pg_has_role(current_user,role_name,'USAGE'))
+     OR has_function_privilege('shared_context_sql_exec','public.sc_create_circle_role(uuid,text)','EXECUTE') THEN
+    RAISE EXCEPTION 'Runtime role separation failed';
+  END IF;
+  BEGIN
+    PERFORM public.sc_create_circle_role(id,'role_c_111111111111') FROM circles WHERE slug='three';
+    RAISE EXCEPTION 'Accepted mismatched circle role';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> 'Invalid circle role' THEN RAISE; END IF;
+  END;
+END $$;
+SET LOCAL ROLE role_c_333333333333;
+CREATE TABLE c_333333333333.directory(id text PRIMARY KEY, tokens text[]);
+CREATE TABLE c_333333333333.posts(id text PRIMARY KEY, actor text, claim text);
+SET LOCAL ROLE worker_runtime;
+CREATE TRIGGER stamp BEFORE INSERT ON c_333333333333.posts FOR EACH ROW
+  EXECUTE FUNCTION public.sc_tpl_stamp_actor('actor','claim','directory','id','tokens');
+SELECT sc_instrument(id) FROM circles WHERE slug='three';
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='c_333333333333.posts'::regclass AND tgname='stamp' AND tgtype=23)
+     OR NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='c_333333333333.directory'::regclass
+                    AND tgfoid='public.sc_tpl_guard_binding()'::regprocedure) THEN
+    RAISE EXCEPTION 'Runtime stamp upgrade or guard missing';
   END IF;
 END $$;
 ROLLBACK;

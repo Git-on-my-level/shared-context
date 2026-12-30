@@ -6,6 +6,7 @@ import {
   applyMigrationsWithClient,
   DEFERRED_MIGRATIONS,
   findNeonProjectId,
+  migrationProvider,
   isNeonUrl,
   isPooledNeonUrl,
   lintMigration,
@@ -13,8 +14,10 @@ import {
   planMigrations,
   wrapMigrationSql,
 } from '../scripts/lib/migrations.mjs';
-import { selectBackupBranchesToPrune, validateDirectUrl } from '../scripts/migrate.mjs';
-import { checkDeployGitState, parseWranglerDeployOutput, verifyLiveHealth } from '../scripts/deploy.mjs';
+import { createPlanetScaleBackup, selectBackupBranchesToPrune, validateDirectUrl } from '../scripts/migrate.mjs';
+import { parseArgs, checkDeployGitState, parseWranglerDeployOutput, verifyLiveHealth } from '../scripts/deploy.mjs';
+import { sanitizePgConnectionString } from '../src/pg-url.mjs';
+import { postgres } from '../src/postgres.ts';
 import { createApp } from '../src/app.ts';
 import { fixture, origin } from './fixture.ts';
 import { test } from './runner.ts';
@@ -194,9 +197,9 @@ test('real Postgres: legacy pre-tracker database bootstraps schema_migrations vi
     );
     assert.equal(before.rows[0].exists, false);
 
-    // Bootstrapping detects all 17 legacy migrations and applies 019–023 with 015 still deferred.
+    // Bootstrapping detects all 17 legacy migrations and applies 019–024 with 015 still deferred.
     const result = await applyMigrationsWithClient(pg);
-    assert.deepEqual(result.applied, ['019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql', '022_authorship_hardening.sql', '023_billing_tiers_and_history_storage.sql']);
+    assert.deepEqual(result.applied, ['019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql', '022_authorship_hardening.sql', '023_billing_tiers_and_history_storage.sql', '024_runtime_role_separation.sql']);
     assert.deepEqual(result.skippedDeferred, ['015_mcp_events.sql']);
     assert.equal(result.totalTracked, all.length - 1);
 
@@ -294,7 +297,7 @@ test('GET /api/health includes Cloudflare version metadata when bound and preser
   assert.equal(ok.status, 200);
   assert.deepEqual(await ok.json(), {
     ok: true,
-    db: 'ok',
+    db: 'ok', db_name: 'test', db_provider: 'neon', frozen: false,
     version: '270f715b-e60f-41c2-b0e1-8ce4fa62f32c',
     version_tag: 'v1.1.0',
     version_timestamp: '2026-12-28T19:00:00Z',
@@ -313,7 +316,7 @@ test('GET /api/health includes Cloudflare version metadata when bound and preser
   assert.equal(down.status, 503);
   assert.deepEqual(await down.json(), {
     ok: false,
-    db: 'error',
+    db: 'error', db_name: null, db_provider: 'neon', frozen: false,
     version: '270f715b-e60f-41c2-b0e1-8ce4fa62f32c',
     version_tag: 'v1.1.0',
     version_timestamp: '2026-12-28T19:00:00Z',
@@ -395,4 +398,89 @@ test('wrangler.toml configures version_metadata binding alongside keep_vars and 
   assert.match(toml, /^keep_vars\s*=\s*true$/m);
   assert.match(toml, /\[observability\][\s\S]*enabled\s*=\s*true/);
   assert.match(toml, /\[version_metadata\][\s\S]*binding\s*=\s*"CF_VERSION_METADATA"/);
+});
+
+test('migration targets and pg connection strings preserve provider and TLS intent', async () => {
+  const url = 'postgresql://a:b@host.psdb.cloud:5432/db?sslmode=verify-full&sslrootcert=system&x=a%3Db';
+  assert.equal(migrationProvider(url), 'planetscale');
+  assert.equal(migrationProvider('postgres://host.neon.tech/db'), 'neon');
+  assert.equal(migrationProvider('postgres://localhost/db'), 'neon');
+  assert.equal(migrationProvider('postgres://localhost/db', 'planetscale'), 'planetscale');
+  assert.throws(() => migrationProvider('', 'planetscale'), /DATABASE_URL_UNPOOLED/);
+  assert.throws(() => migrationProvider(url, 'neon'), /does not match/);
+  assert.throws(() => migrationProvider(url, 'typo'), /provider/);
+  assert.equal(sanitizePgConnectionString(url), url.replace('&sslrootcert=system', ''));
+  const file = url.replace('system', '%2Ftmp%2Fca.pem');
+  assert.equal(sanitizePgConnectionString(file), file);
+});
+
+test('PlanetScale backup waits for the created ID and fails closed', async () => {
+  const target = { db: 'test', org: 'org', branch: 'main' };
+  const commands: string[][] = [];
+  const result = await createPlanetScaleBackup(target, {
+    intervalMs: 0,
+    run(args) {
+      commands.push(args);
+      return { id: 'abc', state: commands.length < 3 ? 'pending' : 'completed' };
+    },
+  });
+  assert.match(result.name, /^pre-migrate-\d{8}T\d{6}Z$/);
+  const show = ['backup', 'show', 'test', 'main', 'abc', '--org', 'org', '--format', 'json'];
+  assert.deepEqual(commands, [
+    ['backup', 'create', 'test', 'main', '--org', 'org', '--name', result.name, '--format', 'json'], show, show,
+  ]);
+  await assert.rejects(createPlanetScaleBackup(target, { run: () => ({}) }), /Missing/);
+  await assert.rejects(createPlanetScaleBackup(target, { run: () => ({ id: 'abc', state: 'failed' }) }), /failed/);
+  await assert.rejects(createPlanetScaleBackup(target, { timeoutMs: 0 }), /timed out/);
+});
+
+test('deploy rejects database mismatches immediately on the expected version', async () => {
+  const flags = parseArgs(['--expect-provider=planetscale', '--expect-db=ctx']);
+  assert.throws(() => parseArgs(['--expect-provider=typo']));
+  for (const mismatch of [{ db_provider: 'neon' }, { db_name: 'wrong' }]) {
+    let attempts = 0;
+    await assert.rejects(verifyLiveHealth(origin, 'new', {
+      ...flags, intervalMs: 0,
+      fetchImpl: async () => {
+        attempts++;
+        return Response.json({ ok: true, db: 'ok', db_provider: 'planetscale', db_name: 'ctx', version: 'new', ...mismatch });
+      },
+    }), /mismatch/);
+    assert.equal(attempts, 1);
+  }
+});
+
+test('maintenance fences all DB routes before authentication, preserving assets and probes', async () => {
+  const f = fixture();
+  Object.assign(f.env, { DB_PROVIDER: 'planetscale', CF_VERSION_METADATA: { id: 'new' } });
+  const missing = await f.request('/api/me');
+  assert.equal(missing.status, 503);
+  assert.match(await missing.text(), /HYPERDRIVE/);
+  for (const flag of ['1', 'true']) {
+    f.env.MAINTENANCE_FREEZE = flag;
+    for (const [method, path] of [['GET', '/api/me'], ['POST', '/api/billing/webhook'], ['POST', '/mcp'],
+      ['GET', '/mcp'], ['GET', '/oauth/authorize'], ['POST', '/oauth/token'], ['GET', '/auth/google/callback']]) {
+      const r = await f.request(path, { method });
+      assert.equal(r.status, 503);
+      assert.equal(r.headers.get('retry-after'), '30');
+      assert.deepEqual(await r.json(), { error: 'Service temporarily paused for maintenance', code: 'maintenance_freeze' });
+    }
+  }
+  assert.equal((await f.request('/')).status, 200);
+  assert.deepEqual(await (await f.request('/api/live')).json(), { ok: true, version: 'new' });
+  assert.equal(f.calls.length, 0);
+  f.env.HYPERDRIVE = { connectionString: 'postgres://test' };
+  assert.deepEqual(await (await f.request('/api/health')).json(), {
+    ok: true, db: 'ok', db_name: 'test', db_provider: 'planetscale', frozen: true, version: 'new',
+  });
+});
+
+test('Insights comments preserve SQL parameters', async () => {
+  const calls: [string, unknown[] | undefined][] = [];
+  const db = postgres(() => ({
+    async connect() {}, async end() {},
+    async query(sql, params) { calls.push([sql, params]); return { rows: [] }; },
+  }), { simpleQuery: true, tags: { route: 'mcp', tool: 'commit' } });
+  await db.transaction(store => store.query('SELECT $1', ['secret']));
+  assert.deepEqual(calls[1], ["/*route='mcp',tool='commit'*/ SELECT $1", ['secret']]);
 });

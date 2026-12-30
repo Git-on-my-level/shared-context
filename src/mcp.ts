@@ -260,6 +260,8 @@ export function mcp(app: Hono<Bindings>) {
       modern ||= request?.method === 'server/discover' || typeof bodyVersion === 'string' || (!!version && !versions.includes(version));
       const args = request?.params?.arguments;
       const name = request?.params?.name;
+      if (request?.method === 'tools/call')
+        c.var.sqlTags.tool = tools.find(t => t.definition.name === name)?.definition.name;
       const polling = request?.method === 'tools/call' && name === 'changes';
       if (polling) await preparePoll(c);
       const action = typeof args === 'object' && args !== null && 'action' in args ? args.action : undefined;

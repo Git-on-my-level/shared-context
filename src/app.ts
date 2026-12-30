@@ -35,22 +35,63 @@ function staticAsset(served: Response, contentType: string, cache: string) {
   return response;
 }
 
+const frozen = (env: Env) => env.MAINTENANCE_FREEZE === '1' || env.MAINTENANCE_FREEZE === 'true';
+
+function versionInfo({ CF_VERSION_METADATA: meta }: Env) {
+  return {
+    version: meta?.id ?? null,
+    ...(meta?.tag ? { version_tag: meta.tag } : {}),
+    ...(meta?.timestamp ? { version_timestamp: meta.timestamp } : {}),
+  };
+}
+
 export function createApp(
-  connect: (env: Env) => Database,
+  connect: (env: Env, tags: import('./postgres.ts').SqlTags) => Database,
   objects: (env: Env) => Storage = storage,
   send = fetch,
   deliver: (url: string, init: RequestInit) => Promise<Response> = (url, init) => fetch(url, init),
   eventTransport?: import('./mcp-event-webhook.ts').VerifiedEventTransport,
 ) {
   const app = new Hono<Bindings>();
+  app.use('*', async (c, next) => {
+    c.header('Cache-Control', 'no-store');
+    c.header('Referrer-Policy', 'no-referrer');
+    c.header('X-Content-Type-Options', 'nosniff');
+    await next();
+  });
+  app.get('/api/live', c => c.json({ ok: true, ...versionInfo(c.env) }));
+  app.get('/api/health', async c => {
+    c.header('X-Shared-Context-Cli-Build', cliBuildHeader);
+    const info = {
+      ...versionInfo(c.env),
+      db_provider: c.env.DB_PROVIDER === 'planetscale' ? 'planetscale' : 'neon',
+      frozen: frozen(c.env),
+    };
+    try {
+      const [row] = await connect(c.env, { route: 'health' }).transaction(
+        db => db.query<{ db: string }>('SELECT current_database() AS db'), true);
+      return c.json({ ok: true, db: 'ok', db_name: row.db, ...info });
+    } catch {
+      return c.json({ ok: false, db: 'error', db_name: null, ...info }, 503);
+    }
+  });
+  // Fence reads too: even polling can update usage, token state or caches.
+  app.use('*', async (c, next) => {
+    if (!/^\/(api|auth|oauth|mcp)(\/|$)/.test(c.req.path)) return next();
+    if (frozen(c.env)) {
+      c.header('Retry-After', '30');
+      return c.json({ error: 'Service temporarily paused for maintenance', code: 'maintenance_freeze' }, 503);
+    }
+    // Even a warm cached poll must fail closed on a missing binding.
+    if (c.env.DB_PROVIDER === 'planetscale' && !c.env.HYPERDRIVE?.connectionString)
+      return c.json({ error: 'DB_PROVIDER=planetscale requires the HYPERDRIVE binding' }, 503);
+    await next();
+  });
   app.use(
     '*',
     bodyLimit({ maxSize: 1024 * 1024, onError: (c) => c.json({ error: 'Payload too large' }, 413) }),
   );
   app.use('*', async (c, next) => {
-    c.header('Cache-Control', 'no-store');
-    c.header('Referrer-Policy', 'no-referrer');
-    c.header('X-Content-Type-Options', 'nosniff');
     const path = c.req.path;
     const billing = c.req.method === 'POST' &&
       (path === webhookPath || /^\/api\/workspaces\/[^/]+\/billing\/(checkout|portal)$/.test(path));
@@ -59,7 +100,8 @@ export function createApp(
     // The bootstrap exchange is called by curl and authenticated only by its scb_ code.
     const form = (path === '/oauth/authorize' || path === '/auth/logout' || path.startsWith('/api/')) &&
       path !== exchangePath;
-    const db = cacheTransactions(connect(c.env), c.env.HEAD_CACHE);
+    c.set('sqlTags', { route: path === '/mcp' ? 'mcp' : path.startsWith('/api/') ? 'api' : 'auth' });
+    const db = cacheTransactions(connect(c.env, c.var.sqlTags), c.env.HEAD_CACHE);
     c.set('db', db);
     if (path === webhookPath && c.req.method === 'POST') return next();
     const agentRequest = path.startsWith('/api/') && path !== exchangePath && !hasSessionCookie(c);
@@ -102,7 +144,7 @@ export function createApp(
     c.set('deliver', deliver);
     c.set('eventTransport', eventTransport);
     await next();
-    if (path === '/mcp' || path === '/api/me' || path === '/api/health') {
+    if (path === '/mcp' || path === '/api/me') {
       c.res = new Response(c.res.body, c.res);
       c.res.headers.set('X-Shared-Context-Cli-Build', cliBuildHeader);
     }
@@ -162,23 +204,6 @@ export function createApp(
       },
       status,
     );
-  });
-  // Liveness plus a database round trip for uptime monitors. Never echoes the underlying error.
-  app.get('/api/health', async (c) => {
-    const meta = c.env.CF_VERSION_METADATA;
-    const version = meta?.id
-      ? {
-          version: meta.id,
-          ...(meta.tag ? { version_tag: meta.tag } : {}),
-          ...(meta.timestamp ? { version_timestamp: meta.timestamp } : {}),
-        }
-      : {};
-    try {
-      await c.var.db.transaction((db) => db.query('SELECT 1 AS ok'), true);
-      return c.json({ ok: true, db: 'ok', ...version });
-    } catch {
-      return c.json({ ok: false, db: 'error', ...version }, 503);
-    }
   });
   // The ctx CLI and the stdio bridge are plain static files; serve them as JavaScript so one curl installs each.
   app.on('GET', ['/sc-mcp.mjs', '/ctx.mjs', '/ctx'], async (c) => {
