@@ -5,9 +5,11 @@ import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
 function timestamp(value) {
-  const ms = Date.parse(value);
-  if (!Number.isFinite(ms) || !/(Z|[+-]\d\d:\d\d)$/.test(value)) throw Error('Expected timestamp with timezone');
-  return ms;
+  // Parse the whole second with its UTC offset, preserving all six Postgres digits.
+  const parts = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?(Z|[+-]\d\d:\d\d)$/.exec(value);
+  const ms = parts ? Date.parse(parts[1] + parts[3]) : NaN;
+  if (!Number.isFinite(ms)) throw Error('Expected timestamp with timezone');
+  return BigInt(ms) * 1000n + BigInt((parts[2] ?? '').padEnd(6, '0'));
 }
 
 function passed(check) {
@@ -29,16 +31,16 @@ export function score(rows, asOf, receipts = [], quota = undefined) {
     if (row.status === 'closed' && receipts.some(r => r.id === row.id && timestamp(r.logged_at) === logged
         && passed(r.regression_test) && passed(r.live_check))) continue;
     open++;
-    oldest = oldest === null ? logged : Math.min(oldest, logged);
+    oldest = oldest === null || logged < oldest ? logged : oldest;
   }
   if (quota !== undefined && (!Number.isSafeInteger(quota?.size_bytes) || quota.size_bytes < 0
       || !Number.isSafeInteger(quota.limit_bytes) || quota.limit_bytes <= 0)) {
     throw Error('Unreadable quota');
   }
   return {
-    as_of: new Date(now).toISOString(),
+    as_of: asOf,
     open_count: open,
-    oldest_open_age_seconds: oldest === null ? null : Math.floor((now - oldest) / 1000),
+    oldest_open_age_seconds: oldest === null ? null : Number((now - oldest) / 1000000n),
     quota: quota === undefined ? 'unmeasured' : { size_bytes: quota.size_bytes, limit_bytes: quota.limit_bytes },
   };
 }

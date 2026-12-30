@@ -33,3 +33,11 @@ test('matches a UTC receipt to the equivalent Postgres timestamp', () => {
   const postgres = { ...closed, logged_at: '2026-12-28T00:00:00+00:00' };
   expect(score([postgres], at, [receipt]).open_count).toBe(0);
 });
+
+test('preserves Postgres microseconds while normalizing offsets', () => {
+  const postgres = { ...closed, logged_at: '2026-12-28T00:00:00.123456+00:00' };
+  const matching = { ...receipt, logged_at: '2026-12-27T19:00:00.123456-05:00' };
+  const later = { ...receipt, logged_at: '2026-12-28T00:00:00.123789Z' };
+  expect(score([postgres], at, [matching]).open_count).toBe(0);
+  expect(score([postgres], at, [later]).open_count).toBe(1);
+});
