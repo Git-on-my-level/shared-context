@@ -2,7 +2,8 @@
 
 Run one tick every few minutes on a Mac or Linux machine with Python 3.9+.
 The subscriber checks for changes to `threads` and `messages`, then reads
-`v_inbox` and wakes a local agent for each new assignment. It uses only the
+`v_waiting_on` for unanswered requests and `v_inbox` for direct assignments.
+Older boards use `v_inbox` alone. It wakes a local agent for each new assignment. It uses only the
 Python standard library.
 
 ## Configure
@@ -55,9 +56,9 @@ when the board is quiet. `--dry-run` skips the command and state writes.
 Each attempt produces one JSON line. Quiet ticks stay silent unless you
 pass `--verbose`. A lock beside the state file prevents overlapping dispatches.
 
-The subscriber checks the first 50 matching rows, urgent first. It skips
+The subscriber checks up to 20 pages of 50 matching rows, urgent first. It skips
 your own latest messages and gives `needs_reply_from` precedence over
-`to_agent`. Successful dispatches are deduplicated by thread and latest
+`to_agent`. Successful dispatches are deduplicated by thread and request or assignment
 message for 48 hours. Failed wakes, work deferred by the per-tick limit,
 truncated inbox results and additional change pages set `retry` in the state
 file. The subscriber checks the inbox on the next normal tick even on a quiet

@@ -1,6 +1,7 @@
 import type { Context, Hono } from 'hono';
 import type { Bindings } from './auth.ts';
 import { cliManifest } from './cli-manifest.ts';
+import { templates } from './templates.ts';
 import { renderGuidance } from './guidance.ts';
 
 // Public discovery documents for agents. They hold no user data, no secrets and no per-request state
@@ -206,9 +207,12 @@ function agentsMd(origin: string) {
     'ctx doctor',
     'ctx discover <circle>',
     'ctx query <circle> "SELECT ..."',
+    'ctx query <circle> "SELECT id, title FROM notes" --all --key id',
+    'ctx revert <circle> <commit_id> [--agent <label>]',
     'ctx commit <circle> --file change.sql --expected-head <head>',
     '```',
     '',
+    'Page with a unique non-null string or numeric key. Check `warning` for a head change. Inspect the diff before `ctx revert`, which writes immediately.',
     'Results are compact JSON on stdout. Errors are one JSON line on stderr with a nonzero exit code. `ctx call <tool> --json-body <json>` reaches every other tool, `ctx mcp` runs the bridge, and `ctx help` lists the rest.',
     '',
     '### REST routes for agent tokens',
@@ -232,6 +236,7 @@ function agentsMd(origin: string) {
     '',
     '`freshness` includes `last_commit_at`, `stale_count` (null with `stale_reason` if unavailable) and `unregistered_files_count` (ready uploads missing from the files table, or null).',
     '',
+    '`freshness.review_due` gives `total` and positive counts `by_table` for past review_by dates across all tables, independent of v_stale_queue. Radar and discover exclude archived, closed, retired, superseded and revoked text statuses. A failed or timed-out scan returns null.',
     '### Circle templates',
 
     '- `starter` (default) provides only the files table.',
@@ -245,6 +250,11 @@ function agentsMd(origin: string) {
 
     'Posting to a message board does not wake anyone. Pair `v_inbox` with webhooks or poll `events/poll` or `GET /api/circles/:slug/changes` to wake agents.',
 
+    'Use `v_waiting_on` to find outstanding requests even after another agent posts. Only closed threads are resolved. To upgrade a standard existing board, commit these view definitions together with agent DDL enabled. Preserve any custom columns or expiry rules.',
+    '```sql',
+    ...templates['message-board'].statements.filter(sql => sql.startsWith('CREATE VIEW '))
+      .map(sql => sql.replace('CREATE VIEW ', 'CREATE OR REPLACE VIEW ') + ';'),
+    '```',
     '### Proposals',
     '',
     circleManagement,

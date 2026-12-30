@@ -8,6 +8,7 @@ import { test } from './runner.ts';
 import { appFixture, origin, setup } from './fixture.ts';
 import { openPglite } from '../dev/pglite.ts';
 import { seed } from '../dev/seed.ts';
+import { exportRows } from '../src/engine.ts';
 import { guidanceVersion } from '../src/guidance.ts';
 
 const root = join(import.meta.dirname, '..');
@@ -272,6 +273,17 @@ test('export returns a bounded JSON snapshot with export headers for humans and 
     await f.call(token.token, 'commit', { circle: 'family', sql: 'CREATE TABLE events (id int PRIMARY KEY, kind text)', message: 'schema' });
     await f.call(token.token, 'commit', { circle: 'family', sql: "INSERT INTO events VALUES (1, 'start'), (2, 'stop')", message: 'rows' });
 
+    await f.call(token.token, 'commit', { circle: 'family', message: 'Large export', sql: `
+      CREATE TABLE bodies (id int PRIMARY KEY, body text);
+      CREATE TABLE pairs (id bigint, part int, body text, PRIMARY KEY (part,id));
+      CREATE VIEW all_bodies AS SELECT id,body FROM bodies` });
+    await f.call(token.token, 'commit', { circle: 'family', message: 'Export pages', statements: [
+      { sql: 'INSERT INTO bodies VALUES ' + Array.from({ length: 300 }, (_, i) => `(${i + 1},$1)`).join(','),
+        params: ['x'.repeat(500)] },
+      // Force byte-limited pages before the 512-row boundary.
+      { sql: 'INSERT INTO pairs VALUES ' + Array.from({ length: 1200 }, (_, i) =>
+        `(${9007199254740993n + BigInt(i)},${i % 3},$1)`).join(','), params: ['é'.repeat(600)] },
+    ] });
     const exportUrl = '/api/circles/family/export';
     const response = await f.request(exportUrl, { headers: { cookie: await f.login('owner@dev.local'), origin } });
     assert.equal(response.status, 200);
@@ -291,6 +303,28 @@ test('export returns a bounded JSON snapshot with export headers for humans and 
     assert.ok(body.tables.events);
     assert.deepEqual(body.tables.events.columns.sort(), ['id', 'kind']);
     assert.equal(body.tables.events.rows.length, 2);
+    for (const name of ['bodies', 'all_bodies']) {
+      assert.equal(body.tables[name].truncated, false);
+      assert.equal(body.tables[name].rows.length, 300);
+      assert.deepEqual(body.tables[name].rows[299], { id: 300, body: 'x'.repeat(500) });
+    }
+    assert.equal(body.tables.pairs.rows.length, 1200);
+    assert.equal(new Set(body.tables.pairs.rows.map(row => (row as { id: string }).id)).size, 1200);
+
+    const principal = { user: (await owner('/me')).user };
+    await database.transaction(async db => {
+      const [member] = await db.memberships(principal);
+      const sample = body.tables.bodies.rows;
+      const budget = bytes(sample) - 2; // brackets belong to the envelope
+      for (const [name, keys] of [['bodies', ['id']], ['all_bodies', []]] as const) {
+        const read = (limit: number) => exportRows(db.query, principal, member, name,
+          ['id', 'body'], [...keys], limit, Date.now() + 30_000);
+        assert.equal((await read(budget)).truncated, false);
+        const cut = await read(budget - 1);
+        assert.equal(cut.truncated, true);
+        assert.equal(cut.bytes, bytes(sample.slice(0, -1)) - 2);
+      }
+    }, true);
 
     // Bearer token.
     const tokenResponse = await f.request(exportUrl, { headers: { authorization: 'Bearer ' + token.token } });

@@ -85,7 +85,7 @@ const knowledge = [
   `CREATE VIEW v_stale_queue AS SELECT * FROM items
     WHERE status = 'active' AND review_by IS NOT NULL AND review_by < now()`,
 ];
-const openThreads = "status IN ('open', 'waiting_requester', 'in_progress', 'waiting')";
+const openThreads = "status <> 'closed'";
 const messageBoard = [
   `CREATE TABLE agents (
     agent_id text PRIMARY KEY,
@@ -144,6 +144,18 @@ const messageBoard = [
     WHERE ${openThreads} AND (t.expires_at IS NULL OR t.expires_at > now())`,
   `CREATE VIEW v_overdue AS SELECT * FROM threads
     WHERE ${openThreads} AND expires_at IS NOT NULL AND expires_at <= now()`,
+  `CREATE VIEW v_waiting_on AS
+    SELECT t.thread_id, t.to_agent, t.from_agent, t.topic, t.status, t.priority, t.subject,
+      m.message_id, m.created_at, m.author_agent, m.needs_reply_from, substr(m.body, 1, 280) AS preview
+    FROM messages m JOIN threads t ON t.thread_id = m.thread_id
+    WHERE m.needs_reply_from IS NOT NULL AND t.status <> 'closed'
+      AND (t.expires_at IS NULL OR t.expires_at > now())
+      AND NOT EXISTS (
+        SELECT 1 FROM messages later WHERE later.thread_id = m.thread_id
+          AND later.author_agent = m.needs_reply_from
+          AND (later.created_at > m.created_at
+            OR (later.created_at = m.created_at AND later.message_id > m.message_id))
+      )`,
 ];
 
 const ledger = [
@@ -181,9 +193,9 @@ export const templates: Record<TemplateName, Template> = {
   ]),
   'message-board': pack('message-board', 'Message board', 'Ephemeral asynchronous agent coordination.', messageBoard, [
     'Store topics and ref_keys as JSON arrays in text. Use wake_mechanism and wake_config (JSON text) to describe how to wake an agent. Keep secrets and PII out.',
-    'Posting a row does not notify anyone. Pair v_inbox with webhooks or event polling.',
+    'Posting a row does not notify anyone. Use v_waiting_on for unanswered requests. Pair v_inbox with webhooks or event polling.',
     'Append messages only. Use question, answer, followup, status, handoff or closing. Set needs_reply_from to request a reply. A handoff with handoff_to changes the thread’s to_agent.',
-    'Messages automatically update last_message_at and last_message_by. Set thread status to open, in_progress, waiting, waiting_requester or closed. The first four are active.',
+    'Messages automatically update last_message_at and last_message_by. Set thread status to open, in_progress, waiting, waiting_requester, answered or closed. Only closed resolves a thread.',
     'written_by records the inserting actor. Both written_by and author_agent are immutable. Admins can set agents.token_ids to restrict claims to listed token UUIDs. Writers can register only their own token on insert. Null or empty permits any actor.',
     'Set expires_at for time-limited threads. v_overdue lists expired unresolved threads. Leave expires_at null for open-ended threads.',
     'When an answer becomes durable, record its location in promoted_to and close the thread.',

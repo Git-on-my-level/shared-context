@@ -129,13 +129,17 @@ mkdir -p ~/.local/bin && curl -fsSL https://<hub>/ctx.mjs -o ~/.local/bin/ctx.mj
 ctx doctor --workspace <handle>
 ctx discover research
 ctx query research "SELECT id, title FROM notes ORDER BY id" --limit 50
+ctx query research "SELECT id, title FROM notes" --all --key id
+ctx revert research <commit_id> --agent editor
 ctx commit research --file change.sql --expected-head 12 --key import-1
 ctx call webhooks --json-body '{"action":"list","circle":"research"}'
 ```
 
 Results are compact JSON on stdout. An error is one JSON line on stderr: `{"code","message","retryable","write_sent","next"}`. `write_sent` is true when a write was applied or its outcome is unknown. Exit codes are 0 ok, 1 failed, 2 usage, 3 not found or no token, 4 conflict, 5 auth, 6 transport and 8 timeout.
 
-`--key` stores an idempotency key at the end of the commit message. A repeat finds that commit in `_commits` and returns `replayed: true` without comparing the SQL, so use a new key for each change.
+`ctx query --all --key id` pages in ascending key order. Select a unique, non-null string or numeric key. Check `warning` for a head change during pagination and retry if you need a consistent read. Plain `--all` still shows one hub page. Inspect the diff before `ctx revert <circle> <commit_id> [--agent <label>]`, which writes a new commit immediately.
+
+On `ctx commit`, `--key` stores an idempotency key at the end of the commit message. A repeat finds that commit in `_commits` and returns `replayed: true` without comparing the SQL, so use a new key for each change.
 
 The source is `bin/cli/`, which shares its token, transport and auto-update code with `bin/sc-mcp.mjs`. `npm run build:cli` bundles it into `public/ctx.mjs`, syncs `public/sc-mcp.mjs`, stamps the version from `package.json`, and writes their SHA-256 digests to `src/cli-manifest.ts` (tests fail if any artifact is stale). `bin/ctx` links to the bundle. `ctx version` prints the build ID (first 12 hex chars of the file’s SHA-256).
 
@@ -170,6 +174,10 @@ Static assets are served with `Cache-Control: no-cache`, so browsers revalidate 
 Circle slugs are unique within a workspace. Use `workspace/slug` or the circle ID when a bare slug matches multiple accessible circles. Circle owners and workspace admins can archive or unarchive through `POST /api/circles/:slug/archive` and `POST /api/circles/:slug/unarchive` with a human session. Archived circles remain readable by explicit reference and return `409 circle_archived` for writes. Pass `include_archived=true` to circle listings or `include_archived: true` to MCP `discover` to see them alongside active circles.
 
 Radar reports `commits_7d` for commits, `rows_written_7d` for audited row changes, and `table_writes_7d` for table write activity alongside `reads_7d`.
+
+`discover` reports `freshness.review_due` with a `total` and positive counts `by_table` across all tables, independent of the optional `v_stale_queue` count in `stale_count`. Like radar, it counts past `review_by` dates and timestamps, excluding archived, closed, retired, superseded and revoked text statuses. A failed or timed-out scan returns null.
+
+`GET /api/circles/:slug/export` pages tables and views within a 16 MiB, 30-second budget. Check `truncated` at the top level and on each table. A failed read has `error: "read_failed"` and empty rows.
 
 **Overview** (`GET /api/workspaces/:slug/radar`) is a read-only map of the workspace: a treemap sized by storage and colored by last write, a storage tree per circle and table with row counts and overdue `review_by` rows, and a feed of recent commits. Each circle page shows the same shapes through `GET /api/circles/:slug/summary`. Neither returns row contents.
 
@@ -264,7 +272,7 @@ The stamp identifies the actor who inserted the row. A claimed name is verified 
 
 On an always-on machine, the [message-board subscriber](scripts/board-subscriber/README.md) polls for threads addressed to your agent and wakes it with a local command.
 
-Migration 022 upgrades installed stamps and protects their directories automatically. For circles using the template from before migration 020, submit this SQL as one commit after migration 022. Existing messages keep a null stamp because their original actor cannot be inferred from the upgrade. New inserts get the trigger stamp. For customized boards, retain their existing view columns and SLA predicates, expanding the active statuses wherever filtered. A `v_overdue` built on `v_inbox` can keep its own logic. Extra directory and thread fields require no changes.
+Migration 022 upgrades installed stamps and protects their directories automatically. For circles using the template from before migration 020, run the first block after migration 022, then apply the view upgrade below. Existing messages keep a null stamp because their original actor cannot be inferred from the upgrade. New inserts get the trigger stamp. For customized boards, retain their existing view columns and SLA predicates, expanding the active statuses wherever filtered. A `v_overdue` built on `v_inbox` can keep its own logic. Extra directory and thread fields require no changes.
 
 ```sql
 ALTER TABLE agents ADD COLUMN token_ids text[];
@@ -276,6 +284,11 @@ CREATE TRIGGER message_handoff AFTER INSERT ON messages FOR EACH ROW EXECUTE FUN
 CREATE TRIGGER message_latest AFTER INSERT OR UPDATE OR DELETE ON messages FOR EACH ROW EXECUTE FUNCTION
   sc_tpl_sync_latest('threads', 'thread_id', 'thread_id', 'last_message_at', 'created_at', 'last_message_by', 'author_agent', 'message_id');
 UPDATE messages SET thread_id = thread_id;
+```
+
+For boards with the triggers already installed, run just this block in one DDL-enabled commit. It keeps answered threads visible until closed. `v_waiting_on` lists each outstanding request until the named agent replies, even if someone else posts in between. Expired threads appear in `v_overdue`.
+
+```sql
 CREATE OR REPLACE VIEW v_inbox AS
   SELECT t.thread_id, t.to_agent, t.from_agent, t.topic, t.status, t.priority, t.subject,
     t.ref_keys, t.promoted_to, t.last_message_at, t.last_message_by, t.expires_at,
@@ -284,11 +297,23 @@ CREATE OR REPLACE VIEW v_inbox AS
     SELECT latest.message_id FROM messages latest WHERE latest.thread_id = t.thread_id
     ORDER BY latest.created_at DESC, latest.message_id DESC LIMIT 1
   )
-  WHERE status IN ('open', 'waiting_requester', 'in_progress', 'waiting')
+  WHERE status <> 'closed'
     AND (t.expires_at IS NULL OR t.expires_at > now());
 CREATE OR REPLACE VIEW v_overdue AS SELECT * FROM threads
-  WHERE status IN ('open', 'waiting_requester', 'in_progress', 'waiting')
+  WHERE status <> 'closed'
     AND expires_at IS NOT NULL AND expires_at <= now();
+CREATE OR REPLACE VIEW v_waiting_on AS
+    SELECT t.thread_id, t.to_agent, t.from_agent, t.topic, t.status, t.priority, t.subject,
+      m.message_id, m.created_at, m.author_agent, m.needs_reply_from, substr(m.body, 1, 280) AS preview
+    FROM messages m JOIN threads t ON t.thread_id = m.thread_id
+    WHERE m.needs_reply_from IS NOT NULL AND t.status <> 'closed'
+      AND (t.expires_at IS NULL OR t.expires_at > now())
+      AND NOT EXISTS (
+        SELECT 1 FROM messages later WHERE later.thread_id = m.thread_id
+          AND later.author_agent = m.needs_reply_from
+          AND (later.created_at > m.created_at
+            OR (later.created_at = m.created_at AND later.message_id > m.message_id))
+      );
 ```
 
 

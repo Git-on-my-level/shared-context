@@ -1,3 +1,4 @@
+import { reviewCounts, type ReviewTable } from './review.ts';
 import { Problem, savepoint, timedProbe, type Circle, type Query, type Register } from './model.ts';
 import { clipText } from './bounds.ts';
 import { identifier as quote } from './schema-refactor.ts';
@@ -118,11 +119,18 @@ const probe = <T>(q: Query, name: string, fn: () => Promise<T>): Promise<T | nul
 type StaleReason = 'no_v_stale_queue' | 'unavailable';
 // stale_reason is present only when stale_count is null: no_v_stale_queue when the circle has no v_stale_queue view,
 // unavailable when the view exists but counting it failed or timed out.
-type Freshness = { last_commit_at: string | null; stale_count: number | null; stale_reason?: StaleReason; unregistered_files_count: number | null; files_table_issue?: string };
-// What is growing versus stale, in three numbers per circle. Each is null when it cannot be known cheaply:
+type Freshness = {
+  last_commit_at: string | null;
+  stale_count: number | null;
+  stale_reason?: StaleReason;
+  review_due: { total: number; by_table: Record<string, number> } | null;
+  unregistered_files_count: number | null;
+  files_table_issue?: string;
+};
+// What is growing versus stale, per circle. Each is null when it cannot be known cheaply:
 // stale_count needs a v_stale_queue view, unregistered_files_count needs a files table.
 export async function freshness(
-  q: Query, c: Circle, tables: { name: string; kind: string }[], columns?: FileColumn[] | null, run = timedProbe,
+  q: Query, c: Circle, tables: ReviewTable[], columns?: FileColumn[] | null, run = timedProbe,
 ): Promise<Freshness> {
   const schema = quote(c.schema_name);
   const has = (name: string, kind: string) => tables.some((t) => t.name === name && t.kind === kind);
@@ -136,6 +144,13 @@ export async function freshness(
         Number((await q<{ n: number }>('SELECT count(*)::int AS n FROM ' + schema + '.v_stale_queue'))[0].n),
       )
     : null;
+  const reviewed = tables.filter(t => t.kind === 'table' && t.has_review_by);
+  const due = reviewed.length ? await run(q, 'fresh_review', () =>
+    q<{ i: number; stale: number }>(reviewCounts(c.schema_name, reviewed))) : [];
+  const review_due = due && {
+    total: due.reduce((sum, row) => sum + Number(row.stale), 0),
+    by_table: Object.fromEntries(due.filter(row => row.stale > 0).map(row => [reviewed[row.i].name, Number(row.stale)])),
+  };
   const unregistered = has('files', 'table')
     ? await run(q, 'fresh_files', async () =>
         Number(
@@ -164,6 +179,7 @@ export async function freshness(
   return {
     last_commit_at: last ? new Date(last).toISOString() : null,
     stale_count: stale,
+    review_due,
     ...(stale_reason ? { stale_reason } : {}),
     unregistered_files_count: unregistered,
     ...(problems.length ? { files_table_issue: clipText(problems.join('; '), 160) } : {}),

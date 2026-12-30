@@ -18,7 +18,7 @@ import { isPaidPlan } from './plans.ts';
 import { billingAccount, billingSession, isBillingEnabled } from './billing.ts';
 import { scheduleUsage, usageDaily, usageReport, usageStubs, withUsageDrain } from './usage.ts';
 import { identifier, withViewRepair } from './schema-refactor.ts';
-import { CommitPreview, read, restoreTrashItem, RETURNING_ROWS } from './engine.ts';
+import { CommitPreview, exportRows, read, restoreTrashItem, RETURNING_ROWS } from './engine.ts';
 import { browse } from './browse.ts';
 import { provisionCircle } from './circles.ts';
 import { decideProposal, listProposals, proposalInput, propose } from './proposals.ts';
@@ -332,12 +332,14 @@ function sanitizeForFilename(value: string) {
   return value.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64) || 'circle';
 }
 async function visibleTables(db: Store, schema: string) {
-  return db.query<{ name: string; columns: { name: string; type: string }[] }>(
+  return db.query<{ name: string; columns: { name: string; type: string; pk: number | null }[] }>(
     `SELECT t.relname AS name,
-       json_agg(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod)) ORDER BY a.attnum) AS columns
+       json_agg(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),
+         'pk',array_position(p.conkey,a.attnum)) ORDER BY a.attnum) AS columns
      FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
      JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
        AND left(lower(a.attname),11)<>'__sc_trash_'
+     LEFT JOIN pg_constraint p ON p.conrelid=t.oid AND p.contype='p'
      WHERE n.nspname=$1 AND t.relkind IN ('r','v')
        AND left(lower(t.relname),11)<>'__sc_trash_' AND t.relname<>'_commits'
      GROUP BY t.oid,t.relname ORDER BY t.relname`,
@@ -345,58 +347,41 @@ async function visibleTables(db: Store, schema: string) {
   );
 }
 
-type ExportResult = {
-  format: 'shared-context-export/v1';
-  exported_at: string;
-  workspace: string;
-  circle: string;
-  head: number;
-  allow_agent_ddl: boolean;
-  truncated: boolean;
-  tables: Record<string, { columns: string[]; rows: Record<string, unknown>[]; truncated: boolean; error?: string }>;
-};
-async function buildExport(db: Store, p: Principal, member: Parameters<typeof read>[2][0]): Promise<ExportResult> {
+async function buildExport(db: Store, p: Principal, member: Parameters<typeof read>[2][0]) {
   const tables = await visibleTables(db, member.schema_name);
-  const limitPerTable = 1000;
-  const totalBudget = 4 * 1024 * 1024;
-  const out: ExportResult['tables'] = Object.create(null);
-  let used = 0;
-  let overallTruncated = false;
-  // Wrap each per-table read in a SAVEPOINT. A broken view, a missing column, or a statement_timeout
-  // during the read raises the transaction to an aborted state on real PostgreSQL. Rolling back to
-  // the savepoint lets the remaining tables continue to export; the failing table lands with
-  // `{ rows: [], truncated: true, error: 'read_failed' }` and the top-level truncated flag is set.
+  const metadata = {
+    format: 'shared-context-export/v1', exported_at: new Date().toISOString(),
+    workspace: member.workspace_slug, circle: member.slug, head: Number(member.head),
+    allow_agent_ddl: !!member.allow_agent_ddl,
+  };
+  const deadline = Date.now() + 30_000;
+  let remaining = 16 * 1024 * 1024 - jsonBytes({ ...metadata, truncated: false, tables: {} });
+  const parts: BlobPart[] = [];
+  let truncated = false;
   for (const table of tables) {
-    if (used >= totalBudget) { overallTruncated = true; break; }
-    const columns = table.columns.map((col) => col.name);
-    let entry: { columns: string[]; rows: Record<string, unknown>[]; truncated: boolean; error?: string };
+    const columns = table.columns.map(col => col.name);
+    const keys = table.columns.filter(col => col.pk != null).sort((a, b) => a.pk! - b.pk!).map(col => col.name);
+    const prefix = (parts.length ? ',' : '') + JSON.stringify(table.name) + ':{"columns":' + JSON.stringify(columns) + ',"rows":[';
+    const overhead = new TextEncoder().encode(prefix + '],"truncated":false}').length;
+    if (remaining < overhead || Date.now() >= deadline) { truncated = true; break; }
     try {
       const result = await savepoint(db.query, 'sc_export_table', () =>
-        read(db.query, p, [member], false, `SELECT * FROM ${identifier(table.name)} LIMIT ${limitPerTable + 1}`));
-      const rows = result.rows.slice(0, limitPerTable) as Record<string, unknown>[];
-      const tableTruncated = result.rows.length > limitPerTable || result.truncated;
-      if (tableTruncated) overallTruncated = true;
-      entry = { columns, rows, truncated: tableTruncated };
+        exportRows(db.query, p, member, table.name, columns, keys, remaining - overhead, deadline));
+      parts.push(prefix, ...result.pages, '],"truncated":' + result.truncated + '}');
+      remaining -= overhead + result.bytes - Number(result.truncated);
+      truncated ||= result.truncated;
     } catch (error) {
       const code = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : '';
-      // 42 = undefined/syntax; 2B = dependency; 22 = data exception (bad cast); 57014 = statement_timeout.
       if (!/^(?:42|2B|22)/.test(code) && code !== '57014') throw error;
-      overallTruncated = true;
-      entry = { columns, rows: [], truncated: true, error: 'read_failed' };
+      truncated = true;
+      const failed = prefix + '],"truncated":true,"error":"read_failed"}';
+      remaining -= new TextEncoder().encode(failed).length;
+      if (remaining < 0) break;
+      parts.push(failed);
     }
-    used += jsonBytes(entry);
-    out[table.name] = entry;
   }
-  return {
-    format: 'shared-context-export/v1',
-    exported_at: new Date().toISOString(),
-    workspace: member.workspace_slug,
-    circle: member.slug,
-    head: Number(member.head),
-    allow_agent_ddl: !!member.allow_agent_ddl,
-    truncated: overallTruncated,
-    tables: out,
-  };
+  const header = JSON.stringify({ ...metadata, truncated }).slice(0, -1);
+  return new Blob([header + ',"tables":{', ...parts, '}}']).stream();
 }
 function exportHeaders(c: Ctx, info: { workspace_slug: string; slug: string; head: number | string }) {
   c.header('Content-Type', 'application/json; charset=utf-8');
@@ -693,7 +678,7 @@ function circleTeamRoutes(app: Hono<Bindings>) {
     }, true);
     scheduleUsage(c, principal);
     exportHeaders(c, member);
-    return c.json(payload);
+    return c.body(payload);
   });
 }
 

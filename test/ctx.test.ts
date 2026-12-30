@@ -16,7 +16,7 @@ const root = join(import.meta.dirname, '..');
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const ctxBin = join(root, 'bin', 'ctx');
 const bridgeBin = join(root, 'bin', 'sc-mcp.mjs');
-const commandNames = ['discover', 'query', 'commit', 'history', 'doctor', 'sync', 'mcp', 'call', 'update', 'version'];
+const commandNames = ['discover', 'query', 'commit', 'history', 'revert', 'doctor', 'sync', 'mcp', 'call', 'update', 'version'];
 
 function newHome(tokens: Record<string, string> = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ctx-home-'));
@@ -155,7 +155,7 @@ test('help is small plain text on stdout with exit 0 and never contacts the hub'
       assert.deepEqual(await hub.run(['help', name]), leaf);
       assert.deepEqual(await hub.run(['-h', name]), leaf);
       // A bare command that can write prints its help.
-      if (['commit', 'sync', 'call'].includes(name)) assert.deepEqual(await hub.run([name]), leaf);
+      if (['commit', 'revert', 'sync', 'call'].includes(name)) assert.deepEqual(await hub.run([name]), leaf);
     }));
     const complete = await hub.run(['commit', 'c', '--sql', 'DELETE FROM t', '--expected-head', '1', '--help']);
     assert.match(complete.stdout, /^ctx commit - /);
@@ -246,6 +246,37 @@ test('a rotated token file is re-read on 401, and a rejected token exits 5 witho
       assert.equal(failed(result, 5, 'token_revoked').retryable, false);
       assert.ok(!result.stderr.includes('rotated-token'));
     }
+  } finally {
+    await hub.close();
+  }
+});
+
+test('query --all --key binds cursors, reports head movement and rejects unsafe or stuck pages', async () => {
+  let head = 1;
+  let stuck = false;
+  const first = "a'b";
+  const hub = await mockHub((name, args) => {
+    if (name === 'discover') return value({ circles: [{ head: head++ }] });
+    if (name === 'history') return value({ head: 3 });
+    return value(!args.params || stuck ? { rows: [{ id: first }], truncated: true, truncated_by: 'bytes' }
+      : { rows: [{ id: 'b' }], truncated: false });
+  });
+  try {
+    const query = ['query', 'c', 'SELECT id FROM t;', '--all', '--key'];
+    failed(await hub.run([...query, 'id;drop']), 2);
+    failed(await hub.run(['query', 'c', 'SELECT id FROM t', '--key', 'id']), 2);
+    assert.equal(hub.calls.length, 0);
+    const result = ok(await hub.run([...query, 'id']));
+    assert.match(result.warning, /head moved from 1 to 2/);
+    assert.deepEqual(result.rows, [{ id: first }, { id: 'b' }]);
+    assert.match(hub.calls[2].args.sql, /WHERE "id" > \$1 ORDER BY "id" ASC/);
+    assert.deepEqual(hub.calls[2].args.params, [first]);
+    stuck = true;
+    failed(await hub.run([...query, 'id']), 1, 'pagination_failed');
+    ok(await hub.run(['revert', 'c', 'abc', '--agent', 'editor']));
+    assert.deepEqual(hub.calls.at(-1), { name: 'history', args: {
+      circle: 'c', action: 'revert', commit_id: 'abc', agent_label: 'editor',
+    } });
   } finally {
     await hub.close();
   }
@@ -390,6 +421,7 @@ test('every command accepts --text and --output text in any position', { timeout
   const cases: Record<string, [string[], RegExp]> = {
     discover: [[], /^# circles_total: 0$/m], query: [['c', 'SELECT 1'], /^\n$/], history: [['c'], /^\n$/],
     commit: [['c', '--sql', 'UPDATE t SET a=1', '--expected-head', '7'], /^head: 8\ncommit_id: abc\n$/],
+    revert: [['c', 'abc'], /^note: a\\nb$/m],
     doctor: [[], /^ok: true$/m], sync: [['preview', '--root', vault], /^files: 1\nchanges: \{"add":1\}$/m],
     call: [['webhooks', '--json-body', '{"action":"list"}'], /^hooks: \[\{"id":1\}\]\nnote: a\\nb$/m],
     mcp: [[], /^$/], update: [['status'], /^tool: ctx$/m], version: [[], /^ctx \d/],
@@ -494,6 +526,11 @@ test('ctx works against the real hub: discover, commit, replay, query, history a
     failed(await ctx(['query', 'nope', 'SELECT 1']), 3);
     const log = ok(await ctx(['history', 'family', '--limit', '1']));
     assert.deepEqual([log.commits[0].head, log.truncated], [2, true]);
+    const all = ok(await ctx(['query', 'family', 'SELECT id FROM generate_series(1,1001) AS id;', '--all', '--key', 'id']));
+    assert.deepEqual(all.rows, Array.from({ length: 1001 }, (_, i) => ({ id: i + 1 })));
+    const reverted = ok(await ctx(['revert', 'family', log.commits[0].commit_id, '--agent', 'editor']));
+    assert.equal(reverted.reverts_commit_id, log.commits[0].commit_id);
+    assert.deepEqual(ok(await ctx(['query', 'family', 'SELECT * FROM notes'])).rows, []);
     failed(await ctx(['call', 'bogus', '--json-body', '{}']), 2);
 
     const vault = join(home, 'vault');

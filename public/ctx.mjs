@@ -2060,13 +2060,14 @@ var flags = {
   text: { help: "plain text instead of JSON" },
   limit: { value: "N", help: "rows to return, 1-500 (default 20)" },
   all: { help: "every row the hub returns, without the 20-row and 4 KB defaults" },
+  agent: { value: "label", help: "agent label for the revert commit" },
   cursor: { value: "N", help: "continue from next_cursor" },
   file: { value: "path", help: "SQL file, or - for stdin" },
   sql: { value: "sql", help: "SQL text" },
   "expected-head": { value: "head", help: "head you last read (0 for empty history)" },
   message: { value: "text", help: "commit message (default: derived from the SQL source)" },
   "dry-run": { help: "run the batch on the hub, then roll it back" },
-  key: { value: "key", help: "idempotency key: a repeat returns the first commit" },
+  key: { value: "key", help: "commit idempotency key or query pagination column" },
   "json-body": { value: "json", help: "tool arguments as a JSON object, or - for stdin" },
   yes: { help: "confirm a delete, revoke, revert or purge" },
   root: { value: "dir", help: "vault to read (preview, import)" },
@@ -2090,10 +2091,10 @@ var commands = {
   query: {
     args: '<circle> "<sql>"',
     max: 2,
-    flags: ["limit", "all"],
+    flags: ["limit", "all", "key"],
     summary: "Read one SELECT (sql - reads stdin)",
     example: 'ctx query research "SELECT id, title FROM notes ORDER BY id" --limit 50',
-    notes: "Put -- before SQL that starts with a dash. The hub caps a result at 500 rows and 32 KiB."
+    notes: "Put -- before SQL that starts with a dash. The hub caps a result at 500 rows and 32 KiB. Use --all --key id to page by a unique non-null string or number in ascending order. A warning reports head changes."
   },
   commit: {
     args: '<circle> (--file <path> | --sql "<sql>" | -) --expected-head <head>',
@@ -2110,6 +2111,15 @@ var commands = {
     flags: ["limit"],
     summary: "List commits, newest first",
     example: "ctx history research --limit 5"
+  },
+  revert: {
+    args: "<circle> <commit_id>",
+    max: 2,
+    flags: ["agent"],
+    bareHelp: true,
+    summary: "Reverse one commit in a new audited commit",
+    example: "ctx revert research <commit_id> --agent editor",
+    notes: "Inspect the diff first. This writes immediately."
   },
   doctor: {
     args: "",
@@ -2164,7 +2174,7 @@ var rootHelp = () => [
   "Usage: ctx <command> [flags]",
   "",
   "Core:",
-  ...rows(["discover", "query", "commit", "history", "doctor"]),
+  ...rows(["discover", "query", "commit", "history", "revert", "doctor"]),
   "",
   "More:",
   ...rows(["sync", "mcp", "call", "update", "version"]),
@@ -2482,23 +2492,66 @@ async function discover() {
     ...end < first.tables_total && page.length ? { truncated: true, next_cursor: end } : {}
   });
 }
+async function queryAll(circle, sql, key) {
+  if (!has("all") || has("limit")) throw usage("Use --key with --all and omit --limit");
+  if (!/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(key)) throw usage("--key must be a single column name");
+  const hub2 = connect2();
+  const source = sql.trim().replace(/;$/, "");
+  const column = `"${key}"`;
+  const head = async () => (await hub2.call("discover", { circle, detail: "summary", tables: [] })).circles[0]?.head;
+  const start = await head();
+  const rows2 = [];
+  const seen = /* @__PURE__ */ new Set();
+  let cursor;
+  const fail = (message) => new CliError("failed", message, "ctx help query", { code: "pagination_failed" });
+  for (let page = 0; page < 1e4; page++) {
+    const where = cursor === void 0 ? "" : ` WHERE ${column} > $1`;
+    const result = await hub2.call("query", {
+      circle,
+      sql: `SELECT * FROM (
+${source}
+) AS _sc_q${where} ORDER BY ${column} ASC NULLS FIRST`,
+      ...cursor === void 0 ? {} : { params: [cursor] }
+    });
+    if (!result.rows.length && result.truncated) throw fail("Truncated page returned no cursor");
+    for (const row of result.rows) {
+      const value = row[key];
+      if (typeof value !== "string" && typeof value !== "number")
+        throw fail("--key must select a non-null string or number on every row");
+      if (seen.has(value) || typeof value === "number" && typeof cursor === "number" && value <= cursor)
+        throw fail("Pagination key did not advance. Use a unique key");
+      if (Object.values(row).some((v) => v && typeof v === "object" && "$truncated_bytes" in v))
+        throw fail("A cell was truncated. Select smaller columns or use circle export");
+      seen.add(value);
+      cursor = value;
+      rows2.push(row);
+    }
+    if (!result.truncated) {
+      const end = await head();
+      const warning = start === void 0 || end === void 0 ? "Could not verify circle head during pagination" : start !== end ? `Circle head moved from ${start} to ${end} during pagination. Rows may be inconsistent` : void 0;
+      return show("rows", { ...warning ? { warning } : {}, rows: rows2 });
+    }
+  }
+  throw fail("Pagination exceeded 10000 pages. Narrow the query");
+}
 async function query() {
   const circle = required(0, "<circle>");
   let sql = required(1, '"<sql>"');
   if (sql === "-") sql = await input("-", "sql");
   if (!sql.trim()) throw usage("The SQL is empty");
   integer("limit", 1, HUB_ROWS, DEFAULT_ROWS);
+  if (has("key")) return queryAll(circle, sql, options.values.key);
   const { rows: rows2, truncated, truncated_by, matched_at_least } = await connect2().call("query", { circle, sql });
   const page = pageOf(rows2);
   const cut = page.length < rows2.length;
   show("rows", {
-    rows: page,
     ...cut || truncated ? {
       truncated: true,
       truncated_by: cut ? page.length === integer("limit", 1, HUB_ROWS, DEFAULT_ROWS) ? "limit" : "default 4 KB" : truncated_by,
       returned: page.length,
       matched_at_least: matched_at_least ?? rows2.length
-    } : {}
+    } : {},
+    rows: page
   });
 }
 async function commit() {
@@ -2535,6 +2588,12 @@ async function commit() {
     ...has("dry-run") ? { dry_run: true } : {}
   });
   print(compact({ ...result, truncated: result.truncated || void 0 }));
+}
+async function revert() {
+  const circle = required(0, "<circle>");
+  const commit_id = required(1, "<commit_id>");
+  const agent_label = options.values.agent;
+  print(await connect2().call("history", { circle, action: "revert", commit_id, agent_label }));
 }
 async function history() {
   const circle = required(0, "<circle>");
@@ -2697,6 +2756,7 @@ var run = {
   query,
   commit,
   history,
+  revert,
   doctor,
   sync,
   mcp,

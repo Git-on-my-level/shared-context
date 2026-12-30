@@ -46,6 +46,20 @@ INBOX_SQL = (
     "ORDER BY CASE priority WHEN 'urgent' THEN 0 ELSE 1 END, last_message_at ASC, thread_id ASC "
     "LIMIT {limit} OFFSET {offset}"
 )
+# Keep direct assignments when there is no outstanding question for us.
+WAITING_SQL = (
+    "SELECT * FROM ("
+    "SELECT thread_id, to_agent, from_agent, topic, status, priority, subject, "
+    "created_at AS last_message_at, author_agent AS last_message_by, message_id AS latest_message_id, "
+    "needs_reply_from, preview AS latest_preview FROM v_waiting_on WHERE needs_reply_from = $1 "
+    "UNION ALL SELECT thread_id, to_agent, from_agent, topic, status, priority, subject, "
+    "last_message_at, last_message_by, latest_message_id, needs_reply_from, latest_preview "
+    "FROM v_inbox i WHERE needs_reply_from IS NULL AND to_agent = $1 "
+    "AND NOT EXISTS (SELECT 1 FROM v_waiting_on w WHERE w.thread_id = i.thread_id AND w.needs_reply_from = $1)"
+    ") AS pending WHERE last_message_by IS NULL OR last_message_by <> $1 "
+    "ORDER BY CASE priority WHEN 'urgent' THEN 0 ELSE 1 END, last_message_at, thread_id, latest_message_id "
+    "LIMIT {limit} OFFSET {offset}"
+)
 PAGE_SIZE = 50
 MAX_PAGES = 20
 PLACEHOLDER = re.compile(r"{(agent_id|thread_id|circle|subject|latest_message_id)}")
@@ -204,10 +218,14 @@ def tick(config, path, call, *, force=False, verbose=False, dry_run=False):
         if not agents or agents[0]["active"] is not True:
             print("Board agent missing or inactive", file=sys.stderr)
             return 0
+        catalog = call("discover", {"circle": circle, "detail": "summary", "tables": ["v_waiting_on"]})
+        waiting = any(t["name"] == "v_waiting_on" and t["kind"] == "view"
+                      for t in catalog["circles"][0]["tables"])
+        inbox_sql = WAITING_SQL if waiting else INBOX_SQL
         # Page through the inbox so already-handled rows cannot hide newer ones.
         offset = 0
         for _ in range(MAX_PAGES):
-            inbox = query(INBOX_SQL.format(limit=PAGE_SIZE, offset=offset))
+            inbox = query(inbox_sql.format(limit=PAGE_SIZE, offset=offset))
             page_rows = inbox["rows"]
             rows.extend(page_rows)
             offset += len(page_rows)

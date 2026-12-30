@@ -13,7 +13,7 @@ test('all four templates use guarded DDL and the same files table', async () => 
   assert.deepEqual(templates.knowledge.tables, ['files', 'items', 'decisions']);
   assert.deepEqual(templates.knowledge.views, ['v_active_items', 'v_stale_queue']);
   assert.deepEqual(templates['message-board'].tables, ['files', 'agents', 'threads', 'messages']);
-  assert.deepEqual(templates['message-board'].views, ['v_inbox', 'v_overdue']);
+  assert.deepEqual(templates['message-board'].views, ['v_inbox', 'v_overdue', 'v_waiting_on']);
   assert.deepEqual(templates.ledger.tables, ['files', 'entries', 'entry_events']);
   assert.deepEqual(templates.ledger.views, ['v_active_entries']);
   assert.match(templates.knowledge.description, /review_by/);
@@ -93,6 +93,19 @@ async function exerciseTemplates(f: ReturnType<typeof appFixture>) {
       assert.deepEqual(await query('SELECT thread_id,latest_message_id,needs_reply_from,latest_preview FROM v_inbox'),
         [{ thread_id: 'live', latest_message_id: 'latest', needs_reply_from: 'b', latest_preview: 'x'.repeat(280) }]);
       assert.deepEqual(await query('SELECT thread_id FROM v_overdue'), [{ thread_id: 'expired' }]);
+      await commit(`UPDATE threads SET status='answered' WHERE thread_id <> 'closed';
+        INSERT INTO messages (message_id,thread_id,author_agent,kind,body,needs_reply_from,created_at) VALUES
+        ('ask','live','a','question','Earlier','c','2001-01-01'),
+        ('aside','live','b','note','Unrelated',NULL,'2001-01-01'),
+        ('late','expired','a','question','Expired','b','2001-01-01'),
+        ('done','closed','a','question','Closed','b','2001-01-01')`);
+      assert.deepEqual(await query('SELECT thread_id FROM v_inbox'), [{ thread_id: 'live' }]);
+      assert.deepEqual(await query('SELECT thread_id FROM v_overdue'), [{ thread_id: 'expired' }]);
+      const waiting = () => query('SELECT message_id FROM v_waiting_on ORDER BY message_id');
+      assert.deepEqual(await waiting(), [{ message_id: 'ask' }, { message_id: 'latest' }]);
+      await commit(`INSERT INTO messages (message_id,thread_id,author_agent,kind,body,created_at) VALUES
+        ('reply','live','c','answer','Yes','2001-01-01'), ('new','live','b','answer','No','2999-01-01')`);
+      assert.deepEqual(await waiting(), []);
     }
     if (name === 'ledger') {
       await commit("INSERT INTO entries (slug,kind,title,body) VALUES ('old','rule','Old','A')");
@@ -332,13 +345,14 @@ test('documented board upgrade installs reversible triggers under the shared exe
       { label: 'Writer', scopes: ['read', 'write'], allowed_circle_ids: [circle.id] }, 201);
     const commit = (sql: string) => f.call(token, 'commit', { sql, message: 'Board upgrade' });
     const prior = templates['message-board'].statements.slice(1)
-      .filter(sql => !sql.startsWith('CREATE TRIGGER'))
+      .filter(sql => !sql.startsWith('CREATE TRIGGER') && !sql.startsWith('CREATE VIEW v_waiting_on'))
       .map(sql => sql.replace(/    (token_ids|handoff_to|written_by) .*\n/g, '')
-        .replace(", 'in_progress', 'waiting'", ''));
+        .replace("status <> 'closed'", "status IN ('open', 'waiting_requester')"));
     await commit(prior.join(';'));
     const upgrade = readFileSync('README.md', 'utf8').split('### Upgrade an existing message-board circle')[1]
-      .split('```sql')[1].split('```')[0];
-    await commit(upgrade);
+      .split('```sql').slice(1, 3).map(block => block.split('```')[0]);
+    for (const sql of upgrade) await commit(sql);
+    assert.deepEqual((await f.call(token, 'query', { sql: 'SELECT * FROM v_waiting_on' })).rows, []);
     const insert = "INSERT INTO messages (message_id,thread_id,author_agent,kind,body,written_by) VALUES ('m','t','unknown','status','text','fake')";
     await commit(insert);
     const { rows } = await f.call(token, 'query', { sql: "SELECT written_by=current_setting('ctx.actor') AS stamped FROM messages" });
