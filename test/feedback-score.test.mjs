@@ -28,3 +28,8 @@ test('rejects partial snapshots and unreadable quota', () => {
   const quota = { size_bytes: 10, limit_bytes: 20 };
   expect(score([], at, [], quota).quota).toEqual(quota);
 });
+
+test('matches a UTC receipt to the equivalent Postgres timestamp', () => {
+  const postgres = { ...closed, logged_at: '2026-12-28T00:00:00+00:00' };
+  expect(score([postgres], at, [receipt]).open_count).toBe(0);
+});

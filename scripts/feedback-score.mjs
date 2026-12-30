@@ -26,7 +26,7 @@ export function score(rows, asOf, receipts = [], quota = undefined) {
     const logged = timestamp(row.logged_at);
     if (logged > now || row.id == null || seen.has(row.id)) throw Error('Invalid feedback snapshot');
     seen.add(row.id);
-    if (row.status === 'closed' && receipts.some(r => r.id === row.id && r.logged_at === row.logged_at
+    if (row.status === 'closed' && receipts.some(r => r.id === row.id && timestamp(r.logged_at) === logged
         && passed(r.regression_test) && passed(r.live_check))) continue;
     open++;
     oldest = oldest === null ? logged : Math.min(oldest, logged);
