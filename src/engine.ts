@@ -427,11 +427,19 @@ export async function diff(q: Query, c: Circle, id: string, provenance: Record<s
   const commit = found(
     (await q<Record<string, unknown> & { truncated: boolean; head: number | string }>(
       `SELECT seq AS head,${summary.replace('tables_touched', boundedColumn('to_json(tables_touched)') + ' AS tables_touched')},
-        ${boundedColumn('to_json(sql_text)')} AS sql_text
+        ${boundedColumn('to_json(sql_text)')} AS sql_text,
+        ${boundedColumn('to_json(schema_changes)')} AS schema_changes
        FROM commits WHERE circle_id=$1 AND id=$2`,
       [c.id, id],
     ))[0],
   );
+  // Expose actions, never internal undo SQL, object IDs or hidden schema names.
+  const metadata = commit.schema_changes as SchemaMetadata | null;
+  if (metadata && !isMarker(metadata)) {
+    commit.schema_changes = metadata.operations.map(({ table, action, undo, at }) => ({
+      table, action, at, ...('name' in undo && { name: undo.name }), ...('column' in undo && { column: undo.column }),
+    }));
+  } else if (!metadata) delete commit.schema_changes;
   const images = ['pk', 'before_diff', 'after_diff'] as const;
   const changes = await q<DiffChange>(
     `WITH bounded_diff AS (SELECT id,table_name,op,${images.map((key) =>
@@ -444,7 +452,7 @@ export async function diff(q: Query, c: Circle, id: string, provenance: Record<s
     [c.id, id],
   );
   const result = { ...provenance, commit: revertability({ ...commit, head: Number(commit.head) }), changes: [] as Record<string, unknown>[],
-    truncated: commit.truncated || isMarker(commit.sql_text) || isMarker(commit.tables_touched) };
+    truncated: commit.truncated || isMarker(commit.schema_changes) || isMarker(commit.sql_text) || isMarker(commit.tables_touched) };
   let remaining = byteBudget - jsonBytes({ ...result, truncated: false });
   for (const { payload } of changes) {
     if (!payload) {
@@ -487,7 +495,7 @@ type Statement = {
   ddl?: boolean;
   params?: unknown[];
   revertPk?: string;
-  replayUpdate?: boolean;
+  replayMutation?: boolean;
   refactor?: SchemaChange['undo'];
   createView?: { select: string; ifNotExists: boolean };
   index?: number;
@@ -533,7 +541,7 @@ function inverse(d: Delta): Statement {
   return {
     table: d.table_name,
     params,
-    replayUpdate: d.op === 'UPDATE',
+    replayMutation: true,
     revertPk: d.pk,
     sql: `${undo}
     WHERE to_jsonb(t.*) @> $${start}::jsonb AND NOT EXISTS (
@@ -574,9 +582,13 @@ async function revertPlan(q: Query, c: Circle, target: string, p: Principal, acc
   const statements: Statement[] = [];
   let undone = 0;
   for (const change of [...operations].reverse()) {
+    const stmt: Statement = { table: change.table, refactor: change.undo, ddl: true, instrument: true,
+      sql: 'ALTER TABLE ' + quote(change.table) + ' /* schema revert */' };
+    // Relax newly added constraints before restoring legacy rows that may violate a NOT VALID check or FK.
+    const relaxFirst = change.undo.kind === 'drop_constraint' || change.undo.kind === 'drop_not_null';
+    if (relaxFirst) statements.push(stmt);
     while (changes.length - undone > change.at) statements.push(inverse(changes[undone++]));
-    statements.push({ table: change.table, refactor: change.undo, ddl: true, instrument: true,
-      sql: 'ALTER TABLE ' + quote(change.table) + ' /* schema revert */' });
+    if (!relaxFirst) statements.push(stmt);
   }
   statements.push(...changes.slice(undone).map(inverse));
   return {
@@ -754,7 +766,7 @@ const gateSql = `SELECT c.head_commit_id,c.allow_agent_ddl,c.archived_at,coalesc
 type PreviewStatement = { statement: number; row_count: number };
 type PreviewSchema = { statement: number; table: string };
 type PreviewResult = {
-  dry_run: true; head: number; statements: PreviewStatement[]; schema_changes: PreviewSchema[];
+  dry_run: true; head: number; warning?: string; statements: PreviewStatement[]; schema_changes: PreviewSchema[];
 } & ({ would_commit: true } | { would_commit: false; skipped: true });
 // Escape the transaction so the database rolls back even on successful validation.
 export class CommitPreview extends Error {
@@ -808,6 +820,7 @@ export async function write(
   p: Principal,
   input: z.infer<typeof commit> | string,
   attribution = '',
+  irreversibleGuard: IrreversibleCommitGuard = 'warn',
 ): Promise<Written | Skipped> {
   const expected = typeof input === 'string' ? undefined : input.expected_head;
   const dryRun = typeof input !== 'string' && input.dry_run === true;
@@ -862,11 +875,14 @@ export async function write(
     attribution,
   });
   const { schema, executeAs } = await beginExecution(q, c, p, id);
-  const circleAdmin = (access.role === 'owner' || access.admin) && (!p.agent || p.agent.scopes.includes('admin'));
+  const isAdmin = (state: Gate) => (state.role === 'owner' || state.admin) && (!p.agent || p.agent.scopes.includes('admin'));
+  const circleAdmin = isAdmin(access);
+  const allowProtected = !reverting && input.allow_protected === true;
   await q(
     "SELECT set_config('app.circle_admin',$1,true),set_config('app.replaying',$2,true),set_config('app.replay_table','',true)" +
+      ",set_config('app.allow_protected',$3,true),set_config('app.commit_destructive','no',true)" +
       (reverting ? ",set_config('app.refresh_keys','[]',true)" : ''),
-    [circleAdmin ? 'yes' : 'no', reverting ? 'yes' : 'no'],
+    [circleAdmin ? 'yes' : 'no', reverting ? 'yes' : 'no', allowProtected ? 'yes' : 'no'],
   );
   const schemaChanges: SchemaMetadata = { operations: [], other_ddl: statements.some(s => s.ddl && !s.refactor) };
   if (!reverting && statements.some(s => s.refactor) && !dryRun) await purgeExpiredTrash(q, c);
@@ -893,7 +909,7 @@ export async function write(
         const [{ row_changes_count }] = await q<{ row_changes_count: number }>(
           'SELECT row_changes_count FROM commits WHERE id=$1', [id],
         );
-        schemaChanges.operations.push({ ...change, at: Number(row_changes_count) });
+        schemaChanges.operations.push({ ...change, action: s.refactor.kind, at: Number(row_changes_count) });
       } else if (s.createView) {
         await executeAs(undefined);
         // PostgreSQL has no CREATE VIEW IF NOT EXISTS. The circle's schema lock serializes this check.
@@ -918,12 +934,12 @@ export async function write(
       } else {
         const pk = s.revertPk;
         await executeAs(!s.ddl && pk === undefined ? 'visible' : 'raw');
-        if (s.replayUpdate) await q("SELECT set_config('app.replay_table',$1,true)", [s.table]);
+        if (s.replayMutation) await q("SELECT set_config('app.replay_table',$1,true)", [s.table]);
         const rows = await q(s.sql, s.params, dryRun ? (n) => { count = n; } : undefined).catch((error) => {
           if (pk !== undefined && error?.code === '23505') throw revertConflict(s.table, pk);
           throw error;
         });
-        if (s.replayUpdate) await q("SELECT set_config('app.replay_table',$1,true)", ['']);
+        if (s.replayMutation) await q("SELECT set_config('app.replay_table',$1,true)", ['']);
         if (pk !== undefined && rows.length !== 1) throw revertConflict(s.table, pk);
       }
       if (s.instrument) {
@@ -961,6 +977,7 @@ export async function write(
     for (const { table_name, column_name, keys } of groups) {
       const fk = quote(column_name);
       const child = schema + '.' + quote(table_name);
+      await q("SELECT set_config('app.refreshing_latest','yes',true)");
       await executeAs('raw');
       // A no-op UPDATE fires the same sync logic without adding an audit delta.
       await q(`UPDATE ${child} SET ${fk}=${fk} WHERE ctid IN (
@@ -968,6 +985,7 @@ export async function write(
         FROM jsonb_populate_recordset(NULL::${child},$1::jsonb) k)`,
         [JSON.stringify(keys.map(key => ({ [column_name]: key })))]);
       await executeAs(undefined);
+      await q("SELECT set_config('app.refreshing_latest','no',true)");
     }
   }
   if (schemaChanges.operations.length)
@@ -978,13 +996,24 @@ export async function write(
   const current = await gate(q, c, p, expected, ddl, reverting);
   const { head, head_commit_id } = current;
   if (revert) checkRevertAuthor(revert.author, p, current);
+  if (circleAdmin && (allowProtected || statements.some(s => s.refactor?.kind === 'drop_trigger')))
+    check(isAdmin(current), 403, 'Admin access changed during this commit');
   let skipped = false;
-  if (!revert && (!ddl || schemaBefore !== null)) {
-    const [{ row_changes_count }] = await q<{ row_changes_count: number }>(
-      'SELECT row_changes_count FROM commits WHERE id=$1',
-      [id],
-    );
-    skipped = Number(row_changes_count) === 0 && (!ddl || schemaBefore === await schemaFingerprint(q, c.schema_name));
+  let warning: string | undefined;
+  if (!reverting) {
+    const [{ row_changes_count, truncated, destructive }] = await q<{
+      row_changes_count: number; truncated: boolean; destructive: string;
+    }>("SELECT row_changes_count,truncated,current_setting('app.commit_destructive',true) AS destructive FROM commits WHERE id=$1", [id]);
+    if (truncated && destructive === 'yes' && !input.allow_irreversible) {
+      const reason = `${row_changes_count} row changes including updates or deletes exceeded the 500-row audit capture limit. This commit cannot be reverted.`;
+      if (irreversibleGuard === 'enforce')
+        throw new Problem(409, reason + ' Split the batch or pass allow_irreversible: true.', {
+          code: 'irreversible_commit', row_changes_count, capture_limit: 500,
+        });
+      warning = reason + ' Enforcement will soon require allow_irreversible: true.';
+    }
+    skipped = Number(row_changes_count) === 0 &&
+      (!ddl || (schemaBefore !== null && schemaBefore === await schemaFingerprint(q, c.schema_name)));
   }
   if (skipped) {
     await q('DELETE FROM commits WHERE id=$1', [id]);
@@ -995,12 +1024,13 @@ export async function write(
     // Surface deferred constraints just as COMMIT would, while the head and user rows are still locked.
     await q('SET CONSTRAINTS ALL IMMEDIATE');
     throw new CommitPreview({
-      dry_run: true, head, statements: preview,
+      dry_run: true, head, statements: preview, ...(warning && { warning }),
       ...(skipped ? { would_commit: false, skipped: true } : { would_commit: true }),
       schema_changes: skipped ? [] : statements.flatMap((s, statement) => s.ddl ? [{ statement, table: s.table }] : []),
     });
   }
   if (!out) return { skipped: true, commit_id: null, head, head_commit_id, returning };
+  if (warning) out.warning = warning;
   // returning is only present when a statement used RETURNING, so older callers see the same shape.
   if (returning.length) out.returning = returning;
   if (revert?.schema) {
@@ -1016,6 +1046,8 @@ async function schemaFingerprint(q: Query, schema: string) {
       obj_description(c.oid,'pg_class'),
       (SELECT jsonb_agg(pg_get_triggerdef(t.oid) ORDER BY t.tgname) FROM pg_trigger t
        WHERE t.tgrelid=c.oid AND NOT t.tgisinternal),
+      (SELECT jsonb_agg(jsonb_build_array(k.conname,k.convalidated,pg_get_constraintdef(k.oid)) ORDER BY k.conname)
+       FROM pg_constraint k WHERE k.conrelid=c.oid),
       CASE WHEN c.relkind='v' THEN pg_get_viewdef(c.oid) END,
       (SELECT jsonb_agg(jsonb_build_array(a.attname,a.atttypid,a.atttypmod,a.attnotnull,
         col_description(c.oid,a.attnum),pg_get_expr(d.adbin,d.adrelid)) ORDER BY a.attnum)
@@ -1080,7 +1112,7 @@ async function advanceHead(q: Query, circleId: string, id: string, head_commit_i
     history_bytes=history_bytes+current_setting('app.history_delta')::bigint WHERE id=$2`, [id, circleId]);
   await q("SELECT set_config('app.history_delta','',true)");
   recordHead(q, circleId, { head: Number(done.head), head_commit_id: id, tables_touched: done.tables_touched });
-  return revertability({ ...done, head: Number(done.head) });
+  return { ...done, head: Number(done.head), ...(done.truncated && { revertable: false as const }) };
 }
 
 // Call in circle ID order when recording an operation in multiple circles.

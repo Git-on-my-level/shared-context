@@ -154,7 +154,50 @@ export type Refactor =
   | { kind: 'rename_column'; column: string; to: string }
   | { kind: 'drop_column'; column: string; ifExists: boolean }
   | { kind: 'drop_not_null'; column: string }
+  | { kind: 'set_not_null'; column: string }
+  | { kind: 'add_constraint'; name: string; definition: string }
+  | { kind: 'drop_constraint'; name: string; ifExists: boolean }
+  | { kind: 'validate_constraint'; name: string }
   | { kind: 'replace_view'; select: string };
+
+// Accept one complete constraint clause. The normal token, function and
+// identifier checks below still apply to every part of the definition.
+function constraintDefinition(parts: string[]) {
+  const words = parts.map(p => p.toLowerCase());
+  const invalid = 'Expected CHECK (expression), UNIQUE (columns) or FOREIGN KEY (columns) REFERENCES table (columns)';
+  const notValid = words.slice(-2).join(' ') === 'not valid';
+  const end = words.length - (notValid ? 2 : 0);
+  const columnList = (start: number) => {
+    check(words[start] === '(', 400, invalid);
+    let i = start + 1;
+    while (true) {
+      check(ident.test(words[i]?.replaceAll('"', '') ?? ''), 400, invalid);
+      if (words[++i] === ')') return i + 1;
+      check(words[i++] === ',', 400, invalid);
+    }
+  };
+  if (words[0] === 'check') {
+    check(words[1] === '(' && end > 3 && words[end - 1] === ')', 400, invalid);
+    let depth = 1;
+    for (let i = 2; i < end - 1; i++) {
+      const word = words[i];
+      if (word === '(') depth++;
+      if (word === ')') depth--;
+      check(depth > 0 && !(depth === 1 && word === ',') &&
+        !['.', 'select', 'with', 'values', 'table', 'references', 'exists', 'union'].includes(word) &&
+        !word.startsWith('$'), 400, 'Invalid CHECK expression');
+    }
+    check(depth === 1, 400, 'Invalid CHECK expression');
+  } else if (words[0] === 'unique') {
+    check(!notValid && columnList(1) === end, 400, invalid);
+  } else {
+    check(words[0] === 'foreign' && words[1] === 'key', 400, invalid);
+    const ref = columnList(2);
+    check(words[ref] === 'references' && isAllowedRelationName(words[ref + 1]?.replaceAll('"', '') ?? '') &&
+      columnList(ref + 2) === end, 400, invalid + ' without referential actions');
+  }
+  return parts.join(' ');
+}
 
 function refactorCommand(parts: string[], w: string[]): { target: number; refactor: Refactor; drops?: number[] } | undefined {
   const tokens = parts.map(x => x.toLowerCase());
@@ -183,6 +226,18 @@ function refactorCommand(parts: string[], w: string[]): { target: number; refact
   }
   if (begins('alter column', 3) && named(5) && begins('drop not null', 6) && w.length === 9)
     return { target, refactor: { kind: 'drop_not_null', column: name(5) }, drops: [6] };
+  if (begins('alter column', 3) && named(5) && begins('set not null', 6) && w.length === 9)
+    return { target, refactor: { kind: 'set_not_null', column: name(5) } };
+  if (begins('add constraint', 3) && named(5))
+    return { target, refactor: { kind: 'add_constraint', name: name(5), definition: constraintDefinition(parts.slice(6)) } };
+  if (begins('validate constraint', 3) && named(5) && w.length === 6)
+    return { target, refactor: { kind: 'validate_constraint', name: name(5) } };
+  if (begins('drop constraint', 3)) {
+    const ifExists = begins('if exists', 5);
+    const index = ifExists ? 7 : 5;
+    if (named(index) && w.length === index + 1)
+      return { target, refactor: { kind: 'drop_constraint', name: name(index), ifExists }, drops: [3] };
+  }
 }
 
 const triggerForms = {
@@ -190,6 +245,7 @@ const triggerForms = {
   sc_tpl_handoff: { events: 'after insert', count: 7 },
   sc_tpl_stamp_actor: { events: 'before insert or update', count: 5 },
   sc_tpl_guard_binding: { events: 'before insert or update or delete', count: 2 },
+  sc_tpl_protect: { events: 'before update or delete', count: null },
 };
 
 export function catalogTrigger(sql: string) {
@@ -222,10 +278,15 @@ function guardTrigger(parts: string[], catalog = false) {
       words.slice(on + 2, on + 7).join(' ') === 'for each row execute function' &&
       words[on + 8] === '(' && words.at(-1) === ')', 400, 'CREATE TRIGGER is not supported for this function or event list');
     const literals = parts.slice(on + 9, -1);
-    check(literals.length === form.count * 2 - 1 && literals.every((word, i) =>
-      i % 2 ? word === ',' : /^'[a-zA-Z_][a-zA-Z0-9_]{0,62}'$/.test(word) &&
-        (fn === 'sc_tpl_handoff' && i === 8 || valid(word.slice(1, -1)))),
-    400, 'Invalid trigger arguments');
+    const count = literals.length ? (literals.length + 1) / 2 : 0;
+    check(Number.isInteger(count) && (form.count === null ? count <= 20 : count === form.count) &&
+      literals.every((word, i) => {
+        if (i % 2) return word === ',';
+        if (!/^'[a-zA-Z_][a-zA-Z0-9_]{0,62}'$/.test(word)) return false;
+        const arg = word.slice(1, -1);
+        if (fn === 'sc_tpl_protect') return !isTrashName(arg);
+        return (fn === 'sc_tpl_handoff' && i === 8) || valid(arg);
+      }), 400, 'Invalid trigger arguments');
     const args = literals.filter((_, i) => i % 2 === 0).map(word => word.slice(1, -1));
     refactor = { kind: 'create_trigger', trigger: { name, fn, args, events: form.events } };
   }
@@ -339,6 +400,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
               (name === 'update' && prev === 'do') ||
               (name === 'set' && prev === 'update'))) ||
           (command?.refactor.kind === 'drop_not_null' && i === 3) ||
+          (command?.refactor.kind === 'set_not_null' && (i === 3 || i === 6)) ||
           (head === 'update' && name === 'set') ||
           // Row-lock clause of a nested SELECT (FOR UPDATE / FOR NO KEY UPDATE [SKIP LOCKED]),
           // so concurrent writers can claim different rows inside one commit.

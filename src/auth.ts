@@ -43,6 +43,7 @@ export interface Env extends StorageConfig, EmailEnv {
   HYPERDRIVE?: { connectionString: string };
   DB_PROVIDER?: string;
   MAINTENANCE_FREEZE?: string;
+  IRREVERSIBLE_COMMIT_GUARD?: IrreversibleCommitGuard;
   CACHE_EPOCH?: string;
   CF_VERSION_METADATA?: { id: string; tag?: string; timestamp?: string };
 }

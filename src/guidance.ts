@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-30.2',
+    date: '2026-12-30',
+    title: 'Reversible constraints and protected writes',
+    summary: 'Add, validate or drop constraints and set NOT NULL with history undo. sc_tpl_protect guards columns or whole tables. Admin overrides require allow_protected. Destructive batches over 500 changes warn before allow_irreversible becomes required.',
+  },
+  {
     version: '2026-12-30.1',
     date: '2026-12-30',
     title: 'Paged exports and queries, review deadlines and board replies',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-28',
     title: 'Immutable authorship and protected bindings',
     summary: 'Guarded inserts stamp the gateway actor. Updates preserve the stamp and claimed author. Only admins can edit bindings or drop guarded triggers. Writers can register their own token on a new directory row.',
-  },
-  {
-    version: '2026-12-28.6',
-    date: '2026-12-28',
-    title: 'Actor stamps and guarded row triggers',
-    summary: 'Read ctx.actor and ctx.actor_label in SQL. Guarded triggers stamp inserts, check token bindings, apply handoffs and sync latest child values. New message boards use all three.',
   },
 ] as const;
 

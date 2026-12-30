@@ -233,6 +233,7 @@ export function local(legacy = false) {
     });
   }
   sql.function('audit', (name, op, pk, before, after) => {
+    if (op === 'UPDATE' || op === 'DELETE') settings.set('app.commit_destructive', 'yes');
     if (op === 'UPDATE') {
       const a = JSON.parse(String(before)),
         b = JSON.parse(String(after));
@@ -324,6 +325,13 @@ export function local(legacy = false) {
         WHERE current_setting('app.replay_table',true) IS NOT '${table}' AND
           (new."${a[1]}" IS NOT old."${a[1]}" OR (new."${a[0]}" IS NOT old."${a[0]}"
           AND NOT sc_is_stamping()))`);
+    } else if (fn === 'sc_tpl_protect') {
+      const denied = `(current_setting('app.replaying',true) IS NOT 'yes' OR current_setting('app.replay_table',true) IS NOT '${table}')
+        AND (current_setting('app.circle_admin',true) IS NOT 'yes' OR current_setting('app.allow_protected',true) IS NOT 'yes')`;
+      const changed = a.map(col => `new."${col}" IS NOT old."${col}"`).join(' OR ') || '1';
+      const refuse = `SELECT RAISE(ABORT,'${a.length ? 'Protected columns ' + a.join(', ') : 'Append-only table'}. Circle admins can pass allow_protected: true') WHERE ${denied}`;
+      install('UPDATE', `${refuse} AND (${changed})`);
+      install('DELETE', refuse);
     } else if (fn === 'sc_tpl_guard_binding') {
       const writer = "current_setting('app.circle_admin') IS NOT 'yes'";
       install('INSERT', `SELECT RAISE(ABORT,'Only admins can bind other tokens')
@@ -432,7 +440,7 @@ export function local(legacy = false) {
       });
     }
     if (s.includes('to_json(sql_text)')) {
-      s = s.replace(/CASE WHEN octet_length\(to_json\((sql_text|tables_touched)\)[\s\S]*?END AS \1/g, '$1');
+      s = s.replace(/CASE WHEN octet_length\(to_json\((sql_text|tables_touched|schema_changes)\)[\s\S]*?END AS \1/g, '$1');
     }
     if (s.startsWith('SELECT 1 FROM pg_class c JOIN pg_namespace')) {
       const targetSchema = String(params[0]);
@@ -488,6 +496,7 @@ export function local(legacy = false) {
     if (s.startsWith('SELECT set_config')) {
       for (const [, name, position] of s.matchAll(/set_config\('([\w.]+)',\$(\d+)/g))
         settings.set(name, String(params[Number(position) - 1]));
+      if (s.includes("set_config('app.commit_destructive','no'")) settings.set('app.commit_destructive', 'no');
       if (s.includes('commit_id')) [cid, revision] = [settings.get('app.circle_id')!, settings.get('app.commit_id')!];
       return [];
     }

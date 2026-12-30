@@ -9,11 +9,15 @@ type Undo =
   | (Refactor & { relationId?: string; columnId?: number; restoreGuard?: string })
   | { kind: 'drop_trigger'; name: string; ifExists: false; relationId: string; expected: Trigger; createdGuard?: string }
   | { kind: 'restore_trash'; id: string }
-  | { kind: 'set_not_null'; column: string; relationId: string; columnId: number }
+  | { kind: 'add_constraint'; name: string; definition: string; validated: boolean; relationId: string }
+  | { kind: 'drop_constraint'; name: string; ifExists: false; expected: Constraint; relationId: string }
+  | { kind: 'validate_constraint'; name: string; expected: Constraint; relationId: string }
+  | { kind: 'unvalidate_constraint'; name: string; prior: Constraint; expected: Constraint; relationId: string }
   | { kind: 'restore_view'; expected: View | null; prior: View | null };
 
+type Constraint = { type: string; definition: string; validated: boolean };
 type View = { definition: string; comment: string | null };
-export type SchemaChange = { table: string; undo: Undo; at: number };
+export type SchemaChange = { table: string; undo: Undo; at: number; action?: Undo['kind'] };
 type Run = (sql: string) => Promise<void>;
 type Relation = { id: string; kind: string; definition: string | null; comment: string | null };
 type Column = { id: number; name: string; not_null: boolean };
@@ -252,7 +256,10 @@ async function templateTriggers(q: Query, schema: string) {
      WHERE n.nspname=$1 AND f.pronamespace='public'::regnamespace AND left(f.proname,7)='sc_tpl_'`, [schema],
   );
   return rows.filter(row => !isTrashName(row.table_name)).map(({ table_name, definition, insert_only }) => {
-    const sql = definition.replace(/"([a-z_][a-z0-9_]*)"/g, '$1').replace('INSERT OR DELETE OR UPDATE', 'INSERT OR UPDATE OR DELETE').replace(' ON ' + schema + '.', ' ON ').replace(' FUNCTION public.', ' FUNCTION ');
+    const sql = definition.replace(/"([a-z_][a-z0-9_]*)"/g, '$1')
+      .replace('INSERT OR DELETE OR UPDATE', 'INSERT OR UPDATE OR DELETE')
+      .replace('BEFORE DELETE OR UPDATE', 'BEFORE UPDATE OR DELETE')
+      .replace(' ON ' + schema + '.', ' ON ').replace(' FUNCTION public.', ' FUNCTION ');
     const op = catalogTrigger(sql);
     check(op?.kind === 'create_trigger', 409, 'Unexpected template trigger definition');
     // The SQL guard normalizes legacy input. Keep the actual catalog events for repair.
@@ -264,7 +271,7 @@ async function templateTriggers(q: Query, schema: string) {
 
 function triggerColumns(table: string, { fn, args: a }: Trigger): [string, string[]][] {
   if (fn === 'sc_tpl_stamp_actor') return [[table, [a[0], a[1]]], [a[2], [a[3], a[4]]]];
-  if (fn === 'sc_tpl_guard_binding') return [[table, a]];
+  if (fn === 'sc_tpl_guard_binding' || fn === 'sc_tpl_protect') return [[table, a]];
   if (fn === 'sc_tpl_handoff') return [[table, [a[2], a[3], a[5]]], [a[0], [a[1], a[6]]]];
   return [[table, [a[2], a[4], a[6], a[7]]], [a[0], [a[1], a[3], a[5]]]];
 }
@@ -376,6 +383,14 @@ async function applyTrigger(q: Query, schema: string, table: string, op: Extract
   return { table, undo: { kind: 'drop_trigger' as const, name, ifExists: false, expected: trigger, createdGuard } };
 }
 
+async function constraint(q: Query, relationId: string, name: string) {
+  const [row] = await q<Constraint>(
+    `SELECT contype AS type,pg_get_constraintdef(oid) AS definition,convalidated AS validated
+     FROM pg_constraint WHERE conrelid=$1::oid AND conname=$2`, [relationId, name],
+  );
+  return row;
+}
+
 async function moveTable(q: Query, c: Circle, run: Run, from: string, to: string) {
   await run(`ALTER TABLE ${identifier(from)} RENAME TO ${identifier(to)}`);
   await q("UPDATE circle_trash SET current_table=$1 WHERE circle_id=$2 AND current_table=$3 AND kind='column' AND restored_at IS NULL AND purged_at IS NULL",
@@ -456,6 +471,44 @@ export async function applyRefactor(
   if ('relationId' in op && op.relationId)
     check(rel.id === op.relationId, 409, 'The table has changed since this commit');
 
+  if (op.kind === 'add_constraint' || op.kind === 'drop_constraint' ||
+      op.kind === 'validate_constraint' || op.kind === 'unvalidate_constraint') {
+    const name = op.name;
+    const relationId = rel.id;
+    const alter = `ALTER TABLE ${target}`;
+    const key = `CONSTRAINT ${identifier(name)}`;
+    const prior = await constraint(q, relationId, name);
+    if (op.kind === 'add_constraint') {
+      check(!prior, 409, 'Constraint already exists: ' + name);
+      await run(`${alter} ADD ${key} ${op.definition}`);
+      const expected = await constraint(q, relationId, name);
+      check(expected && (!('validated' in op) || op.validated === expected.validated),
+        409, 'Could not restore constraint: ' + name);
+      return { table, undo: { kind: 'drop_constraint', name, ifExists: false, expected, relationId } };
+    }
+    if (!prior && op.kind === 'drop_constraint' && op.ifExists) return;
+    check(prior, 409, 'Constraint not found: ' + name);
+    check(prior.type !== 'p', 400, 'PRIMARY KEY constraints are required and cannot be dropped');
+    check(['c', 'u', 'f'].includes(prior.type), 400, 'Expected a CHECK, UNIQUE or FOREIGN KEY constraint');
+    if ('expected' in op)
+      check(prior.definition === op.expected.definition && prior.validated === op.expected.validated,
+        409, 'Constraint has changed since this commit: ' + name);
+    if (op.kind === 'validate_constraint') {
+      check(prior.type !== 'u', 400, 'Only CHECK and FOREIGN KEY constraints can be validated');
+      if (prior.validated) return;
+      await run(`${alter} VALIDATE ${key}`);
+      const expected = await constraint(q, relationId, name);
+      return { table, undo: { kind: 'unvalidate_constraint', name, prior, expected, relationId } };
+    }
+    await run(`${alter} DROP ${key}`);
+    // PostgreSQL has no inverse VALIDATE. The catalog definition includes NOT VALID.
+    if (op.kind === 'unvalidate_constraint') {
+      await run(`${alter} ADD ${key} ${op.prior.definition}`);
+      return { table, undo: { kind: 'validate_constraint', name, expected: op.prior, relationId } };
+    }
+    return { table, undo: { kind: 'add_constraint', name, definition: prior.definition, validated: prior.validated, relationId } };
+  }
+
   if (op.kind === 'create_trigger' || op.kind === 'drop_trigger') {
     const change = await applyTrigger(q, c.schema_name, table, op);
     return change && { table, undo: { ...change.undo, relationId: rel.id } };
@@ -488,9 +541,10 @@ export async function applyRefactor(
     return { table, undo: { kind: 'rename_column', column: op.to, to: op.column, relationId: rel.id, columnId: col!.id } };
   }
   if (op.kind === 'drop_not_null' || op.kind === 'set_not_null') {
-    if (op.kind === 'drop_not_null' && !col!.not_null) return;
-    if (op.kind === 'set_not_null')
-      check(!col!.not_null, 409, 'Column nullability has changed since this commit');
+    if (col!.not_null === (op.kind === 'set_not_null')) {
+      check(!reverting, 409, 'Column nullability has changed since this commit');
+      return;
+    }
     await run(`ALTER TABLE ${target} ALTER COLUMN ${identifier(op.column)} ${op.kind === 'set_not_null' ? 'SET' : 'DROP'} NOT NULL`);
     return { table, undo: op.kind === 'set_not_null' ? { kind: 'drop_not_null', column: op.column, relationId: rel.id, columnId: col!.id } :
       { kind: 'set_not_null', column: op.column, relationId: rel.id, columnId: col!.id } };

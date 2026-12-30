@@ -172,6 +172,7 @@ BEGIN
 END $$;
 
 \ir ../migrations/024_runtime_role_separation.sql
+\ir ../migrations/025_protect_trigger_and_irreversible.sql
 CREATE ROLE worker_runtime LOGIN NOCREATEROLE NOCREATEDB NOBYPASSRLS;
 GRANT shared_context_app TO worker_runtime WITH INHERIT TRUE, SET TRUE;
 SET LOCAL ROLE worker_runtime;
@@ -208,6 +209,34 @@ BEGIN
      OR NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='c_333333333333.directory'::regclass
                     AND tgfoid='public.sc_tpl_guard_binding()'::regprocedure) THEN
     RAISE EXCEPTION 'Runtime stamp upgrade or guard missing';
+  END IF;
+END $$;
+DO $$
+BEGIN
+  IF EXISTS (SELECT FROM unnest(ARRAY['public.sc_tpl_protect()', 'public.sc_audit_trigger()']) fn
+    WHERE has_function_privilege('shared_context_sql_exec',fn,'EXECUTE')
+       OR NOT has_function_privilege(current_user,fn,'EXECUTE')) THEN
+    RAISE EXCEPTION 'Incorrect trigger grants';
+  END IF;
+END $$;
+CREATE TRIGGER protect_kept BEFORE UPDATE OR DELETE ON c_111111111111.entries
+  FOR EACH ROW EXECUTE FUNCTION public.sc_tpl_protect('kept');
+SET LOCAL ROLE role_c_111111111111;
+ALTER TABLE c_111111111111.entries ADD CONSTRAINT positive CHECK (k>0) NOT VALID;
+ALTER TABLE c_111111111111.entries VALIDATE CONSTRAINT positive;
+ALTER TABLE c_111111111111.entries DROP CONSTRAINT positive;
+SELECT set_config('app.commit_destructive','no',true),set_config('app.circle_admin','yes',true);
+DO $$
+BEGIN
+  BEGIN
+    DELETE FROM c_111111111111.entries WHERE k=1;
+    RAISE EXCEPTION 'Unintentional delete allowed';
+  EXCEPTION WHEN check_violation THEN NULL;
+  END;
+  INSERT INTO c_111111111111.entries VALUES (1,1,'updated','stable')
+    ON CONFLICT (k,part) DO UPDATE SET note=excluded.note,kept=excluded.kept;
+  IF current_setting('app.commit_destructive') <> 'yes' THEN
+    RAISE EXCEPTION 'Upsert update after capture limit missed';
   END IF;
 END $$;
 ROLLBACK;
