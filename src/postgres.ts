@@ -18,12 +18,16 @@ function sqlComment(tags?: SqlTags) {
 // snapshots, metadata and batch writes on one connection until commit.
 export function postgres(open: () => SqlConnection, { simpleQuery = false, tags }: { simpleQuery?: boolean; tags?: SqlTags } = {}): Database {
   return {
-    async transaction(fn, readOnly = false) {
+    async transaction(fn, options = false) {
+      const readOnly = typeof options === 'boolean' ? options : !!options.readOnly;
+      const repeatableRead = typeof options === 'object' && !!options.repeatableRead;
       const client = open();
       let began = false;
       try {
         await client.connect();
-        const begin = readOnly ? 'BEGIN TRANSACTION READ ONLY' : 'BEGIN';
+        const begin = repeatableRead
+          ? (readOnly ? 'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+          : (readOnly ? 'BEGIN TRANSACTION READ ONLY' : 'BEGIN');
         if (simpleQuery) {
           // Both drivers send parameterless text via the simple protocol. Ignore the array of command results.
           began = true; // A later SET could fail after BEGIN succeeded.

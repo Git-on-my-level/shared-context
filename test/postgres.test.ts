@@ -306,3 +306,12 @@ test('composite PK, null and unrelated later edits survive a selective undo', as
     { flight: 4, num: 2, guest: null, meal: 'C' },
   ]);
 });
+
+test('repeatableRead read-only transactions emit REPEATABLE READ isolation', async () => {
+  const { db, calls } = await setup();
+  calls.length = 0;
+  await db.transaction(async (s) => {
+    await s.query('SELECT 1');
+  }, { readOnly: true, repeatableRead: true });
+  assert.ok(calls.includes('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY'));
+});

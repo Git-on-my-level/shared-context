@@ -1,4 +1,4 @@
-import { check, Problem, savepoint, type Circle, type Database, type Query, type Store } from './model.ts';
+import { check, Problem, savepoint, type Circle, type Database, type Query, type Store, type TransactionOptions } from './model.ts';
 import { catalogTrigger, isTrashName, trashPrefix, type Refactor, type Trigger } from './sql-guard.ts';
 
 export const identifier = (s: string) => '"' + s.replaceAll('"', '""') + '"';
@@ -217,9 +217,9 @@ export async function checkLegacyViews(q: Query, schemas: string[], tables: stri
   if (sources.length) throw new LegacyViews(sources);
 }
 
-export async function withViewRepair<T>(db: Database, run: (db: Store) => Promise<T>, readOnly = false) {
+export async function withViewRepair<T>(db: Database, run: (db: Store) => Promise<T>, options: TransactionOptions = false) {
   try {
-    return await db.transaction(run, readOnly);
+    return await db.transaction(run, options);
   } catch (error) {
     if (!(error instanceof LegacyViews)) throw error;
     // The read transaction has ended. Repair under the same locks as schema refactors
@@ -229,7 +229,7 @@ export async function withViewRepair<T>(db: Database, run: (db: Store) => Promis
       for (const source of error.sources) await lockSchema(query, source.id);
       for (const source of error.sources) await repairWritableViewDependents(query, source.schema_name, source.tables);
     });
-    return db.transaction(run, readOnly).catch(error => {
+    return db.transaction(run, options).catch(error => {
       if (!(error instanceof LegacyViews)) throw error;
       throw new Problem(409, 'An older view still depends on the trash mirror. Replace the view or revoke and republish the projection.');
     });

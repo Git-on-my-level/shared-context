@@ -243,8 +243,9 @@ export async function read(
   }
 }
 
-// The caller owns a read-only transaction and one savepoint per relation. Keep rows
-// encoded in pages so a 16 MiB export never needs a second, expanded JS object tree.
+// The caller owns a repeatable-read, read-only transaction and one savepoint per relation so multi-page
+// keyed exports stay on a single database snapshot. Keep rows encoded in pages so a 16 MiB export never
+// needs a second, expanded JS object tree.
 export async function exportRows(
   q: Query, p: Principal, c: Circle, table: string, columns: string[], keys: string[], budget: number, deadline: number,
 ) {

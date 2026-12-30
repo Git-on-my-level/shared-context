@@ -689,8 +689,8 @@ export function local(legacy = false) {
   // models Postgres row locks for tests that race two requests.
   let queue: Promise<unknown> = Promise.resolve();
   const serial: typeof db = {
-    transaction(fn, readOnly) {
-      const run = queue.then(() => db.transaction(fn, readOnly));
+    transaction(fn, options) {
+      const run = queue.then(() => db.transaction(fn, options));
       queue = run.catch(() => {});
       return run;
     },

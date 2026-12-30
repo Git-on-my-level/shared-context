@@ -675,7 +675,7 @@ function circleTeamRoutes(app: Hono<Bindings>) {
       }
       const payload = await buildExport(db, p, member);
       return { payload, member, principal: p };
-    }, true);
+    }, { readOnly: true, repeatableRead: true });
     scheduleUsage(c, principal);
     exportHeaders(c, member);
     return c.body(payload);
