@@ -16,7 +16,7 @@ import { lockMembership, offboard, offboardCircle, revokePendingInvites } from '
 import { createWorkspace, primaryWorkspace, updateWorkspace, workspace, workspaces } from './workspaces.ts';
 import { isPaidPlan } from './plans.ts';
 import { billingAccount, billingSession, isBillingEnabled } from './billing.ts';
-import { scheduleUsage, usageDaily, usageReport, withUsageDrain } from './usage.ts';
+import { scheduleUsage, usageDaily, usageReport, usageStubs, withUsageDrain } from './usage.ts';
 import { identifier, withViewRepair } from './schema-refactor.ts';
 import { CommitPreview, read, restoreTrashItem, RETURNING_ROWS } from './engine.ts';
 import { browse } from './browse.ts';
@@ -56,13 +56,16 @@ async function scopedWorkspace(c: Ctx, db: Store, p: Principal, manage: boolean)
 
 function usageRoute(fn: WorkspaceOperation) {
   return async (c: Ctx) => {
-    const { result, p } = await withUsageDrain(c, async (db, drain) => {
+    // Resolve only authorized drain targets, release the connection for RPCs, then
+    // recheck the session and membership when reading the report.
+    const stubs = c.env.HEAD_CACHE ? await c.var.db.transaction(async db => {
+      const w = await scopedWorkspace(c, db, await human(c, db), false);
+      const circles = await db.query<{ id: string }>('SELECT id FROM circles WHERE workspace_id=$1', [w.id]);
+      return usageStubs(c, circles.map(circle => circle.id), w.id);
+    }, true) : [];
+    const { result, p } = await withUsageDrain(c, stubs, async db => {
       const p = await human(c, db);
       const w = await scopedWorkspace(c, db, p, false);
-      if (c.env.HEAD_CACHE) {
-        const circles = await db.query<{ id: string }>('SELECT id FROM circles WHERE workspace_id=$1', [w.id]);
-        await drain(circles.map(circle => circle.id));
-      }
       return { result: await fn(c, db, p, w), p };
     });
     scheduleUsage(c, p);
@@ -219,11 +222,10 @@ function circleWebhookRoutes(app: Hono<Bindings>) {
   };
   app.get('/api/circles/:id/head', either(
     async c => {
-      const ref = circleKey.parse(key(c));
-      const hit = await cachedPoll(c, { key: ref });
+      const hit = c.var.poll?.auth.hit && await cachedPoll(c, { key: circleKey.parse(key(c)) });
       if (hit) return c.json(hit);
       return viaToken(async (hub, c, db) => {
-        const row = hub.head(ref);
+        const row = hub.head(circleKey.parse(key(c)));
         return { circle: row.slug, circle_id: row.id, ...await databaseHead(c, db.query)(row, { limit: 1 }) };
       })(c);
     },
@@ -665,10 +667,10 @@ function circleTeamRoutes(app: Hono<Bindings>) {
   // Bulk, read-only snapshot of visible user tables with a strict size budget and sanitized
   // filename. Available to any agent token or human with circle read access.
   app.get('/api/circles/:slug/export', async (c) => {
-    const slugKey = circleKey.parse(c.req.param('slug'));
     const useToken = /^Bearer /i.test(c.req.header('authorization') ?? '');
     const { payload, member, principal } = await withViewRepair(c.var.db, async (db) => {
       const p = useToken ? await bearer(c, db) : await human(c, db);
+      const slugKey = circleKey.parse(c.req.param('slug'));
       let member;
       if (useToken) {
         // Enforce the token's read scope BEFORE resolving a circle, so a write-only token can

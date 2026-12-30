@@ -1,4 +1,4 @@
-import { membershipChanged, tokenChanging } from './head-cache.ts';
+import { membershipChanged, tokenChanging, tokenMetadataChanged } from './head-cache.ts';
 import type { Database, Store, Query, User, Token, Circle, Code, ClientInfo, Seen } from './model.ts';
 export interface SqlConnection {
   connect(): Promise<unknown>;
@@ -53,18 +53,22 @@ export function postgres(open: () => SqlConnection, { simpleQuery = false, tags 
 
 const tokenFields =
   'id,user_id,label,token_prefix,allowed_circle_ids,workspace_id,scopes,expires_at,revoked_at,last_used_at,last_host,last_client,created_at';
+const joinedTokenFields = tokenFields.split(',').map(field => 'agent_tokens.' + field).join(',');
 const liveToken = 'token_hash=$1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>now())';
 const seenDue = `(last_used_at IS NULL OR last_used_at < now() - interval '5 minutes'
   OR ($2::text IS NOT NULL AND last_host IS DISTINCT FROM $2)
   OR ($3::text IS NOT NULL AND last_client IS DISTINCT FROM $3))`;
 
 // Recheck the same credential and debounce under the update lock, including after a rotation.
-export async function recordTokenSeen(query: Query, hash: string, seen: Seen) {
+export async function recordTokenSeen(query: Query, hash: string, seen: Seen, refreshingCache = false) {
   const [token] = await query<Token>(
     `UPDATE agent_tokens SET last_used_at=now(),last_host=COALESCE($2,last_host),last_client=COALESCE($3,last_client)
      WHERE ${liveToken} AND ${seenDue} RETURNING ${tokenFields}`,
     [hash, seen.host ?? null, seen.client ?? null],
   );
+  // A different client can update these fields via a DB-backed call between
+  // initialize requests. Discard the old comparison values after commit.
+  if (token && !refreshingCache && (seen.host || seen.client)) tokenMetadataChanged(query, hash);
   return token;
 }
 
@@ -101,27 +105,22 @@ function store(query: Query, readOnly: boolean): Store {
     },
     user: (id) => one<User & { session_epoch: number }>('SELECT id,email,display_name,avatar_url,session_epoch FROM users WHERE id=$1', [id]),
     async authenticate(hash, seen = {}, lockToken = false) {
-      if (readOnly) {
-        // Decide against the database clock in the ordinary lookup. Hot calls need no UPDATE.
-        return one<Token & { seen_due: boolean }>(
-          `SELECT ${tokenFields},${seenDue} AS seen_due FROM agent_tokens WHERE ${liveToken}`,
-          [hash, seen.host ?? null, seen.client ?? null],
-        );
+      // Lock only the credential, never the joined account. Shared locks defer seen
+      // writes to scheduleUsage to avoid lock upgrades during parallel commits.
+      const lock = readOnly ? '' : lockToken ? ' FOR UPDATE OF agent_tokens' : ' FOR SHARE OF agent_tokens';
+      const row = await one<Token & Omit<User, 'id'> & { seen_due: boolean }>(
+        `SELECT ${joinedTokenFields},u.email,u.display_name,u.avatar_url,${seenDue} AS seen_due
+         FROM agent_tokens JOIN users u ON u.id=agent_tokens.user_id WHERE ${liveToken}${lock}`,
+        [hash, seen.host ?? null, seen.client ?? null],
+      );
+      if (!row) return;
+      const { email, display_name, avatar_url, ...token } = row;
+      const user = { id: token.user_id, email, display_name, avatar_url };
+      if (!readOnly && lockToken && token.seen_due) {
+        const updated = await recordTokenSeen(query, hash, seen);
+        if (updated) return { ...updated, user };
       }
-      if (!lockToken) {
-        // Hold FOR SHARE through every mutating transaction so concurrent revocation or regrant
-        // waits until commit, without serializing parallel commits or writing WAL on hot tokens.
-        // Stale last_used_at updates defer to scheduleUsage so FOR SHARE never upgrades in-txn.
-        return one<Token & { seen_due: boolean }>(
-          `SELECT ${tokenFields},${seenDue} AS seen_due FROM agent_tokens WHERE ${liveToken} FOR SHARE`,
-          [hash, seen.host ?? null, seen.client ?? null],
-        );
-      }
-      const updated = await recordTokenSeen(query, hash, seen);
-      if (updated) return updated;
-      // Another request may have refreshed, revoked or rotated the token while we waited.
-      // Subscriptions and admin mutations still serialize with revocation on a skipped update.
-      return one<Token>(`SELECT ${tokenFields} FROM agent_tokens WHERE ${liveToken} FOR UPDATE`, [hash]);
+      return { ...token, user };
     },
     async register(c) {
       await query('INSERT INTO oauth_clients(id,name,redirect_uris) VALUES($1,$2,$3)', [

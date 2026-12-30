@@ -480,9 +480,9 @@ export function local(legacy = false) {
     }
     if (s.startsWith("SELECT pg_catalog.set_config('search_path'")) return [];
     if (s.startsWith('SELECT set_config')) {
-      if (s.includes('commit_id')) [cid, revision] = params as string[];
       for (const [, name, position] of s.matchAll(/set_config\('([\w.]+)',\$(\d+)/g))
         settings.set(name, String(params[Number(position) - 1]));
+      if (s.includes('commit_id')) [cid, revision] = [settings.get('app.circle_id')!, settings.get('app.commit_id')!];
       return [];
     }
     if (s.startsWith('SELECT public.sc_instrument')) {
@@ -518,6 +518,12 @@ export function local(legacy = false) {
     if (read) {
       const source = 'FROM (SELECT * FROM (';
       s = s.slice(s.indexOf(source) + source.length, s.lastIndexOf(') AS sampled LIMIT'));
+    }
+    // SQLite stores arrays as JSON. Zip the parallel usage columns by index.
+    if (s.startsWith('INSERT INTO usage_daily') && s.includes('FROM unnest(')) {
+      const columns = params.map((_, i) => `json_extract($${i + 1}, '$[' || key || ']')`);
+      s = s.replace(/SELECT u\.\*,0,0 FROM unnest\([^)]*\) AS u/,
+        `SELECT ${columns.join(',')},0,0 FROM json_each($1) WHERE true`);
     }
     // Row-lock clauses are no-ops on one SQLite connection.
     s = s.replace(/ FOR (NO KEY |KEY )?(UPDATE|SHARE)( OF \w+)?( SKIP LOCKED| NOWAIT)?/gi, '');

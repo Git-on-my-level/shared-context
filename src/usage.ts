@@ -1,8 +1,8 @@
-import { circleCache, USAGE_FLUSH_THRESHOLD, type Readable, type PendingUsage, type UsageBatch, type HeadCacheStub } from './head-cache.ts';
+import { circleCache, USAGE_FLUSH_THRESHOLD, type PendingUsage, type UsageBatch, type HeadCacheStub } from './head-cache.ts';
 import { getPlan, PAID_PLANS } from './plans.ts';
 import type { Ctx } from './auth.ts';
 import { hasLiveSubscription } from './billing.ts';
-import { savepoint, type Principal, type Seen, type Store, type User, type Workspace } from './model.ts';
+import { savepoint, type Principal, type Seen, type Store, type Token, type User, type Workspace } from './model.ts';
 import { recordTokenSeen } from './postgres.ts';
 import { primaryMembership } from './workspaces.ts';
 
@@ -74,40 +74,65 @@ async function record(db: Store, p: Principal | undefined, event: Activity, day:
   }, event.commits, event.bytes_uploaded);
 }
 
-async function addUsage(db: Store, row: PendingUsage, commits = 0, bytes = 0) {
+async function addUsage(db: Store, input: PendingUsage | PendingUsage[], commits = 0, bytes = 0) {
+  // Fixed parameter count even when a report drains thousands of distinct keys.
+  const batch = Array.isArray(input);
+  const source = batch
+    ? `SELECT u.*,0,0 FROM unnest($1::date[],$2::uuid[],$3::text[],$4::text[],
+         $5::text[],$6::text[],$7::bigint[],$8::bigint[]) AS u`
+    : 'VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)';
+  const params = batch
+    ? [input.map(r => r.day), input.map(r => r.workspace_id), input.map(r => r.circle_id), input.map(r => r.user_id),
+      input.map(r => r.token_id), input.map(r => r.agent_label), input.map(r => r.api_calls), input.map(r => r.mcp_calls)]
+    : [input.day, input.workspace_id, input.circle_id, input.user_id, input.token_id, input.agent_label,
+      input.api_calls, input.mcp_calls, commits, bytes];
   await db.query(
     `INSERT INTO usage_daily(day,workspace_id,circle_id,user_id,token_id,agent_label,
        api_calls,mcp_calls,commits,bytes_uploaded)
-     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+     ${source}
      ON CONFLICT(day,workspace_id,circle_id,user_id,token_id) DO UPDATE SET
        agent_label=excluded.agent_label,
        api_calls=usage_daily.api_calls+excluded.api_calls,
        mcp_calls=usage_daily.mcp_calls+excluded.mcp_calls,
        commits=usage_daily.commits+excluded.commits,
        bytes_uploaded=usage_daily.bytes_uploaded+excluded.bytes_uploaded`,
-    [row.day, row.workspace_id, row.circle_id, row.user_id, row.token_id, row.agent_label,
-      row.api_calls, row.mcp_calls, commits, bytes],
+    params,
   );
 }
 
-export async function withUsageDrain<T>(
-  c: Ctx, run: (db: Store, drain: (ids: Iterable<string>) => Promise<void>) => Promise<T>,
-) {
+// Workspace-scoped and multi-circle calls have no single circle in usage_daily.
+export function usageStubs(c: Ctx, ids: Iterable<string>, workspace?: string) {
   const ns = c.env.HEAD_CACHE;
+  if (!ns) return [];
+  const stubs = Array.from(new Set(ids), id => circleCache(ns, id));
+  if (workspace) stubs.push(ns.getByName('workspace:' + workspace));
+  return stubs;
+}
+
+export async function withUsageDrain<T>(
+  c: Ctx, stubs: HeadCacheStub[], run: (db: Store) => Promise<T>,
+) {
   const drained = new Map<HeadCacheStub, UsageBatch>();
   try {
-    return await c.var.db.transaction(db => run(db, async ids => {
-      if (!ns) return;
-      for (const id of ids) {
-        const stub = circleCache(ns, id);
-        const batch = await stub.drainPendingUsage().catch(() => {
-          console.warn('Cached usage drain failed');
-        });
-        if (!batch?.rows.length) continue;
-        drained.set(stub, batch);
-        for (const row of batch.rows) await addUsage(db, row);
+    const rows = new Map<string, PendingUsage>();
+    for (const stub of stubs) {
+      const batch = await stub.drainPendingUsage().catch(() => {
+        console.warn('Cached usage drain failed');
+      });
+      if (!batch?.rows.length) continue;
+      drained.set(stub, batch);
+      // SQLite keys include the label. Postgres may update each key only once per INSERT.
+      for (const row of batch.rows) {
+        const key = [row.day, row.workspace_id, row.circle_id, row.user_id, row.token_id].join(':');
+        const prev = rows.get(key);
+        rows.set(key, prev ? { ...row, api_calls: prev.api_calls + row.api_calls,
+          mcp_calls: prev.mcp_calls + row.mcp_calls } : row);
       }
-    }));
+    }
+    return await c.var.db.transaction(async db => {
+      if (rows.size) await addUsage(db, [...rows.values()]);
+      return run(db);
+    });
   } catch (error) {
     await Promise.all([...drained].map(async ([stub, batch]) => {
       try { await stub.requeuePendingUsage(batch); }
@@ -117,17 +142,18 @@ export async function withUsageDrain<T>(
   }
 }
 
-export async function cachedUsage(c: Ctx, p: Principal, circle: Readable) {
+export async function cachedUsage(c: Ctx, p: Principal, circle: { id: string; workspace_id: string }) {
   const agent = p.agent!;
   const day = new Date().toISOString().slice(0, 10);
   try {
-    const stub = circleCache(c.env.HEAD_CACHE!, circle.id);
+    const ns = c.env.HEAD_CACHE!;
+    const stub = circle.id ? circleCache(ns, circle.id) : ns.getByName('workspace:' + circle.workspace_id);
     const { totalPending } = await stub.recordCachedUsage({
       day, workspace_id: circle.workspace_id, circle_id: circle.id, user_id: p.user.id,
       token_id: agent.id, agent_label: agent.label, api_calls: 0, mcp_calls: 1,
     });
     if (totalPending >= USAGE_FLUSH_THRESHOLD) {
-      const task = withUsageDrain(c, (_, drain) => drain([circle.id]))
+      const task = withUsageDrain(c, [stub], async () => {})
         .catch(() => console.warn('Cached usage flush failed'));
       try { c.executionCtx.waitUntil(task); }
       catch { await task; }
@@ -138,15 +164,14 @@ export async function cachedUsage(c: Ctx, p: Principal, circle: Readable) {
 }
 
 // Called only after the business transaction commits, including read-only MCP queries.
-export function scheduleUsage(c: Ctx, p?: Principal) {
+export function scheduleUsage(c: Ctx, p?: Principal, prime?: (c: Ctx, principal: Principal & { agent: Token }) => Promise<void>) {
   const day = new Date().toISOString().slice(0, 10);
   const event = c.var.usage;
   const { seen, tables } = event;
   const ids = event.circleIds ?? new Set<string>();
   if (event.circle_id) ids.add(event.circle_id);
   const task = Promise.resolve()
-    .then(() => withUsageDrain(c, async (db, drain) => {
-      await drain(ids);
+    .then(() => withUsageDrain(c, usageStubs(c, ids), async db => {
       // No savepoint needed when usage is the only operation.
       if (!tables?.size && !seen) return record(db, p, event, day);
       await savepoint(db.query, 'record_usage', () => record(db, p, event, day))
@@ -155,9 +180,15 @@ export function scheduleUsage(c: Ctx, p?: Principal) {
         await savepoint(db.query, 'record_tables', () => recordTables(db, tables, day))
           .catch(() => console.warn('Table activity recording failed'));
       if (seen)
-        await savepoint(db.query, 'record_seen', () => recordTokenSeen(db.query, seen.hash, seen))
+        return savepoint(db.query, 'record_seen', () => recordTokenSeen(db.query, seen.hash, seen, !!prime))
           .catch(() => console.warn('Token activity recording failed'));
     }))
+    .then(updated => {
+      // Only prime after commit, using the persisted host/client. A failed
+      // update must fall through to the database on the next initialize.
+      const agent = seen ? updated : p?.agent;
+      if (prime && agent && p) return prime(c, { user: p.user, agent });
+    })
     .catch(() => console.warn('Usage recording failed'));
   try {
     c.executionCtx.waitUntil(task);

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { PGlite } from '@electric-sql/pglite';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   applyMigrationsWithClient,
@@ -412,6 +414,52 @@ test('migration targets and pg connection strings preserve provider and TLS inte
   assert.equal(sanitizePgConnectionString(url), url.replace('&sslrootcert=system', ''));
   const file = url.replace('system', '%2Ftmp%2Fca.pem');
   assert.equal(sanitizePgConnectionString(file), file);
+});
+
+test('PlanetScale apply probes before backup and waits for completion before writes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'migration-stubs-'));
+  try {
+    const log = join(dir, 'calls');
+    const stub = (name: string, script: string) => writeFileSync(join(dir, name),
+      `#!${process.execPath}
+      const fs = require('node:fs');
+      const record = action => fs.appendFileSync(process.env.LOG, action + '\\n');
+      ${script}`, { mode: 0o700 });
+    stub('psql', `
+      const sql = fs.readFileSync(0, 'utf8');
+      if (sql.startsWith('SELECT (to_regclass')) { record('probe'); console.log('true\\ttrue'); }
+      else if (sql.startsWith('SELECT filename')) { record('plan'); console.log(process.env.TRACKED); }
+      else record('write');
+    `);
+    stub('pscale', `
+      record(process.argv[3]);
+      console.log(JSON.stringify({ id: 'test', state: process.env.STATE }));
+    `);
+    const migrations = listMigrations().filter(m => !DEFERRED_MIGRATIONS.has(m.filename));
+    function apply(pending: number, dryRun = false, state = 'completed') {
+      writeFileSync(log, '');
+      const tracked = migrations.slice(0, migrations.length - pending).map(m => m.filename + '\t' + m.sha256).join('\n');
+      const run = spawnSync(process.execPath, ['scripts/migrate.mjs', 'apply', '--provider=planetscale',
+        '--url=postgres://localhost/test', '--json', ...(dryRun ? ['--dry-run'] : [])],
+        { encoding: 'utf8', env: { PATH: dir, LOG: log, TRACKED: tracked, STATE: state } });
+      assert.equal(run.status, state === 'failed' ? 1 : 0, run.stderr);
+      return readFileSync(log, 'utf8').trim().split('\n');
+    }
+    assert.deepEqual(apply(0), ['probe', 'plan']);
+    assert.deepEqual(apply(1, true), ['probe', 'plan']);
+    assert.deepEqual(apply(1), ['probe', 'plan', 'create', 'show', 'write']);
+    assert.deepEqual(apply(1, false, 'failed'), ['probe', 'plan', 'create', 'show']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('deploy defaults to the top-level Wrangler vars provider and respects overrides', async () => {
+  assert.equal(parseArgs([]).expectProvider, 'planetscale');
+  const toml = "[vars] # production\nDB_PROVIDER = 'neon' # direct\n[env.dev.vars]\nDB_PROVIDER = 'planetscale'";
+  assert.equal(parseArgs([], toml).expectProvider, 'neon');
+  assert.equal(parseArgs(['--expect-provider=planetscale'], toml).expectProvider, 'planetscale');
+  assert.equal(parseArgs([], toml.replace('neon', 'other')).expectProvider, undefined);
 });
 
 test('PlanetScale backup waits for the created ID and fails closed', async () => {

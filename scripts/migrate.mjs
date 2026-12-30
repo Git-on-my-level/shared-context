@@ -431,11 +431,7 @@ async function main() {
   args.projectId = target.projectId || args.projectId;
 
   const migrations = listMigrations();
-  // A real PlanetScale apply waits for backup completion before even the
-  // first psql probe. Status and dry-run remain strictly read-only.
   const pscaleBackup = provider === 'planetscale' && !args.noBackup;
-  let backup = pscaleBackup && args.command === 'apply' && !args.dryRun
-    ? await createPlanetScaleBackup(args.pscale) : null;
   const state = inspectDatabase(args.url, migrations);
   const plan = planMigrations(migrations, state.appliedRows, { includeDeferred: args.includeDeferred });
 
@@ -473,7 +469,7 @@ async function main() {
         tracker_present: state.hasTracker,
         bootstrapped_tracker: false,
         bootstrapped_count: 0,
-        backup,
+        backup: null,
         applied: plan.applied.map((m) => m.filename),
         pending: [],
         newly_applied: [],
@@ -507,8 +503,11 @@ async function main() {
     return;
   }
 
-  // Create a Neon backup branch before mutating any Neon database.
-  if (!args.noBackup && isNeonUrl(args.url)) {
+  // Only read-only probes precede the backup. Tracker bootstrap is also a write.
+  let backup = null;
+  if (pscaleBackup) {
+    backup = await createPlanetScaleBackup(args.pscale);
+  } else if (!args.noBackup && isNeonUrl(args.url)) {
     backup = createNeonBackupBranch({
       projectId: args.projectId,
       projectName: args.projectName,

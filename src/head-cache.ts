@@ -6,7 +6,10 @@ export const USAGE_FLUSH_THRESHOLD = 500;
 export type Readable = Pick<Circle, 'id' | 'slug' | 'workspace_id' | 'workspace_slug' | 'archived_at' | 'role'>;
 export type AuthData = {
   principal: Principal & { agent: Token };
+  // Stateless auth can be primed without fetching memberships. Only poll primes
+  // supply circles, and only those entries may answer a cached poll.
   circles: Readable[];
+  usage_workspace_id?: string;
   cached_at_ms: number;
 };
 export type AuthResult = { generation: number } & ({ hit: false } | { hit: true; data: AuthData });
@@ -197,6 +200,10 @@ const pending = new WeakMap<Query, Mutations>();
 
 export function recordHead(q: Query, id: string, bump: Bump) {
   pending.get(q)?.bumps.push({ id, bump });
+}
+
+export function tokenMetadataChanged(q: Query, hash: string) {
+  pending.get(q)?.hashes.add(hash);
 }
 
 export function membershipChanged(q: Query, userId?: string | null) {

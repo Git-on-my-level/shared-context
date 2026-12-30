@@ -106,7 +106,7 @@ export async function human(c: Ctx, db: Store): Promise<Principal> {
 }
 // What an agent says about itself, shown beside its token so a human can tell which machine holds it.
 // The host comes from the X-Agent-Host header; the client from an MCP initialize clientInfo.
-function seenBy(c: Ctx, clientInfo?: unknown): Seen {
+export function seenBy(c: Ctx, clientInfo?: unknown): Seen {
   const host = cleanText(c.req.header('x-agent-host'), 60);
   const info = clientInfo && typeof clientInfo === 'object' ? (clientInfo as Record<string, unknown>) : {};
   const name = cleanText(info.name, 40);
@@ -129,6 +129,9 @@ export async function bearer(c: Ctx, db: Store, clientInfo?: unknown, lockToken 
   const seen = seenBy(c, clientInfo);
   const agent = await db.authenticate(digest, seen, lockToken);
   if (!agent || agent.revoked_at || (agent.expires_at && !(Date.parse(agent.expires_at) > Date.now()))) {
+    const origin = c.req.header('origin');
+    if (origin && origin !== c.env.APP_ORIGIN && c.req.path.startsWith('/api/'))
+      throw new Problem(403, 'Invalid origin');
     const [dead] = agent ? [{ code: agent.revoked_at ? 'token_revoked' : 'token_expired' }] : await db.query<{ code: string | null }>(
       `SELECT CASE WHEN revoked_at IS NOT NULL THEN 'token_revoked'
         WHEN expires_at <= now() THEN 'token_expired' END AS code FROM agent_tokens WHERE token_hash=$1`,
@@ -138,11 +141,8 @@ export async function bearer(c: Ctx, db: Store, clientInfo?: unknown, lockToken 
     throw code ? new Problem(401, invalid + '. Ask your human to rotate or reconnect this token.', { code })
       : new Problem(401, invalid);
   }
-  const account = await db.user(agent.user_id);
-  check(account, 401, 'User unavailable');
-  const { session_epoch: _, ...user } = account;
   // Origin preflight authenticates before the request's usage object exists.
-  const { seen_due, ...token } = agent;
+  const { user, seen_due, ...token } = agent;
   if (c.var.usage) c.var.usage.seen = seen_due ? { hash: digest, ...seen } : undefined;
   return { user, agent: token };
 }

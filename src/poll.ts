@@ -1,7 +1,7 @@
 import type { z } from 'zod';
-import { agentBearer, hasSessionCookie, type Ctx } from './auth.ts';
+import { agentBearer, hasSessionCookie, seenBy, type Ctx } from './auth.ts';
 import { hash } from './crypto.ts';
-import { authCache, circleCache, live, unchanged, type AuthResult, type HeadCacheStub, type Readable } from './head-cache.ts';
+import { authCache, circleCache, live, unchanged, type AuthData, type AuthResult, type HeadCacheStub, type Readable } from './head-cache.ts';
 import { changesInput, reaches, resolveCircle, validChangesSelection, type Circle, type Principal, type Query } from './model.ts';
 import { changes, multiChanges, readHead, type HeadReader } from './webhooks.ts';
 import { cachedUsage } from './usage.ts';
@@ -36,7 +36,7 @@ export function cachedPrincipal(c: Ctx) {
 export async function primeAuth(c: Ctx, memberships: Circle[], principal: Principal) {
   const poll = c.var.poll;
   const agent = principal.agent;
-  if (!poll?.auth || poll.auth.hit || !agent?.scopes.includes('read')) return;
+  if (!poll?.auth || (poll.auth.hit && poll.auth.data.circles.length) || !agent?.scopes.includes('read')) return;
   const circles = memberships.filter(circle => reaches(agent, circle)).map(
     ({ id, slug, workspace_id, workspace_slug, archived_at, role }) =>
       ({ id, slug, workspace_id, workspace_slug, archived_at, role }));
@@ -44,6 +44,32 @@ export async function primeAuth(c: Ctx, memberships: Circle[], principal: Princi
     expectedGeneration: poll.auth.generation,
     data: { principal: { user: principal.user, agent }, circles, cached_at_ms: Date.now() },
   }).catch(() => console.warn('Auth cache prime failed'));
+}
+
+export async function primeStateless(c: Ctx, principal: AuthData['principal']) {
+  const poll = c.var.poll;
+  if (!poll) return;
+  // Do not extend the lifetime of previously cached memberships without re-reading them.
+  await poll.stub.primeAuth({
+    expectedGeneration: poll.auth.generation,
+    data: { principal, circles: [], usage_workspace_id: c.var.usage.workspace_id, cached_at_ms: Date.now() },
+  }).catch(() => console.warn('Auth cache prime failed'));
+}
+
+export async function cachedStateless(c: Ctx, clientInfo: unknown) {
+  const auth = c.var.poll?.auth;
+  if (!auth?.hit) return false;
+  const { principal, usage_workspace_id, circles } = auth.data;
+  const { agent } = principal;
+  const { host, client } = seenBy(c, clientInfo);
+  if (!live(agent) || (host && host !== agent.last_host) || (client && client !== agent.last_client)) return false;
+  // Match record(): circle tokens use their first accessible membership by slug,
+  // and only a single-circle grant charges that circle directly.
+  const ids = agent.allowed_circle_ids;
+  const workspace_id = ids.length ? usage_workspace_id ?? circles[0]?.workspace_id : agent.workspace_id;
+  if (workspace_id) await cachedUsage(c, principal, { workspace_id, id: ids.length === 1 ? ids[0] : '' });
+  c.header(header, 'hit');
+  return true;
 }
 
 export function databaseHead(c: Ctx, q: Query): HeadReader {
@@ -74,7 +100,7 @@ export async function cachedPoll(c: Ctx, input: z.infer<typeof changesInput> | {
   if (!auth?.hit) return;
   const { principal, circles } = auth.data;
   const { agent } = principal;
-  if (!agent.scopes.includes('read') || !live(agent)) return;
+  if (!circles.length || !agent.scopes.includes('read') || !live(agent)) return;
   const readable = circles.filter(row => row.role && reaches(agent, row));
   let first: Readable | undefined;
   const select = (key?: string) => {
