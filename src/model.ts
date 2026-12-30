@@ -99,7 +99,7 @@ export type Workspace = {
   owner_name: string | null;
 };
 export const circleKey = z.string().min(1).max(127)
-  .describe('slug, workspace/slug or id');
+  .describe('slug|workspace/slug|id');
 const selector = { circle: circleKey.optional() };
 export const circleNotFound = 'Circle not found or inaccessible. Use the circle slug, workspace/slug, or id from discover.';
 export function foundCircle<T>(value: T | undefined): T {
@@ -209,10 +209,12 @@ export const commit = z.strictObject({
   params: sqlParams.describe('Single statement only'),
   statements: z.array(z.strictObject({ sql, params: sqlParams })).min(1).max(250)
     .refine((list) => list.reduce((n, s) => n + s.sql.trim().length, 0) <= maxSql, 'SQL must be at most 250,000 characters in total')
-    .optional().describe('One statement per entry instead of sql and params'),
+    .optional().describe('One per entry, replaces sql/params'),
   expected_head: expectedHead.optional(),
   agent_label: z.string().max(200).optional(),
   dry_run: z.boolean().optional(),
+  allow_protected: z.boolean().optional(),
+  allow_irreversible: z.boolean().optional(),
 });
 export const history = z.strictObject({
   ...selector,

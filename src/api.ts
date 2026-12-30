@@ -149,6 +149,7 @@ function viaToken(run: (hub: Hub, c: Ctx, db: Store) => Promise<unknown>, { crea
         const hub = await context(db, p, c.var.s3, c.var.usage, c.req.header('x-agent-label'), {
           onMemberships: c.var.poll && (rows => primeAuth(c, rows, p)),
           headReader: c.var.poll ? databaseHead(c, db.query) : undefined,
+          irreversibleGuard: c.env.IRREVERSIBLE_COMMIT_GUARD,
           sessionSecret: c.env.SESSION_SECRET,
           outbox, eventDelivery: !!c.var.eventTransport,
         });

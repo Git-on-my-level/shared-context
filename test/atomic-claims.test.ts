@@ -629,8 +629,9 @@ test('capture truncation disables revert', async () => {
     for (const row of [bulk, log.commits[0]]) {
       assert.equal(row.row_changes_count, 501);
       assert.equal(row.revertable, false);
-      assert.match(row.warning, /500-row capture limit/);
     }
+    assert.equal(bulk.warning, undefined);
+    assert.match(log.commits[0].warning, /500-row capture limit/);
     await h.call('history', { action: 'revert', circle: 'family', commit_id: bulk.commit_id }, 409);
   } finally {
     await h.close();

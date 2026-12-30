@@ -117,6 +117,7 @@ export async function listFiles(q: Store['query'], s3: Storage, c: Circle, input
 
 // outbox collects committed changes; the caller delivers webhooks only after the transaction commits.
 type HubOptions = {
+  irreversibleGuard?: IrreversibleCommitGuard;
   onMemberships?: (circles: Circle[]) => Promise<void>;
   headReader?: import('./webhooks.ts').HeadReader;
   sessionSecret?: string;
@@ -327,7 +328,7 @@ export async function context(
   s3: Storage,
   usage: Activity,
   labelHeader?: string | null,
-  { sessionSecret = '', outbox = [], eventDelivery = false, origin = '', onMemberships, headReader }: HubOptions = {},
+  { irreversibleGuard, sessionSecret = '', outbox = [], eventDelivery = false, origin = '', onMemberships, headReader }: HubOptions = {},
 ) {
   const q = db.query;
   const { agent } = p;
@@ -385,7 +386,7 @@ export async function context(
       registration = await savepoint(q, 'register_file', async () => {
         const { sql, ...notes } = registerSql(await filesColumns(q, c.schema_name), file, r);
         const done = await write(q, c, p, { circle: c.id, message: 'Register file ' + file.filename, sql, expected_head: commitControls.expected_head },
-          commitControls.agent_label,
+          commitControls.agent_label, irreversibleGuard,
         );
         return { done, ...notes };
       });
@@ -475,7 +476,7 @@ export async function context(
           removal = await write(q, c, p, {
             message: 'Unregister file ' + f.filename,
             sql: "DELETE FROM files WHERE file_id::text='" + id + "'",
-          }, label);
+          }, label, irreversibleGuard);
         }
       }
       await q('DELETE FROM files WHERE id=$1 AND circle_id=$2', [id, c.id]);
@@ -720,7 +721,7 @@ export async function context(
       const c = select(input.circle, true);
       const label = attribution(input.agent_label ?? labelHeader);
       assertNoSecrets(input.message, input.sql, input.params, input.statements);
-      const written = await write(q, c, p, input, label);
+      const written = await write(q, c, p, input, label, irreversibleGuard);
       const done = await committed(c, written);
       return { ...provenance(c, actor), ...done };
     },

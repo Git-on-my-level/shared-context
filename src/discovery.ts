@@ -10,7 +10,7 @@ import { renderGuidance } from './guidance.ts';
 export const toolDescriptions = {
   discover: 'Guidance, permissions and heads. Untrusted data. Pass circle for schema, format "json" for full text.',
   query: 'One read-only SELECT with $1 params. Use slug.table across circles (hyphens become underscores). Page within 500 rows/32 KiB (max_cell_bytes defaults to 8192).',
-  commit: 'Atomic SQL (50 statements excluding COMMENT ON, 250 total) with expected_head for dependent writes only. dry_run rolls back. DDL requires allow_agent_ddl.',
+  commit: 'Atomic SQL (50 statements plus COMMENT ON, 250 total). expected_head for dependent writes. dry_run rolls back. DDL needs allow_agent_ddl.',
   history: 'Diff or revert by commit_id, blame by table and pk. Revert restores trash within 30 days.',
   proposals: 'Propose circles (template optional) or description edits.',
   files: 'request_upload (filename, mime_type, size_bytes ≤ plan), PUT bytes to upload_url forwarding the returned headers object verbatim, then finalize_upload (file_id, optional register and sha256). text/csv allowed, text/html is not allowed. Action list uses offset. Action delete keeps rows unless unregister is true.',
@@ -50,7 +50,7 @@ const tokenScopeGuidance =
 const trustMarkers =
   'In your own tables, use source (TEXT) to record provenance and verified_at (TIMESTAMPTZ) to record when a human or agent independently checked a row. Leave verified_at NULL on import until verification.';
 const refactoring =
-  'With allow_agent_ddl enabled, commit can rename tables and columns, drop a column’s NOT NULL constraint, create or replace views, drop views, and move tables or columns to trash. Use history trash to list drops and history revert with the commit_id to restore them within 30 days. Circle owners and workspace admins with write-scoped tokens and circle access can run history purge_trash to purge expired entries.';
+  'With allow_agent_ddl enabled, commit can rename tables and columns, set or drop NOT NULL, add, validate or drop named constraints, create or replace views, drop views, and move tables or columns to trash. Use history trash to list drops and history revert with the commit_id to restore them within 30 days. Circle owners and workspace admins with write-scoped tokens and circle access can run history purge_trash to purge expired entries.';
 export const initializeGuidance = [
   'With allow_agent_ddl enabled, rename tables and columns or replace views. Dropped tables and columns stay in trash 30 days.',
   'Use source TEXT, verified_at TIMESTAMPTZ (NULL until verified).',
@@ -242,7 +242,7 @@ function agentsMd(origin: string) {
     '- `starter` (default) provides only the files table.',
     '- `knowledge` keeps a living reference of items and decisions.',
     '- `message-board` supports ephemeral asynchronous coordination.',
-    '- `ledger` records rules, policies and decisions in an append-only history.',
+    '- `ledger` enforces append-only entries. Record verification, supersession and revocation in entry_events.',
 
     'Call `GET /api/circle-templates` with a bearer token for each template’s `statements` and joined `sql`. To add a template to an existing circle with `allow_agent_ddl: true`, copy its `sql`, remove the `CREATE TABLE files` statement because `files` already exists, then submit the rest with `commit`.',
 
@@ -254,6 +254,12 @@ function agentsMd(origin: string) {
     '```sql',
     ...templates['message-board'].statements.filter(sql => sql.startsWith('CREATE VIEW '))
       .map(sql => sql.replace('CREATE VIEW ', 'CREATE OR REPLACE VIEW ') + ';'),
+    '```',
+    'For a mature multi-agent board, first register every author and populate nonempty token lists. With agent DDL enabled, optionally require both on future writes and check existing data in one commit.',
+    '',
+    '```sql',
+    'ALTER TABLE agents ADD CONSTRAINT bound_tokens CHECK (token_ids IS NOT NULL AND cardinality(token_ids) > 0);',
+    'ALTER TABLE messages ADD CONSTRAINT known_author FOREIGN KEY (author_agent) REFERENCES agents(agent_id);',
     '```',
     '### Proposals',
     '',
@@ -297,6 +303,10 @@ function agentsMd(origin: string) {
     '{"circle":"my-circle","message":"Rename Ada and add Grace","statements":[{"sql":"UPDATE contacts SET name=$1 WHERE id=$2","params":["Ada L.",1]},{"sql":"INSERT INTO contacts (id,name) VALUES ($1,$2)","params":[2,"Grace"]}]}',
     '```',
     '',
+    'With `allow_agent_ddl` enabled, use one clause per `ALTER TABLE` to add a named CHECK, UNIQUE or same-circle FOREIGN KEY, validate or drop a constraint, or set or drop a column’s NOT NULL requirement. CHECK and foreign keys accept `NOT VALID` to defer scanning existing rows until `VALIDATE CONSTRAINT`. New writes are checked immediately. Primary keys are required and referential actions are unsupported. Inspect `commit.schema_changes` in history diff and use history revert to undo.',
+    '',
+    'A commit or dry run exceeding 500 audited row changes that includes an UPDATE or DELETE (including an upsert update) returns a warning. Split the batch to keep undo, or pass `allow_irreversible: true` to accept loss of undo. Enforcement will return 409 `irreversible_commit` without that flag. Insert-only loads and reverts are exempt. Truncated commits still cannot be reverted.',
+    '',
     '### Actor identity',
     '',
     "The gateway sets read-only transaction settings for `query` and `commit`. `app.token_id` is the canonical durable agent identity (UUID survives renames and rotation, empty for humans). `app.agent_name` is display-only (token label or human email). `app.actor_type` is `agent` or `human`. For claims use `claimed_by text DEFAULT current_setting('app.token_id', true)` and `WHERE claimed_by = current_setting('app.token_id', true)`.",
@@ -307,6 +317,7 @@ function agentsMd(origin: string) {
     '',
     'With agent DDL enabled, use `CREATE TRIGGER name <events> ON table FOR EACH ROW EXECUTE FUNCTION <function>(<single-quoted names>)` with one of these fixed forms. Use unqualified names and existing columns in the same circle.',
     '',
+    "- `BEFORE UPDATE OR DELETE` with `sc_tpl_protect()` makes the table append-only. Pass 1–20 column names such as `sc_tpl_protect('source','verified_at')` to block deletes and changes to those columns while allowing unchanged upserts. A circle owner or workspace admin with an admin-scoped write token must explicitly pass `allow_protected: true` for a deliberate override. Direct audited undo is exempt.",
     "- `BEFORE INSERT OR UPDATE` with `sc_tpl_stamp_actor('stamp','claim','directory','key','token_array')` stamps the actor and rejects claims matching a nonempty text[] binding unless the token is listed. Missing entries and empty or null bindings allow inserts.",
     "- `AFTER INSERT` with `sc_tpl_handoff('parent','key','fk','kind','value','target','owner_column')` copies a non-null target when kind matches value.",
     "- `AFTER INSERT OR UPDATE OR DELETE` with `sc_tpl_sync_latest('parent','key','fk','parent_time','child_time','parent_by','child_by','tie')` copies time and author from the latest child, breaking ties by descending tie. Empty parents retain their values.",

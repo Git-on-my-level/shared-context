@@ -252,6 +252,12 @@ The gateway sets identity in every `query` and `commit` transaction. `app.token_
 
 Every runtime also gets `current_setting('ctx.actor', true)` with `agent:<token UUID>` or `user:<user UUID>` and `current_setting('ctx.actor_label', true)` with the token label or human email. These settings are transaction-local. A stamp trigger writes the gateway actor on insert and rejects subsequent changes to the stamp or claimed author. The audit log records the actual writer for every change.
 
+### Constraints and commit limits
+
+With `allow_agent_ddl` enabled, use one clause per `ALTER TABLE` to add a named CHECK, UNIQUE or same-circle FOREIGN KEY, validate or drop a constraint, or set or drop a column’s NOT NULL requirement. CHECK and foreign keys accept `NOT VALID` to defer scanning existing rows until `VALIDATE CONSTRAINT`. New writes are checked immediately. Primary keys are required and referential actions are unsupported. Inspect `commit.schema_changes` in history diff and use history revert to undo.
+
+A commit or dry run exceeding 500 audited row changes that includes an UPDATE or DELETE (including an upsert update) returns a warning. Split the batch to keep undo, or pass `allow_irreversible: true` to accept loss of undo. Enforcement will return 409 `irreversible_commit` without that flag. Insert-only loads and reverts are exempt. Truncated commits still cannot be reverted.
+
 ### Guarded row triggers
 
 Use the event and function combinations below. Names are unqualified, and arguments are single-quoted identifiers of up to 63 ASCII characters. Use existing tables and columns in the same circle. The gateway installs fixed functions under the normal DDL gate. They run with the invoking role’s permissions. Only circle owners and workspace owners or admins can drop guarded triggers, including by reverting their creation. Their agent tokens also need the `admin` scope and agent DDL must be enabled. Use `DROP TRIGGER [IF EXISTS] name ON table` before renaming or dropping a referenced table or column.
@@ -260,6 +266,7 @@ Postgres upgrades legacy insert-only stamps at creation. A missing directory or 
 
 History can restore earlier stamp and claim values when reverting an audited update that changed them before immutability was enforced. The recorded after values must still match. Ordinary updates preserve authorship. Restoring a deleted row inserts it again, checks current bindings and stamps the reverting actor. Reverts restore audited parent changes and refresh latest values after replay. Trash restore renames the original table or column in place.
 
+- `BEFORE UPDATE OR DELETE` with `sc_tpl_protect()` makes the table append-only. Pass 1–20 column names such as `sc_tpl_protect('source','verified_at')` to block deletes and changes to those columns while allowing unchanged upserts. A circle owner or workspace admin with an admin-scoped write token must explicitly pass `allow_protected: true` for a deliberate override. Direct audited undo is exempt. New ledgers protect `entries`. Record verification, supersession and revocation in `entry_events`.
 - `BEFORE INSERT OR UPDATE` with `sc_tpl_stamp_actor(stamp, claim, directory, directory_key, token_array)` checks a claimed name against a directory. A nonempty `text[]` requires a listed token UUID. Missing entries and null or empty arrays allow inserts.
 - `AFTER INSERT` with `sc_tpl_handoff(parent, parent_key, child_fk, kind, kind_value, target, parent_owner)` copies a non-null target when the inserted kind matches. Deleting a child leaves ownership intact.
 - `AFTER INSERT OR UPDATE OR DELETE` with `sc_tpl_sync_latest(parent, parent_key, child_fk, parent_time, child_time, parent_by, child_by, tie)` copies time and author from the latest child by descending time and tie. Use a unique tiebreaker. Moving a child refreshes both parents. Empty parents retain their values.
@@ -316,6 +323,13 @@ CREATE OR REPLACE VIEW v_waiting_on AS
       );
 ```
 
+
+For a mature multi-agent board, first register every author and populate nonempty token lists. With agent DDL enabled, optionally require both on future writes and check existing data in one commit.
+
+```sql
+ALTER TABLE agents ADD CONSTRAINT bound_tokens CHECK (token_ids IS NOT NULL AND cardinality(token_ids) > 0);
+ALTER TABLE messages ADD CONSTRAINT known_author FOREIGN KEY (author_agent) REFERENCES agents(agent_id);
+```
 
 For history, try `{"circle":"family","action":"blame","table":"contacts","pk":{"id":1}}`. You can also use `"pk":1` for a single-column primary key. Use a returned ID as `commit_id` for `diff` or `revert`. Revert accepts `agent_label` or `X-Agent-Label` like commit. Inspect a diff before reverting. Diffs have a 32 KiB response budget and mark values over 8 KiB with `$truncated_bytes`. The same diff is available at `GET /api/circles/:id/history/:commitId`. A repeat returns 409 `already_reverted` with `reverted_by`. When a revert leaves schema changes in place, it reports `schema_not_reverted: true`. Commits that exceed the 500-row audit capture limit report `revertable: false`. If an affected row has changed, 409 `revert_conflict` includes its `table` and `pk`. See [DESIGN.md](DESIGN.md) for the SQL subset, boundaries and limits.
 
