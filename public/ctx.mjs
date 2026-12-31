@@ -2686,7 +2686,7 @@ async function sync() {
   const report2 = action === "preview" ? await previewVault({ root, scope }) : await importVault({ root, ...scope });
   print(has("all") ? report2 : summarize(report2));
 }
-var destructive = /* @__PURE__ */ new Set(["delete", "revoke", "revert", "purge_trash", "revoke_token", "archive_circle", "decide_proposal"]);
+var destructive = /* @__PURE__ */ new Set(["delete", "revoke", "revert", "redact", "purge_trash", "revoke_token", "archive_circle", "decide_proposal"]);
 async function call() {
   const tool = required(0, "<tool>");
   let text = options.values["json-body"];

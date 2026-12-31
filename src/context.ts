@@ -40,7 +40,7 @@ import { fileKey, gone, ttl, type Storage } from './s3.ts';
 import { bearer, type Ctx } from './auth.ts';
 import { verifyUpload, type VerifiedUpload, filesColumns, filesColumnsBySchema, freshness, registeredIds, registerSql, sweepExpiredPendingFiles } from './files.ts';
 import { listTrash, lockSchema, purgeExpiredTrash } from './schema-refactor.ts';
-import { describe, describeCatalog, diff, log, read, write, SUMMARY_TABLES } from './engine.ts';
+import { describe, describeCatalog, diff, log, read, redact, write, SUMMARY_TABLES } from './engine.ts';
 import { createProjection, boundProjections, formatProjection, projectionDetailSql, revokeProjection, type ProjectionDetailRow } from './projections.ts';
 import {
   changes,
@@ -71,8 +71,8 @@ export function visible(c: Circle, agent?: Principal['agent']) {
 function provenance({ id, name, slug, workspace_slug }: Circle, source_actor = 'circle:' + id) {
   return { circle: { id, slug, name, workspace_slug }, source_actor, untrusted_content: true };
 }
-export function historyDiff(db: Store, c: Circle, id: string, byteBudget?: number) {
-  return diff(db.query, c, id, provenance(c), byteBudget);
+export function historyDiff(db: Store, c: Circle, id: string, byteBudget?: number, page?: { limit?: number; offset?: number }) {
+  return diff(db.query, c, id, provenance(c), byteBudget, page);
 }
 // discover already lists id, slug, name and workspace_slug, so it only adds the source tag.
 function slimProvenance({ id }: Circle) {
@@ -738,6 +738,8 @@ export async function context(
     },
     async history(input: z.infer<typeof history>, diffByteBudget?: number) {
       const c = select(input.circle);
+      if (input.action === 'redact')
+        return { ...provenance(c, actor), ...await redact(q, c, p, input) };
       if (input.action === 'trash')
         return { ...provenance(c), ...await listTrash(q, c, Math.min(input.limit ?? 50, 100), input.offset ?? 0) };
       if (input.action === 'purge_trash') {
@@ -758,7 +760,7 @@ export async function context(
         return { ...provenance(c), ...await log(q, c, input, provenance(c)) };
       check(input.commit_id, 400, 'Supply commit_id');
       if (input.action === 'diff')
-        return historyDiff(db, c, input.commit_id, diffByteBudget);
+        return historyDiff(db, c, input.commit_id, diffByteBudget, input);
       requireActiveCircle(c.archived_at);
       check(agent.scopes.includes('write'), 403, 'Write access required');
       const written = await write(q, c, p, input.commit_id, attribution(input.agent_label ?? labelHeader));

@@ -99,7 +99,7 @@ function catalog(db: Store, schemas: string[]) {
         ${reviewFlags}
        FROM pg_namespace n JOIN pg_class t ON t.relnamespace=n.oid AND t.relkind IN ('r','v')
        LEFT JOIN pg_stat_user_tables s ON s.relid=t.oid
-       WHERE n.nspname=ANY($1::text[]) AND t.relname<>'_commits' AND left(lower(t.relname),11)<>'__sc_trash_'
+       WHERE n.nspname=ANY($1::text[]) AND t.relname NOT IN ('_commits','_changes') AND left(lower(t.relname),11)<>'__sc_trash_'
        ORDER BY n.nspname,t.relname`,
       [schemas],
     ),

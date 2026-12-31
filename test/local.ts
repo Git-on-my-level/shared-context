@@ -165,6 +165,7 @@ export function local(legacy = false) {
     migrateWorkspaces(sql);
     migrateBilling(sql);
     sql.exec('ALTER TABLE circles ADD COLUMN history_bytes bigint NOT NULL DEFAULT 0');
+    sql.exec('ALTER TABLE commits ADD COLUMN redacted_at text; ALTER TABLE commits ADD COLUMN redacted_by text; ALTER TABLE commit_changes ADD COLUMN redacted_at text');
     // SQLite stand-in for pg_column_size on the history rows.
     for (const table of ['commits', 'commit_changes']) {
       const size = (row: string) => `length(cast(json_array(${sql.prepare('PRAGMA table_info(' + table + ')').all()
@@ -432,8 +433,9 @@ export function local(legacy = false) {
       const rows = sql.prepare('SELECT type,name,sql FROM "' + params[0] + '".sqlite_schema ORDER BY name').all();
       return [{ fingerprint: JSON.stringify(rows) }];
     }
+    if (s.startsWith("SELECT h.seq,op->>'table'")) return [];
     if (s.startsWith('WITH bounded_diff AS')) {
-      const rows = execute('SELECT id,table_name,op,pk,before_diff,after_diff FROM commit_changes WHERE circle_id=$1 AND commit_id=$2 ORDER BY id LIMIT 500', params);
+      const rows = execute('SELECT id,table_name,op,pk,before_diff,after_diff FROM commit_changes WHERE circle_id=$1 AND commit_id=$2 ORDER BY id LIMIT $3 OFFSET $4', params);
       return rows.map((payload) => {
         for (const key of ['pk', 'before_diff', 'after_diff']) if (payload[key]) {
           payload[key] = Object.fromEntries(Object.entries(payload[key] as object).filter(([name]) => !isTrashName(name)));

@@ -136,7 +136,7 @@ export function isAllowedRelationName(name: string) {
   const lower = name.toLowerCase();
   return ident.test(lower) && lower.length <= 63 && !blocked.test(lower) &&
     !forbidden.has(lower) && !soft.has(lower) && !writeKeywords.has(lower) &&
-    !['_commits', 'only', 'returning'].includes(lower);
+    !['_commits', '_changes', 'only', 'returning'].includes(lower);
 }
 export type Trigger = {
   name: string;
@@ -333,7 +333,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
   } else if (head === 'insert' && w[1] === 'into') target = 2;
   else if (head === 'update') target = 1;
   else if (head === 'delete' && w[1] === 'from') target = 2;
-  if (!read && (target < 0 || !ident.test(w[target] ?? '') || ['_commits', 'only'].includes(w[target]))) {
+  if (!read && (target < 0 || !ident.test(w[target] ?? '') || ['_commits', '_changes', 'only'].includes(w[target]))) {
     unsupported(statementName(w), 'Use CREATE TABLE/INDEX/VIEW, ALTER TABLE ADD COLUMN, COMMENT ON or INSERT/UPDATE/DELETE.');
   }
 

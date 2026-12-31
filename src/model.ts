@@ -218,8 +218,9 @@ export const commit = z.strictObject({
 });
 export const history = z.strictObject({
   ...selector,
-  action: z.enum(['log', 'diff', 'blame', 'revert', 'trash', 'purge_trash']),
+  action: z.enum(['log', 'diff', 'blame', 'revert', 'trash', 'purge_trash', 'redact']),
   commit_id: id.optional(),
+  redact_pk: z.boolean().optional(),
   table: z.string().min(1).max(63).optional(),
   pk: z.union([z.record(z.string(), z.unknown()), z.string(), z.number(), z.boolean()]).optional(),
   author: z.string().max(254).optional(),
@@ -228,7 +229,13 @@ export const history = z.strictObject({
   offset: z.int().min(0).optional(),
   agent_label: z.string().max(200).optional(),
   limit: z.int().min(1).max(500).optional(),
-}).refine((v) => v.action === 'revert' || v.agent_label === undefined, {
+}).refine(v => v.action === 'redact' || v.redact_pk === undefined, {
+  path: ['redact_pk'], message: 'redact_pk is only used by redact',
+}).refine(v => v.action !== 'redact' || (
+  (v.commit_id !== undefined || v.table !== undefined) && (v.table === undefined) === (v.pk === undefined) &&
+  [v.author, v.agent, v.token_id, v.limit, v.offset].every(value => value === undefined)
+), { message: 'Supply commit_id or a table and pk pair. Combine them to redact one row within a commit. Other filters are unsupported.' })
+.refine((v) => v.action === 'revert' || v.agent_label === undefined, {
   path: ['agent_label'], message: 'agent_label is only used by revert',
 });
 // One flat object (no top-level oneOf) because strict function-calling bridges reject unions; each action's
@@ -305,7 +312,7 @@ export type FileAction =
 const viewName = z
   .string()
   .regex(/^[a-z][a-z0-9_]{0,62}$/, 'view_name must be lowercase letters, digits or underscores starting with a letter')
-  .refine((v) => v !== '_commits', 'view_name cannot be _commits');
+  .refine((v) => v !== '_commits' && v !== '_changes', 'Reserved history view name');
 const projectionDescription = z.string().trim().min(1).max(500).optional();
 export const projectionInput = z.strictObject({
   source_circle: circleKey,

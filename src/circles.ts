@@ -1,6 +1,7 @@
-import { circleChanged, membershipChanged } from './head-cache.ts';
+import { circleChanged, membershipChanged, tokenMetadataChanged } from './head-cache.ts';
 import { write } from './engine.ts';
-import { found, type Principal, type Store } from './model.ts';
+import { identifier, lockSchema } from './schema-refactor.ts';
+import { Problem, found, type Principal, type Store } from './model.ts';
 import { freeSlug, makeSlug } from './workspaces.ts';
 
 export async function provisionCircle(
@@ -33,4 +34,50 @@ export async function provisionCircle(
     circle.head_commit_id = result.commit_id ?? circle.head_commit_id;
   }
   return circle;
+}
+
+// The caller holds the roster lock and has rechecked owner/admin access.
+export async function deleteArchivedCircle(db: Store, c: { id: string; workspace_id: string; schema_name: string }) {
+  const q = db.query;
+  await lockSchema(q, c.id);
+  await q('SELECT pg_advisory_xact_lock(hashtext($1))', ['circle_archive:' + c.id]);
+  const row = found((await q<{ archived_at: Date | null }>(
+    'SELECT archived_at FROM circles WHERE id=$1 FOR UPDATE', [c.id],
+  ))[0]);
+  if (!row.archived_at) throw new Problem(409, 'Archive this circle before deleting it', { code: 'circle_active' });
+
+  const files = await q<{ s3_key: string }>('SELECT s3_key FROM files WHERE circle_id=$1', [c.id]);
+  const tokens = await q<{ token_hash: string }>(
+    `UPDATE agent_tokens SET allowed_circle_ids=array_remove(allowed_circle_ids,$1),
+      revoked_at=CASE WHEN cardinality(array_remove(allowed_circle_ids,$1))=0 THEN coalesce(revoked_at,now()) ELSE revoked_at END
+     WHERE workspace_id IS NULL AND $1=ANY(allowed_circle_ids) RETURNING token_hash`, [c.id],
+  );
+  for (const token of tokens) tokenMetadataChanged(q, token.token_hash);
+  await q('DELETE FROM bootstrap_tokens WHERE $1=ANY(allowed_circle_ids)', [c.id]);
+  await q('DELETE FROM oauth_codes WHERE circle_id=$1', [c.id]);
+  await q(`UPDATE invites SET circle_ids=circle_ids-$1::text,revoked_at=coalesce(revoked_at,now())
+           WHERE circle_ids ? $1::text`, [c.id]);
+  // 006 cleans up direct projections, including constant views. PostgreSQL
+  // cascades through chained views too, but their registrations have neither
+  // endpoint in the deleted circle. Remove just those downstream records.
+  await q(
+    `WITH RECURSIVE dependent(oid) AS (
+       SELECT to_regclass(format('%I.%I',t.schema_name,p.view_name))::oid
+       FROM circle_projections p JOIN circles t ON t.id=p.target_circle_id
+       WHERE p.source_circle_id=$1 OR p.target_circle_id=$1
+       UNION
+       SELECT r.ev_class FROM dependent v
+       JOIN pg_depend d ON d.refobjid=v.oid AND d.refclassid='pg_class'::regclass
+       JOIN pg_rewrite r ON r.oid=d.objid AND d.classid='pg_rewrite'::regclass
+     )
+     DELETE FROM circle_projections p USING circles t, dependent v
+     WHERE p.target_circle_id=t.id AND p.source_circle_id<>$1 AND p.target_circle_id<>$1
+       AND to_regclass(format('%I.%I',t.schema_name,p.view_name))=v.oid`, [c.id],
+  );
+  for (const prefix of ['r_', 'w_', ''])
+    await q('DROP SCHEMA IF EXISTS ' + identifier(prefix + c.schema_name) + ' CASCADE');
+  await q('SELECT public.sc_drop_circle_role($1)', [c.id]);
+  await q('DELETE FROM circles WHERE id=$1', [c.id]);
+  circleChanged(q, c.workspace_id, c.id);
+  return files;
 }

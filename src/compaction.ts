@@ -33,8 +33,8 @@ export async function compactExpiredHistory(db: Database, { now, maxCommits = 10
     // Recheck the plan under its share lock. Previews take neither lock.
     const batch = await query<Candidate>(
       `SELECT h.id,h.circle_id,h.sql_text,h.schema_changes IS NOT NULL AS has_schema_changes,
-         pg_column_size(h.sql_text) AS sql_bytes,
-         (SELECT coalesce(sum(pg_column_size(d)),0) FROM commit_changes d
+         CASE WHEN h.sql_text='' THEN 0 ELSE pg_column_size(h.sql_text) END AS sql_bytes,
+         (SELECT coalesce(sum(coalesce(pg_column_size(d.before_diff),0) + coalesce(pg_column_size(d.after_diff),0)),0) FROM commit_changes d
           WHERE d.circle_id=h.circle_id AND d.commit_id=h.id) AS change_bytes
        FROM (
          SELECT x.id,x.created_at,c.workspace_id,w.plan
@@ -63,8 +63,8 @@ export async function compactExpiredHistory(db: Database, { now, maxCommits = 10
     if (!dryRun && batch.length) {
       const ids = batch.map(row => row.id);
       await query(
-        `DELETE FROM commit_changes d USING unnest($1::uuid[], $2::uuid[]) AS b(circle_id,id)
-         WHERE d.circle_id=b.circle_id AND d.commit_id=b.id`,
+        `UPDATE commit_changes d SET before_diff=NULL,after_diff=NULL FROM unnest($1::uuid[], $2::uuid[]) AS b(circle_id,id)
+         WHERE d.circle_id=b.circle_id AND d.commit_id=b.id AND (d.before_diff IS NOT NULL OR d.after_diff IS NOT NULL)`,
         [batch.map(row => row.circle_id), ids],
       );
       await query(

@@ -174,7 +174,9 @@ type CommitRow = {
   tables_touched: string[];
   created_at: string | Date;
 };
-type ChangeRow = CommitRow & { row_changes_count: number; sql_text: string };
+type ChangeRow = CommitRow & {
+  row_changes_count: number; sql_text: string; redacted_at: Date | string | null; redacted_by: string | null;
+};
 const commitFields =
   'seq AS head,id AS commit_id,circle_id,reverts_commit_id,author_agent_label,message,tables_touched,created_at';
 function formatCommit(r: CommitRow) {
@@ -214,7 +216,7 @@ async function changePage(q: Query | undefined, c: ChangesCircle, input: Changes
   const tables = input.tables?.length ? input.tables : undefined;
   if (tables) params.push(tables);
   const rows = !q ? [] : await q<ChangeRow & { author_token_id: string | null }>(
-    `SELECT ${commitFields},author_token_id,row_changes_count,sql_text FROM commits WHERE circle_id=$1 AND seq>$2 AND seq<=$3` +
+    `SELECT ${commitFields},author_token_id,row_changes_count,sql_text,redacted_at,redacted_by FROM commits WHERE circle_id=$1 AND seq>$2 AND seq<=$3` +
       (tables ? ' AND tables_touched && $5::text[]' : '') +
       ' ORDER BY seq LIMIT $4',
     params,
@@ -232,6 +234,7 @@ async function changePage(q: Query | undefined, c: ChangesCircle, input: Changes
     clipped ||= summary !== row.message;
     return {
       ...formatCommit(row),
+      ...(row.redacted_at && { redacted: true, redacted_at: row.redacted_at, redacted_by: row.redacted_by, revertable: false }),
       summary,
       author_token_id: row.author_token_id,
       row_changes_count: row.row_changes_count,

@@ -619,3 +619,22 @@ export async function purgeExpiredTrash(q: Query, c: Circle) {
   }
   return { purged, blocked };
 }
+
+// Each undo names the object AFTER the rename, with the old name in "to".
+// The audit ordinal distinguishes writes on either side of DDL in one batch.
+export async function historyRenames(q: Query, circle: string, since: number | string = 0) {
+  const rows = await q<{
+    seq: string; boundary: string; table_name: string; column_name: string | null; prior: string;
+  }>(
+    `SELECT h.seq,op->>'table' AS table_name,op->'undo'->>'column' AS column_name,
+       op->'undo'->>'to' AS prior,
+       coalesce((SELECT max(id) FROM (SELECT id FROM commit_changes
+         WHERE circle_id=$1 AND commit_id=h.id ORDER BY id LIMIT (a.op->>'at')::int) d),0) AS boundary
+     FROM commits h CROSS JOIN LATERAL jsonb_array_elements(h.schema_changes->'operations') WITH ORDINALITY a(op,ord)
+     WHERE h.circle_id=$1 AND h.seq>$2 AND h.schema_changes IS NOT NULL
+       AND op->'undo'->>'kind' IN ('rename_table','rename_column')
+     ORDER BY h.seq,ord LIMIT 513`, [circle, since],
+  );
+  check(rows.length <= 512, 409, 'Too many schema renames to trace safely');
+  return rows;
+}

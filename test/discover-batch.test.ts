@@ -67,8 +67,12 @@ test('three-circle discovery batches metadata and isolates failing probes', asyn
           ...(i === 1 ? { stale_count: null, stale_reason: 'unavailable',
             files_table_issue: 'extra is NOT NULL without a default' } : { stale_count: 1 }),
         });
-        const [, files, view] = c.tables;
-        assert.equal(c.tables_total, 3);
+        const [changes, commits, files, view] = c.tables;
+        assert.equal(c.tables_total, 4);
+        assert.equal(changes.name, '_changes');
+        assert.equal(commits.name, '_commits');
+        assert.match(changes.comment, /Read-only row history/);
+        assert.equal(changes.definition, undefined);
         if (detail === 'summary') {
           assert.deepEqual(files, { name: 'files', kind: 'table', approx_rows: 0 });
           assert.deepEqual(view, { name: 'v_stale_queue', kind: 'view', approx_rows: null });

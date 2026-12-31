@@ -114,7 +114,9 @@ test('compaction preserves the chain, DDL and active trash, accounts for storage
     for (const [target, sql] of [[create, /CREATE TABLE/i], [update, /^$/], [rename, /RENAME COLUMN/i]]) {
       const commit_id = target.commit_id;
       const diff = await f.run('history', { action: 'diff', commit_id });
-      assert.deepEqual(diff.changes, []);
+      assert.deepEqual(diff.changes, target === rename ? [] : [{
+        table_name: 'records', op: target === create ? 'INSERT' : 'UPDATE', pk: { id: 1 }, before_diff: null, after_diff: null,
+      }]);
       assert.match(diff.commit.sql_text, sql);
       for (const entry of [find(commit_id), diff.commit]) {
         assert.equal(entry.compacted, true);
@@ -124,6 +126,8 @@ test('compaction preserves the chain, DDL and active trash, accounts for storage
       }
       assert.equal((await f.run('history', { action: 'revert', commit_id }, 409)).code, 'history_compacted');
     }
+    const blame = await f.run('history', { action: 'blame', table: 'records', pk: 1 });
+    assert.deepEqual(blame.commits.map((h: { compacted: boolean }) => h.compacted), [true, true]);
     const feed = await f.run('changes');
     assert.equal(feed.commits.find((c: { commit_id: string }) => c.commit_id === create.commit_id).schema, true);
     assert.equal((await compactExpiredHistory(database, { now })).eligible, 0);

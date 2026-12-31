@@ -17,6 +17,9 @@ INSERT INTO users(email,display_name) VALUES('owner@example.test','Owner');
 UPDATE circles SET created_by=(SELECT id FROM users) WHERE slug='one';
 \ir ../migrations/002_workspaces_invites_usage.sql
 \ir ../migrations/002_workspaces_invites_usage.sql
+\ir ../migrations/003_templates_radar_bootstrap.sql
+\ir ../migrations/007_webhooks.sql
+\ir ../migrations/011_token_history_rotation.sql
 \ir ../migrations/010_membership_root.sql
 \ir ../migrations/012_workspace_slugs_archive.sql
 \ir ../migrations/013_session_epoch.sql
@@ -173,6 +176,32 @@ END $$;
 
 \ir ../migrations/024_runtime_role_separation.sql
 \ir ../migrations/025_protect_trigger_and_irreversible.sql
+\ir ../migrations/026_webhook_row_match_and_compaction.sql
+\ir ../migrations/027_compaction_circle_index.sql
+CREATE TEMP VIEW legacy_history AS SELECT * FROM c_111111111111._commits;
+\ir ../migrations/028_history_skeleton_and_views.sql
+DO $$
+BEGIN
+  IF (SELECT count(*) FROM legacy_history)<>1 OR
+     (SELECT array_agg(attname::text ORDER BY attnum) FROM pg_attribute
+      WHERE attrelid='c_111111111111._commits'::regclass AND attnum>0) <>
+     ARRAY['id','parent_commit_id','author_email','author_agent_label','message','tables_touched',
+           'row_changes_count','truncated','reverts_commit_id','created_at','author_token_id',
+           'head','compacted_at','redacted_at','redacted_by'] THEN
+    RAISE EXCEPTION 'Incompatible _commits upgrade';
+  END IF;
+END $$;
+SELECT set_config('app.read_ids',id::text,true) FROM circles WHERE slug='one';
+SET LOCAL ROLE shared_context_sql_exec;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM r_c_111111111111._changes WHERE head=1 AND table_name='entries')
+     OR EXISTS (SELECT FROM r_c_222222222222._commits)
+     OR has_table_privilege(current_user,'r_c_111111111111._changes','UPDATE') THEN
+    RAISE EXCEPTION 'History isolation failed';
+  END IF;
+END $$;
+RESET ROLE;
 CREATE ROLE worker_runtime LOGIN NOCREATEROLE NOCREATEDB NOBYPASSRLS;
 GRANT shared_context_app TO worker_runtime WITH INHERIT TRUE, SET TRUE;
 SET LOCAL ROLE worker_runtime;
@@ -186,6 +215,7 @@ BEGIN
      OR NOT EXISTS (SELECT FROM circles WHERE slug='three' AND NOT shared_executor)
      OR EXISTS (SELECT FROM circles WHERE NOT pg_has_role(current_user,role_name,'SET')
                                       OR NOT pg_has_role(current_user,role_name,'USAGE'))
+     OR has_function_privilege('shared_context_sql_exec','public.sc_drop_circle_role(uuid)','EXECUTE')
      OR has_function_privilege('shared_context_sql_exec','public.sc_create_circle_role(uuid,text)','EXECUTE') THEN
     RAISE EXCEPTION 'Runtime role separation failed';
   END IF;
@@ -237,6 +267,27 @@ BEGIN
     ON CONFLICT (k,part) DO UPDATE SET note=excluded.note,kept=excluded.kept;
   IF current_setting('app.commit_destructive') <> 'yes' THEN
     RAISE EXCEPTION 'Upsert update after capture limit missed';
+  END IF;
+END $$;
+RESET ROLE;
+UPDATE commit_changes SET before_diff=NULL,after_diff=NULL WHERE circle_id='00000000-0000-4000-8000-000000000001';
+DO $$
+BEGIN
+  IF EXISTS (SELECT FROM history_mismatch) OR
+     NOT EXISTS (SELECT FROM c_111111111111._changes WHERE pk IS NOT NULL AND before_diff IS NULL AND after_diff IS NULL)
+     OR has_table_privilege('role_c_333333333333','c_333333333333._changes','DELETE') THEN
+    RAISE EXCEPTION 'Compacted history accounting or new circle grants incorrect';
+  END IF;
+END $$;
+SET LOCAL ROLE worker_runtime;
+UPDATE circles SET archived_at=now() WHERE slug='three';
+DROP SCHEMA r_c_333333333333,c_333333333333 CASCADE;
+SELECT sc_drop_circle_role(id) FROM circles WHERE slug='three';
+DELETE FROM circles WHERE slug='three';
+DO $$
+BEGIN
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname='role_c_333333333333') THEN
+    RAISE EXCEPTION 'Archived role survived deletion';
   END IF;
 END $$;
 ROLLBACK;
