@@ -20,6 +20,8 @@ Removing a workspace member atomically removes their circle grants there, revoke
 
 The callback checks the email and revalidates under a row lock. Account creation, linking, grants and the use increment commit together. A weaker grant preserves existing permissions. Only the SHA-256 hash persists in `invites`. Creation returns `{invite, url}` once. Omit `email` for a shareable link. Invites default to a seven-day expiry. Email-bound invites and invites granting circle ownership or workspace ownership or admin access default to one use, and other invites default to unlimited uses. Explicit `max_uses` and `expires_in_days` override the defaults. An explicit null removes the corresponding limit.
 
+The Worker renders three kinds of HTML itself: OAuth consent, the hand-off back to the client, and errors on `/auth` and `/oauth` navigations. `src/pages.ts` owns their shared shell, copy and per-page CSP. They load `app.css` for tokens and controls and `pages.css` for layout, with no inline styles or scripts. Consent shows the registered destination host because client names are self-declared. Browser navigations (`Sec-Fetch-Mode: navigate`, or `Accept: text/html` without that header) get an error page with the original status. Other callers and the token and registration endpoints get JSON.
+
 Two display fields say whose a workspace is. `owner_name` is the creator while they still own it, otherwise the longest-standing signed-in owner. It is null when that person is the caller. `invited_by` on the public preview names whoever created the invite. Both drop everything from the first `@`, so neither exposes a full email address.
 
 | Route | Methods |

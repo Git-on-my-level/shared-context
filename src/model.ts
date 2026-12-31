@@ -622,7 +622,8 @@ export type Code = {
   resource: string;
   challenge: string;
   scopes: Token['scopes'];
-  circle_id: string;
+  circle_id: string | null;
+  workspace_id: string | null;
   expires_at: string;
 };
 

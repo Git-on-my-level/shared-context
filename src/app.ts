@@ -14,6 +14,7 @@ import { cliBuildHeader, cliManifest } from './cli-manifest.ts';
 import { radarRoutes } from './radar.ts';
 import { agentRestRoutes, discovery } from './discovery.ts';
 import { containsNul, csp, isJsonContentType, nulInput } from './http.ts';
+import { errorPage, isPageVisit } from './pages.ts';
 import { Problem, check, validationIssues, type Database } from './model.ts';
 import { storage, type Storage } from './s3.ts';
 import { sqlError } from './sql-errors.ts';
@@ -59,6 +60,15 @@ export function createApp(
     c.header('Referrer-Policy', 'no-referrer');
     c.header('X-Content-Type-Options', 'nosniff');
     await next();
+  });
+  // People who land on a failed sign-in or OAuth page get a page. Everyone else keeps the JSON below.
+  app.use('*', async (c, next) => {
+    await next();
+    if (c.res.status < 400 || !isPageVisit(c)) return;
+    const page = await errorPage(c, c.res);
+    // Clear first: Hono otherwise copies the old headers over the page's own.
+    c.res = undefined;
+    c.res = page;
   });
   app.get('/api/live', c => c.json({ ok: true, ...versionInfo(c.env) }));
   app.get('/api/health', async c => {

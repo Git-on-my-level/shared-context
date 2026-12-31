@@ -93,6 +93,46 @@ test('OAuth redirect validation, exact registration matching and loopback except
   }
 });
 
+test('Browser consent continues by navigation to the exact registered callback', async () => {
+  const f = await setup();
+  const redirect_uris = ['https://client.test/callback?x=1', 'http://[::1]:8964/callback'];
+  const { client_id } = await json(await f.request('/oauth/register', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ client_name: '<Client>', redirect_uris }),
+  }), 201);
+  for (const redirect_uri of redirect_uris) {
+    const query = new URLSearchParams({
+      client_id, redirect_uri, response_type: 'code', scope: 'read', state: 'a&b',
+      code_challenge_method: 'S256', code_challenge: 'a'.repeat(43),
+    });
+    const post = (source?: string) => f.request('/oauth/authorize?' + query, {
+      method: 'POST',
+      headers: { cookie: f.cookie, ...(source ? { origin: source } : {}) },
+      body: new URLSearchParams({ approve: 'yes', circle_id: f.circle.id, continuation: 'html' }),
+    });
+    assert.equal((await post()).status, 403);
+    assert.equal((await post('https://other.test')).status, 403);
+    query.set('redirect_uri', 'https://client.test/other');
+    assert.equal((await post(origin)).status, 400);
+    query.set('redirect_uri', redirect_uri);
+    const page = await post(origin);
+    assert.equal(page.status, 200);
+    assert.equal(page.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(page.headers.get('cache-control'), 'no-store');
+    assert.match(page.headers.get('content-security-policy')!, /script-src 'self'.*form-action 'none'/);
+    const html = await page.text();
+    assert.match(html, /<script src="\/oauth-continue.js"><\/script>/);
+    assert.match(html, /rel="noreferrer">Continue to &lt;Client&gt;/);
+    const target = new URL(html.match(/id="callback" href="([^"]+)"/)![1].replaceAll('&amp;', '&'));
+    assert.match(target.searchParams.get('code')!, /^[\w-]{43}$/);
+    assert.equal(target.searchParams.get('state'), 'a&b');
+    target.searchParams.delete('code');
+    target.searchParams.delete('state');
+    assert.equal(target.href, redirect_uri);
+  }
+});
+
 test('OAuth consent enforces origin, scope shape, code expiry and one-time PKCE exchange', async () => {
   const f = await setup();
   const redirect_uri = 'https://client.test/callback';

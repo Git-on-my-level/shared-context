@@ -150,6 +150,7 @@ export function local(legacy = false) {
   for (const [create] of ddl.matchAll(/CREATE TABLE [^;]+;/g)) {
     sql.exec(
       create
+        .replace('circle_id uuid NOT NULL REFERENCES circles,\n  expires_at', 'circle_id uuid REFERENCES circles, workspace_id uuid REFERENCES workspaces,\n  expires_at')
         .replaceAll('uuid[]', 'text')
         .replaceAll('text[]', 'text')
         .replaceAll('DEFAULT gen_random_uuid()', 'DEFAULT (gen_random_uuid())')

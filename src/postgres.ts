@@ -139,8 +139,8 @@ function store(query: Query, readOnly: boolean): Store {
       one<ClientInfo>('SELECT id,name,redirect_uris FROM oauth_clients WHERE id=$1', [id]),
     async grant(hash, c) {
       await query(
-        `INSERT INTO oauth_codes(code_hash,client_id,user_id,redirect_uri,resource,challenge,scopes,circle_id,expires_at)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        `INSERT INTO oauth_codes(code_hash,client_id,user_id,redirect_uri,resource,challenge,scopes,circle_id,workspace_id,expires_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
         [
           hash,
           c.client_id,
@@ -150,13 +150,14 @@ function store(query: Query, readOnly: boolean): Store {
           c.challenge,
           c.scopes,
           c.circle_id,
+          c.workspace_id,
           c.expires_at,
         ],
       );
     },
     consume: (hash) =>
       one<Code>(
-        'DELETE FROM oauth_codes WHERE code_hash=$1 AND expires_at>now() RETURNING client_id,user_id,redirect_uri,resource,challenge,scopes,circle_id,expires_at',
+        'DELETE FROM oauth_codes WHERE code_hash=$1 AND expires_at>now() RETURNING client_id,user_id,redirect_uri,resource,challenge,scopes,circle_id,workspace_id,expires_at',
         [hash],
       ),
     async addToken(t, hash, refresh) {

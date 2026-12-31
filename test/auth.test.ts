@@ -89,10 +89,11 @@ test('OAuth registration, consent, PKCE S256 binding, one-time exchange and revo
   await a('/workspaces/another-team/circles', 'POST', { name: 'Family', slug: 'family' }, 201);
   const consent = await request(path, { headers: { cookie } });
   // The consent page keeps its own narrower CSP; the global HTML wrapper must not replace it.
-  assert.match(consent.headers.get('content-security-policy')!, /^default-src 'none'; .*form-action 'self' https:\/\/client.test$/);
+  assert.match(consent.headers.get('content-security-policy')!, /^default-src 'none'; .*form-action 'self'$/);
   const html = await consent.text();
-  assert.match(html, /alice’s workspace \/ Family/);
-  assert.match(html, /Another team \/ Family/);
+  assert.match(html, /name="continuation" value="html"/);
+  assert.match(html, /Only Family in alice’s workspace</);
+  assert.match(html, /Only Family in Another team</);
   const post = (circle_id: string) =>
     request(path, {
       method: 'POST',
