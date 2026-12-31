@@ -16,6 +16,7 @@ export class HeadCacheDO extends DurableObject<Env> {
     });
   }
 
+  waitForHead(since: number, seconds: number) { return this.#cache.waitForHead(since, seconds); }
   getCircleHead() { return this.#cache.getCircleHead(); }
   primeCircleHead(input: Parameters<HeadCacheStorage['primeCircleHead']>[0]) {
     return this.#cache.primeCircleHead(input);

@@ -1,4 +1,5 @@
 import { reviewColumn, reviewFlags, type ReviewTable } from './review.ts';
+import { hash } from './crypto.ts';
 import { recordHead } from './head-cache.ts';
 import { clipText, jsonBytes, LIST_BYTES, parseExact, previewText, takeWithin } from './bounds.ts';
 import {
@@ -42,6 +43,10 @@ type Described = ReviewTable & {
   definition?: string | null;
   columns: { comment?: string }[];
   columns_total?: number;
+  defaults?: Record<string, string>;
+  constraints?: { name: string; definition: string; validated: boolean }[];
+  indexes?: { name: string; definition: string }[];
+  triggers?: { name: string; timing: string; events: string[]; function: string; args: string[] }[];
   comment: string | null;
   projection_source_id: string | null;
 };
@@ -52,9 +57,29 @@ export async function describeCatalog(q: Query, circles: Circle[], detail: 'summ
   if (!circles.length) return grouped;
   const full = detail === 'full';
   const visible = "a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped AND left(lower(a.attname),11)<>'__sc_trash_'";
+  // Use the same deparsers as schemaFingerprint. Correlate by relation OID
+  // so constraints, indexes and triggers never multiply the column aggregate.
+  const details = full ? `
+    coalesce((SELECT json_object_agg(a.attname,pg_get_expr(d.adbin,d.adrelid))
+      FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum
+      WHERE ${visible}), '{}') AS defaults,
+    coalesce((SELECT json_agg(json_build_object('name',k.conname,'definition',pg_get_constraintdef(k.oid),
+      'validated',k.convalidated) ORDER BY k.conname) FROM pg_constraint k
+      WHERE k.conrelid=t.oid AND k.contype IN ('c','u','f') AND strpos(lower(pg_get_constraintdef(k.oid)),'__sc_trash_')=0), '[]') AS constraints,
+    coalesce((SELECT json_agg(json_build_object('name',i.relname,'definition',pg_get_indexdef(i.oid)) ORDER BY i.relname)
+      FROM pg_index x JOIN pg_class i ON i.oid=x.indexrelid WHERE x.indrelid=t.oid AND NOT x.indisprimary
+      AND strpos(lower(pg_get_indexdef(i.oid)),'__sc_trash_')=0), '[]') AS indexes,
+    coalesce((SELECT json_agg(json_build_object('name',g.tgname,
+      'timing',CASE WHEN g.tgtype & 2 <> 0 THEN 'BEFORE' ELSE 'AFTER' END,
+      'events',array_remove(ARRAY[CASE WHEN g.tgtype & 4 <> 0 THEN 'INSERT' END,
+        CASE WHEN g.tgtype & 16 <> 0 THEN 'UPDATE' END,CASE WHEN g.tgtype & 8 <> 0 THEN 'DELETE' END],NULL),
+      'function',f.proname,'args',array_remove(string_to_array(encode(g.tgargs,'escape'),'\\000'),''))
+      ORDER BY g.tgname) FROM pg_trigger g JOIN pg_proc f ON f.oid=g.tgfoid
+      WHERE g.tgrelid=t.oid AND NOT g.tgisinternal AND f.pronamespace='public'::regnamespace
+        AND left(f.proname,7)='sc_tpl_'), '[]') AS triggers,` : '';
   const rows = await q<Described & { schema_name: string }>(
     `SELECT t.relname AS name,CASE t.relkind WHEN 'v' THEN 'view' ELSE 'table' END AS kind,
-    ${reviewFlags},
+    ${reviewFlags},${details}
     n.nspname AS schema_name,obj_description(t.oid,'pg_class') AS comment,cp.source_circle_id AS projection_source_id,
     ${full ? `CASE WHEN t.relkind='v' AND t.relname NOT IN ('_commits','_changes') AND cp.id IS NULL THEN pg_get_viewdef(t.oid,true) END AS definition,` : ''}
     greatest(0,t.reltuples,coalesce(s.n_live_tup,0))::bigint::float8 AS approx_rows
@@ -134,6 +159,12 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
     return clipped;
   }
   for (const t of tables) {
+    if (t.kind === 'view') {
+      delete t.defaults;
+      delete t.constraints;
+      delete t.indexes;
+      delete t.triggers;
+    }
     if (t.definition == null) delete t.definition;
     else t.definition = t.definition.replaceAll(quote(c.schema_name) + '.', '').replaceAll(c.schema_name + '.', '').trim();
     if (typeof t.comment === 'string') t.comment = clipComment(t.comment);
@@ -239,7 +270,10 @@ export async function read(
     await tick(() => enter(q, mirror ? shared : first.role_name, (mirror ? 'r_' : '') + first.schema_name, !mirror));
     const { bytes: _, row_count, rows, ...result } = await tick(() => boundRows(q, statement, params,
       { cellBytes: maxCellBytes, ...(byteBudget !== undefined ? { bytes: byteBudget } : {}) }));
-    return { ...result, ...(result.truncated ? { matched_at_least: row_count } : {}), rows };
+    const cursor = multi
+      ? { heads: Object.fromEntries(selected.map(c => [c.slug, Number(c.head)])) }
+      : { head: Number(first.head) };
+    return { ...cursor, ...result, ...(result.truncated ? { matched_at_least: row_count } : {}), rows };
   } finally {
     // Release role and schema search_path so a later read() in the same transaction starts clean.
     await resetSession(q, mirror).catch(() => {});
@@ -570,6 +604,7 @@ type Statement = {
   returning?: boolean;
   ddl?: boolean;
   params?: unknown[];
+  expect_rows?: NonNullable<z.infer<typeof commit>['statements']>[number]['expect_rows'];
   revertPk?: string;
   replayMutation?: boolean;
   refactor?: SchemaChange['undo'];
@@ -919,7 +954,8 @@ function commitStatements({ sql, params, statements: entries }: z.infer<typeof c
     try {
       const guarded = guardCommit(entry.sql);
       check(guarded.length === 1, 400, 'Each statements entry must hold one SQL statement. Split it into separate entries.');
-      return { ...guarded[0], params: entry.params };
+      check(entry.expect_rows === undefined || !guarded[0].ddl, 400, 'expect_rows requires INSERT, UPDATE or DELETE');
+      return { ...guarded[0], params: entry.params, expect_rows: entry.expect_rows };
     } catch (error) {
       if (error instanceof Problem) error.details.statement = index;
       throw error;
@@ -932,6 +968,50 @@ function commitStatements({ sql, params, statements: entries }: z.infer<typeof c
   return statements;
 }
 
+type CommitResult = (Written | Skipped) & { idempotent_replay?: true };
+
+function requestHash(input: z.infer<typeof commit>) {
+  const { sql, params, statements, message, expected_head, allow_protected, allow_irreversible } = input;
+  // Preserve statement and parameter order, but ignore object key order in JSON parameters.
+  return hash(JSON.stringify({
+    sql: sql?.trim(), params: params ?? [], message,
+    statements: statements?.map(s => ({ sql: s.sql.trim(), params: s.params ?? [], expect_rows: s.expect_rows })),
+    expected_head: typeof expected_head === 'string' ? expected_head.toLowerCase() : expected_head,
+    allow_protected: !!allow_protected, allow_irreversible: !!allow_irreversible,
+  }, (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value));
+}
+
+export async function write(
+  q: Query, c: Circle, p: Principal, input: z.infer<typeof commit> | string,
+  attribution = '', irreversibleGuard: IrreversibleCommitGuard = 'enforce',
+): Promise<CommitResult> {
+  await q("SET LOCAL statement_timeout = '5000ms'");
+  // Previews always execute, roll back and leave the key available for the real commit.
+  if (typeof input === 'string' || !input.idempotency_key || input.dry_run)
+    return executeBatch(q, c, p, input, attribution, irreversibleGuard);
+  const actor = p.agent ? 'agent:' + p.agent.id : 'user:' + p.user.id;
+  const key = [c.id, actor, input.idempotency_key];
+  const digest = await requestHash(input);
+  await q("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", ['idem:' + key.join(':')]);
+  // A separate statement after the lock observes the winning transaction at READ COMMITTED.
+  const [prior] = await q<{ request_hash: string; response_json: CommitResult }>(
+    'SELECT request_hash,response_json FROM public.commit_idempotency WHERE circle_id=$1 AND actor_key=$2 AND idempotency_key=$3', key);
+  if (prior) {
+    await gate(q, c, p); // Check live permissions, but the original expected_head may now be stale.
+    if (prior.request_hash !== digest)
+      throw new Problem(409, 'This idempotency key was used for a different request.', { code: 'idempotency_conflict' });
+    return { ...prior.response_json, idempotent_replay: true };
+  }
+  const result = await executeBatch(q, c, p, input, attribution, irreversibleGuard);
+  await q(`INSERT INTO public.commit_idempotency(circle_id,actor_key,idempotency_key,request_hash,response_json)
+    VALUES($1,$2,$3,$4,$5::jsonb)`, [...key, digest, JSON.stringify(result)]);
+  await q(`DELETE FROM public.commit_idempotency WHERE ctid IN (
+    SELECT ctid FROM public.commit_idempotency WHERE created_at < now() - interval '7 days'
+    ORDER BY created_at LIMIT 50)`);
+  return result;
+}
+
 // Concurrency: row changes from many agents run in parallel under Postgres row locks (claim with
 // UPDATE ... WHERE claimed_by IS NULL RETURNING *, or a FOR UPDATE SKIP LOCKED subquery). Only the
 // final head move takes the circle row lock, so the history stays one linear chain without
@@ -939,7 +1019,7 @@ function commitStatements({ sql, params, statements: entries }: z.infer<typeof c
 // landed in between is still a 409. Nothing holds the circle lock while waiting on user rows, so
 // claims and head moves cannot deadlock. Schema changes (they rebuild triggers and read views) and
 // shared-executor circles (they GRANT on the schema) are serialized per circle with an advisory lock.
-export async function write(
+async function executeBatch(
   q: Query,
   c: Circle,
   p: Principal,
@@ -950,7 +1030,6 @@ export async function write(
   const expected = typeof input === 'string' ? undefined : input.expected_head;
   const dryRun = typeof input !== 'string' && input.dry_run === true;
   const reverting = typeof input === 'string';
-  await q("SET LOCAL statement_timeout = '5000ms'");
   const initial = await gate(q, c, p, expected, undefined, reverting);
   let access = initial;
   if (reverting) await lockSchema(q, c.id);
@@ -1060,13 +1139,19 @@ export async function write(
         const pk = s.revertPk;
         await executeAs(!s.ddl && pk === undefined ? 'visible' : 'raw');
         if (s.replayMutation) await q("SELECT set_config('app.replay_table',$1,true)", [s.table]);
-        const rows = await q(s.sql, s.params, dryRun ? (n) => { count = n; } : undefined).catch((error) => {
+        const rows = await q(s.sql, s.params, (n) => { count = n; }).catch((error) => {
           if (pk !== undefined && error?.code === '23505') throw revertConflict(s.table, pk);
           throw error;
         });
         if (s.replayMutation) await q("SELECT set_config('app.replay_table',$1,true)", ['']);
         if (pk !== undefined && rows.length !== 1) throw revertConflict(s.table, pk);
       }
+      const expectedRows = s.expect_rows;
+      if (expectedRows !== undefined && (typeof expectedRows === 'number' ? count !== expectedRows :
+        count < (expectedRows.min ?? 0) || count > (expectedRows.max ?? Infinity)))
+        throw new Problem(409, 'Statement affected an unexpected number of rows.', {
+          code: 'precondition_failed', statement: index, actual_rows: count, expect_rows: expectedRows, rolled_back: true,
+        });
       if (s.instrument) {
         await executeAs(undefined);
         if (!s.refactor && /^ALTER TABLE /i.test(s.sql)) await syncAddedColumns(q, c, s.table);

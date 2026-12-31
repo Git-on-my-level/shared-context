@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-30.7',
+    date: '2026-12-30',
+    title: 'Safe retries, search and head waits',
+    summary: 'Use query heads, commit idempotency_key and expect_rows. Inspect defaults, constraints, indexes and triggers with full discover. Search across circles, wait with ctx wait and match unchanged columns in webhook updates.',
+  },
+  {
     version: '2026-12-30.6',
     date: '2026-12-30',
     title: 'OAuth refresh, circle writes, audit and projections',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-29',
     title: 'Directory guards and previews',
     summary: 'Table DDL and trash restores install missing binding guards as soon as the directory and its columns exist. Dry runs preview the same repairs and roll them back. Create an actor stamp to install its guard automatically.',
-  },
-  {
-    version: '2026-12-29.3',
-    date: '2026-12-29',
-    title: 'Immediate stamp protection',
-    summary: 'Postgres upgrades insert-only stamps at creation and protects existing directory bindings. History can restore earlier stamp and claim values from audited updates when the recorded after values still match.',
   },
 ] as const;
 

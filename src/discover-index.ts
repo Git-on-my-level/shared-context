@@ -87,7 +87,7 @@ export function discoverIndex(v: DiscoverValue) {
   }
   out.push(
     full
-      ? '* = primary key. Types, views, comments, commits and guidance_changelog in structuredContent or format "json".'
+      ? '* = primary key. Types, defaults, constraints, indexes, triggers, views, comments, commits and guidance_changelog in structuredContent or format "json".'
       : 'Schema/commits: pass circle or detail "full". Data and guidance_changelog: structuredContent or format "json".',
   );
   if (v.truncated) out.push('Discover result truncated.');

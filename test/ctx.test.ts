@@ -16,7 +16,7 @@ const root = join(import.meta.dirname, '..');
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const ctxBin = join(root, 'bin', 'ctx');
 const bridgeBin = join(root, 'bin', 'sc-mcp.mjs');
-const commandNames = ['discover', 'query', 'commit', 'history', 'revert', 'doctor', 'sync', 'mcp', 'call', 'update', 'version'];
+const commandNames = ['discover', 'query', 'wait', 'commit', 'history', 'revert', 'doctor', 'sync', 'mcp', 'call', 'update', 'version'];
 
 function newHome(tokens: Record<string, string> = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ctx-home-'));
@@ -76,6 +76,13 @@ async function mockHub(tool: (name: string, args: any) => Reply, { sse = false, 
     if (auth && !auth(String(req.headers.authorization).slice(7)))
       return json(401, { error: 'Invalid token ' + req.headers.authorization, code: 'token_revoked' });
     if (req.url === '/api/me') return json(200, { user: { id: 'u' }, token: { id: 't', label: 'Bot', scopes: ['read'] } });
+    if (req.url?.startsWith('/api/circles/c/head')) {
+      const params = new URL(req.url, 'http://localhost').searchParams;
+      calls.push({ name: 'head', args: Object.fromEntries(params) });
+      if (!params.has('since_head')) return json(200, { head: 7 });
+      if (params.get('since_head') === '8') return setTimeout(() => json(200, { head: 8, changed: false }), 1100);
+      return json(200, { head: 8, changed: true });
+    }
     assert.equal(req.url, '/mcp');
     const { id, method, params } = JSON.parse(text);
     methods.push(method);
@@ -309,9 +316,22 @@ test('query accepts flags anywhere, bounds rows and keeps null cells', { timeout
   }
 });
 
-test('commit sends SQL from a file, a flag or stdin, and --key replays instead of writing twice', { timeout: 30_000 }, async () => {
-  let prior: unknown[] = [];
-  const hub = await mockHub((name) => name === 'query' ? value({ rows: prior }) : value({ circle: {}, source_actor: 'x', untrusted_content: true, head: 8, commit_id: 'abc', truncated: false, returning: [] }));
+test('wait resolves the initial head, long-polls and exits 124 on timeout', async () => {
+  const hub = await mockHub(() => value({}));
+  try {
+    assert.deepEqual(ok(await hub.run(['wait', 'c'])), { changed: true, head: 8, since_head: 7 });
+    assert.deepEqual(hub.calls.map(call => call.args), [{}, { since_head: '7', wait_seconds: '25' }]);
+    const timeout = await hub.run(['wait', 'c', '--since-head', '8', '--timeout', '1']);
+    assert.equal(timeout.code, 124);
+    assert.deepEqual(JSON.parse(timeout.stdout), { changed: false, head: 8, since_head: 8 });
+    failed(await hub.run(['wait', 'c', '--since-head', '-1']), 2);
+  } finally {
+    await hub.close();
+  }
+});
+
+test('commit sends SQL and server-side keys without scanning history', { timeout: 30_000 }, async () => {
+  const hub = await mockHub(() => value({ circle: {}, source_actor: 'x', untrusted_content: true, head: 8, commit_id: 'abc', truncated: false, returning: [] }));
   const file = join(hub.home, 'change.sql');
   writeFileSync(file, 'UPDATE t SET a=1');
   try {
@@ -324,12 +344,9 @@ test('commit sends SQL from a file, a flag or stdin, and --key replays instead o
       { circle: 'c', sql: 'UPDATE t SET a=1', message: 'ctx commit: change.sql', expected_head: 7 },
       { circle: 'c', sql: 'UPDATE t SET a=2', message: 'Why', expected_head: 7, dry_run: true },
       { circle: 'c', sql: 'UPDATE t SET a=3', message: 'ctx commit: UPDATE t SET a=3', expected_head: 7 },
-      { circle: 'c', sql: 'UPDATE t SET a=4', message: 'ctx commit: UPDATE t SET a=4 [key:k1]', expected_head: 7 },
+      { circle: 'c', sql: 'UPDATE t SET a=4', message: 'ctx commit: UPDATE t SET a=4', idempotency_key: 'k1', expected_head: 7 },
     ]);
-    prior = [{ id: 'abc', created_at: '2026-01-01' }];
-    hub.calls.length = 0;
-    assert.deepEqual(ok(await hub.run([...base, '--file', file, '--key', 'k1'])), { replayed: true, commit_id: 'abc', committed_at: '2026-01-01' });
-    assert.deepEqual(hub.calls.map((c) => c.name), ['query']);
+    assert.deepEqual(hub.calls.map(c => c.name), ['commit', 'commit', 'commit', 'commit']);
     failed(await hub.run([...base, '--file', file + '.missing']), 3, 'not_found');
   } finally {
     await hub.close();
@@ -421,6 +438,7 @@ test('every command accepts --text and --output text in any position', { timeout
   writeFileSync(join(vault, 'a.md'), 'text');
   const cases: Record<string, [string[], RegExp]> = {
     discover: [[], /^# circles_total: 0$/m], query: [['c', 'SELECT 1'], /^\n$/], history: [['c'], /^\n$/],
+    wait: [['c'], /^changed: true$/m],
     commit: [['c', '--sql', 'UPDATE t SET a=1', '--expected-head', '7'], /^head: 8\ncommit_id: abc\n$/],
     revert: [['c', 'abc'], /^note: a\\nb$/m],
     doctor: [[], /^ok: true$/m], sync: [['preview', '--root', vault], /^files: 1\nchanges: \{"add":1\}$/m],
@@ -514,7 +532,7 @@ test('ctx works against the real hub: discover, commit, replay, query, history a
     const created = ok(await ctx(create));
     assert.equal(created.head, 1);
     const replay = ok(await ctx(create));
-    assert.deepEqual([replay.replayed, replay.commit_id], [true, created.commit_id]);
+    assert.deepEqual([replay.idempotent_replay, replay.commit_id], [true, created.commit_id]);
     assert.equal(ok(await ctx(['commit', 'family', '-', '--expected-head', '1'], "INSERT INTO notes VALUES (1, 'a'), (2, NULL)")).head, 2);
     failed(await ctx(['commit', 'family', '--sql', 'DELETE FROM notes', '--expected-head', '1']), 4, 'head_conflict');
     const circle = ok(await ctx(['discover', 'family']));
@@ -522,7 +540,7 @@ test('ctx works against the real hub: discover, commit, replay, query, history a
     const first = ok(await ctx(['discover', 'family', '--limit', '1']));
     assert.equal(first.next_cursor, 1);
     assert.deepEqual([...first.tables, ...ok(await ctx(['discover', 'family', '--cursor', '1'])).tables], circle.tables);
-    assert.deepEqual(ok(await ctx(['query', 'family', 'SELECT * FROM notes ORDER BY id'])), { rows: [{ id: 1, title: 'a' }, { id: 2, title: null }] });
+    assert.deepEqual(ok(await ctx(['query', 'family', 'SELECT * FROM notes ORDER BY id'])), { head: 2, rows: [{ id: 1, title: 'a' }, { id: 2, title: null }] });
     failed(await ctx(['query', 'family', 'SELECT * FROM nope']), 1, 'invalid_sql');
     failed(await ctx(['query', 'nope', 'SELECT 1']), 3);
     const log = ok(await ctx(['history', 'family', '--limit', '1']));

@@ -1034,7 +1034,13 @@ test('row_match checks a single audited row in scope, sends only metadata and by
     await f.commit("UPDATE items SET label='changed' WHERE id=1");
     assert.deepEqual(delivered(), ['all', 'either', 'pk']);
     await f.commit("UPDATE items SET label='private-value' WHERE id=1");
-    assert.deepEqual(delivered(), ['all', 'either', 'pk']); // unchanged active is absent
+    assert.deepEqual(delivered(), ['all', 'both', 'either', 'pk']); // active stayed true
+    await f.commit('UPDATE items SET active=false WHERE id=1');
+    assert.deepEqual(delivered(), ['all', 'either', 'pk']); // label stayed private-value
+    await f.commit("UPDATE items SET label='changed' WHERE id=1");
+    assert.deepEqual(delivered(), ['all', 'either', 'pk']);
+    await f.commit("UPDATE items SET label='private-value' WHERE id=1");
+    assert.deepEqual(delivered(), ['all', 'either', 'pk']); // unchanged active=false excludes both
     await f.commit("UPDATE items SET label='outside' WHERE id=1");
     assert.deepEqual(delivered(), ['all', 'pk']);
     await f.commit("INSERT INTO items VALUES (2,'private-value',false),(3,'outside',true)");

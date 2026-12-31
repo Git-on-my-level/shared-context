@@ -5,7 +5,7 @@ import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildId, DEFAULT_URL, describePermissions, getUpdateStatus, isTokenWellFormed, maybeScheduleAutoUpdate,
-  normalizeUrl, readTokenFile, redactExactSecrets, redactForMessage, resolveToken, runBridge, runUpdateNow,
+  normalizeUrl, readBoundedText, readTokenFile, redactExactSecrets, redactForMessage, resolveToken, runBridge, runUpdateNow,
   validUpdatePolicy, verifyToken, VERSION, whyNoToken, writeUpdatePolicy,
 } from '../sc-mcp.mjs';
 import { exportVault, importVault, previewVault } from '../md-sync/migration.ts';
@@ -323,7 +323,7 @@ async function discover() {
   });
 }
 
-type Result = { rows: Json[]; truncated?: boolean; truncated_by?: string; matched_at_least?: number };
+type Result = { head?: number; rows: Json[]; truncated?: boolean; truncated_by?: string; matched_at_least?: number };
 async function queryAll(circle: string, sql: string, key: string) {
   if (!has('all') || has('limit')) throw usage('Use --key with --all and omit --limit');
   if (!/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(key)) throw usage('--key must be a single column name');
@@ -373,16 +373,51 @@ async function query() {
   if (!sql.trim()) throw usage('The SQL is empty');
   integer('limit', 1, HUB_ROWS, DEFAULT_ROWS);
   if (has('key')) return queryAll(circle, sql, options.values.key!);
-  const { rows, truncated, truncated_by, matched_at_least } = await connect().call<Result>('query', { circle, sql });
+  const { head, rows, truncated, truncated_by, matched_at_least } = await connect().call<Result>('query', { circle, sql });
   const page = pageOf(rows);
   const cut = page.length < rows.length;
   show('rows', {
+    ...(head === undefined ? {} : { head }),
     ...(cut || truncated ? {
       truncated: true, truncated_by: cut ? (page.length === integer('limit', 1, HUB_ROWS, DEFAULT_ROWS) ? 'limit' : 'default 4 KB') : truncated_by,
       returned: page.length, matched_at_least: matched_at_least ?? rows.length,
     } : {}),
     rows: page,
   });
+}
+
+async function wait() {
+  const circle = required(0, '<circle>');
+  const { url } = credentials();
+  const endpoint = new URL(url);
+  endpoint.pathname = endpoint.pathname.replace(/\/mcp$/, '/api/circles/' + encodeURIComponent(circle) + '/head');
+  const deadline = Date.now() + integer('timeout', 1, 600, 300) * 1000;
+  let since = has('since-head') ? integer('since-head', 0, Number.MAX_SAFE_INTEGER, 0) : undefined;
+  let head = since;
+  while (Date.now() < deadline) {
+    const remaining = Math.max(1, deadline - Date.now());
+    if (since !== undefined) {
+      endpoint.searchParams.set('since_head', String(since));
+      endpoint.searchParams.set('wait_seconds', String(Math.min(25, Math.ceil(remaining / 1000))));
+    }
+    const signal = AbortSignal.timeout(remaining);
+    try {
+      const response = await fetch(endpoint, { headers: { authorization: 'Bearer ' + secret }, redirect: 'error', signal });
+      if (!response.ok) throw new McpError('Head request returned HTTP ' + response.status, { status: response.status });
+      const body = JSON.parse(await readBoundedText(response, 32768)) as { head: number; changed?: boolean };
+      if (!Number.isSafeInteger(body.head) || body.head < 0) throw new TransportError('Invalid circle head');
+      head = body.head;
+      if (since !== undefined && head > since) return print({ changed: true, head, since_head: since });
+      if (since !== undefined && body.changed === undefined) throw new McpError('Hub does not support wait_seconds');
+      since ??= head;
+    } catch (error) {
+      if (signal.aborted) break;
+      if (error instanceof McpError || error instanceof TransportError) throw error;
+      throw new TransportError('Could not read circle head');
+    }
+  }
+  print({ changed: false, head: head ?? null, since_head: since });
+  process.exitCode = 124;
 }
 
 async function commit() {
@@ -396,27 +431,18 @@ async function commit() {
   if (!/^(?:\d+|null|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(head) || (/^\d+$/.test(head) && !Number.isSafeInteger(Number(head))))
     throw usage('--expected-head must be a head number or commit ID, not ' + head);
   const { key } = values;
-  if (key !== undefined && !/^[\w.:-]{1,100}$/.test(key)) throw usage('--key takes 1-100 letters, digits, dots, colons, dashes or underscores');
+  if (key !== undefined && !/^[\w.:-]{1,128}$/.test(key)) throw usage('--key takes 1-128 letters, digits, dots, colons, dashes or underscores');
   const sql = values.sql !== undefined && values.sql !== '-' ? values.sql : await input(values.file ?? '-', '--file');
   if (!sql.trim()) throw usage('The SQL is empty');
-  const suffix = key ? ' [key:' + key + ']' : '';
   const title = values.message ?? 'ctx commit: ' + (values.file && values.file !== '-' ? basename(values.file) : sql.trim().split(/\r?\n/)[0]).slice(0, 100);
-  if (title.length + suffix.length > 500) throw usage('--message is too long');
+  if (title.length > 500) throw usage('--message is too long');
 
   const hub = connect();
-  if (key) {
-    // The key lives in the commit message. The head check stops a concurrent repeat that passes this lookup.
-    const { rows: [prior] } = await hub.call<Result>('query', {
-      circle, sql: 'SELECT id, created_at FROM _commits WHERE right(message, length($1::text)) = $1::text AND reverts_commit_id IS NULL ORDER BY created_at DESC LIMIT 1',
-      params: [suffix],
-    });
-    if (prior) return print({ replayed: true, commit_id: prior.id, committed_at: prior.created_at });
-  }
   const { circle: _c, source_actor: _s, untrusted_content: _u, ...result } = await hub.call<Json>('commit', {
-    circle, sql, message: title + suffix, expected_head: /^\d+$/.test(head) ? Number(head) : head.toLowerCase() === 'null' ? null : head,
+    circle, sql, message: title, idempotency_key: key, expected_head: /^\d+$/.test(head) ? Number(head) : head.toLowerCase() === 'null' ? null : head,
     ...(has('dry-run') ? { dry_run: true } : {}),
   });
-  print(compact({ ...result, truncated: result.truncated || undefined }));
+  print(compact({ ...result, ...(result.idempotent_replay ? { replayed: true } : {}), truncated: result.truncated || undefined }));
 }
 
 type Commit = { id: string; head: number; message: string; author_email?: string; author_agent_label?: string; created_at: string;
@@ -581,7 +607,7 @@ async function update() {
 }
 
 const run: Record<string, () => unknown> = {
-  discover, query, commit, history, revert, doctor, sync, mcp, call, update,
+  discover, query, wait, commit, history, revert, doctor, sync, mcp, call, update,
   version: () => print(has('text') ? 'ctx ' + VERSION + ' (build ' + buildId() + ')' : { version: VERSION, build: buildId() }),
 };
 
