@@ -39,6 +39,7 @@ class SubscriberTests(unittest.TestCase):
         self.page = {"commits": [{}], "current_head": 8, "next_since_head": 7}
         self.agents = [{"agent_id": "local", "active": True}]
         self.rows = [item()]
+        self.head = 8
         self.truncated = False
         self.views = []
         self.calls = []
@@ -59,7 +60,8 @@ class SubscriberTests(unittest.TestCase):
         if arguments["sql"] == board.AGENT_SQL:
             return {"rows": self.agents}
         offset = int(arguments["sql"].rsplit("OFFSET ", 1)[1])
-        return {"rows": self.rows[offset:offset + board.PAGE_SIZE], "truncated": self.truncated}
+        return {"rows": self.rows[offset:offset + board.PAGE_SIZE],
+                "head": self.head, "truncated": self.truncated}
 
     def tick(self, status=0, **options):
         output = io.StringIO()
@@ -145,17 +147,119 @@ class SubscriberTests(unittest.TestCase):
         self.assertEqual([row["thread_id"] for row in self.tick()], ["t"])
         self.assertEqual(self.state()["since_head"], 7)
 
-    def test_circuit_breaker_and_pruning(self):
-        now = int(time.time())
-        self.path.write_text(json.dumps({
-            "since_head": 2, "dispatched": {"old:m": now - 3 * board.DAY},
-            "thread_wakes": {"t": [now] * 6, "old": [now - 3 * board.DAY]},
-        }))
+    def test_budget_config(self):
+        config = Path(self.argv[-1])
+        for field, default in (("max_wakes_per_thread_30m", 6),
+                               ("max_wakes_per_thread_24h", 24), ("max_wakes_per_24h", 40)):
+            self.assertEqual(self.config[field], default)
+            for value in (True, 0, -1, 1.5, "1"):
+                config.write_text(json.dumps({**self.config, field: value}))
+                with self.assertRaises(ValueError):
+                    board.load_config(config)
+            config.write_text(json.dumps({**self.config, field: 2}))
+            self.assertEqual(board.load_config(config)[field], 2)
+
+    def test_thread_caps_defer_without_starving_other_threads(self):
+        now = 1700000000
+        for reason, times, delay in (
+            ("thread_30m_cap", [now - 60] + [now] * 5, 1740),
+            ("thread_24h_cap", [now - 7200] + [now - 3600] * 23, board.DAY - 7200),
+        ):
+            with self.subTest(reason=reason):
+                self.path.write_text(json.dumps({
+                    "since_head": 2, "dispatched": {}, "thread_wakes": {"t": times},
+                }))
+                self.rows = [item(), item("other")]
+                self.page = {"commits": [], "head": 7}
+                with patch.object(time, "time", return_value=now):
+                    deferred, success = self.tick(force=True)
+                self.assertEqual(deferred, {
+                    "thread_id": "t", "message_id": "m", "deferred": True, "reason": reason,
+                    "next_eligible_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + delay)),
+                })
+                self.assertEqual(success["thread_id"], "other")
+                self.assertTrue(self.state()["retry"])
+                self.assertEqual(self.state()["since_head"], 2)
+                with patch.object(time, "time", return_value=now + delay):
+                    self.assertEqual([r["thread_id"] for r in self.tick()], ["t"])
+                self.assertFalse(self.state()["retry"])
+                self.assertEqual(self.state()["since_head"], 7)
+
+    def test_host_cap_counts_only_successes_and_stops_tick(self):
+        self.config["max_wakes_per_24h"] = 2
+        self.rows = [item(str(n)) for n in range(5)]
+        self.run_command.side_effect = [Mock(returncode=1)] + [Mock(returncode=0)] * 4
+        with patch.object(time, "time", return_value=1700000000):
+            logs = self.tick(status=1)
+            self.assertEqual([r["ok"] for r in logs[:-1]], [False, True, True])
+            self.assertEqual(logs[-1], {"thread_id": "3", "message_id": "m", "deferred": True,
+                                       "reason": "host_24h_cap", "next_eligible_at": "2023-11-15T22:13:20Z"})
+            self.assertEqual(len(self.tick()), 1)
+            self.assertEqual(self.run_command.call_count, 3)
+            self.assertTrue(self.state()["retry"])
+            self.assertEqual(self.state()["since_head"], 0)
+        with patch.object(time, "time", return_value=1700000000 + board.DAY):
+            self.assertEqual([r["thread_id"] for r in self.tick() if r.get("ok")], ["0", "3"])
+            self.assertEqual(set(self.state()["thread_wakes"]), {"0", "3"})
+
+    def test_dedupe_outlives_wake_history_and_retains_visible_keys(self):
+        now = 1700000000
+        self.rows = [item(), item("gone")]
+        with patch.object(time, "time", return_value=now):
+            self.tick()
+        self.rows = [item()]
+        with patch.object(time, "time", return_value=now + 3 * board.DAY):
+            self.assertEqual(self.tick(), [])
+            self.assertEqual(self.state()["thread_wakes"], {})
+            self.assertEqual(len(self.state()["dispatched"]), 2)
+        with patch.object(time, "time", return_value=now + 19 * board.DAY):
+            self.assertEqual(self.tick(), [])
+            self.assertEqual(list(self.state()["dispatched"]), [json.dumps(["t", "m"])])
+
+    def test_torn_inbox_retries_even_after_quiet_force(self):
+        self.page = {"commits": [], "head": 7}
+        self.rows = [item(str(n)) for n in range(board.PAGE_SIZE + 1)]
+        def changing_head(name, arguments):
+            result = self.call(name, arguments)
+            if "head" in result and name == "query":
+                self.head += 1
+            return result
+
+        with self.assertRaisesRegex(ValueError, "head changed"):
+            board.tick(self.config, self.path, changing_head, force=True)
+        self.run_command.assert_not_called()
+        self.assertTrue(self.state()["retry"])
+        self.assertEqual(self.state()["since_head"], 0)
+        self.assertEqual(len(self.tick()), 3)
+
+    def test_backlog_resumes_and_revisits_shifted_rows(self):
+        self.rows = [item(str(n), last_message_by="local")
+                     for n in range(board.PAGE_SIZE * board.MAX_PAGES)] + [item("tail")]
         self.assertEqual(self.tick(), [])
-        self.assertEqual(self.state()["dispatched"], {})
-        self.assertEqual(list(self.state()["thread_wakes"]), ["t"])
-        with patch.object(time, "time", return_value=now + board.DAY):
-            self.assertEqual(len(self.tick(force=True)), 1)
+        self.assertTrue(self.state()["retry"])
+        self.assertEqual(self.state()["since_head"], 0)
+        self.head += 1
+        self.rows.insert(0, item("new"))
+        self.assertEqual(self.tick()[0]["thread_id"], "tail")
+        self.assertEqual(self.state()["since_head"], 0)
+        self.assertEqual(self.tick()[0]["thread_id"], "new")
+        self.assertEqual(self.tick(), [])
+        self.assertFalse(self.state()["retry"])
+        self.assertEqual(self.state()["since_head"], 7)
+
+    @patch.object(board, "PAGE_SIZE", 2)
+    @patch.object(board, "MAX_PAGES", 1)
+    def test_large_scan_resumes_after_failure_and_tick_limit(self):
+        self.config["max_wakes_per_tick"] = 1
+        self.rows = [item("failed"), item("next"), item("tail")]
+        self.run_command.side_effect = [Mock(returncode=1)] + [Mock(returncode=0)] * 3
+        self.tick(status=1)
+        self.assertEqual(self.tick()[0]["thread_id"], "next")
+        self.assertEqual(self.tick()[0]["thread_id"], "tail")
+        self.assertEqual(self.state()["since_head"], 0)
+        self.assertEqual(self.tick()[0]["thread_id"], "failed")
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(self.state()["since_head"], 7)
 
     def test_tick_limit_keeps_pending_work(self):
         self.rows = [item(str(n)) for n in range(4)]
@@ -190,6 +294,7 @@ class SubscriberTests(unittest.TestCase):
         self.assertFalse(self.state()["retry"])
 
     def test_truncated_inbox_reads_next_page(self):
+        self.config["max_wakes_per_24h"] = board.PAGE_SIZE + 1
         self.page = {"commits": [], "next_since_head": 7}
         self.rows = [item("t%03d" % n) for n in range(board.PAGE_SIZE)]
         self.rows.append(item("later", message="m-later"))
