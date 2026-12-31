@@ -37,6 +37,7 @@ test('three-circle discovery batches metadata and isolates failing probes', asyn
       discoverCircles(db.query, await db.memberships({ user: f.user }), undefined, undefined, 'summary'), true);
     // 04dcc0b used 70 client calls (BEGIN, settings, memberships, 3 × 22 probes, COMMIT).
     assert.ok(calls.length <= 25, `expected at most 25 calls, saw ${calls.length}`);
+    assert.equal(calls.filter(sql => sql.startsWith('SAVEPOINT discover_summary')).length, 1);
     assert.equal(calls.filter(sql => sql.includes('JOIN public.circle_projections')).length, 1);
     assert.equal(calls.filter(sql => sql.includes('AS unique_key')).length, 1);
     assert.doesNotMatch(calls.join('\n'), /pg_get_viewdef|json_agg|fresh_commit|fresh_files_columns/i);
@@ -48,6 +49,10 @@ test('three-circle discovery batches metadata and isolates failing probes', asyn
       assert.equal(c.freshness.unregistered_files_count, 1);
     }
 
+    calls.length = 0;
+    await traced.transaction(async db =>
+      discoverCircles(db.query, await db.memberships({ user: f.user }), undefined, undefined, 'full'), true);
+    assert.deepEqual(calls.filter(sql => sql.startsWith('SAVEPOINT ')), ['SAVEPOINT discover_columns', 'SAVEPOINT discover_full']);
     const members = await database.transaction(db => db.memberships({ user: f.user }), true);
     const middle = members[1].schema_name;
     await pg.exec(`CREATE OR REPLACE VIEW "${middle}".v_stale_queue AS SELECT 1 AS n WHERE 1/0=0;

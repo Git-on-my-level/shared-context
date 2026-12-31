@@ -165,14 +165,29 @@ export async function savepoint<T>(q: Query, name: string, fn: () => Promise<T>)
   }
 }
 
-// Bound user-schema probes with a 1500ms statement_timeout and reset on success so it never leaks into later queries.
+// Read-only probes can share one savepoint. A failed probe rolls back SQL state
+// to the start of the group. Earlier results live in JS and remain usable.
+export function readProbes<T>(q: Query, name: string, run: (probe: <R>(fn: () => Promise<R>) => Promise<R>) => Promise<T>) {
+  return savepoint(q, name, () => run(async fn => {
+    try {
+      return await fn();
+    } catch (error) {
+      await q('ROLLBACK TO SAVEPOINT ' + name);
+      throw error;
+    }
+  }));
+}
+
+// Call inside a savepoint so rollback restores the timeout on failure.
+export async function withProbeTimeout<T>(q: Query, fn: () => Promise<T>) {
+  await q("SET LOCAL statement_timeout = '1500ms'");
+  const value = await fn();
+  await q('RESET statement_timeout');
+  return value;
+}
+
 export const timedProbe = <T>(q: Query, name: string, fn: () => Promise<T>): Promise<T | null> =>
-  savepoint(q, name, async () => {
-    await q("SELECT set_config('statement_timeout','1500ms',true)");
-    const value = await fn();
-    await q('RESET statement_timeout');
-    return value;
-  }).catch(() => null);
+  savepoint(q, name, () => withProbeTimeout(q, fn)).catch(() => null);
 
 // Keep leading whitespace so guard diagnostics use the caller's character positions.
 const maxSql = 250_000;
