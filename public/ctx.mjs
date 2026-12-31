@@ -2463,10 +2463,11 @@ async function discover() {
   integer("limit", 1, HUB_ROWS, DEFAULT_ROWS);
   const hub2 = connect2();
   if (!circle) {
-    const { circles, caller } = await hub2.call("discover", {});
+    const { circles, caller, workspace_guidance: workspace_guidance2 } = await hub2.call("discover", {});
     const page2 = pageOf(circles.slice(cursor).map((c) => ({ ...describe(c), ...compact({ description: clip(c.description, 160) }) })));
     const more = cursor + page2.length < circles.length;
     return show("circles", {
+      ...compact({ workspace_guidance: workspace_guidance2 }),
       circles: page2,
       circles_total: circles.length,
       ...more ? { truncated: true, next_cursor: cursor + page2.length } : {},
@@ -2474,12 +2475,14 @@ async function discover() {
     });
   }
   let first;
+  let workspace_guidance;
   const tables = [];
   let next = cursor;
   do {
-    const { circles: [c] } = await hub2.call("discover", { circle, ...next ? { tables_offset: next } : {} });
+    const { circles: [c], workspace_guidance: notes } = await hub2.call("discover", { circle, ...next ? { tables_offset: next } : {} });
     if (!c) throw new McpError("Circle not found: " + circle, { status: 404 });
     first ??= c;
+    workspace_guidance ??= notes;
     tables.push(...(c.tables ?? []).map((t) => compact({
       name: t.name,
       kind: t.kind === "table" ? void 0 : t.kind,
@@ -2496,7 +2499,7 @@ async function discover() {
   const end = cursor + page.length;
   show("tables", {
     ...describe(first),
-    ...compact({ description: first.description }),
+    ...compact({ workspace_guidance, description: first.description }),
     tables: page,
     ...end < first.tables_total && page.length ? { truncated: true, next_cursor: end } : {}
   });

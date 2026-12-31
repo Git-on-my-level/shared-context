@@ -5,7 +5,7 @@ import { hasSchemaStatements } from '../sql-guard.ts';
 import { historyRenames, identifier as quote, type SchemaChange } from '../schema-refactor.ts';
 import { compactedReason } from './history.ts';
 import type { Statement } from './statements.ts';
-import type { Gate } from './gate.ts';
+import { type Gate, isCircleAdmin } from './gate.ts';
 import type { SchemaMetadata } from './audit.ts';
 
 type Delta = {
@@ -93,8 +93,8 @@ function replayNames(later: Awaited<ReturnType<typeof historyRenames>>) {
 }
 
 export function checkRevertAuthor(author: string | null, p: Principal, gate: Gate) {
-  check(author === p.user.id || gate.role === 'owner' || gate.admin, 403,
-    'Only the commit author, a circle owner or a workspace admin can revert it');
+  check(author === p.user.id || isCircleAdmin(p, gate), 403,
+    'Only the commit author, a circle owner or a workspace admin can revert it. Agents reverting another author’s commit need admin token scope.');
 }
 
 export async function revertPlan(q: Query, c: Circle, target: string, p: Principal, access: Gate) {

@@ -101,6 +101,13 @@ async function exerciseTemplates(f: ReturnType<typeof appFixture>) {
         ('done','closed','a','question','Closed','b','2001-01-01')`);
       assert.deepEqual(await query('SELECT thread_id FROM v_inbox'), [{ thread_id: 'live' }]);
       assert.deepEqual(await query('SELECT thread_id FROM v_overdue'), [{ thread_id: 'expired' }]);
+      const overdue = () => query('SELECT thread_id FROM v_overdue');
+      await commit("UPDATE threads SET promoted_to='   ' WHERE thread_id='expired'");
+      assert.deepEqual(await overdue(), [{ thread_id: 'expired' }]);
+      await commit("UPDATE threads SET promoted_to='ledger/rule' WHERE thread_id='expired'");
+      assert.deepEqual(await overdue(), []);
+      await commit("UPDATE threads SET status='open' WHERE thread_id='expired'");
+      assert.deepEqual(await overdue(), [{ thread_id: 'expired' }]);
       const waiting = () => query('SELECT message_id FROM v_waiting_on ORDER BY message_id');
       assert.deepEqual(await waiting(), [{ message_id: 'ask' }, { message_id: 'latest' }]);
       await commit(`INSERT INTO messages (message_id,thread_id,author_agent,kind,body,created_at) VALUES
@@ -264,7 +271,8 @@ test('message board enforces token bindings, stamps inserts and maintains audite
     const commit = (sql: string, status = 200, token = first.token) =>
       f.call(token, 'commit', { sql, message: 'Board change' }, status);
     const query = async (sql: string) => (await f.call(first.token, 'query', { sql })).rows;
-    const revert = (commit_id: string) => f.call(first.token, 'history', { action: 'revert', commit_id });
+    const revert = (commit_id: string) => f.call(admin.token, 'history', { action: 'revert', commit_id });
+    const override = (sql: string) => f.call(admin.token, 'commit', { sql, message: 'Board repair', allow_protected: true });
     await commit(`INSERT INTO agents (agent_id,display_name,owned_by,topics,wake_mechanism,wake_config,active,token_ids)
       VALUES ('bound','A','Team','[]','poll','{}',true,ARRAY[current_setting('app.token_id')]),
              ('free','B','Team','[]','poll','{}',true,NULL),
@@ -308,10 +316,7 @@ test('message board enforces token bindings, stamps inserts and maintains audite
     assert.deepEqual(await query("SELECT written_by = current_setting('ctx.actor') AS stamped, current_setting('ctx.actor_label') AS label FROM messages WHERE message_id='c'"),
       [{ stamped: true, label: 'First' }]);
     assert.deepEqual(await query("SELECT last_message_at = '2026-01-01' AS synced FROM threads WHERE thread_id='one'"), [{ synced: true }]);
-    const deletion = await commit("DELETE FROM messages WHERE message_id='c'");
-    assert.equal((await inbox())[0].last_message_by, 'empty');
-    await revert(deletion.commit_id);
-    assert.equal((await inbox())[0].last_message_by, 'bound');
+    await f.call(first.token, 'history', { action: 'revert', commit_id: handoff.commit_id }, 403);
     await revert(handoff.commit_id);
     assert.deepEqual((await inbox())[0], { thread_id: 'one', to_agent: null, last_message_by: 'empty', latest_message_id: 'b' });
     await commit('ALTER TABLE threads RENAME TO other', 409);
@@ -319,7 +324,17 @@ test('message board enforces token bindings, stamps inserts and maintains audite
     await commit('ALTER TABLE messages DROP COLUMN written_by', 409);
     await commit("UPDATE messages SET written_by='fake' WHERE message_id='b'", 409);
     await commit("UPDATE messages SET author_agent='unknown' WHERE message_id='b'", 409);
-    const update = await commit("UPDATE messages SET body='edited' WHERE message_id='b'");
+    const removeMessage = "DELETE FROM messages WHERE message_id='b'";
+    const editMessage = "UPDATE messages SET body='edited' WHERE message_id='b'";
+    for (const sql of [removeMessage, editMessage]) {
+      assert.match((await commit(sql, 409)).error, /append-only/);
+      await commit(sql, 409, admin.token);
+    }
+    const deletion = await override(removeMessage);
+    assert.equal((await inbox())[0].last_message_by, 'free');
+    await revert(deletion.commit_id);
+    assert.equal((await inbox())[0].last_message_by, 'empty');
+    const update = await override(editMessage);
     assert.deepEqual(await query("SELECT body FROM messages WHERE message_id='b'"), [{ body: 'edited' }]);
     await revert(update.commit_id);
     assert.equal((await inbox())[0].last_message_by, 'empty');
@@ -327,7 +342,7 @@ test('message board enforces token bindings, stamps inserts and maintains audite
     await commit('DROP TRIGGER message_latest ON messages', 403);
     const drop = await commit('DROP TRIGGER message_latest ON messages', 200, admin.token);
     await revert(drop.commit_id);
-    await commit("UPDATE messages SET thread_id='two' WHERE message_id='b'");
+    await override("UPDATE messages SET thread_id='two' WHERE message_id='b'");
     assert.deepEqual((await inbox()).map((r: { last_message_by: string }) => r.last_message_by), ['free', 'empty']);
   } finally {
     await pg.close();

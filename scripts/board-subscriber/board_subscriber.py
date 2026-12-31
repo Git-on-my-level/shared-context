@@ -85,6 +85,10 @@ def load_config(path):
     for field in ("url", "state_file", "wake_prompt"):
         if not isinstance(config[field], str) or not config[field]:
             raise ValueError
+    for field in ("exclude_from_agents", "exclude_topics"):
+        values = config.setdefault(field, [])
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            raise ValueError
     for field, default in (
         ("wake_timeout_seconds", 120),
         ("max_wakes_per_thread_24h", 6),
@@ -238,6 +242,10 @@ def tick(config, path, call, *, force=False, verbose=False, dry_run=False):
     attempts = 0
     failed = False
     for row in rows:
+        if (row.get("from_agent") in config["exclude_from_agents"]
+                or row.get("last_message_by") in config["exclude_from_agents"]
+                or row.get("topic") in config["exclude_topics"]):
+            continue
         respondent = row["needs_reply_from"]
         if respondent is None:
             respondent = row["to_agent"]

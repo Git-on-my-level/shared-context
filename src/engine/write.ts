@@ -9,6 +9,7 @@ import {
   relation,
   stampsPending,
   syncAddedColumns,
+  templateTriggers,
   validateViewDependencies,
 } from '../schema-refactor.ts';
 import { sqlError } from '../sql-errors.ts';
@@ -16,9 +17,11 @@ import type { z } from 'zod';
 import { shared, beginExecution } from './session.ts';
 import { RETURNING_ROWS, RETURNING_BYTES, boundRows, type Returned } from './rows.ts';
 import { type Statement, commitStatements } from './statements.ts';
-import { type Gate, gate } from './gate.ts';
+import { gate, isCircleAdmin } from './gate.ts';
 import { checkRevertAuthor, revertPlan, revertConflict } from './revert.ts';
 import { type SchemaMetadata, type Written, insertCommit, advanceHead } from './audit.ts';
+
+const protectedRevertMessage = 'Protected reverts require a circle owner or workspace admin. Agents need admin token scope.';
 
 type Skipped = {
   skipped: true;
@@ -159,8 +162,8 @@ async function executeBatch(
     attribution,
   });
   const { schema, executeAs } = await beginExecution(q, c, p, id);
-  const isAdmin = (state: Gate) => (state.role === 'owner' || state.admin) && (!p.agent || p.agent.scopes.includes('admin'));
-  const circleAdmin = isAdmin(access);
+  const circleAdmin = isCircleAdmin(p, access);
+  let protectedTables: Set<string> | undefined;
   const allowProtected = !reverting && input.allow_protected === true;
   await q(
     "SELECT set_config('app.circle_admin',$1,true),set_config('app.replaying',$2,true),set_config('app.replay_table','',true)" +
@@ -178,6 +181,7 @@ async function executeBatch(
     let count = 0;
     try {
       if (s.refactor) {
+        protectedTables = undefined;
         await executeAs(undefined);
         if (s.refactor.kind === 'drop_trigger')
           check(circleAdmin, 403, 'Only circle owners or workspace admins can drop guarded triggers. Agents need admin scope.');
@@ -217,9 +221,20 @@ async function executeBatch(
         count = sample.row_count;
       } else {
         const pk = s.revertPk;
+        // Undoing DELETE inserts a row, so the BEFORE UPDATE OR DELETE guard cannot fire.
+        if (pk !== undefined && !s.replayMutation && !circleAdmin) {
+          if (!protectedTables) {
+            await executeAs(undefined);
+            const triggers = await templateTriggers(q, c.schema_name);
+            protectedTables = new Set(triggers.filter(t => t.trigger.fn === 'sc_tpl_protect').map(t => t.table));
+          }
+          check(!protectedTables.has(s.table), 403, protectedRevertMessage);
+        }
         await executeAs(!s.ddl && pk === undefined ? 'visible' : 'raw');
         if (s.replayMutation) await q("SELECT set_config('app.replay_table',$1,true)", [s.table]);
         const rows = await q(s.sql, s.params, (n) => { count = n; }).catch((error) => {
+          if (reverting && error?.code === '23514' && error.constraint === 'sc_protected_revert')
+            throw new Problem(403, protectedRevertMessage);
           if (pk !== undefined && error?.code === '23505') throw revertConflict(s.table, pk);
           throw error;
         });
@@ -286,8 +301,8 @@ async function executeBatch(
   const current = await gate(q, c, p, expected, ddl, reverting);
   const { head, head_commit_id } = current;
   if (revert) checkRevertAuthor(revert.author, p, current);
-  if (circleAdmin && (allowProtected || statements.some(s => s.refactor?.kind === 'drop_trigger')))
-    check(isAdmin(current), 403, 'Admin access changed during this commit');
+  if (circleAdmin && (reverting || allowProtected || statements.some(s => s.refactor?.kind === 'drop_trigger')))
+    check(isCircleAdmin(p, current), 403, 'Admin access changed during this commit');
   let skipped = false;
   let warning: string | undefined;
   if (!reverting) {

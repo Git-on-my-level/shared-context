@@ -42,6 +42,8 @@ Optional settings and defaults
 - `state_file` defaults to `~/.local/state/shared-context/board-subscriber-<agent_id>.json`. Use a distinct path for each board if you reuse an agent ID.
 - `wake_timeout_seconds` defaults to 120.
 - `max_wakes_per_thread_24h` defaults to 6 successful wakes per rolling day.
+- `exclude_from_agents` skips threads started by or last posted to by a listed agent. With `v_waiting_on`, the outstanding request author counts as the last sender.
+- `exclude_topics` skips listed topics. Both exclusion lists default to `[]` and match strings exactly.
 - `max_wakes_per_tick` defaults to 3 attempts.
 
 From this directory, preview the current inbox, then run a normal tick.

@@ -196,7 +196,10 @@ test('revert requires the human author or circle owner and a target can be rever
   assert.equal(repeat.code, 'already_reverted');
   assert.equal((await run('discover')).circles[0].head, authorUndo.head);
   const secondEdit = await call(editor, 'commit', { message: 'Another insert', sql: 'INSERT INTO t VALUES(3)' });
-  const undone = await run('history', revert(secondEdit.commit_id));
+  await run('history', revert(secondEdit.commit_id), 403);
+  const admin = await a('/tokens', 'POST',
+    { label: 'Admin', scopes: ['read', 'write', 'admin'], allowed_circle_ids: [circle.id] }, 201);
+  const undone = await call(admin.token, 'history', revert(secondEdit.commit_id));
   assert.equal(undone.reverts_commit_id, secondEdit.commit_id);
   assert.deepEqual((await run('query', { sql: 'SELECT id FROM t ORDER BY id' })).rows, [{ id: 1 }]);
 });

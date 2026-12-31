@@ -20,6 +20,10 @@ export type Gate = {
   admin: boolean;
 };
 
+export function isCircleAdmin(p: Principal, gate: Gate) {
+  return (gate.role === 'owner' || gate.admin) && (!p.agent || p.agent.scopes.includes('admin'));
+}
+
 function schemaLocked({ sql, index }: Statement) {
   return new Problem(
     403,

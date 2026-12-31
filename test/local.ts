@@ -128,6 +128,7 @@ export function local(legacy = false) {
   let seq = 0;
   sql.function('current_database', () => 'test');
   sql.function('gen_random_uuid', () => crypto.randomUUID());
+  sql.function('btrim', value => typeof value === 'string' ? value.trim() : null);
   sql.function('now', () => new Date().toISOString());
   sql.function('regexp_replace', (value, pattern, replacement) =>
     value === null ? null : String(value).replace(new RegExp(String(pattern)), String(replacement).replace('\\1', '$1')));
@@ -341,7 +342,7 @@ export function local(legacy = false) {
           (new."${a[1]}" IS NOT old."${a[1]}" OR (new."${a[0]}" IS NOT old."${a[0]}"
           AND NOT sc_is_stamping()))`);
     } else if (fn === 'sc_tpl_protect') {
-      const denied = `(current_setting('app.replaying',true) IS NOT 'yes' OR current_setting('app.replay_table',true) IS NOT '${table}')
+      const denied = `NOT sc_is_stamping() AND (current_setting('app.circle_admin',true) IS NOT 'yes' OR current_setting('app.replaying',true) IS NOT 'yes' OR current_setting('app.replay_table',true) IS NOT '${table}')
         AND (current_setting('app.circle_admin',true) IS NOT 'yes' OR current_setting('app.allow_protected',true) IS NOT 'yes')`;
       const changed = a.map(col => `new."${col}" IS NOT old."${col}"`).join(' OR ') || '1';
       const refuse = `SELECT RAISE(ABORT,'${a.length ? 'Protected columns ' + a.join(', ') : 'Append-only table'}. Circle admins can pass allow_protected: true') WHERE ${denied}`;

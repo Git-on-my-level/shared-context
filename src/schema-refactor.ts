@@ -248,7 +248,7 @@ export async function lockSchema(q: Query, circleId: string, sharedLock = false)
 
 // Read only platform triggers. The catalog definition is parsed back through the
 // same grammar before it can enter history or be replayed.
-async function templateTriggers(q: Query, schema: string) {
+export async function templateTriggers(q: Query, schema: string) {
   const rows = await q<{ table_name: string; definition: string; insert_only: boolean }>(
     `SELECT t.relname AS table_name,pg_get_triggerdef(g.oid) AS definition,g.tgtype=7 AS insert_only
      FROM pg_trigger g JOIN pg_class t ON t.oid=g.tgrelid JOIN pg_namespace n ON n.oid=t.relnamespace

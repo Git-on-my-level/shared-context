@@ -134,10 +134,16 @@ test('protection guards upserts, schema dependencies and direct audited inverses
       method: 'POST', headers: { authorization: 'Bearer ' + admin.token, 'content-type': 'application/json' },
       body: JSON.stringify({ sql: 'DELETE FROM items', message: 'Deliberate deletion', allow_protected: true }),
     }));
-    await undo(deleted.commit_id);
-    await undo(edited.commit_id);
-    await undo(note.commit_id);
-    await undo(insert.commit_id);
+    const protectedUndo = async (commit_id: string) => {
+      const args = { action: 'revert', commit_id };
+      const denied = await f.run('history', args, 403);
+      assert.match(denied.error, /admin token scope/);
+      await f.call(admin.token, 'history', args);
+    };
+    await protectedUndo(deleted.commit_id);
+    await protectedUndo(edited.commit_id);
+    await undo(note.commit_id); // Only the unprotected column changed.
+    await protectedUndo(insert.commit_id);
     assert.deepEqual((await f.run('query', { sql: 'SELECT * FROM items' })).rows, []);
     const dropped = await write('DROP TRIGGER guard ON items');
     await undo(dropped.commit_id);
@@ -156,7 +162,7 @@ test('protection guards upserts, schema dependencies and direct audited inverses
     await event(2, 'revoked');
     await event(3, 'verified');
     assert.deepEqual(await active(), []);
-    await f.call(ledger.token, 'history', { action: 'revert', commit_id: entry.commit_id });
+    await f.call(ledger.token, 'history', { action: 'revert', commit_id: entry.commit_id }, 403);
   } finally {
     await pg.close();
   }
@@ -217,6 +223,8 @@ test('only direct inverses bypass protection, and audit overflow during replay s
     f.env.IRREVERSIBLE_COMMIT_GUARD = 'enforce';
     await f.commit(`CREATE TABLE items(id int PRIMARY KEY); ${protect('')}; INSERT INTO items VALUES (2)`);
     const inserted = await f.commit('INSERT INTO items VALUES (1)');
+    const admin = await f.a('/tokens', 'POST',
+      { label: 'Admin', scopes: ['read', 'write', 'admin'], allowed_circle_ids: [f.circle.id] }, 201);
     const revert = { action: 'revert', commit_id: inserted.commit_id };
     const [{ schema_name }] = (await pg.query<{ schema_name: string }>(
       'SELECT schema_name FROM circles WHERE id=$1', [f.circle.id])).rows;
@@ -225,12 +233,12 @@ test('only direct inverses bypass protection, and audit overflow during replay s
       CREATE FUNCTION public.on_inverse() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN DELETE FROM ${schema_name}.items WHERE id=2; RETURN NULL; END $$;
       CREATE TRIGGER nested AFTER DELETE ON ${schema_name}.items FOR EACH ROW EXECUTE FUNCTION public.on_inverse()`);
-    const blocked = await f.run('history', revert, 409);
+    const blocked = await f.call(admin.token, 'history', revert, 409);
     assert.equal(blocked.sqlstate, '23514');
     await pg.exec(`
       CREATE OR REPLACE FUNCTION public.on_inverse() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN INSERT INTO ${schema_name}.items SELECT generate_series(3,502); RETURN NULL; END $$`);
-    const undone = await f.run('history', revert);
+    const undone = await f.call(admin.token, 'history', revert);
     assert.equal(undone.row_changes_count, 501);
     assert.equal(undone.revertable, false);
     assert.equal(undone.warning, undefined);
@@ -254,12 +262,13 @@ test('revert drops new NOT VALID constraints before restoring legacy rows, refre
 
     // 2. Append-only sc_tpl_protect() on message-board messages still allows reverting an insert with sibling refresh.
     await f.commit(templates['message-board'].statements.slice(1).join(';\n'));
-    await f.commit('CREATE TRIGGER messages_append_only BEFORE UPDATE OR DELETE ON messages FOR EACH ROW EXECUTE FUNCTION sc_tpl_protect()');
+    const admin = await f.a('/tokens', 'POST',
+      { label: 'Admin', scopes: ['read', 'write', 'admin'], allowed_circle_ids: [f.circle.id] }, 201);
     await f.commit(`INSERT INTO threads(thread_id,topic,from_agent,subject,ref_keys,last_message_by) VALUES ('t1','ops','a','Hi','[]','a');
       INSERT INTO messages(message_id,thread_id,author_agent,kind,body,created_at) VALUES ('m1','t1','a','question','first','2026-01-01T00:00:00Z')`);
     const second = await f.commit(`INSERT INTO messages(message_id,thread_id,author_agent,kind,body,created_at) VALUES ('m2','t1','b','answer','second','2026-01-01T00:01:00Z')`);
     assert.deepEqual((await f.run('query', { sql: "SELECT last_message_by FROM threads WHERE thread_id='t1'" })).rows, [{ last_message_by: 'b' }]);
-    await f.run('history', { action: 'revert', commit_id: second.commit_id });
+    await f.call(admin.token, 'history', { action: 'revert', commit_id: second.commit_id });
     assert.deepEqual((await f.run('query', { sql: "SELECT last_message_by FROM threads WHERE thread_id='t1'" })).rows, [{ last_message_by: 'a' }]);
 
     // 3. No-op ON CONFLICT DO UPDATE rows during a >500-row insert do not trigger the irreversible destructive guard.
