@@ -1,4 +1,5 @@
 import { audit } from './audit.ts';
+import { live } from './head-cache.ts';
 import { clipText, jsonBytes, LIST_BYTES, takeWithin } from './bounds.ts';
 import { lockActiveCircle, canWriteCircle, check, Problem, reaches, type Circle, type Principal, type Query } from './model.ts';
 import { assertNoSecrets } from './secret-guard.ts';
@@ -95,7 +96,7 @@ export async function createProjection(
   check(source.workspace_id === target.workspace_id, 400, 'Projections stay inside one workspace');
   check(viewIdent.test(viewName) && isAllowedRelationName(viewName), 400, 'Invalid or reserved view_name');
   if (p.agent) {
-    check(reaches(p.agent, source), 403, 'Read access to source circle required');
+    check(p.agent.scopes.includes('read') && reaches(p.agent, source), 403, 'Read access to source circle required');
     check(canWriteCircle(p.agent, target), 403, 'Write access to target circle required');
   }
   const guarded = validateProjectionSql(selectSql);
@@ -113,6 +114,8 @@ export async function createProjection(
      FROM circles c WHERE c.id=$1`,
     [target.id, p.user.id, source.id],
   );
+  // Authentication holds a shared token lock, but expiry can pass during DDL lock waits.
+  check(!p.agent || live(p.agent), 401, 'A live token is required to publish a projection');
   check(lockedTarget?.source_role, 404, 'Circle not found');
   check(lockedTarget.source_role === 'owner' || lockedTarget.source_role === 'editor', 403,
     'Owner or editor access on the source circle is required to publish a projection');
