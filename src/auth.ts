@@ -6,7 +6,7 @@ import type { Context, Hono } from 'hono';
 import { activeInvite } from './invites.ts';
 import { lockMembership } from './offboard.ts';
 import { primaryWorkspace } from './workspaces.ts';
-import { z } from 'zod';
+import * as z from 'zod';
 import { base64, bytes, digest, hash, hmac, hmacKey, random, unbase64 } from './crypto.ts';
 import { isJsonContentType } from './http.ts';
 import {
@@ -304,12 +304,18 @@ async function refreshAccess(db: Store, req: z.infer<typeof refreshRequest>) {
   await tokenChanging(db.query, user.id, token.id);
   const access = 'sc_' + random();
   const accessHash = await hash(access);
-  tokenIssued(db.query, accessHash, token);
   const refresh = await newRefresh(req.client_id);
-  await db.query(
+  // Locks serialize refreshes, but time can advance while checking membership.
+  // Consume the same live grant at the instant we write its replacement.
+  const [rotated] = await db.query(
     `UPDATE agent_tokens SET token_hash=$2,token_prefix=$3,expires_at=$4,
-       refresh_token_hash=$5,refresh_expires_at=$6 WHERE id=$1`,
-    [token.id, accessHash, access.slice(0, 11), future(3600), refresh.grant.hash, refresh.grant.expires_at]);
+       refresh_token_hash=$5,refresh_expires_at=$6
+     WHERE id=$1 AND refresh_token_hash=$7 AND oauth_client_id=$8 AND revoked_at IS NULL
+       AND refresh_expires_at>clock_timestamp() RETURNING id`,
+    [token.id, accessHash, access.slice(0, 11), future(3600), refresh.grant.hash, refresh.grant.expires_at,
+      digest, req.client_id]);
+  check(rotated, 400, 'invalid_grant');
+  tokenIssued(db.query, accessHash, token);
   await auditToken(db.query, { user, agent: { id: token.id } }, 'token.rotated', token);
   return { access_token: access, refresh_token: refresh.secret, token_type: 'Bearer', expires_in: 3600, scope: token.scopes.join(' ') };
 }

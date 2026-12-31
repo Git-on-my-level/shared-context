@@ -428,6 +428,12 @@ npm run build
 
 Vitest runs offline through the Worker and a SQLite test adapter with simulated Google, storage and Postgres-specific behavior. The separate `psql` smoke test exercises real privileges, views, trigger installation, composite keys, column deltas and bulk truncation. The Wrangler build is a deployment dry run. Verification is local and there are no GitHub Actions workflows.
 
+### Local performance benchmark
+
+Run `npm run bench` for in-memory PGlite timings, SQL calls and the UTF-8 size of MCP `tools/list`. To save the SQL trace and JSON plans, pass a filename such as `npm run bench -- plans.json`. The fixture creates three circles with 1,200 tasks each, two projections and audited commits. It evaluates two row filters with a simulated webhook receiver and uses SQLite for the head cache.
+
+Each result is the median of five requests after one warm-up. Counts include transaction control and deferred work such as usage recording. The fixture waits for that work and consumes the response. A separate untimed request runs `EXPLAIN (ANALYZE, FORMAT JSON)` on reads and task updates with the same parameters and role. The extra updates are rolled back. A warm cache hit has no Postgres plan. Use the counts and plan shapes to compare changes on the same machine. Timings include local WASM and JavaScript overhead and omit network latency.
+
 ## Local dev environment (`npm run dev:local`)
 
 `npm run dev:local` boots the real Worker app, the UI, `/mcp`, Postgres and file storage in one Node process in a few seconds. It needs only `npm install`: no Docker, root, Neon, S3 or Google credentials.

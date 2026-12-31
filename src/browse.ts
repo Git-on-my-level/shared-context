@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import * as z from 'zod';
 import { read } from './engine.ts';
 import { check, found, type Circle, type Principal, type Store } from './model.ts';
 import { isTrashName, trashPrefix } from './sql-guard.ts';

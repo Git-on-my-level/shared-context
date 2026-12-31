@@ -1,6 +1,6 @@
 import { bytes, hash, hex, hmac } from './crypto.ts';
 import { MAX_UPLOAD_BYTES } from './plans.ts';
-import { z } from 'zod';
+import * as z from 'zod';
 
 export interface StorageConfig {
   S3_ENDPOINT: string;

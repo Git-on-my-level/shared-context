@@ -45,7 +45,7 @@ async function target(c: Ctx, routes: RateRoute[]) {
   if (!match && c.req.method === 'POST') {
     const body = await c.req.json().catch(() => undefined);
     const args = c.req.path === '/mcp' ? body?.params?.arguments : body;
-    key = args?.circle ?? args?.circles?.[0];
+    key = args?.circle ?? args?.circle_id ?? args?.circles?.[0];
   }
   return (key && routes.find(r => r.id === key || r.slug === key || r.workspace_slug + '/' + r.slug === key)) || routes[0];
 }

@@ -77,12 +77,14 @@ export async function describeCatalog(q: Query, circles: Circle[], detail: 'summ
       ORDER BY g.tgname) FROM pg_trigger g JOIN pg_proc f ON f.oid=g.tgfoid
       WHERE g.tgrelid=t.oid AND NOT g.tgisinternal AND f.pronamespace='public'::regnamespace
         AND left(f.proname,7)='sc_tpl_'), '[]') AS triggers,` : '';
+  // Use the same counter as pg_stat_user_tables directly for the selected
+  // relations. Joining that view can aggregate stats for every schema.
   const rows = await q<Described & { schema_name: string }>(
     `SELECT t.relname AS name,CASE t.relkind WHEN 'v' THEN 'view' ELSE 'table' END AS kind,
     ${reviewFlags},${details}
     n.nspname AS schema_name,obj_description(t.oid,'pg_class') AS comment,cp.source_circle_id AS projection_source_id,
     ${full ? `CASE WHEN t.relkind='v' AND t.relname NOT IN ('_commits','_changes') AND cp.id IS NULL THEN pg_get_viewdef(t.oid,true) END AS definition,` : ''}
-    greatest(0,t.reltuples,coalesce(s.n_live_tup,0))::bigint::float8 AS approx_rows
+    greatest(0,t.reltuples,pg_stat_get_live_tuples(t.oid))::bigint::float8 AS approx_rows
     ${full ? `,json_agg(json_strip_nulls(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),
       'nullable',NOT a.attnotnull,'pk',coalesce(a.attnum=ANY(p.conkey),false),
       'comment',col_description(t.oid,a.attnum))) ORDER BY a.attnum) AS columns` : ''}
@@ -90,11 +92,10 @@ export async function describeCatalog(q: Query, circles: Circle[], detail: 'summ
     JOIN public.circles c ON c.schema_name=n.nspname
     ${full ? `JOIN pg_attribute a ON ${visible}
     LEFT JOIN pg_constraint p ON p.conrelid=t.oid AND p.contype='p'` : ''}
-    LEFT JOIN pg_stat_user_tables s ON s.relid=t.oid
     LEFT JOIN public.circle_projections cp ON cp.target_circle_id=c.id AND cp.view_name=t.relname
     WHERE n.nspname=ANY($1::text[]) AND t.relkind IN ('r','v') AND left(lower(t.relname),11)<>'__sc_trash_'
       AND ($2::text[] IS NULL OR t.relname=ANY($2::text[]) OR (t.relkind='r' AND ${reviewColumn}))
-    ${full ? 'GROUP BY n.nspname,t.oid,t.relname,t.relkind,t.reltuples,s.n_live_tup,cp.id'
+    ${full ? 'GROUP BY n.nspname,t.oid,t.relname,t.relkind,t.reltuples,cp.id'
       : `AND EXISTS (SELECT 1 FROM pg_attribute a WHERE ${visible})`}
     ORDER BY n.nspname,t.relname`,
     [circles.map(c => c.schema_name), names ? [...names, 'files', 'v_stale_queue'] : null],
@@ -889,6 +890,7 @@ type Skipped = {
 // Check once to fail fast, then under the circle row lock before deciding whether to advance the head.
 // DDL and shared-executor writes also recheck after taking the schema lock.
 async function gate(q: Query, c: Circle, p: Principal, expected?: ExpectedHead, ddl?: Statement, reverting = false) {
+  check(!p.agent || canWriteCircle(p.agent, c), 403, 'Write scope required');
   const state = found((await q<Gate>(gateSql, [c.id, p.user.id]))[0]);
   check(state.role === 'owner' || state.role === 'editor' || (reverting && state.admin && state.role), 403, 'Write access required');
   requireActiveCircle(state.archived_at);
@@ -1342,8 +1344,8 @@ export async function recordMetaCommit(q: Query, circleId: string, p: Principal,
 }
 
 async function beginExecution(q: Query, c: Circle, p: Principal, commitId: string) {
+  // Both write and restoreTrashItem already armed the transaction-local timeout.
   await identify(q, p, { circleId: c.id, commitId });
-  await q("SET LOCAL statement_timeout = '5000ms'");
   const schema = quote(c.schema_name);
   // Uncommitted GRANTs are invisible to concurrent sessions. On failure the
   // whole transaction (including the GRANT) is rolled back.

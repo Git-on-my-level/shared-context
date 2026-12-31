@@ -67,8 +67,10 @@ export class HeadCacheStorage {
   // Instance-local, never persisted. Check and register without yielding to a bump.
   #waiters = new Set<(head: number | null) => void>();
   waitForHead(since: number, seconds: number): Promise<void> {
+    if (!Number.isSafeInteger(since) || since < 0 || !Number.isFinite(seconds) || seconds <= 0)
+      return Promise.resolve();
     const state = this.#head();
-    if (!state.known || state.head === null || state.head > since || seconds <= 0) return Promise.resolve();
+    if (!state.known || state.head === null || state.head > since) return Promise.resolve();
     return new Promise(resolve => {
       const finish = () => {
         clearTimeout(timer);

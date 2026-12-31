@@ -27,7 +27,7 @@ import { deleteArchivedCircle, provisionCircle } from './circles.ts';
 import { decideProposal, listProposals, proposalInput, propose } from './proposals.ts';
 import { createProjection, boundProjections, formatProjection, projectionDetailSql, revokeProjection, type ProjectionDetailRow } from './projections.ts';
 import { templateList, templateName, templateSeed, templates } from './templates.ts';
-import { z } from 'zod';
+import * as z from 'zod';
 import {
   commit, discover, search, history, changesInput, validChangesSelection, circleInput, circleKey, reaches, resolveCircle, lockActiveCircle, savepoint, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
   fileAction, fileList, query, scopes, workspaceInput, workspacePatch, workspaceMember, type Store, type Principal, type Workspace,
@@ -258,16 +258,19 @@ function circleWebhookRoutes(app: Hono<Bindings>) {
       return viaToken((hub, c, db) => current(db, hub.head(selector)), { readOnly: true })(c);
     }, route(async (c, db, p) => current(db, reader(await circleAccess(c, db, p))), 200, true))(c);
   });
-  app.get('/api/circles/:id/changes', async (c, next) => {
-    await waitForHead(c, circleKey.parse(key(c)), true);
-    await next();
-  }, either(
-    pollRoute(async c => ({ circle: key(c), ...changesArgs(c) })),
-    route(async (c, db, p) => {
-      const row = reader(await circleAccess(c, db, p));
-      return changes(db.query, row, changesArgs(c), databaseHead(c, db.query));
-    }),
-  ));
+  app.get('/api/circles/:id/changes', async c => {
+    // Reject malformed page limits and table filters before allocating a waiter.
+    const circle = circleKey.parse(key(c));
+    const args = changesArgs(c);
+    await waitForHead(c, circle, true);
+    return either(
+      pollRoute(async () => ({ circle, ...args })),
+      route(async (c, db, p) => {
+        const row = reader(await circleAccess(c, db, p, circle));
+        return changes(db.query, row, args, databaseHead(c, db.query));
+      }),
+    )(c);
+  });
   // A JSON body carries the per-circle cursor map. The single-circle GET stays unchanged.
   app.post('/api/changes', either(
     pollRoute(async c => {

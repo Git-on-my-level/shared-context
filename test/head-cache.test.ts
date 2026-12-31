@@ -3,8 +3,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from './runner.ts';
 import { appFixture, fixture, googleEmail, json, setupAgent } from './fixture.ts';
 import { authCache, circleCache, USAGE_FLUSH_THRESHOLD } from '../src/head-cache.ts';
-import { namespace, storage } from './head-cache-fixture.ts';
 import { hash } from '../src/crypto.ts';
+import { namespace, storage } from './cache-fixture.ts';
 
 async function setup(enabled = true) {
   const f = fixture();

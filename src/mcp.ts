@@ -4,7 +4,7 @@ import { largestFit, LIST_BYTES } from './bounds.ts';
 import { boundRow, CommitPreview, RETURNING_BYTES } from './engine.ts';
 import { scheduleUsage } from './usage.ts';
 import type { Hono } from 'hono';
-import { z } from 'zod';
+import * as z from 'zod';
 import { bearer, type Bindings } from './auth.ts';
 import { bytes } from './crypto.ts';
 import { containsNul, nulInput, isJsonContentType } from './http.ts';
@@ -32,13 +32,15 @@ function tool<T extends z.ZodType, R>(
   render: (id: RpcId, value: R, args: z.output<T>) => ReturnType<typeof result> = (id, value) =>
     result(id, value),
 ) {
-  // Avoid repeating Zod's long UUID regex alongside format on every tool.
+  // Publish standard formats once. Zod still checks the complete regex on input.
   const inputSchema = z.toJSONSchema(schema, {
     io: 'input', target: 'draft-7',
     override: ({ jsonSchema }) => {
-      if (jsonSchema.format === 'uuid') delete jsonSchema.pattern;
+      if (jsonSchema.format === 'uuid' || jsonSchema.format === 'date-time') delete jsonSchema.pattern;
     },
   });
+  // Embedded tool schemas use only keywords shared by draft-7 and 2020-12.
+  delete inputSchema.$schema;
   return {
     definition: { name, title, description: toolDescriptions[name], inputSchema: { ...inputSchema, type: 'object' }, annotations },
     async call(id: RpcId, hub: Hub, input: unknown) {
@@ -50,7 +52,7 @@ function tool<T extends z.ZodType, R>(
 const tools = [
   tool(
     'discover',
-    'Discover circles', readOnly,
+    'Discover', readOnly,
     discover,
     (h, s) => h.discover(s.circle, s.detail, s.include_archived, s.tables, s.tables_offset),
     (id, value, args) => {
@@ -66,15 +68,15 @@ const tools = [
   ),
   tool(
     'query',
-    'Query data', readOnly,
+    'Query', readOnly,
     query,
     (h, s) => h.query(s),
     page,
   ),
-  tool('search', 'Search circles', readOnly, search, (h, s, id) => h.search(s, value => fits(result(id, value)))),
+  tool('search', 'Search', readOnly, search, (h, s, id) => h.search(s, value => fits(result(id, value)))),
   tool(
     'commit',
-    'Commit SQL', { ...mutation, destructiveHint: false },
+    'Commit', { ...mutation, destructiveHint: false },
     commit,
     (h, s) => h.commit(s),
     fitCommit,
@@ -98,37 +100,37 @@ const tools = [
   ),
   tool(
     'proposals',
-    'Propose circle changes', mutation,
+    'Proposals', mutation,
     proposalInput,
     (h, s) => h.proposals(s),
   ),
   tool(
     'files',
-    'Manage files', destructive,
+    'Files', destructive,
     fileAction,
     (h, s) => h.files(s),
   ),
   tool(
     'projections',
-    'Manage projections', mutation,
+    'Projections', mutation,
     projectionAction,
     (h, s) => h.projections(s),
   ),
   tool(
     'changes',
-    'Poll changes', readOnly,
+    'Changes', readOnly,
     changesInput,
     (h, s) => h.changes(s),
   ),
   tool(
     'webhooks',
-    'Manage webhooks', destructive,
+    'Webhooks', destructive,
     webhookAction,
     (h, s) => h.webhooks(s),
   ),
   tool(
     'admin',
-    'Administration', destructive,
+    'Admin', destructive,
     adminInput,
     (h, s) => h.admin(s),
   ),

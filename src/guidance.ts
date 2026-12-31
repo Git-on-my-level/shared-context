@@ -1,10 +1,22 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
-    version: '2026-12-31.1',
+    version: '2026-12-31.3',
     date: '2026-12-31',
     title: 'Workspace rate limits and Free storage recovery',
     summary: 'On 429 rate_limited, wait retry_after_seconds before retrying. On 413 storage_limit_exceeded, reclaim storage or upgrade. Reads, exports, DELETE-only commits, file deletion and history recovery remain available.',
+  },
+  {
+    version: '2026-12-31.2',
+    date: '2026-12-31',
+    title: 'Compact MCP tool schemas',
+    summary: 'Tool inputs and validation are unchanged. The shorter tools/list uses date-time format for admin expires_at. See /agents.md for examples and limits.',
+  },
+  {
+    version: '2026-12-31.1',
+    date: '2026-12-31',
+    title: 'Webhook metadata and change waits',
+    summary: 'Webhook deliveries replace credential-shaped metadata with [redacted]. Use public HTTPS hostnames with valid label lengths. Changes requests validate page limits and table filters before waiting.',
   },
   {
     version: '2026-12-30.7',
@@ -47,18 +59,6 @@ const entries = [
     date: '2026-12-30',
     title: 'Paged exports and queries, review deadlines and board replies',
     summary: 'Exports page up to 16 MiB. Query truncation precedes rows. Use ctx query --all --key or ctx revert. Discover includes freshness.review_due. New boards keep answered threads visible and track unanswered requests in v_waiting_on.',
-  },
-  {
-    version: '2026-12-29.5',
-    date: '2026-12-29',
-    title: 'Upload limits and history storage',
-    summary: 'Usage includes history_bytes and max_upload_bytes. Storage includes commit history. File uploads enforce 10 MiB on Free, 50 MiB on Pro, 100 MiB on Scale and 250 MiB on Swarm. Circle writers can also request and finalize uploads via POST /api/circles/:slug/files.',
-  },
-  {
-    version: '2026-12-29.4',
-    date: '2026-12-29',
-    title: 'Cached polling',
-    summary: 'Pass since_head or since_heads to changes and reuse the returned cursors. Use GET /api/circles/:id/head for a head check. Warm unchanged bearer polls use the Worker cache without waking Postgres.',
   },
 ] as const;
 

@@ -16,7 +16,9 @@ import {
   requireActiveCircle,
   lockActiveCircle,
   savepoint,
-  timedProbe,
+  readProbes,
+  type timedProbe,
+  withProbeTimeout,
   Problem,
   type AdminAction,
   type Circle,
@@ -231,7 +233,7 @@ export async function discoverCircles(
   const columns = schemas.length
     ? await savepoint(q, 'discover_columns', () => filesColumnsBySchema(q, schemas)).catch(() => null)
     : null;
-  async function describeCircle(c: Circle, run = timedProbe) {
+  async function describeCircle(c: Circle, run: typeof timedProbe) {
     const { tables, freshnessTables, truncated: clipped, ...schema } =
       await describe(q, c, detail, names, tablesOffset, readableById, catalog.get(c.schema_name) ?? [], run);
     const entry = {
@@ -273,24 +275,17 @@ export async function discoverCircles(
   ];
   const hintText = (parts: string[]) => parts.filter(Boolean).join(' ');
   if (detail === 'summary') {
-    // Only read-only probes run in this section. ROLLBACK TO keeps the
-    // savepoint usable for the next probe and earlier results stay in JS.
-    const probe: typeof timedProbe = async (q, _name, fn) => {
-      try {
-        return await fn();
-      } catch {
-        await q('ROLLBACK TO SAVEPOINT discover_circle');
-        return null;
-      }
-    };
     if (circles.length) await q("SET LOCAL statement_timeout = '1500ms'");
     try {
-      for (const c of circles) {
-        const { entry, tables } = await savepoint(q, 'discover_circle', () => describeCircle(c, probe));
-        entry.tables = tables.slice(0, SUMMARY_TABLES);
-        if (entry.tables.length < tables.length) entry.tables_next_offset = tablesOffset + entry.tables.length;
-        result.push(entry);
-      }
+      if (circles.length) await readProbes(q, 'discover_summary', async probe => {
+        const run: typeof timedProbe = (_q, _name, fn) => probe(fn).catch(() => null);
+        for (const c of circles) {
+          const { entry, tables } = await describeCircle(c, run);
+          entry.tables = tables.slice(0, SUMMARY_TABLES);
+          if (entry.tables.length < tables.length) entry.tables_next_offset = tablesOffset + entry.tables.length;
+          result.push(entry);
+        }
+      });
     } finally {
       if (circles.length) await q('RESET statement_timeout');
     }
@@ -308,41 +303,46 @@ export async function discoverCircles(
   let hasMoreTables = false;
   let clippedColumns = false;
   let omitted = false;
-  for (const c of circles) {
-    const { entry, tables, clipped } = await describeCircle(c);
-    const overhead = jsonBytes({ ...entry, tables_next_offset: entry.tables_total }) + Number(result.length > 0);
-    if (overhead > remaining) {
-      truncated = true;
-      break;
-    }
-    const budget = remaining - overhead;
-    let page = takeWithin<(typeof tables)[number]>(tables, budget);
-    if (page.truncated && tables.some(t => 'defaults' in t)) {
-      page = takeWithin(tables.map(t => withoutDetails(t)), budget);
-      omitted = truncated = true;
-    }
-    const first = tables[0] && withoutDetails(tables[0]);
-    if (page.truncated && !page.kept.length && !result.length && first && 'columns' in first) {
-      const reduced = { ...first, columns: [] as typeof first.columns, columns_total: first.columns.length };
-      // A long view definition can crowd out even the first column.
-      if (first.definition && jsonBytes({ ...reduced, columns: first.columns.slice(0, 1) }) > budget)
-        delete reduced.definition;
-      reduced.columns = takeWithin(first.columns, budget - jsonBytes(reduced)).kept;
-      if (jsonBytes(reduced) <= budget) {
-        page.kept.push(reduced);
-        clippedColumns = reduced.columns.length < reduced.columns_total;
+  if (circles.length) await readProbes(q, 'discover_full', async probe => {
+    // Unlike summary, full discovery interleaves ordinary history queries.
+    // Keep the timeout scoped to the individual user-schema probes.
+    const run: typeof timedProbe = (q, _name, fn) => probe(() => withProbeTimeout(q, fn)).catch(() => null);
+    for (const c of circles) {
+      const { entry, tables, clipped } = await describeCircle(c, run);
+      const overhead = jsonBytes({ ...entry, tables_next_offset: entry.tables_total }) + Number(result.length > 0);
+      if (overhead > remaining) {
+        truncated = true;
+        break;
       }
+      const budget = remaining - overhead;
+      let page = takeWithin<(typeof tables)[number]>(tables, budget);
+      if (page.truncated && tables.some(t => 'defaults' in t)) {
+        page = takeWithin(tables.map(t => withoutDetails(t)), budget);
+        omitted = truncated = true;
+      }
+      const first = tables[0] && withoutDetails(tables[0]);
+      if (page.truncated && !page.kept.length && !result.length && first && 'columns' in first) {
+        const reduced = { ...first, columns: [] as typeof first.columns, columns_total: first.columns.length };
+        // A long view definition can crowd out even the first column.
+        if (first.definition && jsonBytes({ ...reduced, columns: first.columns.slice(0, 1) }) > budget)
+          delete reduced.definition;
+        reduced.columns = takeWithin(first.columns, budget - jsonBytes(reduced)).kept;
+        if (jsonBytes(reduced) <= budget) {
+          page.kept.push(reduced);
+          clippedColumns = reduced.columns.length < reduced.columns_total;
+        }
+      }
+      entry.tables = page.kept;
+      if (page.kept.length < tables.length) {
+        entry.tables_next_offset = tablesOffset + page.kept.length;
+        hasMoreTables = true;
+      }
+      result.push(entry);
+      remaining -= jsonBytes(entry) + Number(result.length > 1);
+      truncated ||= !!clipped || page.truncated || entry.tables_next_offset !== undefined;
+      if (page.truncated) break;
     }
-    entry.tables = page.kept;
-    if (page.kept.length < tables.length) {
-      entry.tables_next_offset = tablesOffset + page.kept.length;
-      hasMoreTables = true;
-    }
-    result.push(entry);
-    remaining -= jsonBytes(entry) + Number(result.length > 1);
-    truncated ||= !!clipped || page.truncated || entry.tables_next_offset !== undefined;
-    if (page.truncated) break;
-  }
+  });
   const hint = hintText([...advice, hasMoreTables ? paging : '', clippedColumns ? clipping : '', omitted ? detailHint : '']);
   return { ...pageResponse, ...(truncated ? { truncated: true, ...(hint ? { hint } : {}) } : {}) };
 }

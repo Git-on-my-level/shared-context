@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from './runner.ts';
 import { appFixture, file, fixture, json, setup, setupAgent } from './fixture.ts';
-import { namespace, storage } from './head-cache-fixture.ts';
+import { namespace, storage } from './cache-fixture.ts';
 import { openPglite } from '../dev/pglite.ts';
 import { getPlan, rateLimits } from '../src/plans.ts';
 
@@ -95,17 +95,22 @@ test('multi-workspace credentials resolve the selected circle and do not pool un
   f.sql.prepare("UPDATE workspaces SET plan='pro' WHERE id=?").run(workspace.id);
   f.env.HEAD_CACHE = namespace();
   f.env.ENFORCE_RATE_LIMITS = '1';
-  f.env.RATE_LIMITS_JSON = '{"free":{"rpm":1,"burst":1},"pro":{"rpm":1,"burst":2}}';
+  f.env.RATE_LIMITS_JSON = '{"free":{"rpm":1,"burst":1},"pro":{"rpm":1,"burst":3}}';
   const { token } = await f.a('/tokens', 'POST', {
     label: 'Both', scopes: ['read'], allowed_circle_ids: [f.circle.id, circle.id],
   }, 201);
   const query = (circle: string) => f.rpc(token, 'tools/call', { name: 'query', arguments: { circle, sql: 'SELECT 1' } });
+  const eventPoll = (circleId: string) => f.rpc(token, 'events/poll', {
+    name: 'circle.commit', arguments: { circle_id: circleId },
+  }, 1, { 'MCP-Protocol-Version': '2026-07-28' });
   await json(await query(f.circle.id));
   await json(await query('second/family'));
+  await json(await eventPoll(circle.id));
   await json(await rest(f, token, 'circles/' + circle.id + '/query', { sql: 'SELECT 1' }));
   f.calls.length = 0;
   await json(await query(f.circle.id), 429);
   await json(await query(circle.id), 429);
+  await json(await eventPoll(circle.id), 429);
   assert.deepEqual(f.calls, []);
 });
 

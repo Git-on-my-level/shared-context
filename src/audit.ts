@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import * as z from 'zod';
 import { id, type Query, type Token, type User } from './model.ts';
 
 type Actor = { user: Pick<User, 'id' | 'email'>; agent?: Pick<Token, 'id'> };
