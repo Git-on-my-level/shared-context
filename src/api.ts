@@ -1,5 +1,5 @@
 import { audit, auditLog, auditToken } from './audit.ts';
-import { cachedPoll, databaseHead, primeAuth } from './poll.ts';
+import { cachedPoll, databaseHead, primeAuth, waitForHead } from './poll.ts';
 import { circleChanged, membershipChanged } from './head-cache.ts';
 import type { Hono } from 'hono';
 import { agentBearer, authorizeGrant, bearer, hasSessionCookie, human, issue, type Bindings, type Ctx } from './auth.ts';
@@ -18,7 +18,8 @@ import { createWorkspace, primaryWorkspace, updateWorkspace, workspace, workspac
 import { isPaidPlan } from './plans.ts';
 import { billingAccount, billingSession, isBillingEnabled } from './billing.ts';
 import { scheduleUsage, usageDaily, usageReport, usageStubs, withUsageDrain } from './usage.ts';
-import { identifier, withViewRepair } from './schema-refactor.ts';
+import { searchCircles, visibleTables } from './search.ts';
+import { withViewRepair } from './schema-refactor.ts';
 import { CommitPreview, exportRows, read, redact, restoreTrashItem, RETURNING_ROWS } from './engine.ts';
 import { browse } from './browse.ts';
 import { gone } from './s3.ts';
@@ -28,7 +29,7 @@ import { createProjection, boundProjections, formatProjection, projectionDetailS
 import { templateList, templateName, templateSeed, templates } from './templates.ts';
 import { z } from 'zod';
 import {
-  commit, discover, history, changesInput, validChangesSelection, circleInput, circleKey, reaches, resolveCircle, lockActiveCircle, savepoint, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
+  commit, discover, search, history, changesInput, validChangesSelection, circleInput, circleKey, reaches, resolveCircle, lockActiveCircle, savepoint, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
   fileAction, fileList, query, scopes, workspaceInput, workspacePatch, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
@@ -143,7 +144,7 @@ async function uploadInput(c: Ctx) {
 
 // Circle routes that agents may also call with their bearer token (curl pollers, webhook setup).
 // Token requests run through the same hub, and therefore the same checks, as the MCP tools.
-function viaToken(run: (hub: Hub, c: Ctx, db: Store) => Promise<unknown>, { createPipe = false, upload = false } = {}) {
+function viaToken(run: (hub: Hub, c: Ctx, db: Store) => Promise<unknown>, { createPipe = false, upload = false, readOnly = false } = {}) {
   return async (c: Ctx) => {
     const outbox: CommitEvent[] = [];
     let principal: Principal | undefined;
@@ -161,7 +162,7 @@ function viaToken(run: (hub: Hub, c: Ctx, db: Store) => Promise<unknown>, { crea
           verifiedUpload, outbox, eventDelivery: !!c.var.eventTransport,
         });
         return run(hub, c, db);
-      });
+      }, readOnly);
       scheduleUsage(c, principal);
       scheduleWebhooks(c, outbox);
       return c.json(result, createPipe ? 201 : 200);
@@ -204,11 +205,12 @@ const changesQuery = z.object({
 });
 function changesArgs(c: Ctx) {
   const tables = (c.req.queries('tables') ?? []).flatMap((t) => t.split(',')).map((t) => t.trim()).filter(Boolean);
-  return changesQuery.parse({
+  const args = changesQuery.parse({
     since_head: c.req.query('since_head') || undefined,
     limit: c.req.query('limit') || undefined,
     tables: tables.length ? tables : undefined,
   });
+  return { ...args, waiting: !!c.req.query('since_head') && Number(c.req.query('wait_seconds')) > 0 };
 }
 
 function circleWebhookRoutes(app: Hono<Bindings>) {
@@ -241,21 +243,24 @@ function circleWebhookRoutes(app: Hono<Bindings>) {
     }
     return viaToken(async (hub, c) => hub.changes(await parse(c)))(c);
   };
-  app.get('/api/circles/:id/head', either(
-    async c => {
-      const hit = c.var.poll?.auth.hit && await cachedPoll(c, { key: circleKey.parse(key(c)) });
+  app.get('/api/circles/:id/head', async c => {
+    const selector = circleKey.parse(key(c));
+    const since = await waitForHead(c, selector);
+    const current = async (db: Store, row: { id: string; slug: string }) => {
+      const head = await databaseHead(c, db.query)(row, { limit: 1 });
+      return { circle: row.slug, circle_id: row.id, ...head,
+        ...(since === undefined ? {} : { changed: head.head > since }) };
+    };
+    return either(async c => {
+      const hit = c.var.poll?.auth.hit && await cachedPoll(c, { key: selector, since });
       if (hit) return c.json(hit);
-      return viaToken(async (hub, c, db) => {
-        const row = hub.head(circleKey.parse(key(c)));
-        return { circle: row.slug, circle_id: row.id, ...await databaseHead(c, db.query)(row, { limit: 1 }) };
-      })(c);
-    },
-    route(async (c, db, p) => {
-      const row = reader(await circleAccess(c, db, p));
-      return { circle: row.slug, circle_id: row.id, ...await databaseHead(c, db.query)(row, { limit: 1 }) };
-    }, 200, true),
-  ));
-  app.get('/api/circles/:id/changes', either(
+      return viaToken((hub, c, db) => current(db, hub.head(selector)), { readOnly: true })(c);
+    }, route(async (c, db, p) => current(db, reader(await circleAccess(c, db, p))), 200, true))(c);
+  });
+  app.get('/api/circles/:id/changes', async (c, next) => {
+    await waitForHead(c, circleKey.parse(key(c)), true);
+    await next();
+  }, either(
     pollRoute(async c => ({ circle: key(c), ...changesArgs(c) })),
     route(async (c, db, p) => {
       const row = reader(await circleAccess(c, db, p));
@@ -344,30 +349,10 @@ const searchQuery = z.object({
   q: z.string().trim().min(1).max(200),
   limit: z.coerce.number().int().min(1).max(50).default(25),
 });
-// User-controlled strings land in a LIKE expression, so escape the pattern wildcards before binding.
-function escapeLike(value: string) {
-  return value.replace(/[\\%_]/g, (char) => '\\' + char);
-}
 // A safe filename component for Content-Disposition, kept to characters browsers accept without quoting.
 function sanitizeForFilename(value: string) {
   return value.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64) || 'circle';
 }
-async function visibleTables(db: Store, schema: string) {
-  return db.query<{ name: string; columns: { name: string; type: string; pk: number | null }[] }>(
-    `SELECT t.relname AS name,
-       json_agg(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),
-         'pk',array_position(p.conkey,a.attnum)) ORDER BY a.attnum) AS columns
-     FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
-     JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
-       AND left(lower(a.attname),11)<>'__sc_trash_'
-     LEFT JOIN pg_constraint p ON p.conrelid=t.oid AND p.contype='p'
-     WHERE n.nspname=$1 AND t.relkind IN ('r','v')
-       AND left(lower(t.relname),11)<>'__sc_trash_' AND t.relname NOT IN ('_commits','_changes')
-     GROUP BY t.oid,t.relname ORDER BY t.relname`,
-    [schema],
-  );
-}
-
 async function buildExport(db: Store, p: Principal, member: Parameters<typeof read>[2][0]) {
   const tables = await visibleTables(db, member.schema_name);
   const metadata = {
@@ -573,101 +558,10 @@ function circleTeamRoutes(app: Hono<Bindings>) {
     return { ok: true, restored, commit_id: commit.commit_id, head: commit.head };
   }));
 
-  // Bounded cross-table ILIKE search. Only the first visible match per row is returned; wildcard
-  // characters in q are escaped before binding, and each table runs its own bounded read under the
-  // caller's read-only role, so the 32 KiB response envelope is enforced the same way as query.
   app.get('/api/circles/:slug/search', route(async (c, db, p) => {
     const member = await memberCircle(c, db, p);
-    const { q, limit } = searchQuery.parse({ q: c.req.query('q'), limit: c.req.query('limit') });
-    const tables = await visibleTables(db, member.schema_name);
-    const pattern = '%' + escapeLike(q) + '%';
-    type Match = { table: string; matched_column: string; snippet: string; row: Record<string, unknown> };
-    const matches: Match[] = [];
-    const previewBudget = 300;
-    const envelope = (truncatedFlag: boolean) => ({
-      circle: member.slug,
-      query: q,
-      matches,
-      truncated: truncatedFlag,
-    });
-    // One shared wall-clock budget across all tables and one shared byte budget for the final
-    // response. Per-table reads re-use whatever is left of either budget; neither resets per table.
-    const totalBudgetMs = 2500;
-    const deadline = Date.now() + totalBudgetMs;
-    // `truncated` flags the response as incomplete (recoverable per-table error, over-budget cell,
-    // envelope-cap hit, limit reached, wall-clock expired). `stopScanning` separately decides
-    // whether to stop scanning subsequent tables: a recoverable per-table error (missing column,
-    // broken view, over-budget cell) should set truncated=true but keep scanning the rest, while
-    // the byte-budget cap, the limit, and the wall clock stop the scan outright.
-    let truncated = false;
-    let stopScanning = false;
-    // Wrap each per-table read in a SAVEPOINT. A broken view or missing column raises the
-    // transaction to an aborted state in real Postgres; the ROLLBACK TO SAVEPOINT lets the next
-    // table run without restarting the whole request.
-    for (const table of tables) {
-      if (matches.length >= limit) { truncated = true; stopScanning = true; break; }
-      const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) { truncated = true; stopScanning = true; break; }
-      const textColumns = table.columns.filter((col) =>
-        /^(text$|text\b|character|varchar|character varying|citext|uuid$|name$|json|jsonb)/i.test(col.type));
-      if (!textColumns.length) continue;
-      const remaining = Math.min(limit - matches.length, 50);
-      const quotedTable = identifier(table.name);
-      const matchExpr = textColumns
-        .map((col) => identifier(col.name) + "::text ILIKE $1 ESCAPE '\\'")
-        .join(' OR ');
-      try {
-        const result = await savepoint(db.query, 'sc_search_table', () =>
-          read(db.query, p, [member], false,
-            `SELECT * FROM ${quotedTable} WHERE ${matchExpr} LIMIT ${remaining + 1}`,
-            [pattern], undefined, { deadlineMs: deadline },
-          ));
-        for (const r of result.rows.slice(0, remaining)) {
-          if (matches.length >= limit) { truncated = true; stopScanning = true; break; }
-          const rowData = r as Record<string, unknown>;
-          const hitColumn = textColumns.find((col) => {
-            if (!Object.hasOwn(rowData, col.name)) return false;
-            const value = rowData[col.name];
-            if (value === null || value === undefined) return false;
-            const text = typeof value === 'string' ? value : JSON.stringify(value);
-            return text.toLowerCase().includes(q.toLowerCase());
-          }) ?? textColumns[0];
-          const rawValue = Object.hasOwn(rowData, hitColumn.name) ? rowData[hitColumn.name] : undefined;
-          const rawText = typeof rawValue === 'string' ? rawValue :
-            rawValue === null || rawValue === undefined ? '' : JSON.stringify(rawValue);
-          const needle = rawText.toLowerCase().indexOf(q.toLowerCase());
-          const start = Math.max(0, needle - 40);
-          const snippetRaw = rawText.slice(start, start + previewBudget);
-          const snippet = (start > 0 ? '…' : '') + snippetRaw + (start + previewBudget < rawText.length ? '…' : '');
-          const candidate: Match = { table: table.name, matched_column: hitColumn.name, snippet, row: rowData };
-          // Enforce the shared 32 KiB envelope across the whole response (snippets, row data,
-          // metadata, everything). Measure against both envelope(false) and envelope(true) because
-          // `"false"` serializes to one byte more than `"true"`; the response must fit regardless of
-          // which boolean the final truncated flag carries.
-          matches.push(candidate);
-          const envelopeBytes = Math.max(jsonBytes(envelope(false)), jsonBytes(envelope(true)));
-          if (envelopeBytes > LIST_BYTES) {
-            matches.pop();
-            truncated = true;
-            stopScanning = true;
-            break;
-          }
-        }
-        if (result.rows.length > remaining || result.truncated) truncated = true;
-      } catch (error) {
-        const code = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : '';
-        // 42 = undefined/syntax; 2B = dependency; 22 = data exception (bad cast). These are recoverable
-        // per-table failures; mark the response as truncated and keep scanning subsequent tables.
-        if (/^(?:42|2B|22)/.test(code)) { truncated = true; continue; }
-        // 57014 = query_canceled (statement_timeout). The wall-clock is shared across all tables;
-        // if one table ran out the shared budget, the rest cannot do better. Stop scanning.
-        if (code === '57014') { truncated = true; stopScanning = true; break; }
-        throw error;
-      }
-      if (stopScanning) break;
-      if (Date.now() >= deadline) { truncated = true; stopScanning = true; break; }
-    }
-    return envelope(truncated);
+    const { q, limit } = searchQuery.parse(c.req.query());
+    return searchCircles(db, p, [member], q, limit);
   }, 200, true));
 
   // Bulk, read-only snapshot of visible user tables with a strict size budget and sanitized
@@ -719,17 +613,18 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
     check(input.action === 'request_upload' || input.action === 'finalize_upload', 400, 'Expected an upload action');
     return hub.files(input);
   }, { upload: true }));
+  app.post('/api/search', viaToken(async (hub, c) => hub.search(search.parse(await c.req.json())), { readOnly: true }));
   app.post('/api/circles/:slug/query', either(
     viaToken(async (hub, c) => hub.query({
       ...circleQuery.parse(await c.req.json()), circle: circleKey.parse(c.req.param('slug')),
-    })),
+    }), { readOnly: true }),
     route(async (c, db, p) => {
       const { sql, params, max_cell_bytes } = circleQuery.parse(await c.req.json());
       // The whole serialized response must fit inside LIST_BYTES (32 KiB). Allow for the keys the
       // route adds on top of read()'s own rows/truncated/truncated_by/returned/matched_at_least so two
       // large cells totaling just under 32 KiB cannot push the final JSON over the envelope.
       const maxCount = RETURNING_ROWS + 1;
-      const envelopeOverhead = jsonBytes({ untrusted_content: true,
+      const envelopeOverhead = jsonBytes({ untrusted_content: true, head: Number.MAX_SAFE_INTEGER,
         rows: [], truncated: true, truncated_by: 'bytes', returned: RETURNING_ROWS, matched_at_least: maxCount });
       const byteBudget = Math.max(2, LIST_BYTES - envelopeOverhead);
       return { ...await read(db.query, p, [await readableCircle(c, db, p)], false, sql, params, max_cell_bytes,

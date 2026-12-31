@@ -10,7 +10,7 @@ import { bytes } from './crypto.ts';
 import { containsNul, nulInput, isJsonContentType } from './http.ts';
 import { context, fitSummary, prepareUpload, type Hub } from './context.ts';
 import { discoverIndex } from './discover-index.ts';
-import { reaches as reachesForEvent, Problem, check, validationIssues, adminInput, discover, query, commit, history, fileAction, projectionAction, changesInput, webhookAction, webhookInput } from './model.ts';
+import { reaches as reachesForEvent, Problem, check, validationIssues, adminInput, discover, search, query, commit, history, fileAction, projectionAction, changesInput, webhookAction, webhookInput } from './model.ts';
 import { scheduleWebhooks, type CommitEvent } from './webhooks.ts';
 import { sqlError } from './sql-errors.ts';
 import { proposalInput } from './proposals.ts';
@@ -32,7 +32,13 @@ function tool<T extends z.ZodType, R>(
   render: (id: RpcId, value: R, args: z.output<T>) => ReturnType<typeof result> = (id, value) =>
     result(id, value),
 ) {
-  const inputSchema = z.toJSONSchema(schema, { io: 'input', target: 'draft-7' });
+  // Avoid repeating Zod's long UUID regex alongside format on every tool.
+  const inputSchema = z.toJSONSchema(schema, {
+    io: 'input', target: 'draft-7',
+    override: ({ jsonSchema }) => {
+      if (jsonSchema.format === 'uuid') delete jsonSchema.pattern;
+    },
+  });
   return {
     definition: { name, title, description: toolDescriptions[name], inputSchema: { ...inputSchema, type: 'object' }, annotations },
     async call(id: RpcId, hub: Hub, input: unknown) {
@@ -65,6 +71,7 @@ const tools = [
     (h, s) => h.query(s),
     page,
   ),
+  tool('search', 'Search circles', readOnly, search, (h, s, id) => h.search(s, value => fits(result(id, value)))),
   tool(
     'commit',
     'Commit SQL', { ...mutation, destructiveHint: false },
@@ -270,7 +277,7 @@ export function mcp(app: Hono<Bindings>) {
       const action = typeof args === 'object' && args !== null && 'action' in args ? args.action : undefined;
       const readOnly = stateless || request?.method === 'events/poll' || request?.method === 'events/list' ||
         (request?.method === 'tools/call' && (
-          name === 'query' || name === 'changes' || name === 'discover' ||
+          name === 'query' || name === 'search' || name === 'changes' || name === 'discover' ||
           (name === 'admin' && action === 'list_tokens') ||
           (name === 'history' && (action === 'log' || action === 'diff' || action === 'blame' || action === 'trash')) ||
           // files.list sweeps expired pending uploads.

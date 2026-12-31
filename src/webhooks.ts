@@ -7,7 +7,8 @@ import { clipText, jsonBytes, LIST_BYTES, takeWithin } from './bounds.ts';
 // source of truth, so a receiver that misses a delivery catches up from its last head.
 import type { Ctx } from './auth.ts';
 import { base64, bytes, hex, hmac, random, unbase64 } from './crypto.ts';
-import { lockActiveCircle, check, found, Problem, reaches, isWebhookTable, type Circle, type Database, type Query, type Token, type WebhookInput } from './model.ts';
+import { identifier } from './schema-refactor.ts';
+import { timedProbe, lockActiveCircle, check, found, Problem, reaches, isWebhookTable, type Circle, type Database, type Query, type Token, type WebhookInput } from './model.ts';
 import { assertNoSecrets, findSecret } from './secret-guard.ts';
 import { hasSchemaStatements } from './sql-guard.ts';
 
@@ -190,7 +191,7 @@ function formatCommit(r: CommitRow) {
     at: new Date(r.created_at).toISOString(),
   };
 }
-type ChangesInput = { since_head?: number; limit: number; tables?: string[] };
+type ChangesInput = { waiting?: boolean; since_head?: number; limit: number; tables?: string[] };
 type ChangesCircle = Pick<Circle, 'id' | 'slug'> & Partial<Pick<Circle, 'workspace_slug'>>;
 export type HeadReader = (circle: ChangesCircle, input: ChangesInput) => Promise<Head>;
 export async function readHead(q: Query, c: ChangesCircle): Promise<Head> {
@@ -225,6 +226,7 @@ async function changePage(q: Query | undefined, c: ChangesCircle, input: Changes
     circle: c.slug,
     circle_id: c.id,
     current_head: current,
+    ...(input.waiting ? { changed: current > sinceHead } : {}),
     since_head: sinceHead,
     untrusted_content: true,
   };
@@ -490,7 +492,7 @@ export async function queueCommitWebhooks(q: Query, outbox: CommitEvent[], event
 
 export type Deliver = (input: string, init: RequestInit) => Promise<Response>;
 
-type Target = WebhookRow & { slug: string; workspace_id: string; signing_secret: string; auth_header_sealed: string | null };
+type Target = WebhookRow & { schema_name: string; slug: string; workspace_id: string; signing_secret: string; auth_header_sealed: string | null };
 type Attempt = { id: string; signing_secret: string; ok: boolean; status: number | null; error: string | null };
 
 function failedAttempt(w: Target, error: string): Attempt {
@@ -579,29 +581,58 @@ async function post(
   return { id: w.id, signing_secret: w.signing_secret, ok: error === null, status, error };
 }
 
-// Compare JSONB values in Postgres to preserve numeric precision and type, and keep even
-// very large audit images out of Worker memory. Scan each commit once for all its filters.
+// Compare in Postgres to preserve numeric precision and keep row images out of Worker memory.
+// One pass identifies exact matches and only those UPDATEs that need unchanged columns.
 async function matchRows(q: Query, row: CommitRow, hooks: Target[]) {
   const filters = hooks.map(({ id, tables_filter, row_match }) => ({ id, tables_filter, row_match }));
-  const matches = await q<{ id: string }>(
+  const params = [row.circle_id, row.commit_id, JSON.stringify(filters)];
+  const predicate = `CASE WHEN jsonb_typeof(f.value)='array'
+    THEN f.value @> jsonb_build_array(c.candidate->f.key)
+    ELSE f.value = c.candidate->f.key END`;
+  const checks = await q<{ id: string; table_name: string; missing: boolean; keys: string[] }>(
     `WITH changes AS MATERIALIZED (
-       SELECT table_name, pk || CASE WHEN op='DELETE' THEN before_diff ELSE after_diff END AS candidate
+       SELECT table_name,op,pk,pk || CASE WHEN op='DELETE' THEN before_diff ELSE after_diff END AS candidate
        FROM commit_changes WHERE circle_id=$1 AND commit_id=$2
      )
-     SELECT h.id FROM jsonb_to_recordset($3::jsonb) AS h(id uuid, tables_filter text[], row_match jsonb)
-     WHERE EXISTS (
-       SELECT FROM changes c
-       WHERE (cardinality(h.tables_filter)=0 OR c.table_name=ANY(h.tables_filter))
-       AND NOT EXISTS (
-         SELECT FROM jsonb_each(h.row_match) f
-         WHERE (CASE WHEN jsonb_typeof(f.value)='array'
-           THEN f.value @> jsonb_build_array(c.candidate->f.key)
-           ELSE f.value = c.candidate->f.key END) IS NOT TRUE
+     SELECT DISTINCT h.id,c.table_name,ARRAY(SELECT jsonb_object_keys(c.pk) ORDER BY 1) AS keys,
+       c.op='UPDATE' AND NOT (c.candidate ?& ARRAY(SELECT jsonb_object_keys(h.row_match))) AS missing
+     FROM jsonb_to_recordset($3::jsonb) AS h(id uuid, tables_filter text[], row_match jsonb)
+     JOIN changes c ON cardinality(h.tables_filter)=0 OR c.table_name=ANY(h.tables_filter)
+     WHERE NOT EXISTS (
+       SELECT FROM jsonb_each(h.row_match) f
+       WHERE (c.op<>'UPDATE' OR c.candidate ? f.key) AND (${predicate}) IS NOT TRUE
+     )`, params);
+  const matched = new Set(checks.filter(r => !r.missing).map(r => r.id));
+  // Batch by table (at most 500 captured changes). An unavailable live image is
+  // inconclusive, so keep the metadata notification and let the consumer pull.
+  const pending = new Map<string, { keys: string[]; ids: string[] }>();
+  for (const { table_name, keys, id, missing } of checks) {
+    if (!missing || matched.has(id)) continue;
+    if (!pending.has(table_name)) pending.set(table_name, { keys, ids: [] });
+    pending.get(table_name)!.ids.push(id);
+  }
+  for (const [name, { keys, ids }] of pending) {
+    const table = identifier(hooks[0].schema_name) + '.' + identifier(name);
+    const join = keys.map(k => 'r.' + identifier(k) + '=k.' + identifier(k)).join(' AND ');
+    const found = join && await timedProbe(q, 'webhook_live', () => q<{ id: string }>(
+      `WITH candidates AS MATERIALIZED (
+         SELECT d.pk || d.after_diff AS audit, live.image IS NOT NULL AS present,
+           coalesce(live.image,'{}'::jsonb) || d.pk || d.after_diff AS candidate
+         FROM commit_changes d
+         CROSS JOIN LATERAL jsonb_populate_record(NULL::${table},d.pk) k
+         LEFT JOIN LATERAL (SELECT to_jsonb(r) AS image FROM ${table} r WHERE ${join} LIMIT 1) live ON true
+         WHERE d.circle_id=$1 AND d.commit_id=$2 AND d.op='UPDATE' AND d.table_name=$4
        )
-     )`,
-    [row.circle_id, row.commit_id, JSON.stringify(filters)],
-  );
-  return new Set(matches.map(m => m.id));
+       SELECT h.id FROM jsonb_to_recordset($3::jsonb) AS h(id uuid, row_match jsonb)
+       WHERE h.id=ANY($5::uuid[]) AND EXISTS (
+         SELECT FROM candidates c
+         WHERE NOT (c.audit ?& ARRAY(SELECT jsonb_object_keys(h.row_match)))
+           AND NOT EXISTS (SELECT FROM jsonb_each(h.row_match) f
+             WHERE (c.present OR c.audit ? f.key) AND (${predicate}) IS NOT TRUE)
+       )`, [...params, name, ids]));
+    for (const id of found ? found.map(r => r.id) : ids) matched.add(id);
+  }
+  return matched;
 }
 
 export async function deliverWebhooks(db: Database, sessionSecret: string, send: Deliver, events: CommitEvent[], now = Date.now) {
@@ -612,7 +643,7 @@ export async function deliverWebhooks(db: Database, sessionSecret: string, send:
   const loaded = await db.transaction(async (s) => {
     // Only webhooks whose creator is still a circle member; token reach is checked below.
     const hooks = await s.query<Target>(
-      `SELECT ${fields},w.signing_secret,w.auth_header_sealed,c.slug,c.workspace_id FROM circle_webhooks w
+      `SELECT ${fields},w.signing_secret,w.auth_header_sealed,c.slug,c.workspace_id,c.schema_name FROM circle_webhooks w
        JOIN circles c ON c.id=w.circle_id
        JOIN circle_members m ON m.circle_id=w.circle_id AND m.user_id=w.created_by_user_id
        JOIN workspace_members wm ON wm.workspace_id=c.workspace_id AND wm.user_id=m.user_id

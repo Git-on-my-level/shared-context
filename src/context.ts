@@ -2,6 +2,7 @@ import { jsonBytes, largestFit, LIST_BYTES, previewText, takeWithin } from './bo
 import type { DiscoverCaller } from './discover-index.ts';
 import { compactChangelog, guidanceReminder, guidanceVersion } from './guidance.ts';
 import { touchTables, type Activity } from './usage.ts';
+import { searchCircles } from './search.ts';
 import { readTables } from './sql-guard.ts';
 import { assertNoSecrets } from './secret-guard.ts';
 import { runAdmin } from './admin-tool.ts';
@@ -34,6 +35,7 @@ import {
   type changesInput,
   validChangesSelection,
   type query,
+  type search,
   type commit,
 } from './model.ts';
 import { getPlan } from './plans.ts';
@@ -153,10 +155,23 @@ function fitNotes<T extends { workspace_guidance?: Record<string, string>; trunc
   return prefix(largestFit(notes.length, n => fits(prefix(n))));
 }
 
+// Retain core schema and pagination before spending space on catalog details.
+function withoutDetails<T extends { name: string }>(table: T): T {
+  const copy = { ...table };
+  for (const key of ['defaults', 'constraints', 'indexes', 'triggers']) Reflect.deleteProperty(copy, key);
+  return copy;
+}
+const detailHint = 'Catalog details omitted. Request fewer tables.';
+
 // Lower the shared table cap, shorten the changelog and descriptions, then strip circle extras.
 // Drop workspace notes only if the minimal summary still exceeds the budget, before dropping circles.
 export function fitSummary<T extends Summary>(value: T, offset: number, fits: (value: T) => boolean): T {
   if (fits(value)) return value;
+  if (value.circles.some(c => c.tables.some(t => 'defaults' in t))) {
+    value = { ...value, truncated: true, hint: [value.hint, detailHint].filter(Boolean).join(' '),
+      circles: value.circles.map(c => ({ ...c, tables: c.tables.map(withoutDetails) })) };
+    if (fits(value)) return value;
+  }
   const reduced: T = {
     ...value, truncated: true,
     hint: value.hint ?? (value.circles.length > 1 ? circleAdvice : tableAdvice) + ' ' + paging,
@@ -284,13 +299,14 @@ export async function discoverCircles(
     // MCP fits its own envelope, which repeats the result as text.
     return fitSummary(summary, tablesOffset, (value) => jsonBytes(value) <= DISCOVER_BYTES);
   }
-  const size = (v: typeof response) => jsonBytes({ ...v, truncated: true, hint: hintText([...advice, paging, clipping]) });
+  const size = (v: typeof response) => jsonBytes({ ...v, truncated: true, hint: hintText([...advice, paging, clipping, detailHint]) });
   const pageResponse = size(response) <= DISCOVER_BYTES ? response :
     fitNotes(response, v => size(v) <= DISCOVER_BYTES);
   let remaining = DISCOVER_BYTES - size(pageResponse);
   let truncated = pageResponse.workspace_guidance !== response.workspace_guidance;
   let hasMoreTables = false;
   let clippedColumns = false;
+  let omitted = false;
   for (const c of circles) {
     const { entry, tables, clipped } = await describeCircle(c);
     const overhead = jsonBytes({ ...entry, tables_next_offset: entry.tables_total }) + Number(result.length > 0);
@@ -299,8 +315,12 @@ export async function discoverCircles(
       break;
     }
     const budget = remaining - overhead;
-    const page = takeWithin<(typeof tables)[number]>(tables, budget);
-    const first = tables[0];
+    let page = takeWithin<(typeof tables)[number]>(tables, budget);
+    if (page.truncated && tables.some(t => 'defaults' in t)) {
+      page = takeWithin(tables.map(t => withoutDetails(t)), budget);
+      omitted = truncated = true;
+    }
+    const first = tables[0] && withoutDetails(tables[0]);
     if (page.truncated && !page.kept.length && !result.length && first && 'columns' in first) {
       const reduced = { ...first, columns: [] as typeof first.columns, columns_total: first.columns.length };
       // A long view definition can crowd out even the first column.
@@ -322,7 +342,7 @@ export async function discoverCircles(
     truncated ||= !!clipped || page.truncated || entry.tables_next_offset !== undefined;
     if (page.truncated) break;
   }
-  const hint = hintText([...advice, hasMoreTables ? paging : '', clippedColumns ? clipping : '']);
+  const hint = hintText([...advice, hasMoreTables ? paging : '', clippedColumns ? clipping : '', omitted ? detailHint : '']);
   return { ...pageResponse, ...(truncated ? { truncated: true, ...(hint ? { hint } : {}) } : {}) };
 }
 
@@ -352,7 +372,7 @@ export async function context(
   check(agent, 403, 'Agent required');
   // Queue a webhook event only when the circle has a live webhook, so plain commits open no extra connection.
   const committed = async (c: Circle, done: Awaited<ReturnType<typeof write>>) => {
-    if (done.commit_id === null) return done;
+    if (done.idempotent_replay || done.commit_id === null) return done;
     await queueCommitWebhooks(q, outbox, [
       { circle_id: c.id, commit_id: done.commit_id, token_id: agent.id, user_id: p.user.id },
     ], eventDelivery);
@@ -711,6 +731,12 @@ export async function context(
         ...(count ? { hint: 'ask the token owner to edit its circle access under Agents in the web UI' } : {}),
       });
     },
+    async search(input: z.infer<typeof search>, fits?: (value: unknown) => boolean) {
+      check(!input.circle || !input.circles, 400, 'Use circle or circles');
+      const selected = input.circles ? [...new Set(input.circles.map(key => select(key)))] :
+        input.circle ? [select(input.circle)] : circles.filter(c => !c.archived_at);
+      return searchCircles(db, p, selected, input.query, input.limit, fits);
+    },
     async query(input: z.infer<typeof query>) {
       check(!input.circle || !input.circles, 400, 'Use circle or circles');
       const selected = input.circles?.map((k) => select(k)) ?? [select(input.circle)];
@@ -732,7 +758,7 @@ export async function context(
     async commit(input: z.infer<typeof commit>) {
       const c = select(input.circle, true);
       const label = attribution(input.agent_label ?? labelHeader);
-      assertNoSecrets(input.message, input.sql, input.params, input.statements);
+      assertNoSecrets(input.message, input.sql, input.params, input.statements, input.idempotency_key);
       const written = await write(q, c, p, input, label, irreversibleGuard);
       const done = await committed(c, written);
       return { ...provenance(c, actor), ...done };

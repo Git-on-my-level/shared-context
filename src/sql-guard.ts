@@ -21,7 +21,7 @@ const callable = new Set(
   `abs avg ceil ceiling count floor max min mod power random round sum trunc
   lower upper initcap length char_length octet_length trim btrim ltrim rtrim left right concat concat_ws
   replace substring substr split_part strpos string_agg repeat reverse format to_char position
-  lpad rpad translate md5
+  lpad rpad translate md5 sha256 percentile_cont jsonb_object_agg jsonb_strip_nulls
   now date_part date_trunc extract age make_date to_date to_timestamp make_interval justify_days isfinite
   gen_random_uuid uuidv4 uuidv7
   coalesce nullif greatest least cast array_agg array_length cardinality unnest generate_series
@@ -341,6 +341,8 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
   const from = new Set<number>();
   const selectDepths = new Set<number>();
   const relationFroms = new Set<number>();
+  const relationEnds = new Set<number>();
+  const relationParens = new Set<number>();
   const relationGroups = new Set<number>();
   const references = new Set<number>();
   const isKeyword = (idx: number, word: string) => parts[idx]?.toLowerCase() === word;
@@ -424,6 +426,13 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
       );
       returning = true;
     }
+    // Only a completed FROM item can introduce a column alias list. An AS
+    // inside an expression (e.g. a cast) must never exempt a function call.
+    if (relationFroms.has(i - 1) || isKeyword(i - 1, 'join') || (prev === ',' && from.has(depth))) {
+      const end = next === '.' ? i + 2 : i;
+      if (name === '(' || w[end + 1] === '(') relationParens.add(depth + 1);
+      else if (ident.test(w[end])) relationEnds.add(end);
+    }
     if (name === '(') {
       const grouped = ['from', 'join', 'using', 'only', 'lateral'].includes(prev) ||
         relationGroups.has(i - 1) || (prev === ',' && from.has(depth));
@@ -434,6 +443,7 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
       }
     }
     if (name === ')') {
+      if (relationParens.delete(depth)) relationEnds.add(i);
       selectDepths.delete(depth);
       from.delete(depth);
       depth--;
@@ -471,6 +481,19 @@ function guard(parts: string[], read: boolean, aliases: Map<string, string>) {
       i !== indexName &&
       prev !== 'references'
     ) {
+      if (name === 'group' && isKeyword(i, 'group') && isKeyword(i - 1, 'within') &&
+          isKeyword(i + 2, 'order') && isKeyword(i + 3, 'by')) continue;
+      if (relationEnds.has(isKeyword(i - 1, 'as') ? i - 2 : i - 1) && !['where', 'join', 'on', 'using'].includes(name)) {
+        check(isAllowedRelationName(name), 400, 'Invalid table alias');
+        let col = i + 2;
+        for (;;) {
+          check(isAllowedRelationName(w[col] ?? ''), 400, 'Invalid column alias');
+          if (w[col + 1] === ')') break;
+          check(w[col + 1] === ',', 400, 'Invalid column alias list');
+          col += 2;
+        }
+        continue;
+      }
       // ANY/SOME/ALL have special comparison syntax and are not function calls.
       const arrayComparison = quantified.has(name) && comparisons.has(prev) && !parts[i - 1].startsWith('"');
       check(

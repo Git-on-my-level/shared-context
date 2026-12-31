@@ -37,7 +37,7 @@ function namespace(): HeadCacheNamespace {
           if (key === 'constructor') continue;
           Object.defineProperty(stub, key, {
             writable: true,
-            value: async (...args: unknown[]) => structuredClone(Reflect.apply(
+            value: async (...args: unknown[]) => structuredClone(await Reflect.apply(
               cache[key as keyof HeadCacheStorage], cache, structuredClone(args))),
           });
         }
@@ -614,4 +614,49 @@ test('epoch changes clear cached heads and auth while retaining usage and replay
   rollback.requeuePendingUsage(batch);
   assert.deepEqual(rollback.drainPendingUsage().rows, batch.rows);
   db.close();
+});
+
+test('long polls release the DB, wake on new heads and recheck authorization', async () => {
+  const f = await setup();
+  const route = 'circles/family/';
+  const wait = f.head.waitForHead.bind(f.head);
+  let admit!: () => void;
+  f.head.waitForHead = (since, seconds) => {
+    const pending = wait(since, seconds);
+    admit();
+    return pending;
+  };
+  const waiting = async (suffix: string, action: () => Promise<void>) => {
+    const started = new Promise<void>(resolve => { admit = resolve; });
+    const response = f.rest(route + suffix);
+    await started;
+    await action();
+    return response;
+  };
+  const wake = await waiting('head?since_head=1&wait_seconds=25', async () => {
+    await f.commit('CREATE TABLE todo (id int PRIMARY KEY)');
+  });
+  assert.deepEqual(await json(wake), {
+    circle: 'family', circle_id: f.circle.id, head: 2, head_commit_id: (await f.head.getCircleHead()).head_commit_id, changed: true,
+  });
+  const before = f.calls.length;
+  const timeout = await json(await f.rest(route + 'changes?since_head=2&wait_seconds=1'));
+  assert.deepEqual([timeout.changed, timeout.head, timeout.changes], [false, 2, []]);
+  assert.equal(f.calls.length, before);
+  const feed = await waiting('changes?since_head=2&wait_seconds=25', async () => {
+    await f.commit('INSERT INTO todo VALUES (1)');
+  });
+  const page = await json(feed);
+  assert.deepEqual([page.changed, page.head, page.changes.length], [true, 3, 1]);
+  const reverted = await waiting('head?wait_seconds=25', async () => {
+    await f.run('history', { action: 'revert', commit_id: page.changes[0].commit_id });
+  });
+  assert.equal((await json(reverted)).head, 4);
+  for (const seconds of ['26', '-1', '0.5'])
+    await json(await f.rest(route + 'head?since_head=4&wait_seconds=' + seconds), 400);
+  const revoked = await waiting('head?since_head=4&wait_seconds=25', async () => {
+    await f.a('/tokens/' + f.token.id, 'DELETE');
+    await f.head.bumpCircleHead({ head: 5, head_commit_id: 'next', tables_touched: [] });
+  });
+  assert.equal(revoked.status, 401);
 });

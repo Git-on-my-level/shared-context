@@ -282,3 +282,18 @@ test('only fixed row triggers and literal actor settings pass the guard', async 
     assert.throws(() => guardQuery(`SELECT current_setting('${key}' || '')`), { status: 400 });
   }
 });
+
+test('FROM column aliases and ordered-set aggregates use the restricted identifier grammar', async () => {
+  for (const sql of [
+    'SELECT u.slug FROM unnest($1::text[], $2::int[]) AS u(slug, score)',
+    'SELECT r.item FROM jsonb_array_elements($1::jsonb) AS r(item)',
+    'SELECT x.a FROM t x(a,b)', 'SELECT x.a FROM (SELECT 1) AS x(a)',
+    'SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY score) FROM scores',
+    'SELECT jsonb_strip_nulls(jsonb_object_agg(k, v)), sha256($1::bytea) FROM t',
+  ]) assert.doesNotThrow(() => guardQuery(sql), sql);
+  for (const list of ['', 'a,', 'a.b', 'a int', 'pg_class', '"public"', 'sc_private', 'a,1', 'abc()', 'x'.repeat(64)])
+    assert.throws(() => guardQuery('SELECT * FROM unnest($1::text[]) AS u(' + list + ')'));
+  for (const sql of ['SELECT * FROM unknown_fn(x) AS u(a)', 'SELECT * FROM t WHERE unknown_fn(x)',
+    'SELECT * FROM LATERAL unnest($1) AS u(a)', 'WITH RECURSIVE t AS (SELECT 1) SELECT * FROM t'])
+    assert.throws(() => guardQuery(sql));
+});

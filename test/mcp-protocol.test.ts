@@ -80,11 +80,11 @@ test('Streamable HTTP lifecycle negotiates versions, accepts notifications and a
   const list = await json(await f.rpc(f.token.token, 'tools/list'));
   assert.deepEqual(
     list.result.tools.map((tool: { name: string }) => tool.name),
-    ['discover', 'query', 'commit', 'history', 'proposals', 'files', 'projections', 'changes', 'webhooks', 'admin'],
+    ['discover', 'query', 'search', 'commit', 'history', 'proposals', 'files', 'projections', 'changes', 'webhooks', 'admin'],
   );
   for (const tool of list.result.tools) {
     assert.ok(tool.title.length > 0);
-    const readOnly = ['discover', 'query', 'changes'].includes(tool.name);
+    const readOnly = ['discover', 'query', 'search', 'changes'].includes(tool.name);
     assert.equal(tool.annotations.readOnlyHint, readOnly, tool.name);
     assert.equal(tool.annotations.openWorldHint, false, tool.name);
     assert.equal(tool.annotations.idempotentHint, readOnly ? true : undefined, tool.name);

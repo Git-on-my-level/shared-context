@@ -39,7 +39,7 @@ const readActions: Record<string, Set<string>> = {
   projections: new Set(['list']),
   webhooks: new Set(['list']),
 };
-const readTools = new Set(['discover', 'query', 'changes']);
+const readTools = new Set(['discover', 'query', 'search', 'changes']);
 /** Whether a call can change hub state. Unknown tools count as writes. */
 export const isWrite = (tool: string, args: Json) =>
   !readTools.has(tool) &&

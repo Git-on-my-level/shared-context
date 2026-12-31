@@ -271,11 +271,12 @@ test('REST bearer commit and query share MCP access checks and authenticate befo
   f.calls.length = 0;
   assert.deepEqual((await json(await agent(query, sql, { origin: 'https://different.test' }))).rows, [{ id: 1 }]);
   assert.equal(f.calls.filter(s => s.includes('WHERE token_hash=$1')).length, 1);
-  assert.equal(f.calls.filter(s => s.startsWith('BEGIN')).length, 2); // operation + usage
-  assert.ok(f.calls.some(s => s.includes('FROM agent_tokens JOIN users') && s.endsWith('FOR SHARE OF agent_tokens')));
+  assert.deepEqual(f.calls.filter(s => s.startsWith('BEGIN')), ['BEGIN TRANSACTION READ ONLY', 'BEGIN']); // query + usage
+  assert.ok(f.calls.some(s => s.includes('FROM agent_tokens JOIN users') && !s.includes('FOR SHARE')));
   assert.ok(!f.calls.some(s => s.includes('FROM users WHERE id=')));
   const write = { sql: 'CREATE TABLE notes (id int PRIMARY KEY); INSERT INTO notes VALUES (1)', message: 'Write over REST' };
   assert.equal((await json(await agent(commit, write, { 'X-Agent-Host': 'REST host' }))).row_changes_count, 1);
+  assert.ok(f.calls.some(s => s.includes('FROM agent_tokens JOIN users') && s.endsWith('FOR SHARE OF agent_tokens')));
   const seen = (await f.a('/tokens')).tokens.find((t: { id: string }) => t.id === f.token.id);
   assert.equal(seen.last_host, 'REST host');
   assert.ok(seen.last_used_at);

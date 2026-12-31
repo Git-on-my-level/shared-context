@@ -48,7 +48,7 @@ export function live(agent: Token) {
 }
 
 export type HeadCacheStub = {
-  [K in keyof HeadCacheStorage]: (...args: Parameters<HeadCacheStorage[K]>) => Promise<ReturnType<HeadCacheStorage[K]>>;
+  [K in keyof HeadCacheStorage]: (...args: Parameters<HeadCacheStorage[K]>) => Promise<Awaited<ReturnType<HeadCacheStorage[K]>>>;
 };
 export interface HeadCacheNamespace {
   getByName(name: string): HeadCacheStub;
@@ -62,6 +62,25 @@ export interface CacheSql {
 
 // Each operation runs synchronously in one SQLite transaction, without yielding between reads and writes.
 export class HeadCacheStorage {
+  // Instance-local, never persisted. Check and register without yielding to a bump.
+  #waiters = new Set<(head: number | null) => void>();
+  waitForHead(since: number, seconds: number): Promise<void> {
+    const state = this.#head();
+    if (!state.known || state.head === null || state.head > since || seconds <= 0) return Promise.resolve();
+    return new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        this.#waiters.delete(wake);
+        resolve();
+      };
+      const wake = (head: number | null) => {
+        if (head === null || head > since) finish();
+      };
+      const timer = setTimeout(finish, Math.min(seconds, 25) * 1000);
+      this.#waiters.add(wake);
+    });
+  }
+
   #sql: CacheSql;
   #atomic: <T>(fn: () => T) => T;
   constructor(sql: CacheSql, atomic: <T>(fn: () => T) => T, epoch = '0') {
@@ -130,10 +149,15 @@ export class HeadCacheStorage {
       for (const table of input.tables_touched)
         this.#sql.exec('INSERT OR REPLACE INTO table_heads VALUES(?,?)', table, input.head);
     });
+    if (this.#waiters.size) {
+      const { head } = this.#head();
+      for (const wake of this.#waiters) wake(head);
+    }
   }
 
   invalidateCircleHead() {
     this.#atomic(() => this.#setHead(null, null, true));
+    for (const wake of this.#waiters) wake(null);
   }
 
   getAuth(): AuthResult {

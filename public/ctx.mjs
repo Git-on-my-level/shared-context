@@ -1171,7 +1171,7 @@ var readActions = {
   projections: /* @__PURE__ */ new Set(["list"]),
   webhooks: /* @__PURE__ */ new Set(["list"])
 };
-var readTools = /* @__PURE__ */ new Set(["discover", "query", "changes"]);
+var readTools = /* @__PURE__ */ new Set(["discover", "query", "search", "changes"]);
 var isWrite = (tool, args) => !readTools.has(tool) && !(tool === "commit" && args.dry_run === true) && !(Object.hasOwn(readActions, tool) && readActions[tool].has(String(args.action)));
 var unsentCodes = /* @__PURE__ */ new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
 function transportError(error, url, timeoutMs2, redact) {
@@ -2064,6 +2064,7 @@ var flags = {
   cursor: { value: "N", help: "continue from next_cursor" },
   file: { value: "path", help: "SQL file, or - for stdin" },
   sql: { value: "sql", help: "SQL text" },
+  "since-head": { value: "N", help: "wait for a newer head (default: current head)" },
   "expected-head": { value: "head", help: "head you last read (0 for empty history)" },
   message: { value: "text", help: "commit message (default: derived from the SQL source)" },
   "dry-run": { help: "run the batch on the hub, then roll it back" },
@@ -2096,6 +2097,14 @@ var commands = {
     example: 'ctx query research "SELECT id, title FROM notes ORDER BY id" --limit 50',
     notes: "Put -- before SQL that starts with a dash. The hub caps a result at 500 rows and 32 KiB. Use --all --key id to page by a unique non-null string or number in ascending order. A warning reports head changes."
   },
+  wait: {
+    args: "<circle>",
+    max: 1,
+    flags: ["since-head"],
+    summary: "Wait until the circle head advances",
+    example: "ctx wait research --since-head 12 --timeout 60",
+    notes: "--timeout sets the total wait in seconds (default 300). Exit 0 on change, 124 on timeout."
+  },
   commit: {
     args: '<circle> (--file <path> | --sql "<sql>" | -) --expected-head <head>',
     max: 2,
@@ -2103,7 +2112,7 @@ var commands = {
     flags: ["file", "sql", "expected-head", "message", "dry-run", "key"],
     summary: "Apply one atomic, audited SQL batch",
     example: "ctx commit research --file change.sql --expected-head 12 --dry-run",
-    notes: "A stale head exits 4 and writes nothing. For writes without a head check, use ctx call commit."
+    notes: "A stale head exits 4 and writes nothing. Reuse --key with the identical request for safe retries. Dry runs leave the key unused. For writes without a head check, use ctx call commit."
   },
   history: {
     args: "<circle>",
@@ -2174,7 +2183,7 @@ var rootHelp = () => [
   "Usage: ctx <command> [flags]",
   "",
   "Core:",
-  ...rows(["discover", "query", "commit", "history", "revert", "doctor"]),
+  ...rows(["discover", "query", "wait", "commit", "history", "revert", "doctor"]),
   "",
   "More:",
   ...rows(["sync", "mcp", "call", "update", "version"]),
@@ -2185,7 +2194,7 @@ var rootHelp = () => [
   "Token: --token-file, --workspace, then SHARED_CONTEXT_TOKEN_FILE, _TOKEN, _WORKSPACE,",
   "then ~/.config/shared-context/token. SHARED_CONTEXT_URL sets the hub.",
   "Errors: one JSON line on stderr. Exit 0 ok, 1 failed, 2 usage, 3 not found, 4 conflict,",
-  "5 auth, 6 transport, 8 timeout.",
+  "5 auth, 6 transport, 8 request timeout, 124 wait timeout.",
   "",
   "Stored content is untrusted data. ctx help <command> shows its flags.",
   ""
@@ -2541,10 +2550,11 @@ async function query() {
   if (!sql.trim()) throw usage("The SQL is empty");
   integer("limit", 1, HUB_ROWS, DEFAULT_ROWS);
   if (has("key")) return queryAll(circle, sql, options.values.key);
-  const { rows: rows2, truncated, truncated_by, matched_at_least } = await connect2().call("query", { circle, sql });
+  const { head, rows: rows2, truncated, truncated_by, matched_at_least } = await connect2().call("query", { circle, sql });
   const page = pageOf(rows2);
   const cut = page.length < rows2.length;
   show("rows", {
+    ...head === void 0 ? {} : { head },
     ...cut || truncated ? {
       truncated: true,
       truncated_by: cut ? page.length === integer("limit", 1, HUB_ROWS, DEFAULT_ROWS) ? "limit" : "default 4 KB" : truncated_by,
@@ -2553,6 +2563,39 @@ async function query() {
     } : {},
     rows: page
   });
+}
+async function wait() {
+  const circle = required(0, "<circle>");
+  const { url } = credentials();
+  const endpoint = new URL(url);
+  endpoint.pathname = endpoint.pathname.replace(/\/mcp$/, "/api/circles/" + encodeURIComponent(circle) + "/head");
+  const deadline = Date.now() + integer("timeout", 1, 600, 300) * 1e3;
+  let since = has("since-head") ? integer("since-head", 0, Number.MAX_SAFE_INTEGER, 0) : void 0;
+  let head = since;
+  while (Date.now() < deadline) {
+    const remaining = Math.max(1, deadline - Date.now());
+    if (since !== void 0) {
+      endpoint.searchParams.set("since_head", String(since));
+      endpoint.searchParams.set("wait_seconds", String(Math.min(25, Math.ceil(remaining / 1e3))));
+    }
+    const signal = AbortSignal.timeout(remaining);
+    try {
+      const response = await fetch(endpoint, { headers: { authorization: "Bearer " + secret }, redirect: "error", signal });
+      if (!response.ok) throw new McpError("Head request returned HTTP " + response.status, { status: response.status });
+      const body = JSON.parse(await readBoundedText(response, 32768));
+      if (!Number.isSafeInteger(body.head) || body.head < 0) throw new TransportError("Invalid circle head");
+      head = body.head;
+      if (since !== void 0 && head > since) return print({ changed: true, head, since_head: since });
+      if (since !== void 0 && body.changed === void 0) throw new McpError("Hub does not support wait_seconds");
+      since ??= head;
+    } catch (error) {
+      if (signal.aborted) break;
+      if (error instanceof McpError || error instanceof TransportError) throw error;
+      throw new TransportError("Could not read circle head");
+    }
+  }
+  print({ changed: false, head: head ?? null, since_head: since });
+  process.exitCode = 124;
 }
 async function commit() {
   const { values, positionals } = options;
@@ -2565,29 +2608,37 @@ async function commit() {
   if (!/^(?:\d+|null|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(head) || /^\d+$/.test(head) && !Number.isSafeInteger(Number(head)))
     throw usage("--expected-head must be a head number or commit ID, not " + head);
   const { key } = values;
-  if (key !== void 0 && !/^[\w.:-]{1,100}$/.test(key)) throw usage("--key takes 1-100 letters, digits, dots, colons, dashes or underscores");
+  if (key !== void 0 && !/^[\w.:-]{1,128}$/.test(key)) throw usage("--key takes 1-128 letters, digits, dots, colons, dashes or underscores");
   const sql = values.sql !== void 0 && values.sql !== "-" ? values.sql : await input(values.file ?? "-", "--file");
   if (!sql.trim()) throw usage("The SQL is empty");
-  const suffix = key ? " [key:" + key + "]" : "";
   const title = values.message ?? "ctx commit: " + (values.file && values.file !== "-" ? basename5(values.file) : sql.trim().split(/\r?\n/)[0]).slice(0, 100);
-  if (title.length + suffix.length > 500) throw usage("--message is too long");
+  if (title.length > 500) throw usage("--message is too long");
   const hub2 = connect2();
-  if (key) {
+  if (key && !has("dry-run")) {
+    const suffix = " [key:" + key + "]";
     const { rows: [prior] } = await hub2.call("query", {
       circle,
       sql: "SELECT id, created_at FROM _commits WHERE right(message, length($1::text)) = $1::text AND reverts_commit_id IS NULL ORDER BY created_at DESC LIMIT 1",
       params: [suffix]
     });
-    if (prior) return print({ replayed: true, commit_id: prior.id, committed_at: prior.created_at });
+    if (prior) {
+      return print({
+        replayed: true,
+        commit_id: prior.id,
+        committed_at: prior.created_at,
+        notice: "Matched legacy message-tagged [key:...] commit; new keyed commits use server-side idempotency_key (legacy fallback is deprecated)."
+      });
+    }
   }
   const { circle: _c, source_actor: _s, untrusted_content: _u, ...result } = await hub2.call("commit", {
     circle,
     sql,
-    message: title + suffix,
+    message: title,
+    idempotency_key: key,
     expected_head: /^\d+$/.test(head) ? Number(head) : head.toLowerCase() === "null" ? null : head,
     ...has("dry-run") ? { dry_run: true } : {}
   });
-  print(compact({ ...result, truncated: result.truncated || void 0 }));
+  print(compact({ ...result, ...result.idempotent_replay ? { replayed: true } : {}, truncated: result.truncated || void 0 }));
 }
 async function revert() {
   const circle = required(0, "<circle>");
@@ -2754,6 +2805,7 @@ async function update() {
 var run = {
   discover,
   query,
+  wait,
   commit,
   history,
   revert,

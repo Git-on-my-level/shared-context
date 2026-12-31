@@ -1,0 +1,120 @@
+import { jsonBytes, LIST_BYTES } from './bounds.ts';
+import { read } from './engine.ts';
+import { savepoint, type Circle, type Principal, type Store } from './model.ts';
+import { identifier } from './schema-refactor.ts';
+
+export async function visibleTables(db: Store, schema: string) {
+  return db.query<{ name: string; view: boolean; columns: { name: string; type: string; pk: number | null }[] }>(
+    `SELECT t.relname AS name,t.relkind='v' AS view,
+       json_agg(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),
+         'pk',array_position(p.conkey,a.attnum)) ORDER BY a.attnum) AS columns
+     FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
+     JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
+       AND left(lower(a.attname),11)<>'__sc_trash_'
+     LEFT JOIN pg_constraint p ON p.conrelid=t.oid AND p.contype='p'
+     WHERE n.nspname=$1 AND t.relkind IN ('r','v')
+       AND left(lower(t.relname),11)<>'__sc_trash_' AND t.relname NOT IN ('_commits','_changes')
+     GROUP BY t.oid,t.relname ORDER BY t.relname`,
+    [schema],
+  );
+}
+
+// User-controlled strings land in a LIKE expression, so escape the pattern wildcards before binding.
+function escapeLike(value: string) {
+  return value.replace(/[\\%_]/g, (char) => '\\' + char);
+}
+
+type Match = { circle: string; table: string; matched_column: string; snippet: string; row: Record<string, unknown> };
+
+// One deadline and one serialized budget for all selected circles, including coverage.
+// MCP supplies its own renderer because it also duplicates the JSON as text.
+export async function searchCircles(
+  db: Store, p: Principal, circles: Circle[], q: string, limit = 25,
+  fits: (value: unknown) => boolean = value => jsonBytes(value) <= LIST_BYTES,
+) {
+  const matches: Match[] = [];
+  const searched_circles: string[] = [], searched_tables: string[] = [], skipped_circles: string[] = [];
+  const result = {
+    ...(circles.length === 1 ? { circle: circles[0].slug } : {}),
+    query: q, matches, searched_circles, searched_tables, skipped_circles,
+    untrusted_content: true, truncated: false,
+  };
+  // false is the longer JSON representation. Keep that reservation until the last check.
+  function append<T>(list: T[], item: T) {
+    list.push(item);
+    if (fits(result)) return true;
+    list.pop();
+    return false;
+  }
+  const pattern = '%' + escapeLike(q) + '%';
+  const deadline = Date.now() + 2500;
+  const previewBudget = 300;
+  let truncated = false;
+  outer: for (const member of circles) {
+    const handle = member.workspace_slug + '/' + member.slug;
+    if (matches.length >= limit || Date.now() >= deadline) { truncated = true; break; }
+    const tables = await savepoint(db.query, 'sc_search_catalog', async () => {
+      await db.query(`SET LOCAL statement_timeout = '${Math.max(1, deadline - Date.now())}ms'`);
+      const rows = await visibleTables(db, member.schema_name);
+      await db.query('RESET statement_timeout');
+      return rows;
+    }).catch(() => null);
+    if (!tables) {
+      truncated = true;
+      if (!append(skipped_circles, handle)) break;
+      continue;
+    }
+    const view = p.agent && tables.find(t => t.view && t.name === 'v_search');
+    const before = searched_tables.length;
+    // Reserve space for the circle before any of its matches fill the envelope.
+    if (!append(searched_circles, handle)) { truncated = true; break; }
+    let failed = false;
+    for (const table of view ? [view] : tables) {
+      if (matches.length >= limit || Date.now() >= deadline) { truncated = true; break; }
+      const textColumns = table.columns.filter(col =>
+        /^(text\b|character|varchar|citext|uuid$|name$|json)/i.test(col.type));
+      if (!textColumns.length) continue;
+      const remaining = limit - matches.length;
+      const matchExpr = textColumns.map(col => identifier(col.name) + "::text ILIKE $1 ESCAPE '\\'").join(' OR ');
+      try {
+        const page = await savepoint(db.query, 'sc_search_table', () =>
+          read(db.query, p, [member], false,
+            `SELECT * FROM ${identifier(table.name)} WHERE ${matchExpr} LIMIT ${remaining + 1}`,
+            [pattern], undefined, { deadlineMs: deadline }));
+        if (!append(searched_tables, handle + '.' + table.name)) { truncated = true; break outer; }
+        for (const r of page.rows.slice(0, remaining)) {
+          const rowData = r as Record<string, unknown>;
+          const hitColumn = textColumns.find((col) => {
+            if (!Object.hasOwn(rowData, col.name)) return false;
+            const value = rowData[col.name];
+            if (value === null || value === undefined) return false;
+            const text = typeof value === 'string' ? value : JSON.stringify(value);
+            return text.toLowerCase().includes(q.toLowerCase());
+          }) ?? textColumns[0];
+          const rawValue = Object.hasOwn(rowData, hitColumn.name) ? rowData[hitColumn.name] : undefined;
+          const rawText = typeof rawValue === 'string' ? rawValue :
+            rawValue === null || rawValue === undefined ? '' : JSON.stringify(rawValue);
+          const needle = rawText.toLowerCase().indexOf(q.toLowerCase());
+          const start = Math.max(0, needle - 40);
+          const snippetRaw = rawText.slice(start, start + previewBudget);
+          const snippet = (start > 0 ? '…' : '') + snippetRaw + (start + previewBudget < rawText.length ? '…' : '');
+          if (!append(matches, { circle: handle, table: table.name, matched_column: hitColumn.name, snippet, row: rowData })) {
+            truncated = true;
+            break outer;
+          }
+        }
+        if (page.rows.length > remaining || page.truncated) truncated = true;
+      } catch (error) {
+        const code = error instanceof Error && 'code' in error ? String(error.code) : '';
+        if (!/^(?:42|2B|22|57014)/.test(code)) throw error;
+        truncated = failed = true;
+        if (code === '57014') break;
+      }
+    }
+    if (failed && before === searched_tables.length) {
+      searched_circles.pop();
+      skipped_circles.push(handle);
+    }
+  }
+  return { ...result, truncated };
+}

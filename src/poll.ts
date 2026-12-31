@@ -1,8 +1,8 @@
 import type { z } from 'zod';
-import { agentBearer, hasSessionCookie, seenBy, type Ctx } from './auth.ts';
+import { agentBearer, bearer, human, hasSessionCookie, seenBy, type Ctx } from './auth.ts';
 import { hash } from './crypto.ts';
 import { authCache, circleCache, live, unchanged, type AuthData, type AuthResult, type HeadCacheStub, type Readable } from './head-cache.ts';
-import { changesInput, reaches, resolveCircle, validChangesSelection, type Circle, type Principal, type Query } from './model.ts';
+import { check, changesInput, waitQuery, reaches, resolveCircle, validChangesSelection, type Circle, type Principal, type Query } from './model.ts';
 import { changes, multiChanges, readHead, type HeadReader } from './webhooks.ts';
 import { cachedUsage } from './usage.ts';
 
@@ -95,7 +95,49 @@ export function databaseHead(c: Ctx, q: Query): HeadReader {
   };
 }
 
-export async function cachedPoll(c: Ctx, input: z.infer<typeof changesInput> | { key: string }) {
+// Authenticate before admission, release any cold-start DB connection, then
+// refresh auth after the wait so a revoked grant cannot receive a new head.
+export async function waitForHead(c: Ctx, key: string, feed = false) {
+  const { since_head, wait_seconds } = waitQuery.parse(c.req.query());
+  if (!wait_seconds || (feed && since_head === undefined)) return since_head;
+  const ns = c.env.HEAD_CACHE;
+  const poll = c.var.poll;
+  const auth = poll?.auth;
+  let start: { id: string; head: number } | undefined;
+  if (ns && auth?.hit && auth.data.circles.length && live(auth.data.principal.agent)) {
+    const { agent } = auth.data.principal;
+    if (agent.scopes.includes('read')) {
+      const circle = resolveCircle(auth.data.circles.filter(row => row.role && reaches(agent, row)), key);
+      const cached = await circleCache(ns, circle.id).getCircleHead().catch(() => null);
+      if (cached?.known && cached.head !== null) start = { id: circle.id, head: cached.head };
+    }
+  }
+  start ??= await c.var.db.transaction(async db => {
+    const p = agentBearer(c) ? await bearer(c, db) : await human(c, db);
+    const memberships = await db.memberships(p, true);
+    const { agent } = p;
+    check(!agent || agent.scopes.includes('read'), 403, 'Read access required');
+    const row = resolveCircle(memberships.filter(r => r.role && (!agent || reaches(agent, r))), key,
+      agent && { agent, memberships });
+    await primeAuth(c, memberships, p);
+    const { head } = await databaseHead(c, db.query)(row, { limit: 1 });
+    return { id: row.id, head };
+  }, true);
+  const since = since_head ?? start.head;
+  if (start.head <= since && !(feed && since > start.head)) {
+    if (ns) await circleCache(ns, start.id).waitForHead(since, wait_seconds).catch(() => {
+      console.warn('Head wait failed');
+    });
+    else await new Promise(resolve => setTimeout(resolve, wait_seconds * 1000));
+  }
+  if (poll) {
+    try { poll.auth = await poll.stub.getAuth(); }
+    catch { c.set('poll', undefined); }
+  }
+  return since;
+}
+
+export async function cachedPoll(c: Ctx, input: z.infer<typeof changesInput> | { key: string; since?: number }) {
   const auth = c.var.poll?.auth;
   if (!auth?.hit) return;
   const { principal, circles } = auth.data;
@@ -120,7 +162,9 @@ export async function cachedPoll(c: Ctx, input: z.infer<typeof changesInput> | {
   try {
     if ('key' in input) {
       const circle = select(input.key);
-      result = { circle: circle.slug, circle_id: circle.id, ...await reader(circle, { limit: 1 }) };
+      const head = await reader(circle, { limit: 1 });
+      result = { circle: circle.slug, circle_id: circle.id, ...head,
+        ...(input.since === undefined ? {} : { changed: head.head > input.since }) };
     } else {
       if (!validChangesSelection(input)) return;
       if (input.circles) {

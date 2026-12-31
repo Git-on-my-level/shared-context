@@ -196,18 +196,33 @@ export const query = z.strictObject({
   params: sqlParams,
   max_cell_bytes: z.int().min(256).max(28672).optional(),
 });
+export const search = z.strictObject({
+  ...selector,
+  circles: z.array(circleKey).min(1).max(100).optional(),
+  query: z.string().trim().min(1).max(200),
+  limit: z.int().min(1).max(50).optional(),
+});
+export const waitQuery = z.object({
+  since_head: z.coerce.number().int().min(0).optional(),
+  wait_seconds: z.coerce.number().int().min(0).max(25).default(0),
+});
 const expectedHead = z.union([
   z.int().min(0),
   z.string().regex(/^\d+$/).transform(Number).pipe(z.int().min(0)),
   z.uuid({ error: 'Must be an integer (head) or commit UUID' }),
 ], { error: 'Must be an integer (head) or commit UUID' }).nullable();
 export type ExpectedHead = z.infer<typeof expectedHead>;
+const count = z.int().nonnegative();
+const expectRows = z.union([count, z.strictObject({ min: count.optional(), max: count.optional() })
+  .refine(({ min, max }) => (min !== undefined || max !== undefined) && (min ?? 0) <= (max ?? Infinity),
+    'Supply min or max, with min <= max')]);
 export const commit = z.strictObject({
   ...selector,
   message: z.string().trim().min(1).max(500).describe('Required commit message'),
   sql: sql.optional().describe('Batch or use statements'),
   params: sqlParams.describe('Single statement only'),
-  statements: z.array(z.strictObject({ sql, params: sqlParams })).min(1).max(250)
+  idempotency_key: z.string().trim().min(1).max(128).optional(),
+  statements: z.array(z.strictObject({ sql, params: sqlParams, expect_rows: expectRows.optional() })).min(1).max(250)
     .refine((list) => list.reduce((n, s) => n + s.sql.trim().length, 0) <= maxSql, 'SQL must be at most 250,000 characters in total')
     .optional().describe('One per entry, replaces sql/params'),
   expected_head: expectedHead.optional(),
