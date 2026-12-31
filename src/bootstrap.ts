@@ -1,3 +1,5 @@
+import { lockMembership } from './offboard.ts';
+import { auditToken } from './audit.ts';
 import { tokenChanging } from './head-cache.ts';
 import type { Hono } from 'hono';
 import { authorizeGrant, human, issue, type Bindings } from './auth.ts';
@@ -12,7 +14,7 @@ const BOOTSTRAP_TTL_SECONDS = 600;
 export const exchangePath = '/api/tokens/exchange';
 const pattern = /^scb_[\w-]{43}$/;
 
-type Row = Pick<Token, 'label' | 'scopes' | 'allowed_circle_ids' | 'workspace_id'> & {
+type Row = Pick<Token, 'label' | 'scopes' | 'allowed_circle_ids' | 'workspace_id' | 'write_circle_ids'> & {
   id: string;
   user_id: string;
   token_expires_at: string | null;
@@ -106,10 +108,11 @@ export function bootstrap(app: Hono<Bindings>) {
           WHERE agent_token_id=$1 AND used_at IS NULL AND setup_code IS NULL AND expires_at>clock_timestamp()`, [tokenId]);
         await db.query(
           `INSERT INTO bootstrap_tokens(id,token_hash,user_id,workspace_id,label,allowed_circle_ids,scopes,
-            token_expires_at,expires_at,agent_token_id,setup_code) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+            token_expires_at,expires_at,agent_token_id,setup_code,write_circle_ids) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
           [row, await hash(code), p.user.id, token.workspace_id, token.label, token.allowed_circle_ids,
-            token.scopes, token.expires_at, expires_at, token.id, code],
+            token.scopes, token.expires_at, expires_at, token.id, code, token.write_circle_ids ?? null],
         );
+        await auditToken(db.query, p, 'bootstrap.created', { ...token, id: row });
       }
       c.var.usage.tokenCircles = token.allowed_circle_ids;
       c.var.usage.workspace_id = token.workspace_id ?? undefined;
@@ -148,7 +151,7 @@ export function bootstrap(app: Hono<Bindings>) {
       const id = crypto.randomUUID();
       await db.query(
         `INSERT INTO bootstrap_tokens(id,token_hash,user_id,workspace_id,label,allowed_circle_ids,scopes,
-          token_expires_at,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+          token_expires_at,expires_at,write_circle_ids) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
         [
           id,
           await hash(code),
@@ -159,14 +162,17 @@ export function bootstrap(app: Hono<Bindings>) {
           input.scopes,
           input.expires_at,
           expires_at,
+          input.write_circle_ids ?? null,
         ],
       );
+      await auditToken(db.query, p, 'bootstrap.created', { id, workspace_id: input.workspace_id, allowed_circle_ids: input.allowed_circle_ids });
       c.var.usage.tokenCircles = input.allowed_circle_ids;
       c.var.usage.workspace_id = input.workspace_id ?? undefined;
       return {
         p,
         result: {
           id,
+          write_circle_ids: input.write_circle_ids ?? null,
           bootstrap_token: code,
           expires_at,
           expires_in: BOOTSTRAP_TTL_SECONDS,
@@ -186,6 +192,10 @@ export function bootstrap(app: Hono<Bindings>) {
     const body: unknown = text.trim() ? JSON.parse(text) : {};
     const digest = await hash(presented(c.req.header('authorization'), body));
     const { result, p } = await c.var.db.transaction(async (db) => {
+      // Offboarding prunes write lists on pending codes under this lock.
+      const [owner] = await db.query<{ email: string }>(
+        'SELECT u.email FROM bootstrap_tokens b JOIN users u ON u.id=b.user_id WHERE b.token_hash=$1', [digest]);
+      if (owner) await lockMembership(db, owner.email);
       // Take the same token lock as Rotate before claiming an existing rotation code.
       await db.query(
         `SELECT t.id FROM agent_tokens t JOIN bootstrap_tokens b ON b.agent_token_id=t.id
@@ -197,7 +207,7 @@ export function bootstrap(app: Hono<Bindings>) {
       const [row] = await db.query<Row>(
         `UPDATE bootstrap_tokens SET used_at=now()
          WHERE token_hash=$1 AND used_at IS NULL AND expires_at>clock_timestamp()
-         RETURNING id,user_id,label,allowed_circle_ids,workspace_id,scopes,token_expires_at,agent_token_id,setup_code`,
+         RETURNING id,user_id,label,allowed_circle_ids,write_circle_ids,workspace_id,scopes,token_expires_at,agent_token_id,setup_code`,
         [digest],
       );
       if (!row) {
@@ -222,14 +232,16 @@ export function bootstrap(app: Hono<Bindings>) {
         : await issue(db, p, {
             label: selfLabel(body, row.label),
             scopes: row.scopes,
+            write_circle_ids: row.write_circle_ids,
             allowed_circle_ids: row.allowed_circle_ids,
             workspace_id: row.allowed_circle_ids.length ? null : row.workspace_id,
             expires_at:
               row.token_expires_at == null ? null : new Date(row.token_expires_at).toISOString(),
           });
-      if (rotated)
+      if (rotated) {
+        await auditToken(db.query, p, 'token.rotated', token);
         await db.query('UPDATE bootstrap_tokens SET setup_code=NULL WHERE id=$1', [row.id]);
-      else
+      } else
         await db.query('UPDATE bootstrap_tokens SET agent_token_id=$1 WHERE id=$2', [token.id, row.id]);
       // Show the machine in the Agents list right away, before the token's first request.
       const host = field(body, 'host');
@@ -250,6 +262,7 @@ export function bootstrap(app: Hono<Bindings>) {
           token_prefix: token.token_prefix,
           label: token.label,
           scopes: token.scopes,
+          write_circle_ids: token.write_circle_ids ?? null,
           expires_at: token.expires_at,
           rotated,
           circles,

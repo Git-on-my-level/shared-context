@@ -102,6 +102,13 @@ test('real Postgres: tracked migrations skip deferred 015, stay idempotent, and 
     );
     assert.equal(privs.rows[0].ok, false);
 
+    const auditPrivileges = await pg.query(
+      `SELECT has_table_privilege('shared_context_app','public.workspace_audit_log','SELECT') AS readable,
+              has_table_privilege('shared_context_app','public.workspace_audit_log','INSERT') AS appendable,
+              has_table_privilege('shared_context_app','public.workspace_audit_log','UPDATE,DELETE,TRUNCATE') AS mutable,
+              has_table_privilege('shared_context_sql_exec','public.workspace_audit_log','SELECT,INSERT,UPDATE,DELETE,TRUNCATE') AS exposed`);
+    assert.deepEqual(auditPrivileges.rows, [{ readable: true, appendable: true, mutable: false, exposed: false }]);
+
     // Explicitly opting into deferred applies only 015.
     const deferred = await applyMigrationsWithClient(pg, { includeDeferred: true });
     assert.deepEqual(deferred.applied, ['015_mcp_events.sql']);
@@ -199,9 +206,9 @@ test('real Postgres: legacy pre-tracker database bootstraps schema_migrations vi
     );
     assert.equal(before.rows[0].exists, false);
 
-    // Bootstrapping detects all 17 legacy migrations and applies 019–028 with 015 still deferred.
+    // Bootstrapping detects all 17 legacy migrations and applies 019–029 with 015 still deferred.
     const result = await applyMigrationsWithClient(pg);
-    assert.deepEqual(result.applied, ['019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql', '022_authorship_hardening.sql', '023_billing_tiers_and_history_storage.sql', '024_runtime_role_separation.sql', '025_protect_trigger_and_irreversible.sql', '026_webhook_row_match_and_compaction.sql', '027_compaction_circle_index.sql', '028_history_skeleton_and_views.sql']);
+    assert.deepEqual(result.applied, ['019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql', '022_authorship_hardening.sql', '023_billing_tiers_and_history_storage.sql', '024_runtime_role_separation.sql', '025_protect_trigger_and_irreversible.sql', '026_webhook_row_match_and_compaction.sql', '027_compaction_circle_index.sql', '028_history_skeleton_and_views.sql', '029_durable_oauth_grants_and_audit.sql']);
     assert.deepEqual(result.skippedDeferred, ['015_mcp_events.sql']);
     assert.equal(result.totalTracked, all.length - 1);
 

@@ -30,7 +30,7 @@ test('a workspace-wide setup code works with zero circles and sees circles creat
   const empty = await f.call(out.token, 'discover');
   assert.deepEqual(empty.circles, []);
   assert.deepEqual(empty.caller, {
-    token_id: out.token_id, label: grant.label, scopes: grant.scopes, expires_at: null,
+    token_id: out.token_id, label: grant.label, scopes: grant.scopes, write_circle_ids: null, expires_at: null,
     reach: { workspace: workspace.slug },
   });
   await f.call(out.token, 'query', { sql: 'SELECT 1' }, 400);
@@ -115,7 +115,7 @@ test('discover identifies a circle-scoped caller and counts other circles withou
   }));
   const hint = 'ask the token owner to edit its circle access under Agents in the web UI';
   assert.deepEqual(result.structuredContent.caller, {
-    token_id: token.id, label: grant.label, scopes: grant.scopes, expires_at,
+    token_id: token.id, label: grant.label, scopes: grant.scopes, write_circle_ids: null, expires_at,
     reach: { circles: [f.circle.slug] }, other_circles_count: 1, hint,
   });
   assert.deepEqual(result.structuredContent.circles.map((circle: { slug: string }) => circle.slug), ['family']);

@@ -134,6 +134,10 @@ test('deletion needs an archived circle and human owner, prunes grants and clean
     await f.call(both.token, 'projections', { action: 'create', source_circle: 'family', target_circle: 'other',
       view_name: 'shared_x', select_sql: 'SELECT id FROM x' });
     const third = (await f.a('/circles', 'POST', { name: 'Third', slug: 'third' }, 201)).circle;
+    const [workspace] = (await f.a('/workspaces')).workspaces;
+    const restricted = await f.a('/tokens', 'POST', {
+      label: 'Restricted', scopes: ['read','write'], workspace_id: workspace.id, write_circle_ids: [f.circle.id],
+    }, 201);
     const downstream = await f.a('/tokens', 'POST', { label: 'Downstream', scopes: ['read','write'],
       allowed_circle_ids: [other.id, third.id] }, 201);
     await f.call(downstream.token, 'projections', { action: 'create', source_circle: 'other', target_circle: 'third',
@@ -147,6 +151,11 @@ test('deletion needs an archived circle and human owner, prunes grants and clean
     f.deleteStatus.value = 503;
     assert.equal((await f.a(path, 'DELETE')).object_deletes_failed, 1);
     assert.ok(f.deleted[0].includes(upload.file_id));
+    const remaining = await f.call(restricted.token, 'discover');
+    assert.deepEqual(remaining.caller.write_circle_ids, []);
+    assert.ok(remaining.circles.every((c: { permissions: { write: boolean } }) => !c.permissions.write));
+    const audit = (await f.a('/workspaces/' + workspace.slug + '/audit-log?action=projection.revoked')).events;
+    assert.equal(audit.length, 2);
     assert.deepEqual((await pg.query('SELECT 1 FROM circle_webhooks UNION ALL SELECT 1 FROM circle_projections')).rows, []);
     assert.deepEqual((await pg.query("SELECT 1 FROM pg_class WHERE relname IN ('shared_x','downstream_x')")).rows, []);
     assert.deepEqual((await pg.query('SELECT 1 FROM pg_namespace WHERE nspname=ANY($1)', [[schema_name, 'w_' + schema_name, 'r_' + schema_name]])).rows, []);

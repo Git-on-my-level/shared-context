@@ -182,6 +182,14 @@ export function local(legacy = false) {
     migrateTemplates(sql);
     migrateWorkspaceTokens(sql);
     migrateTokenSeen(sql);
+    sql.exec(`ALTER TABLE agent_tokens ADD COLUMN write_circle_ids text;
+      ALTER TABLE agent_tokens ADD COLUMN oauth_client_id text;
+      ALTER TABLE agent_tokens ADD COLUMN refresh_token_hash text;
+      ALTER TABLE agent_tokens ADD COLUMN refresh_expires_at text;
+      ALTER TABLE bootstrap_tokens ADD COLUMN write_circle_ids text;`);
+    sql.exec(readFileSync('migrations/029_durable_oauth_grants_and_audit.sql', 'utf8')
+      .match(/CREATE TABLE IF NOT EXISTS public.workspace_audit_log[^;]+;/)![0].replaceAll('public.', '')
+      .replace('bigserial', 'integer').replace('::jsonb', '').replace('DEFAULT now()', 'DEFAULT (now())'));
     migrateProjections(sql);
     migrateWebhooks(sql);
     migrateTableActivity(sql);
@@ -200,8 +208,8 @@ export function local(legacy = false) {
   let schema = '',
     cid = '',
     revision = '';
-  const arrays = ['allowed_circle_ids', 'scopes', 'redirect_uris', 'tables_touched', 'tables_filter'];
-  const json = ['pk', 'before_diff', 'after_diff', 'circle_ids', 'schema_changes', 'row_match'];
+  const arrays = ['write_circle_ids', 'allowed_circle_ids', 'scopes', 'redirect_uris', 'tables_touched', 'tables_filter'];
+  const json = ['details', 'pk', 'before_diff', 'after_diff', 'circle_ids', 'schema_changes', 'row_match'];
   function reviewFlags(columns: Record<string, unknown>[]) {
     return {
       has_review_by: columns.some(c => c.name === 'review_by' && /^(date|timestamp|timestamptz)$/i.test(String(c.type))),
@@ -586,7 +594,7 @@ export function local(legacy = false) {
       schema &&
       (read ||
         (/^(INSERT INTO|CREATE TABLE|ALTER TABLE|UPDATE |DELETE FROM)/i.test(s) &&
-          !/^(INSERT INTO|UPDATE) (circles|commits|circle_trash|circle_proposals)\b/.test(s) &&
+          !/^(INSERT INTO|UPDATE) (circles|commits|circle_trash|circle_proposals|workspace_audit_log)\b/.test(s) &&
           s !== 'DELETE FROM commits WHERE id=$1'))
     ) {
       s = s

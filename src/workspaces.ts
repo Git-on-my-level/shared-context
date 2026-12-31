@@ -1,3 +1,4 @@
+import { audit } from './audit.ts';
 import { membershipChanged } from './head-cache.ts';
 import { getPlan } from './plans.ts';
 import { Problem, check, found, personName, slug, workspaceGuidance, type Principal, type Store, type User, type Workspace } from './model.ts';
@@ -97,6 +98,7 @@ export async function updateWorkspace(db: Store, p: Principal, key: string, patc
     assertNoSecrets(guidance);
   }
   await db.query('UPDATE workspaces SET name=$1,guidance=$2 WHERE id=$3', [name, guidance, w.id]);
+  await audit(db.query, p, w.id, 'workspace.updated', { details: { fields: Object.keys(patch) } });
   return { ...w, name, guidance };
 }
 
@@ -111,6 +113,7 @@ export async function createWorkspace(db: Store, user: User, name: string, key?:
     "INSERT INTO workspace_members(workspace_id,email,user_id,role,invited_by) VALUES($1,$2,$3,'owner',$3)",
     [id, user.email, user.id],
   );
+  await audit(db.query, { user }, id, 'workspace.member_added', { target: user.email, details: { role: 'owner' } });
   return found((await workspaces(db, user, handle))[0]);
 }
 

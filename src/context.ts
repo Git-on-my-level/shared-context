@@ -7,6 +7,7 @@ import { assertNoSecrets } from './secret-guard.ts';
 import { runAdmin } from './admin-tool.ts';
 import { propose, type proposalInput } from './proposals.ts';
 import {
+  canWriteCircle,
   check,
   found,
   foundCircle,
@@ -64,7 +65,7 @@ export function visible(c: Circle, agent?: Principal['agent']) {
     ...info,
     permissions: {
       read: true,
-      write: !c.archived_at && c.role !== 'reader' && (!agent || agent.scopes.includes('write')),
+      write: !c.archived_at && c.role !== 'reader' && (!agent || canWriteCircle(agent, c)),
     },
   };
 }
@@ -587,8 +588,8 @@ export async function context(
           const src = accessible.get(row.source_circle_id);
           const tgt = accessible.get(row.target_circle_id);
           const canRevoke =
-            (!!src && src.role === 'owner' && agent!.scopes.includes('write')) ||
-            (!!tgt && tgt.role === 'owner' && agent!.scopes.includes('write'));
+            (!!src && src.role === 'owner' && canWriteCircle(agent!, src)) ||
+            (!!tgt && tgt.role === 'owner' && canWriteCircle(agent!, tgt));
           return formatProjection(row, {
             perspectiveCircleId: perspective,
             canSeeSource: !!src,
@@ -620,8 +621,8 @@ export async function context(
     const src = accessible.get(proj.source_circle_id);
     const tgt = accessible.get(proj.target_circle_id);
     const canRevoke =
-      (!!src && src.role === 'owner' && agent!.scopes.includes('write')) ||
-      (!!tgt && tgt.role === 'owner' && agent!.scopes.includes('write'));
+      (!!src && src.role === 'owner' && canWriteCircle(agent!, src)) ||
+      (!!tgt && tgt.role === 'owner' && canWriteCircle(agent!, tgt));
     check(canRevoke, 403, 'Owner write access to source or target circle required');
     const chosen = src ?? tgt!;
     usage.workspace_id = chosen.workspace_id;
@@ -633,7 +634,7 @@ export async function context(
   }
   // Deleting a webhook takes its creating token, or a write-scoped token of a circle owner or workspace admin.
   async function canAdminister(c: Circle) {
-    if (!agent!.scopes.includes('write')) return false;
+    if (!canWriteCircle(agent!, c)) return false;
     if (c.role === 'owner') return true;
     const admin = await q(
       "SELECT 1 FROM workspace_members WHERE workspace_id=$1 AND user_id=$2 AND role IN ('owner','admin')",
@@ -667,7 +668,7 @@ export async function context(
   return {
     async me() {
       const { id, label, scopes, workspace_id, expires_at } = agent;
-      return { user: p.user, token: { id, label, scopes, workspace_id, expires_at, allowed_circle_ids: agent.allowed_circle_ids } };
+      return { user: p.user, token: { id, label, scopes, workspace_id, expires_at, allowed_circle_ids: agent.allowed_circle_ids, write_circle_ids: agent.write_circle_ids ?? null } };
     },
     proposals(input: z.output<typeof proposalInput>) {
       return propose(db, p, input, usage, memberships);
@@ -690,7 +691,7 @@ export async function context(
     async discover(key?: string, detail?: 'summary' | 'full', includeArchived = false, names?: string[], tablesOffset?: number) {
       const selected = key ? [select(key)] : circles.filter((c) => includeArchived || !c.archived_at);
       const caller = {
-        token_id: agent.id, label: agent.label, scopes: agent.scopes,
+        token_id: agent.id, label: agent.label, scopes: agent.scopes, write_circle_ids: agent.write_circle_ids ?? null,
         expires_at: agent.expires_at ? new Date(agent.expires_at).toISOString() : null,
       };
       if (agent.workspace_id) {
@@ -744,7 +745,7 @@ export async function context(
         return { ...provenance(c), ...await listTrash(q, c, Math.min(input.limit ?? 50, 100), input.offset ?? 0) };
       if (input.action === 'purge_trash') {
         requireActiveCircle(c.archived_at);
-        check(agent.scopes.includes('write'), 403, 'Write scope required');
+        check(canWriteCircle(agent, c), 403, 'Write scope required');
         await q("SET LOCAL statement_timeout = '5000ms'");
         await lockSchema(q, c.id);
         await lockActiveCircle(q, c.id);
@@ -762,7 +763,7 @@ export async function context(
       if (input.action === 'diff')
         return historyDiff(db, c, input.commit_id, diffByteBudget, input);
       requireActiveCircle(c.archived_at);
-      check(agent.scopes.includes('write'), 403, 'Write access required');
+      check(canWriteCircle(agent, c), 403, 'Write access required');
       const written = await write(q, c, p, input.commit_id, attribution(input.agent_label ?? labelHeader));
       const done = await committed(c, written);
       return { ...provenance(c, actor), ...done };

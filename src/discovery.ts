@@ -14,7 +14,7 @@ export const toolDescriptions = {
   history: 'Diff/revert by commit_id, blame by table + pk. Owner redact. 30d trash.',
   proposals: 'Propose circles (optional template) or descriptions.',
   files: 'request_upload(filename,mime_type,size_bytes ≤ plan), PUT to upload_url forwarding the returned headers object verbatim, finalize_upload(file_id, optional register and sha256). text/csv OK, text/html is not allowed. Action list uses offset. Action delete keeps rows unless unregister.',
-  projections: 'Read-only workspace SELECT. Needs source read, target write and allow_agent_ddl.',
+  projections: 'Read-only view. Source owner/editor, target write and allow_agent_ddl.',
   changes: 'Poll with since_head or since_heads. Reuse next_since_head or next_since_heads.',
   webhooks: 'Public HTTPS. Re-register to rotate secret. Verify raw-body HMAC and deduplicate delivery IDs.',
   admin: 'Admin scope. Single-use 10m read or read/write codes. Only humans revoke admin tokens.',
@@ -22,6 +22,7 @@ export const toolDescriptions = {
 export const publicTools = Object.entries(toolDescriptions).map(([name, summary]) => ({ name, summary }));
 
 export const agentRestRoutes = [
+  ['GET', '/api/workspaces/:slug/audit-log', 'Workspace owner or admin session or matching workspace admin token'],
   ['GET', '/api/workspaces', 'Read-scoped token or signed-in person'],
   ['PATCH', '/api/workspaces/:slug', 'Workspace owner or admin, with workspace-scoped admin token for agents'],
   ['GET', '/api/me', 'Valid agent token or signed-in person'],
@@ -82,7 +83,7 @@ export const originOf = (env: { APP_ORIGIN?: string }, requestUrl: string) =>
 
 function credentialSteps(origin: string) {
   return [
-    'MCP OAuth access tokens are short-lived (1 hour). For long-lived agents, including agents running in ephemeral environments, exchange a bootstrap code for a durable agent token (sc_...) and store it in a host-managed secret when available.',
+    'MCP OAuth access tokens are short-lived (1 hour). POST /oauth/token with grant_type=refresh_token, client_id and the current refresh_token. Save both replacements together. Refresh preserves the token ID and expires after 30 idle days. For long-lived agents, including agents running in ephemeral environments, exchange a bootstrap code for a durable agent token (sc_...) and store it in a host-managed secret when available.',
     '',
     '1. Detect your runtime. Prefer native MCP OAuth (PKCE), a host-managed connector, or a host-provided `SHARED_CONTEXT_TOKEN` for this hub and the requested access.',
     '2. If needed, exchange the single-use setup code (scb_..., valid 10 minutes) once at POST ' + origin + '/api/tokens/exchange. Use a writable host secret store if available. Otherwise, if your home persists across sessions, save the token in a private credential file such as `~/.config/shared-context/<workspace>.token` with mode 0600.',
@@ -146,6 +147,7 @@ function llmsTxt(origin: string) {
     '- ' + refactoring,
     '- ' + retention,
     '- ' + trustMarkers,
+    '- Token and setup-code grants can restrict writes with write_circle_ids. Null keeps normal write scope, [] disables circle writes. Inspect discover.caller.write_circle_ids and each circle’s permissions.write. Owners and admins can read GET /api/workspaces/:slug/audit-log with a session or matching workspace admin token. Filter by action or circle_id and page with limit (1–200) and offset.',
     '- Bearer tokens use the same MCP scopes on REST GET /api/me, GET /api/workspaces, PATCH /api/workspaces/:slug and POST /api/circles/:slug/query and /commit.',
     '- ' + responseBudget,
     '- ' + shortLivedNumbers,
@@ -373,7 +375,7 @@ function agentsMd(origin: string) {
     '',
     '### Cross-circle projections',
     '',
-    '`projections` shares a zero-storage, read-only `security_barrier` view from one circle into another: `action: "create"` with `source_circle`, `target_circle`, `view_name` and `select_sql` (one parameter-free SELECT, source read and target write with allow_agent_ddl), `action: "list"` (optional circle and offset, returns total) and `action: "revoke"` by `projection_id`. The view belongs to the target circle in the same workspace and is readable by its members. Source circle owners can see the destination and creator. Create returns ordered `columns` (name and type) and `warnings` for wildcard selection because new source columns do not appear in the view. Pass `description` at create time to set a view comment. Full discovery shows the description and the source circle if you have read access. Create and revoke accept `agent_label` or `X-Agent-Label` like commit. Either circle owner with write access can revoke. Publishing and revoking appear in both circles’ history, changes and webhooks.',
+    '`projections` shares a zero-storage, read-only `security_barrier` view from one circle into another: `action: "create"` with `source_circle`, `target_circle`, `view_name` and `select_sql` (one parameter-free SELECT, source owner or editor and target write with allow_agent_ddl), `action: "list"` (optional circle and offset, returns total) and `action: "revoke"` by `projection_id`. The view belongs to the target circle in the same workspace and is readable by its members. Source circle owners can see the destination and creator. Create returns ordered `columns` (name and type) and `warnings` for wildcard selection because new source columns do not appear in the view. Pass `description` at create time to set a view comment. Full discovery shows the description and the source circle if you have read access. Create and revoke accept `agent_label` or `X-Agent-Label` like commit. Either circle owner with write access can revoke. Publishing and revoking appear in both circles’ history, changes and webhooks.',
     '',
     '### Notice changes: pull or push',
     '',

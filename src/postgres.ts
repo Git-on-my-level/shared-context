@@ -56,7 +56,7 @@ export function postgres(open: () => SqlConnection, { simpleQuery = false, tags 
 }
 
 const tokenFields =
-  'id,user_id,label,token_prefix,allowed_circle_ids,workspace_id,scopes,expires_at,revoked_at,last_used_at,last_host,last_client,created_at';
+  'id,user_id,label,token_prefix,allowed_circle_ids,write_circle_ids,workspace_id,scopes,expires_at,revoked_at,last_used_at,last_host,last_client,created_at';
 const joinedTokenFields = tokenFields.split(',').map(field => 'agent_tokens.' + field).join(',');
 const liveToken = 'token_hash=$1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>now())';
 const seenDue = `(last_used_at IS NULL OR last_used_at < now() - interval '5 minutes'
@@ -157,10 +157,11 @@ function store(query: Query, readOnly: boolean): Store {
         'DELETE FROM oauth_codes WHERE code_hash=$1 AND expires_at>now() RETURNING client_id,user_id,redirect_uri,resource,challenge,scopes,circle_id,expires_at',
         [hash],
       ),
-    async addToken(t, hash) {
+    async addToken(t, hash, refresh) {
       await query(
-        `INSERT INTO agent_tokens(id,user_id,label,token_prefix,allowed_circle_ids,workspace_id,scopes,expires_at,token_hash)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        `INSERT INTO agent_tokens(id,user_id,label,token_prefix,allowed_circle_ids,workspace_id,scopes,expires_at,token_hash,
+          write_circle_ids,oauth_client_id,refresh_token_hash,refresh_expires_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
         [
           t.id,
           t.user_id,
@@ -171,6 +172,10 @@ function store(query: Query, readOnly: boolean): Store {
           t.scopes,
           t.expires_at,
           hash,
+          t.write_circle_ids ?? null,
+          refresh?.client_id ?? null,
+          refresh?.hash ?? null,
+          refresh?.expires_at ?? null,
         ],
       );
     },
@@ -179,15 +184,11 @@ function store(query: Query, readOnly: boolean): Store {
         `SELECT ${tokenFields} FROM agent_tokens WHERE user_id=$1 ORDER BY created_at DESC`,
         [user],
       ),
-    async revoke(user, id) {
-      await tokenChanging(query, user, id);
-      const token = await one<Pick<Token, 'allowed_circle_ids'>>(
-        `UPDATE agent_tokens SET revoked_at=now() WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL
-         RETURNING allowed_circle_ids`,
-        [user, id],
-      );
-      return token?.allowed_circle_ids;
-    },
+    revoke: (user, id) =>
+      mutateToken(user, id,
+        `UPDATE agent_tokens SET revoked_at=now(),refresh_token_hash=NULL,refresh_expires_at=NULL
+         WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL RETURNING ${tokenFields}`,
+        [user, id]),
     rename: (user, id, label)  =>
       mutateToken(user, id,
         `UPDATE agent_tokens SET label=$3 WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL
@@ -196,13 +197,14 @@ function store(query: Query, readOnly: boolean): Store {
       ),
     regrant: (user, id, g)  =>
       mutateToken(user, id,
-        `UPDATE agent_tokens SET scopes=$3,allowed_circle_ids=$4,workspace_id=$5 WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL
+        `UPDATE agent_tokens SET scopes=$3,allowed_circle_ids=$4,workspace_id=$5,write_circle_ids=$6 WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL
          RETURNING ${tokenFields}`,
-        [user, id, g.scopes, g.allowed_circle_ids, g.workspace_id],
+        [user, id, g.scopes, g.allowed_circle_ids, g.workspace_id, g.write_circle_ids ?? null],
       ),
     rekey: (user, id, hash, prefix)  =>
       mutateToken(user, id,
-        `UPDATE agent_tokens SET token_hash=$3,token_prefix=COALESCE($4,token_prefix)
+        `UPDATE agent_tokens SET token_hash=$3,token_prefix=COALESCE($4,token_prefix),
+          refresh_token_hash=NULL,refresh_expires_at=NULL
          WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL RETURNING ${tokenFields}`,
         [user, id, hash, prefix ?? null],
       ),

@@ -25,7 +25,8 @@ Two display fields say whose a workspace is. `owner_name` is the creator while t
 | Route | Methods |
 | --- | --- |
 | `/api/workspaces` | GET list with roles, counts and `owner_name`, POST create |
-| `/api/workspaces/:slug` | PATCH name |
+| `/api/workspaces/:slug` | PATCH name or guidance |
+| `/api/workspaces/:slug/audit-log` | GET newest events for an owner or admin, by session or matching workspace admin token |
 | `/api/workspaces/:slug/members` | GET roster, POST email and role, PATCH role or DELETE by email in body or path |
 | `/api/workspaces/:slug/invites` | GET list, POST create with optional circle_ids, workspace_role and circle_role |
 | `/api/workspaces/:slug/invites/:id` | DELETE revoke |
@@ -41,13 +42,19 @@ Two display fields say whose a workspace is. `owner_name` is the creator while t
 | `/api/circles/:slug/members` | GET roster, POST email and role |
 | `/api/circles/:slug/members/:email` | PATCH role, DELETE membership |
 | `/api/tokens` | GET metadata, POST mint |
-| `/api/tokens/:id` | DELETE revoke |
-| `/api/tokens/:id/rotate` | POST (session only) swap a live token's secret: the old secret dies at once and the response carries a 10-minute single-use `scb_` code; the exchange then gives that same token row its new `sc_` secret (name, grant, expiry and history unchanged) |
+| `/api/tokens/:id` | PATCH label, scopes, reach or write_circle_ids, DELETE revoke |
+| `/api/tokens/:id/rotate` | POST (session only) issue a 10-minute single-use `scb_` code. Exchange replaces the old secret on the same token row (name, grant, expiry and history unchanged) |
 | `/api/bootstrap-tokens` | POST mint a 10-minute single-use `scb_` setup code with the same grant as a token |
 | `/api/tokens/exchange` | POST with `Authorization: Bearer scb_…` or `{bootstrap_token}`, no session; returns a new `sc_` token once |
 | `/api/circle-templates` | GET template metadata, statements and SQL with a session or agent bearer token. The app creates `starter` circles. |
 | `/api/workspaces/:slug/radar` | GET footprint, momentum, freshness and recent commits |
 | `/api/circles/:slug/summary` | GET the same metrics for one circle the caller belongs to |
+
+### Control-plane audit
+
+Migration 029 adds `workspace_audit_log`. The Worker appends actor, action, target and selected metadata in the mutation transaction. Membership changes include invite redemptions and offboarding. Token actions are recorded once in each affected workspace, including old reach on regrant. A setup or rotation code produces `bootstrap.created`. The actual exchange records `token.created` or `token.rotated`. Audit details exclude secrets, hashes, SQL and guidance text. The runtime inherits SELECT and INSERT only, plus USAGE on the ID sequence. The executor has no privileges. Circle and actor UUIDs survive removal. Workspace deletion cascades.
+
+The audit endpoint checks live workspace authority and returns `{events, limit, offset}`, ordered by descending creation time and ID. Optional filters are `action` and `circle_id`. Page size defaults to 50 and is capped at 200. Offset defaults to zero.
 
 ### Bootstrap codes
 
@@ -59,7 +66,11 @@ The radar reads catalog sizes (`pg_total_relation_size`), exact `count(*)` per t
 
 The MCP endpoint requires a bearer token on each request. Both manual tokens and OAuth grants use a random 256-bit secret with an `sc_` prefix. Postgres stores a hash and a display prefix. Authorization intersects the token's scope and reach with the human's current workspace and circle memberships. A write requires both `write` and an owner or editor role. A workspace token follows the human's circle memberships within that workspace. A circle token is limited to its explicit circle IDs.
 
-Protected resource metadata lives at `/.well-known/oauth-protected-resource/mcp` and its root alias. Authorization server metadata lives at `/.well-known/oauth-authorization-server`. Public clients use `/oauth/register`, `/oauth/authorize` and `/oauth/token`. The five-minute single-use code binds client, registered redirect, resource, selected circle, scopes, user and S256 challenge. Consent issues a one-hour access token.
+Protected resource metadata lives at `/.well-known/oauth-protected-resource/mcp` and its root alias. Authorization server metadata lives at `/.well-known/oauth-authorization-server`. Public clients use `/oauth/register`, `/oauth/authorize` and `/oauth/token`. The five-minute single-use code binds client, registered redirect, resource, selected circle, scopes, user and S256 challenge. Consent issues a one-hour access token and a client-bound refresh token. Only SHA-256 digests persist. Refresh locks membership and the matching unrevoked token row, verifies live access and a 30-day rolling idle expiry, then replaces both hashes and expiries in place. A second exchange of the same refresh secret fails with `invalid_grant`. After commit the Worker invalidates the old access hash in HeadCache. Manual secret replacement retires refresh access. Webhooks use the grant’s idle deadline between renewals and still require live membership and read reach.
+
+The optional `write_circle_ids` UUID array narrows writes on both token and setup-code grants. Null preserves ordinary scope checks. The empty array grants no circle writes. `canWriteCircle` intersects write scope, read reach and this list. Role, archive and schema restrictions still apply. Offboarding and deletion filter explicit lists, preserving an empty list when the last writable ID goes away. Delegated setup codes inherit the restriction.
+
+Publishing a projection requires a live owner or editor role on the source plus target write access. Agent publication checks target DDL and write permission. Existing projections survive permission changes. A source owner can list outgoing destinations alongside incoming views and revoke with a token permitted to write the source, even without target access.
 
 Circle slugs are unique within a workspace. Use `workspace/slug` or the circle ID when a bare slug matches multiple accessible circles. Circle owners and workspace admins can archive or unarchive through `POST /api/circles/:slug/archive` and `POST /api/circles/:slug/unarchive` with a human session. Archived circles remain readable by explicit reference and return `409 circle_archived` for writes. Pass `include_archived=true` to circle listings or `include_archived: true` to MCP `discover` to see them alongside active circles.
 

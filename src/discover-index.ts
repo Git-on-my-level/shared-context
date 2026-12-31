@@ -22,6 +22,7 @@ export type DiscoverCaller = {
   token_id: string;
   label: string;
   scopes: string[];
+  write_circle_ids?: string[] | null;
   expires_at: string | null;
   reach: { workspace: string } | { circles: string[] };
   other_circles_count?: number;
@@ -56,6 +57,7 @@ export function discoverIndex(v: DiscoverValue) {
     const { token_id, label, scopes, expires_at, reach, other_circles_count, hint } = v.caller;
     out.push('caller: token_id=' + token_id + ' label=' + JSON.stringify(label) +
       ' scopes=' + scopes.join(',') + ' expires_at=' + expires_at + ' reach=' + JSON.stringify(reach) +
+      (v.caller.write_circle_ids ? ' write_circle_ids=' + JSON.stringify(v.caller.write_circle_ids) : '') +
       (other_circles_count === undefined ? '' : ' other circles outside reach=' + other_circles_count) +
       (hint ? ' (' + hint + ')' : ''));
   }

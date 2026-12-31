@@ -1,4 +1,6 @@
-import { circleChanged, membershipChanged, tokenMetadataChanged } from './head-cache.ts';
+import { audit } from './audit.ts';
+import { pruneCircleTokens } from './offboard.ts';
+import { circleChanged, membershipChanged } from './head-cache.ts';
 import { write } from './engine.ts';
 import { identifier, lockSchema } from './schema-refactor.ts';
 import { Problem, found, type Principal, type Store } from './model.ts';
@@ -25,19 +27,21 @@ export async function provisionCircle(
     "INSERT INTO circle_members(circle_id,email,user_id,role,invited_by) VALUES($1,$2,$3,'owner',$3)",
     [id, p.user.email, p.user.id],
   );
+  await audit(db.query, p, workspaceId, 'circle.created', { circle: id, details: { allow_agent_ddl: input.allow_agent_ddl } });
+  await audit(db.query, p, workspaceId, 'circle.member_added', { circle: id, target: p.user.email, details: { role: 'owner' } });
   await db.query('SELECT public.sc_provision_circle($1,$2,$3)', [id, schema, role]);
   circleChanged(db.query, workspaceId);
   membershipChanged(db.query, p.user.id);
   const circle = found((await db.memberships(p)).find(c => c.id === id));
   for (const seed of seeds) {
-    const result = await write(db.query, circle, p, { ...seed, expected_head: circle.head_commit_id });
+    const result = await write(db.query, circle, { user: p.user }, { ...seed, expected_head: circle.head_commit_id });
     circle.head_commit_id = result.commit_id ?? circle.head_commit_id;
   }
   return circle;
 }
 
 // The caller holds the roster lock and has rechecked owner/admin access.
-export async function deleteArchivedCircle(db: Store, c: { id: string; workspace_id: string; schema_name: string }) {
+export async function deleteArchivedCircle(db: Store, p: Principal, c: { id: string; workspace_id: string; schema_name: string }) {
   const q = db.query;
   await lockSchema(q, c.id);
   await q('SELECT pg_advisory_xact_lock(hashtext($1))', ['circle_archive:' + c.id]);
@@ -47,12 +51,7 @@ export async function deleteArchivedCircle(db: Store, c: { id: string; workspace
   if (!row.archived_at) throw new Problem(409, 'Archive this circle before deleting it', { code: 'circle_active' });
 
   const files = await q<{ s3_key: string }>('SELECT s3_key FROM files WHERE circle_id=$1', [c.id]);
-  const tokens = await q<{ token_hash: string }>(
-    `UPDATE agent_tokens SET allowed_circle_ids=array_remove(allowed_circle_ids,$1),
-      revoked_at=CASE WHEN cardinality(array_remove(allowed_circle_ids,$1))=0 THEN coalesce(revoked_at,now()) ELSE revoked_at END
-     WHERE workspace_id IS NULL AND $1=ANY(allowed_circle_ids) RETURNING token_hash`, [c.id],
-  );
-  for (const token of tokens) tokenMetadataChanged(q, token.token_hash);
+  await pruneCircleTokens(db, p, c.workspace_id, [c.id]);
   await q('DELETE FROM bootstrap_tokens WHERE $1=ANY(allowed_circle_ids)', [c.id]);
   await q('DELETE FROM oauth_codes WHERE circle_id=$1', [c.id]);
   await q(`UPDATE invites SET circle_ids=circle_ids-$1::text,revoked_at=coalesce(revoked_at,now())
@@ -60,7 +59,7 @@ export async function deleteArchivedCircle(db: Store, c: { id: string; workspace
   // 006 cleans up direct projections, including constant views. PostgreSQL
   // cascades through chained views too, but their registrations have neither
   // endpoint in the deleted circle. Remove just those downstream records.
-  await q(
+  const removed = await q<{ id: string; source_circle_id: string; target_circle_id: string }>(
     `WITH RECURSIVE dependent(oid) AS (
        SELECT to_regclass(format('%I.%I',t.schema_name,p.view_name))::oid
        FROM circle_projections p JOIN circles t ON t.id=p.target_circle_id
@@ -72,8 +71,16 @@ export async function deleteArchivedCircle(db: Store, c: { id: string; workspace
      )
      DELETE FROM circle_projections p USING circles t, dependent v
      WHERE p.target_circle_id=t.id AND p.source_circle_id<>$1 AND p.target_circle_id<>$1
-       AND to_regclass(format('%I.%I',t.schema_name,p.view_name))=v.oid`, [c.id],
+       AND to_regclass(format('%I.%I',t.schema_name,p.view_name))=v.oid
+     RETURNING p.id,p.source_circle_id,p.target_circle_id`, [c.id],
   );
+  removed.push(...await q<typeof removed[number]>(
+    'SELECT id,source_circle_id,target_circle_id FROM circle_projections WHERE source_circle_id=$1 OR target_circle_id=$1', [c.id]));
+  for (const projection of removed)
+    await audit(q, p, c.workspace_id, 'projection.revoked', {
+      circle: projection.source_circle_id, target: projection.id, details: { target_circle_id: projection.target_circle_id },
+    });
+  await audit(q, p, c.workspace_id, 'circle.deleted', { circle: c.id });
   for (const prefix of ['r_', 'w_', ''])
     await q('DROP SCHEMA IF EXISTS ' + identifier(prefix + c.schema_name) + ' CASCADE');
   await q('SELECT public.sc_drop_circle_role($1)', [c.id]);

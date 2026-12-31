@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-30.6',
+    date: '2026-12-30',
+    title: 'OAuth refresh, circle writes, audit and projections',
+    summary: 'Refresh OAuth grants within 30 idle days to keep the same identity. Check write_circle_ids and permissions.write. Publishing requires a source owner or editor. Workspace admins can read the audit log.',
+  },
+  {
     version: '2026-12-30.5',
     date: '2026-12-30',
     title: 'Queryable history and owner redaction',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-29',
     title: 'Immediate stamp protection',
     summary: 'Postgres upgrades insert-only stamps at creation and protects existing directory bindings. History can restore earlier stamp and claim values from audited updates when the recorded after values still match.',
-  },
-  {
-    version: '2026-12-29.2',
-    date: '2026-12-29',
-    title: 'Live subscriptions',
-    summary: 'Workspace responses include has_stripe_subscription. Usage reports include billing.has_live_subscription, which can be true on Free while a subscription is incomplete, unpaid or paused.',
   },
 ] as const;
 

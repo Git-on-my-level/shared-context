@@ -1,3 +1,4 @@
+import { audit, auditLog, auditToken } from './audit.ts';
 import { cachedPoll, databaseHead, primeAuth } from './poll.ts';
 import { circleChanged, membershipChanged } from './head-cache.ts';
 import type { Hono } from 'hono';
@@ -775,6 +776,13 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
     c.var.usage.workspace_id = w.id;
     return { workspace: w };
   }, 200, false, true));
+  app.get(scope + '/audit-log', route(async (c, db, p) => {
+    const w = await scopedWorkspace(c, db, p, false);
+    check(w.role === 'owner' || w.role === 'admin', 403, 'Workspace owner or admin required');
+    check(!p.agent || (p.agent.workspace_id === w.id && p.agent.scopes.includes('admin')),
+      403, 'Workspace-scoped admin token required');
+    return auditLog(db.query, w.id, c.req.query());
+  }, 200, true, true));
   app.get(members, scoped(async (c, db, _, w) => {
     const { limit, offset } = adminPage.parse(c.req.query());
     const members = await db.query(
@@ -797,9 +805,10 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
         VALUES($1,$2,(SELECT id FROM users WHERE email=$2),$3,$4) RETURNING ${memberFields}`,
       [w.id, input.email, input.role, p.user.id]);
     membershipChanged(db.query, member.user_id);
+    await audit(db.query, p, w.id, 'workspace.member_added', { target: input.email, details: { role: input.role } });
     return { member };
   }, true, 201));
-  app.on(['PATCH', 'DELETE'], [members, members + '/:email'], scoped(async (c, db, _, w) => {
+  app.on(['PATCH', 'DELETE'], [members, members + '/:email'], scoped(async (c, db, p, w) => {
     const remove = c.req.method === 'DELETE';
     const param = c.req.param('email');
     const body = remove && param ? {} : await c.req.json();
@@ -821,13 +830,17 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
       "SELECT 1 FROM workspace_members WHERE workspace_id=$1 AND role='owner' AND user_id IS NOT NULL",
       [w.id])).length, 409, 'Keep at least one signed-in owner');
     membershipChanged(db.query, current.user_id);
+    await audit(db.query, p, w.id, remove ? 'workspace.member_removed' : 'workspace.member_updated',
+      { target: who, details: { previous_role: current.role, role } });
     if (remove) {
-      await db.query(
-        `DELETE FROM circle_members WHERE email=$2 AND user_id IS NULL
-         AND circle_id IN (SELECT id FROM circles WHERE workspace_id=$1)`,
-        [w.id, who],
+      const lost = await db.query<{ circle_id: string }>(
+        `DELETE FROM circle_members WHERE (user_id=$3 OR (user_id IS NULL AND email=$2))
+         AND circle_id IN (SELECT id FROM circles WHERE workspace_id=$1) RETURNING circle_id`,
+        [w.id, who, current.user_id],
       );
-      if (current.user_id) await offboard(db, w.id, current.user_id);
+      for (const row of lost)
+        await audit(db.query, p, w.id, 'circle.member_removed', { circle: row.circle_id, target: who });
+      if (current.user_id) await offboard(db, p, w.id, current.user_id);
     } else if (current.user_id && (role === 'member' || (current.role === 'owner' && role === 'admin'))) {
       await revokePendingInvites(db, w.id, current.user_id, role === 'admin');
     }
@@ -952,7 +965,7 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
     const { p, files, id } = await c.var.db.transaction(async db => {
       const p = await human(c, db);
       const target = await circle(c, db, p, true, true);
-      return { p, files: await deleteArchivedCircle(db, target), id: target.id };
+      return { p, files: await deleteArchivedCircle(db, p, target), id: target.id };
     });
     scheduleUsage(c, p);
     // No Hyperdrive connection or database locks during object-store I/O.
@@ -973,6 +986,7 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
         'UPDATE circles SET archived_at=CASE WHEN $2 THEN coalesce(archived_at,now()) ELSE NULL END WHERE id=$1',
         [id, action === 'archive'],
       );
+      await audit(db.query, p, workspace_id, action === 'archive' ? 'circle.archived' : 'circle.unarchived', { circle: id });
       return { circle: found((await listCircles(db, p, undefined, true, true)).find((entry) => entry.id === id)) };
     }));
   }
@@ -980,7 +994,7 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
   app.patch(
     '/api/circles/:slug',
     route(async (c, db, p) => {
-      const { id } = await circle(c, db, p);
+      const { id, workspace_id } = await circle(c, db, p);
       const input = patch.parse(await c.req.json());
       check(input.name || input.description !== undefined || input.allow_agent_ddl !== undefined,
         400, 'Supply a name, description or allow_agent_ddl');
@@ -989,6 +1003,10 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
           allow_agent_ddl=coalesce($4,allow_agent_ddl) WHERE id=$3`,
         [input.name ?? null, input.description ?? null, id, input.allow_agent_ddl ?? null],
       );
+      const fields = Object.keys(input).filter(key => key !== 'allow_agent_ddl');
+      if (fields.length) await audit(db.query, p, workspace_id, 'circle.updated', { circle: id, details: { fields } });
+      if (input.allow_agent_ddl !== undefined)
+        await audit(db.query, p, workspace_id, 'circle.ddl_changed', { circle: id, details: { allow_agent_ddl: input.allow_agent_ddl } });
       return { circle: found((await listCircles(db, p, undefined, false, true)).find(x => x.id === id)) };
     }),
   );
@@ -1094,12 +1112,14 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
       VALUES($1,$2,(SELECT id FROM users WHERE email=$2),$3,$4) RETURNING ${memberFields}`,
         [id, input.email, input.role, p.user.id],
       );
-      await db.query(
+      const added = await db.query(
         `INSERT INTO workspace_members(workspace_id,email,user_id,role,invited_by)
-         VALUES($1,$2,$3,'member',$4) ON CONFLICT(workspace_id,email) DO NOTHING`,
+         VALUES($1,$2,$3,'member',$4) ON CONFLICT(workspace_id,email) DO NOTHING RETURNING email`,
         [workspace_id, input.email, member.user_id, p.user.id],
       );
       membershipChanged(db.query, member.user_id);
+      if (added.length) await audit(db.query, p, workspace_id, 'workspace.member_added', { target: input.email, details: { role: 'member' } });
+      await audit(db.query, p, workspace_id, 'circle.member_added', { circle: id, target: input.email, details: { role: input.role } });
       return { member };
     }, 201),
   );
@@ -1109,14 +1129,14 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
     route(async (c, db, p) => {
       const who = email.parse(c.req.param('email'));
       await lockMembership(db, who);
-      const { id } = await circle(c, db, p);
+      const { id, workspace_id } = await circle(c, db, p);
       const remove = c.req.method === 'DELETE';
       const [member] = remove
-        ? await db.query<{ user_id: string | null }>(
+        ? await db.query<{ user_id: string | null; role: string }>(
             `DELETE FROM circle_members WHERE circle_id=$1 AND email=$2 RETURNING ${memberFields}`,
             [id, who],
           )
-        : await db.query<{ user_id: string | null }>(
+        : await db.query<{ user_id: string | null; role: string }>(
             `UPDATE circle_members SET role=$3 WHERE circle_id=$1 AND email=$2 RETURNING ${memberFields}`,
             [id, who, membership.pick({ role: true }).parse(await c.req.json()).role],
           );
@@ -1132,7 +1152,9 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
         409,
         'Keep at least one signed-in owner',
       );
-      if (remove && member.user_id) await offboardCircle(db, id, member.user_id);
+      await audit(db.query, p, workspace_id, remove ? 'circle.member_removed' : 'circle.member_updated',
+        { circle: id, target: who, details: { role: member.role } });
+      if (remove && member.user_id) await offboardCircle(db, p, workspace_id, id, member.user_id);
       return remove ? { ok: true } : { member };
     }),
   );
@@ -1161,6 +1183,7 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
           scopes: scopes.optional(),
           workspace_id: id.nullable().optional(),
           allowed_circle_ids: z.array(id).max(100).optional(),
+          write_circle_ids: tokenInput.shape.write_circle_ids,
         })
         .refine((v) => Object.keys(v).length > 0, 'Nothing to change')
         .parse(await c.req.json());
@@ -1177,15 +1200,22 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
         check(token, 404, 'Token not found');
       }
       const reach = input.workspace_id !== undefined || input.allowed_circle_ids !== undefined;
-      if (input.scopes || reach) {
+      if (input.scopes || reach || input.write_circle_ids !== undefined) {
+        const previous = token;
         const grant = {
           scopes: input.scopes ?? token.scopes,
+          write_circle_ids: input.write_circle_ids,
           workspace_id: reach ? (input.workspace_id ?? null) : token.allowed_circle_ids.length ? null : token.workspace_id,
           allowed_circle_ids: reach ? (input.allowed_circle_ids ?? []) : token.allowed_circle_ids,
         };
         const circles = await authorizeGrant(db, p, { ...grant, label: token.label, expires_at: null });
+        // Older clients edit reach without sending the write list. Intersect the
+        // previous restriction with the new reach, including an empty intersection.
+        if (grant.write_circle_ids === undefined && grant.scopes.includes('write') && token.write_circle_ids)
+          grant.write_circle_ids = token.write_circle_ids.filter(id => circles.some(c => c.id === id));
         token = await db.regrant(p.user.id, tokenId, grant);
         check(token, 404, 'Token not found');
+        await auditToken(db.query, p, 'token.regranted', token, previous);
         if (reach) await db.query(
           'DELETE FROM circle_webhooks WHERE created_by_token_id=$1 AND NOT (circle_id=ANY($2::uuid[]))',
           [tokenId, circles.map(c => c.id)],
@@ -1200,7 +1230,9 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
     '/api/tokens/:id',
     route(async (c, db, p) => {
       const tokenId = id.parse(c.req.param('id'));
-      c.var.usage.tokenCircles = found(await db.revoke(p.user.id, tokenId));
+      const revoked = found(await db.revoke(p.user.id, tokenId));
+      await auditToken(db.query, p, 'token.revoked', revoked);
+      c.var.usage.tokenCircles = revoked.allowed_circle_ids;
       await db.query(
         'DELETE FROM circle_webhooks WHERE created_by_token_id=$1 AND created_by_user_id=$2',
         [tokenId, p.user.id],
