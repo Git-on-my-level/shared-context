@@ -1,5 +1,5 @@
 import { auditToken } from './audit.ts';
-import { tokenChanging } from './head-cache.ts';
+import { tokenChanging, tokenIssued } from './head-cache.ts';
 import type { Activity } from './usage.ts';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import type { Context, Hono } from 'hono';
@@ -47,6 +47,9 @@ export interface Env extends StorageConfig, EmailEnv {
   HYPERDRIVE?: { connectionString: string };
   DB_PROVIDER?: string;
   MAINTENANCE_FREEZE?: string;
+  ENFORCE_RATE_LIMITS?: string;
+  RATE_LIMITS_JSON?: string;
+  ENFORCE_FREE_STORAGE_LIMIT?: string;
   AUTO_COMPACT_HISTORY?: string;
   IRREVERSIBLE_COMMIT_GUARD?: IrreversibleCommitGuard;
   CACHE_EPOCH?: string;
@@ -56,6 +59,7 @@ export interface Env extends StorageConfig, EmailEnv {
 export type Bindings = {
   Bindings: Env;
   Variables: {
+    primeRate?: (q: Store['query'], grant: import('./rate-limit.ts').RateGrant | string) => Promise<void>;
     poll?: import('./poll.ts').Poll;
     db: Database;
     sqlTags: import('./postgres.ts').SqlTags;
@@ -72,7 +76,8 @@ const stateCookie = '__Host-sc-login';
 const options = { secure: true, httpOnly: true, sameSite: 'Lax' as const, path: '/' };
 const future = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString();
 // Presence only: picks the landing page or the app shell. human() is what verifies a session.
-export const hasSessionCookie = (c: Ctx) => !!getCookie(c, cookie);
+export const sessionCookie = (c: Ctx) => getCookie(c, cookie);
+export const hasSessionCookie = (c: Ctx) => !!sessionCookie(c);
 export const agentBearer = (c: Ctx) => c.req.header('authorization')?.match(/^Bearer (sc_[\w-]{43})$/i)?.[1];
 function secret(env: Env) {
   if (!env.SESSION_SECRET || env.SESSION_SECRET.length < 32)
@@ -108,6 +113,7 @@ export async function human(c: Ctx, db: Store): Promise<Principal> {
   const account = session && await db.user(session.value.replace(/^bootstrap:/, ''));
   check(account && account.session_epoch === (session?.epoch ?? 1), 401, 'Login required');
   const { session_epoch, ...user } = account;
+  if (c.var.primeRate) await c.var.primeRate(db.query, user.id);
   return { user };
 }
 // What an agent says about itself, shown beside its token so a human can tell which machine holds it.
@@ -149,6 +155,7 @@ export async function bearer(c: Ctx, db: Store, clientInfo?: unknown, lockToken 
   }
   // Origin preflight authenticates before the request's usage object exists.
   const { user, seen_due, ...token } = agent;
+  if (c.var.primeRate) await c.var.primeRate(db.query, token);
   if (c.var.usage) c.var.usage.seen = seen_due ? { hash: digest, ...seen } : undefined;
   return { user, agent: token };
 }
@@ -296,11 +303,13 @@ async function refreshAccess(db: Store, req: z.infer<typeof refreshRequest>) {
   check(circles.some(c => reaches(token, c)), 400, 'invalid_grant');
   await tokenChanging(db.query, user.id, token.id);
   const access = 'sc_' + random();
+  const accessHash = await hash(access);
+  tokenIssued(db.query, accessHash, token);
   const refresh = await newRefresh(req.client_id);
   await db.query(
     `UPDATE agent_tokens SET token_hash=$2,token_prefix=$3,expires_at=$4,
        refresh_token_hash=$5,refresh_expires_at=$6 WHERE id=$1`,
-    [token.id, await hash(access), access.slice(0, 11), future(3600), refresh.grant.hash, refresh.grant.expires_at]);
+    [token.id, accessHash, access.slice(0, 11), future(3600), refresh.grant.hash, refresh.grant.expires_at]);
   await auditToken(db.query, { user, agent: { id: token.id } }, 'token.rotated', token);
   return { access_token: access, refresh_token: refresh.secret, token_type: 'Bearer', expires_in: 3600, scope: token.scopes.join(' ') };
 }

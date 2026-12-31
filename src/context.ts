@@ -1,7 +1,7 @@
 import { jsonBytes, largestFit, LIST_BYTES, previewText, takeWithin } from './bounds.ts';
 import type { DiscoverCaller } from './discover-index.ts';
 import { compactChangelog, guidanceReminder, guidanceVersion } from './guidance.ts';
-import { touchTables, type Activity } from './usage.ts';
+import { checkFreeStorage, touchTables, type Activity } from './usage.ts';
 import { searchCircles } from './search.ts';
 import { readTables } from './sql-guard.ts';
 import { assertNoSecrets } from './secret-guard.ts';
@@ -124,6 +124,7 @@ export async function listFiles(q: Store['query'], s3: Storage, c: Circle, input
 type HubOptions = {
   verifiedUpload?: VerifiedUpload;
   irreversibleGuard?: IrreversibleCommitGuard;
+  enforceFreeStorage?: boolean;
   onMemberships?: (circles: Circle[]) => Promise<void>;
   headReader?: import('./webhooks.ts').HeadReader;
   sessionSecret?: string;
@@ -365,7 +366,7 @@ export async function context(
   s3: Storage,
   usage: Activity,
   labelHeader?: string | null,
-  { verifiedUpload, irreversibleGuard, sessionSecret = '', outbox = [], eventDelivery = false, origin = '', onMemberships, headReader }: HubOptions = {},
+  { verifiedUpload, irreversibleGuard, enforceFreeStorage, sessionSecret = '', outbox = [], eventDelivery = false, origin = '', onMemberships, headReader }: HubOptions = {},
 ) {
   const q = db.query;
   const { agent } = p;
@@ -489,6 +490,7 @@ export async function context(
       const c = select(input.circle, true);
       assertNoSecrets(input.filename);
       await checkUploadSize(c, input.size_bytes);
+      if (enforceFreeStorage) await checkFreeStorage(db, c.workspace_id);
       await lockActiveCircle(q, c.id);
       const id = crypto.randomUUID();
       const { filename, mime_type, size_bytes } = input;
@@ -759,7 +761,8 @@ export async function context(
       const c = select(input.circle, true);
       const label = attribution(input.agent_label ?? labelHeader);
       assertNoSecrets(input.message, input.sql, input.params, input.statements, input.idempotency_key);
-      const written = await write(q, c, p, input, label, irreversibleGuard);
+      const written = await write(q, c, p, input, label, irreversibleGuard,
+        enforceFreeStorage ? () => checkFreeStorage(db, c.workspace_id) : undefined);
       const done = await committed(c, written);
       return { ...provenance(c, actor), ...done };
     },

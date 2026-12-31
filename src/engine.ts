@@ -985,11 +985,12 @@ function requestHash(input: z.infer<typeof commit>) {
 export async function write(
   q: Query, c: Circle, p: Principal, input: z.infer<typeof commit> | string,
   attribution = '', irreversibleGuard: IrreversibleCommitGuard = 'enforce',
+  checkGrowth?: () => Promise<void>,
 ): Promise<CommitResult> {
   await q("SET LOCAL statement_timeout = '5000ms'");
   // Previews always execute, roll back and leave the key available for the real commit.
   if (typeof input === 'string' || !input.idempotency_key || input.dry_run)
-    return executeBatch(q, c, p, input, attribution, irreversibleGuard);
+    return executeBatch(q, c, p, input, attribution, irreversibleGuard, checkGrowth);
   const actor = p.agent ? 'agent:' + p.agent.id : 'user:' + p.user.id;
   const key = [c.id, actor, input.idempotency_key];
   const digest = await requestHash(input);
@@ -1003,7 +1004,7 @@ export async function write(
       throw new Problem(409, 'This idempotency key was used for a different request.', { code: 'idempotency_conflict' });
     return { ...prior.response_json, idempotent_replay: true };
   }
-  const result = await executeBatch(q, c, p, input, attribution, irreversibleGuard);
+  const result = await executeBatch(q, c, p, input, attribution, irreversibleGuard, checkGrowth);
   await q(`INSERT INTO public.commit_idempotency(circle_id,actor_key,idempotency_key,request_hash,response_json)
     VALUES($1,$2,$3,$4,$5::jsonb)`, [...key, digest, JSON.stringify(result)]);
   await q(`DELETE FROM public.commit_idempotency WHERE ctid IN (
@@ -1026,6 +1027,7 @@ async function executeBatch(
   input: z.infer<typeof commit> | string,
   attribution = '',
   irreversibleGuard: IrreversibleCommitGuard = 'enforce',
+  checkGrowth?: () => Promise<void>,
 ): Promise<Written | Skipped> {
   const expected = typeof input === 'string' ? undefined : input.expected_head;
   const dryRun = typeof input !== 'string' && input.dry_run === true;
@@ -1037,6 +1039,10 @@ async function executeBatch(
   const { message, statements }: { message: string; statements: Statement[] } = typeof input === 'string'
     ? found(revert)
     : { message: input.message, statements: commitStatements(input, dryRun) };
+  // Inspect every normalized statement, after replay lookup and before any user SQL.
+  // Recovery can itself write audit history or reinsert rows.
+  if (checkGrowth && !dryRun && !reverting && statements.some(s => !/^(DELETE|DROP)\b/i.test(s.sql)))
+    await checkGrowth();
   const indexErrors = dryRun || (typeof input !== 'string' && input.statements !== undefined);
   const ddl = statements.find((s) => s.ddl);
   if (ddl && indexErrors) ddl.index = statements.indexOf(ddl);

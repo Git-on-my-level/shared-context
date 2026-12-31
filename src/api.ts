@@ -158,6 +158,7 @@ function viaToken(run: (hub: Hub, c: Ctx, db: Store) => Promise<unknown>, { crea
           onMemberships: c.var.poll && (rows => primeAuth(c, rows, p)),
           headReader: c.var.poll ? databaseHead(c, db.query) : undefined,
           irreversibleGuard: c.env.IRREVERSIBLE_COMMIT_GUARD,
+          enforceFreeStorage: c.env.ENFORCE_FREE_STORAGE_LIMIT === '1',
           sessionSecret: c.env.SESSION_SECRET,
           verifiedUpload, outbox, eventDelivery: !!c.var.eventTransport,
         });
