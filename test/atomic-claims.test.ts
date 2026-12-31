@@ -513,7 +513,8 @@ test('expected_head stays strict when passed and is optional for independent wri
 // head, membership and allow_agent_ddl are re-checked under the circle lock just before the head moves.
 test('a head, membership or DDL setting change that lands mid-batch still wins at the head move', async () => {
   const circle = { id: crypto.randomUUID(), schema_name: 'c_000000000000', role_name: 'role_c_000000000000', shared_executor: false } as Circle;
-  const principal = { user: { id: crypto.randomUUID(), email: 'a@example.test' }, agent: { label: 'bot' } } as unknown as Principal;
+  const principal = { user: { id: crypto.randomUUID(), email: 'a@example.test' },
+    agent: { label: 'bot', scopes: ['read', 'write'], allowed_circle_ids: [circle.id] } } as Principal;
   const head = crypto.randomUUID();
   async function run(tail: Record<string, unknown>, sql = "UPDATE tasks SET claimed_by='me' WHERE id=1 RETURNING id", expected_head?: number, auditCount = 1, dry_run = false) {
     const calls: string[] = [];

@@ -1,6 +1,6 @@
 import { jsonBytes, LIST_BYTES } from './bounds.ts';
 import { read } from './engine.ts';
-import { readProbes, type Circle, type Principal, type Store } from './model.ts';
+import { reaches, readProbes, type Circle, type Principal, type Store } from './model.ts';
 import { identifier } from './schema-refactor.ts';
 
 export async function visibleTables(db: Store, schema: string) {
@@ -32,6 +32,9 @@ export async function searchCircles(
   db: Store, p: Principal, circles: Circle[], q: string, limit = 25,
   fits: (value: unknown) => boolean = value => jsonBytes(value) <= LIST_BYTES,
 ) {
+  // Filter before building even the coverage metadata or probing the catalog.
+  const { agent } = p;
+  circles = circles.filter(c => c.role && (!agent || (agent.scopes.includes('read') && reaches(agent, c))));
   return readProbes(db.query, 'sc_search', async probe => {
     const matches: Match[] = [];
     const searched_circles: string[] = [], searched_tables: string[] = [], skipped_circles: string[] = [];
@@ -83,8 +86,11 @@ export async function searchCircles(
               `SELECT * FROM ${identifier(table.name)} WHERE ${matchExpr} LIMIT ${remaining + 1}`,
               [pattern], undefined, { deadlineMs: deadline }));
           if (!append(searched_tables, handle + '.' + table.name)) { truncated = true; break outer; }
+          // Limit wildcard results to the visible catalog snapshot, including when
+          // a concurrent schema change adds columns between discovery and read.
+          const visible = new Set(table.columns.map(col => col.name));
           for (const r of page.rows.slice(0, remaining)) {
-            const rowData = r as Record<string, unknown>;
+            const rowData = Object.fromEntries(Object.entries(r as Record<string, unknown>).filter(([key]) => visible.has(key)));
             const hitColumn = textColumns.find((col) => {
               if (!Object.hasOwn(rowData, col.name)) return false;
               const value = rowData[col.name];

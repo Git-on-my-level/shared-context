@@ -890,6 +890,7 @@ type Skipped = {
 // Check once to fail fast, then under the circle row lock before deciding whether to advance the head.
 // DDL and shared-executor writes also recheck after taking the schema lock.
 async function gate(q: Query, c: Circle, p: Principal, expected?: ExpectedHead, ddl?: Statement, reverting = false) {
+  check(!p.agent || canWriteCircle(p.agent, c), 403, 'Write scope required');
   const state = found((await q<Gate>(gateSql, [c.id, p.user.id]))[0]);
   check(state.role === 'owner' || state.role === 'editor' || (reverting && state.admin && state.role), 403, 'Write access required');
   requireActiveCircle(state.archived_at);
