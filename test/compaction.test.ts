@@ -7,6 +7,38 @@ import { test } from './runner.ts';
 const now = new Date('2025-12-01T00:00:00Z');
 const daysAgo = (days: number) => new Date(now.getTime() - days * 86_400_000);
 
+test('Scale alone never touches commits, mixed plans share one oldest-first batch', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    await pg.exec(`
+      INSERT INTO workspaces(slug,name,plan) VALUES ('large','Large','scale'),('small','Small','scale'),('paid','Paid','scale');
+      INSERT INTO circles(workspace_id,slug,name,schema_name,role_name)
+        SELECT id,slug,name,'c_'||left(md5(slug),12),'role_c_'||left(md5(slug),12) FROM workspaces;
+      ALTER TABLE commits RENAME TO hidden_commits;
+    `);
+    for (const dryRun of [true, false])
+      assert.deepEqual(await compactExpiredHistory(database, { now, dryRun }),
+        { dryRun, eligible: 0, compacted: 0, estimatedBytesFreed: 0 });
+    await pg.exec(`
+      ALTER TABLE hidden_commits RENAME TO commits;
+      UPDATE workspaces SET plan='free' WHERE slug='small';
+      UPDATE workspaces SET plan='pro' WHERE slug='paid';
+    `);
+    for (const [slug, days] of [['large', 365], ['small', 45], ['paid', 91], ['paid', 89]] as const)
+      await pg.query(`INSERT INTO commits(circle_id,author_email,message,sql_text,created_at)
+        SELECT id,'agent@example.test',slug,'SELECT 1',$2 FROM circles WHERE slug=$1`, [slug, daysAgo(days)]);
+    const compact = () => compactExpiredHistory(database, { now, maxCommits: 1 });
+    const compacted = async () => (await pg.query('SELECT message FROM commits WHERE compacted_at IS NOT NULL ORDER BY created_at')).rows;
+    assert.equal((await compact()).compacted, 1);
+    assert.deepEqual(await compacted(), [{ message: 'paid' }]);
+    assert.equal((await compact()).compacted, 1);
+    assert.equal((await compact()).eligible, 0);
+    assert.deepEqual(await compacted(), [{ message: 'paid' }, { message: 'small' }]);
+  } finally {
+    await pg.close();
+  }
+});
+
 test('plan windows protect recent commits and unlimited plans, previews and writes are bounded', async () => {
   const { pg, database } = await openPglite();
   try {

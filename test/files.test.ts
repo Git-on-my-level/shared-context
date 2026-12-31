@@ -129,6 +129,83 @@ test('MCP upload, uploader-bound HEAD verification, finalize once and download',
   await call(token, 'files', { action: 'request_upload', ...file }, 403);
 });
 
+test('MCP and REST release the database before upload metadata and hash verification', async () => {
+  const f = await setup();
+  const { transaction } = f.db;
+  let open = 0;
+  f.db.transaction = async (fn, options) => {
+    open++;
+    try {
+      return await transaction(fn, options);
+    } finally {
+      open--;
+    }
+  };
+  const { verify, sha256 } = f.s3;
+  const calls: string[] = [];
+  f.s3.verify = async (...args) => {
+    assert.equal(open, 0);
+    calls.push('metadata');
+    return verify(...args);
+  };
+  f.s3.sha256 = async key => {
+    assert.equal(open, 0);
+    calls.push('hash');
+    return sha256(key);
+  };
+  for (const transport of ['mcp', 'rest']) {
+    const up = await f.run('files', { action: 'request_upload', ...file });
+    f.objects.set(up.upload_url.split('/put/')[1], file.size_bytes);
+    const input = { action: 'finalize_upload', file_id: up.file_id };
+    const result = transport === 'mcp' ? await f.run('files', input) : await json(await f.request('/api/circles/family/files', {
+      method: 'POST', headers: { authorization: 'Bearer ' + f.token.token, 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    }));
+    assert.equal(result.status, 'ready');
+    assert.equal(result.size_bytes, file.size_bytes);
+  }
+  assert.deepEqual(calls, ['metadata', 'hash', 'metadata', 'hash']);
+  const report = await f.a('/workspaces/' + f.circle.workspace_slug + '/usage');
+  assert.equal(report.totals_30d.bytes_uploaded, 2 * file.size_bytes);
+});
+
+test('a racing finalizer cannot charge bytes twice or overwrite the ready row', async () => {
+  const f = await setup();
+  const up = await f.run('files', { action: 'request_upload', ...file });
+  f.objects.set(up.upload_url.split('/put/')[1], file.size_bytes);
+  const input = { action: 'finalize_upload', file_id: up.file_id };
+  const { verify } = f.s3;
+  f.s3.verify = async (...args) => {
+    f.s3.verify = verify;
+    assert.equal((await f.run('files', input)).status, 'ready');
+    return verify(...args);
+  };
+  assert.equal((await f.run('files', input, 409)).error, 'Already finalized');
+  const report = await f.a('/workspaces/' + f.circle.workspace_slug + '/usage');
+  assert.equal(report.totals_30d.bytes_uploaded, file.size_bytes);
+});
+
+test('finalization rechecks the locked metadata and live token after storage verification', async () => {
+  const f = await setup();
+  const up = await f.run('files', { action: 'request_upload', ...file });
+  f.objects.set(up.upload_url.split('/put/')[1], file.size_bytes);
+  const input = { action: 'finalize_upload', file_id: up.file_id };
+  const { verify } = f.s3;
+  f.s3.verify = async (...args) => {
+    const result = await verify(...args);
+    f.sql.exec("UPDATE files SET mime_type='image/jpeg'");
+    return result;
+  };
+  assert.equal((await f.run('files', input, 409)).error, 'Upload missing or metadata mismatch');
+  f.s3.verify = async (...args) => {
+    const result = await verify(...args);
+    f.sql.exec('UPDATE agent_tokens SET revoked_at=CURRENT_TIMESTAMP');
+    return result;
+  };
+  assert.equal((await f.run('files', input, 401)).code, 'token_revoked');
+  assert.equal(f.sql.prepare('SELECT status FROM files').get()?.status, 'pending');
+});
+
 test('csv finalizes when the store adds charset, and a real mismatch returns a diagnostic 409', async () => {
   const { run, objects, mimes } = await setup();
   const csv = { filename: 'tiny-probe.csv', mime_type: 'text/csv', size_bytes: 8 };

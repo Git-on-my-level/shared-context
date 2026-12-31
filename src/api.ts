@@ -3,7 +3,7 @@ import { circleChanged, membershipChanged } from './head-cache.ts';
 import type { Hono } from 'hono';
 import { agentBearer, authorizeGrant, bearer, hasSessionCookie, human, issue, type Bindings, type Ctx } from './auth.ts';
 import { clipText, jsonBytes, largestFit, LIST_BYTES } from './bounds.ts';
-import { context, discoverCircles, historyDiff, listFiles, visible, type Hub } from './context.ts';
+import { context, discoverCircles, historyDiff, listFiles, prepareUpload, visible, type Hub } from './context.ts';
 import { firstKeyword, splitStatementTexts } from './sql-guard.ts';
 import {
   changes, multiChanges, createWebhook, deleteWebhook, formatWebhook, getWebhook, listWebhooks, queueCommitWebhooks,
@@ -135,13 +135,18 @@ async function createCircle(c: Ctx, db: Store, p: Principal) {
   return { circle: visible(created), template: template.name };
 }
 
+async function uploadInput(c: Ctx) {
+  return { action: 'request_upload', ...await c.req.json(), circle: c.req.param('slug') };
+}
+
 // Circle routes that agents may also call with their bearer token (curl pollers, webhook setup).
 // Token requests run through the same hub, and therefore the same checks, as the MCP tools.
-function viaToken(run: (hub: Hub, c: Ctx, db: Store) => Promise<unknown>, { createPipe = false } = {}) {
+function viaToken(run: (hub: Hub, c: Ctx, db: Store) => Promise<unknown>, { createPipe = false, upload = false } = {}) {
   return async (c: Ctx) => {
     const outbox: CommitEvent[] = [];
     let principal: Principal | undefined;
     try {
+      const verifiedUpload = upload ? await prepareUpload(c, await uploadInput(c).catch(() => undefined)) : undefined;
       const result = await withViewRepair(c.var.db, async (db) => {
         outbox.length = 0;
         const p = await bearer(c, db, undefined, createPipe);
@@ -151,7 +156,7 @@ function viaToken(run: (hub: Hub, c: Ctx, db: Store) => Promise<unknown>, { crea
           headReader: c.var.poll ? databaseHead(c, db.query) : undefined,
           irreversibleGuard: c.env.IRREVERSIBLE_COMMIT_GUARD,
           sessionSecret: c.env.SESSION_SECRET,
-          outbox, eventDelivery: !!c.var.eventTransport,
+          verifiedUpload, outbox, eventDelivery: !!c.var.eventTransport,
         });
         return run(hub, c, db);
       });
@@ -695,10 +700,10 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
     }),
   ));
   app.post('/api/circles/:slug/files', viaToken(async (hub, c) => {
-    const input = fileAction.parse({ action: 'request_upload', ...await c.req.json(), circle: c.req.param('slug') });
+    const input = fileAction.parse(await uploadInput(c));
     check(input.action === 'request_upload' || input.action === 'finalize_upload', 400, 'Expected an upload action');
     return hub.files(input);
-  }));
+  }, { upload: true }));
   app.post('/api/circles/:slug/query', either(
     viaToken(async (hub, c) => hub.query({
       ...circleQuery.parse(await c.req.json()), circle: circleKey.parse(c.req.param('slug')),

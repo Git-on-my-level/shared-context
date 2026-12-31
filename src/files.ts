@@ -1,8 +1,44 @@
 import { reviewCounts, type ReviewTable } from './review.ts';
-import { Problem, savepoint, timedProbe, type Circle, type Query, type Register } from './model.ts';
+import { check, Problem, type FileRow, savepoint, timedProbe, type Circle, type Query, type Register } from './model.ts';
 import { clipText } from './bounds.ts';
 import { identifier as quote } from './schema-refactor.ts';
-import type { Storage } from './s3.ts';
+import { HASH_MAX_BYTES, type Storage } from './s3.ts';
+
+export type VerifiedUpload = { file: FileRow; sha256: string | null };
+
+// Called only after releasing the read transaction, including for the optional full-object hash.
+export async function verifyUpload(s3: Storage, f: FileRow, expectedHash?: string): Promise<VerifiedUpload> {
+  const seen = await s3.verify(f.s3_key, f);
+  if (!seen.ok)
+    throw new Problem(409, 'Upload missing or metadata mismatch', {
+      reason: seen.reason,
+      expected_size: seen.expected_size,
+      actual_size: seen.actual_size,
+      expected_mime: seen.expected_mime,
+      actual_mime: seen.actual_mime,
+      storage_status: seen.status,
+    });
+  check(
+    !expectedHash || f.size_bytes <= HASH_MAX_BYTES,
+    400,
+    'sha256 can only be verified for files up to ' + HASH_MAX_BYTES / 1024 / 1024 + ' MiB; omit it for larger files',
+  );
+  // Files up to the cap are hashed from storage, so a stored sha256 is always verified, never just declared.
+  let sha256: string | null = null;
+  if (f.size_bytes <= HASH_MAX_BYTES) {
+    sha256 = await s3.sha256(f.s3_key);
+    if (expectedHash) {
+      check(sha256, 502, 'Could not read the upload to verify sha256; retry finalize_upload');
+      if (sha256 !== expectedHash)
+        throw new Problem(409, 'sha256 does not match the uploaded bytes', {
+          code: 'sha256_mismatch',
+          expected_sha256: expectedHash,
+          actual_sha256: sha256,
+        });
+    }
+  }
+  return { file: f, sha256 };
+}
 
 // Presigned PUT URLs last minutes, so a row still pending after this long was abandoned.
 export const PENDING_TTL_MS = 2 * 60 * 60 * 1000;
