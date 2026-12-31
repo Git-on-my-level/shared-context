@@ -15,7 +15,7 @@ const rules = ([
   ['github_token', '(?:gh[opusr]_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9_]{20})'],
   // Hub tokens are exactly 43 random base64url characters (random() in crypto.ts). Requiring all 43 lets
   // ordinary names such as sc_UserPreferencesArchive pass.
-  ['shared_context_token', String.raw`scb?_${mixedCase}[\w-]{43}(?![A-Za-z0-9])`],
+  ['shared_context_token', String.raw`sc[br]?_${mixedCase}[\w-]{43}(?![A-Za-z0-9])`],
   ['webhook_secret', String.raw`whsec_${generated}[\w+/-]{16}`],
   ['google_api_key', String.raw`AIza[\w-]{30}`],
   ['aws_access_key', 'AKIA[0-9A-Z]{16}(?![A-Za-z0-9])'],

@@ -1,3 +1,5 @@
+import { auditToken } from './audit.ts';
+import { tokenChanging } from './head-cache.ts';
 import type { Activity } from './usage.ts';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import type { Context, Hono } from 'hono';
@@ -22,6 +24,8 @@ import {
   type Store,
   type Token,
   type TokenInput,
+  type RefreshGrant,
+  reaches,
   tokenLabel,
 } from './model.ts';
 import type { Storage, StorageConfig } from './s3.ts';
@@ -159,6 +163,11 @@ export async function authorizeGrant(db: Store, p: Principal, input: TokenInput)
   );
   await lockMembership(db, p.user.email);
   const circles = await db.memberships(p);
+  if (input.write_circle_ids != null) {
+    check(input.scopes.includes('write'), 400, 'write_circle_ids requires write scope');
+    check(input.write_circle_ids.every(id => circles.some(c => c.id === id && reaches(input, c))),
+      400, 'write_circle_ids must be a subset of accessible circles in the grant');
+  }
   const wantsAdmin = input.scopes.includes('admin');
   if (input.workspace_id) {
     const member = await db.query<{ role: string }>(
@@ -198,11 +207,12 @@ export async function authorizeGrant(db: Store, p: Principal, input: TokenInput)
   }
   return granted;
 }
-export async function issue(db: Store, p: Principal, input: TokenInput) {
+export async function issue(db: Store, p: Principal, input: TokenInput, refresh?: RefreshGrant) {
   await authorizeGrant(db, p, input);
   const token = 'sc_' + random();
   const record: Token = {
     ...input,
+    write_circle_ids: input.write_circle_ids ?? null,
     id: crypto.randomUUID(),
     token_prefix: token.slice(0, 11),
     user_id: p.user.id,
@@ -212,7 +222,8 @@ export async function issue(db: Store, p: Principal, input: TokenInput) {
     revoked_at: null,
     created_at: future(0),
   };
-  await db.addToken(record, await hash(token));
+  await db.addToken(record, await hash(token), refresh);
+  await auditToken(db.query, p, 'token.created', record);
   return { ...record, token };
 }
 
@@ -255,6 +266,44 @@ const exchange = z.object({
   resource: z.string().optional(),
   code_verifier: z.string().regex(/^[A-Za-z0-9._~-]{43,128}$/),
 });
+
+const refreshRequest = z.object({
+  client_id: id,
+  refresh_token: z.string().regex(/^scr_[\w-]{43}$/),
+  resource: z.string().optional(),
+});
+
+async function newRefresh(client_id: string) {
+  const secret = 'scr_' + random();
+  return { secret, grant: { client_id, hash: await hash(secret), expires_at: future(30 * 86400) } };
+}
+
+async function refreshAccess(db: Store, req: z.infer<typeof refreshRequest>) {
+  const digest = await hash(req.refresh_token);
+  // Match offboarding's lock order. Recheck the single-use secret after waiting.
+  const [owner] = await db.query<{ email: string }>(
+    'SELECT u.email FROM agent_tokens t JOIN users u ON u.id=t.user_id WHERE t.refresh_token_hash=$1', [digest]);
+  check(owner, 400, 'invalid_grant');
+  await lockMembership(db, owner.email);
+  const [token] = await db.query<Pick<Token, 'id' | 'user_id' | 'workspace_id' | 'allowed_circle_ids' | 'scopes'>>(
+    `SELECT id,user_id,workspace_id,allowed_circle_ids,scopes FROM agent_tokens
+     WHERE refresh_token_hash=$1 AND oauth_client_id=$2 AND revoked_at IS NULL
+       AND refresh_expires_at>clock_timestamp() FOR UPDATE`, [digest, req.client_id]);
+  check(token, 400, 'invalid_grant');
+  const user = await db.user(token.user_id);
+  check(user, 400, 'invalid_grant');
+  const circles = await db.memberships({ user }, true);
+  check(circles.some(c => reaches(token, c)), 400, 'invalid_grant');
+  await tokenChanging(db.query, user.id, token.id);
+  const access = 'sc_' + random();
+  const refresh = await newRefresh(req.client_id);
+  await db.query(
+    `UPDATE agent_tokens SET token_hash=$2,token_prefix=$3,expires_at=$4,
+       refresh_token_hash=$5,refresh_expires_at=$6 WHERE id=$1`,
+    [token.id, await hash(access), access.slice(0, 11), future(3600), refresh.grant.hash, refresh.grant.expires_at]);
+  await auditToken(db.query, { user, agent: { id: token.id } }, 'token.rotated', token);
+  return { access_token: access, refresh_token: refresh.secret, token_type: 'Bearer', expires_in: 3600, scope: token.scopes.join(' ') };
+}
 
 export function auth(app: Hono<Bindings>, send: typeof fetch) {
   async function startGoogle(c: Ctx, invite?: string) {
@@ -381,7 +430,7 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
       token_endpoint: issuer + '/oauth/token',
       registration_endpoint: issuer + '/oauth/register',
       response_types_supported: ['code'],
-      grant_types_supported: ['authorization_code'],
+      grant_types_supported: ['authorization_code', 'refresh_token'],
       token_endpoint_auth_methods_supported: ['none'],
       code_challenge_methods_supported: ['S256'],
       scopes_supported: supported,
@@ -407,7 +456,7 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
         ...input,
         client_id: client.id,
         token_endpoint_auth_method: 'none',
-        grant_types: ['authorization_code'],
+        grant_types: ['authorization_code', 'refresh_token'],
         response_types: ['code'],
       },
       201,
@@ -450,7 +499,7 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
           <p>Return to ${escape(req.redirect_uri)}</p><p>Permissions requested &mdash; ${escape(req.scope)}</p>
           <form method="post"><label>Circle <select name="circle_id" required>
           ${circles.map((circle) => '<option value="' + circle.id + '">' + escape(circle.workspace_name + ' / ' + circle.name) + ' (' + circle.role + ')</option>').join('')}
-          </select></label><button name="approve" value="yes">Allow for one hour</button></form><a href="/">Cancel</a></main>`);
+          </select></label><button name="approve" value="yes">Allow access (renewable until 30 days of inactivity)</button></form><a href="/">Cancel</a></main>`);
       }
       const form = await c.req.parseBody();
       const circle_id = id.parse(form.circle_id);
@@ -473,7 +522,14 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
     }, get);
   });
   app.post('/oauth/token', async (c) => {
-    const req = exchange.parse(await c.req.parseBody());
+    c.header('Cache-Control', 'no-store');
+    const body = await c.req.parseBody();
+    if (body.grant_type === 'refresh_token') {
+      const parsed = refreshRequest.safeParse(body);
+      check(parsed.success && (!parsed.data.resource || parsed.data.resource === c.env.APP_ORIGIN + '/mcp'), 400, 'invalid_grant');
+      return c.json(await c.var.db.transaction(db => refreshAccess(db, parsed.data)));
+    }
+    const req = exchange.parse(body);
     return c.var.db.transaction(async (db) => {
       const grant = await db.consume(await hash(req.code));
       check(
@@ -489,6 +545,7 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
       );
       const user = found(await db.user(grant.user_id));
       const client = found(await db.client(req.client_id));
+      const refresh = await newRefresh(client.id);
       const access = await issue(
         db,
         { user },
@@ -499,9 +556,11 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
           workspace_id: null,
           expires_at: future(3600),
         },
+        refresh.grant,
       );
       return c.json({
         access_token: access.token,
+        refresh_token: refresh.secret,
         token_type: 'Bearer',
         expires_in: 3600,
         scope: grant.scopes.join(' '),

@@ -539,6 +539,7 @@ export const tokenInput = z
     label: tokenLabel.min(1).max(80),
     scopes,
     allowed_circle_ids: z.array(id).max(100).default([]),
+    write_circle_ids: z.array(id.toLowerCase()).max(100).nullable().optional(),
     workspace_id: id.nullable().default(null),
     expires_at: z.iso.datetime({ offset: true }).nullable().default(null),
   })
@@ -579,6 +580,10 @@ export type Principal = { user: User; agent?: Token };
 // Whether a token may see a circle the token's user belongs to.
 export const reaches = (t: Pick<Token, 'allowed_circle_ids' | 'workspace_id'>, c: Pick<Circle, 'id' | 'workspace_id'>) =>
   t.allowed_circle_ids.length > 0 ? t.allowed_circle_ids.includes(c.id) : c.workspace_id === t.workspace_id;
+export const canWriteCircle = (t: Grant, c: Pick<Circle, 'id' | 'workspace_id'>) =>
+  t.scopes.includes('write') && reaches(t, c) && (t.write_circle_ids == null || t.write_circle_ids.includes(c.id));
+
+export type RefreshGrant = { client_id: string; hash: string; expires_at: string };
 export type ClientInfo = { id: string; name: string; redirect_uris: string[] };
 export type Code = {
   client_id: string;
@@ -602,7 +607,7 @@ export type FileRow = Upload & {
 export type Query = <T = Record<string, unknown>>(sql: string, params?: unknown[], count?: (rowCount: number) => void) => Promise<T[]>;
 // Self-reported by an agent's machine and client. Display text only, never used for access.
 export type Seen = { host?: string; client?: string };
-type Grant = Pick<Token, 'scopes' | 'allowed_circle_ids' | 'workspace_id'>;
+type Grant = Pick<Token, 'scopes' | 'allowed_circle_ids' | 'workspace_id' | 'write_circle_ids'>;
 export interface Store {
   query: Query;
   login(profile: Omit<User, 'id'>): Promise<User & { session_epoch: number }>;
@@ -612,9 +617,9 @@ export interface Store {
   client(id: string): Promise<ClientInfo | undefined>;
   grant(hash: string, code: Code): Promise<void>;
   consume(hash: string): Promise<Code | undefined>;
-  addToken(token: Token, hash: string): Promise<void>;
+  addToken(token: Token, hash: string, refresh?: RefreshGrant): Promise<void>;
   tokens(user: string): Promise<Token[]>;
-  revoke(user: string, id: string): Promise<string[] | undefined>;
+  revoke(user: string, id: string): Promise<Token | undefined>;
   rename(user: string, id: string, label: string): Promise<Token | undefined>;
   regrant(user: string, id: string, grant: Grant): Promise<Token | undefined>;
   // Swap a live token's secret in place (new hash, optional new prefix). The old secret stops working at once.

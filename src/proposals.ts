@@ -1,7 +1,8 @@
+import { audit } from './audit.ts';
 import { z } from 'zod';
 import { LIST_BYTES, takeWithin } from './bounds.ts';
 import { provisionCircle } from './circles.ts';
-import { check, circleInput, circleKey, found, lockActiveCircle, reaches, resolveCircle, slug, type Circle, type Principal, type Store } from './model.ts';
+import { canWriteCircle, check, circleInput, circleKey, found, lockActiveCircle, reaches, resolveCircle, slug, type Circle, type Principal, type Store } from './model.ts';
 import { assertNoSecrets } from './secret-guard.ts';
 import { guardCommit, hasParameters } from './sql-guard.ts';
 import { templateName, templateSeed, templates } from './templates.ts';
@@ -93,7 +94,7 @@ export async function propose(db: Store, p: Principal, input: z.output<typeof pr
   const circles = agent ? humanCircles.filter(c => reaches(agent, c)) : humanCircles;
   const circle = input.circle === undefined ? null : resolveCircle(circles, input.circle,
     agent ? { agent, memberships: humanCircles } : undefined);
-  if (circle && agent) check(agent.scopes.includes('write'), 403, 'Write scope required');
+  if (circle && agent) check(canWriteCircle(agent, circle), 403, 'Write scope required');
   const reachable = (await workspaces(db, p.user)).filter(w => !agent || (agent.workspace_id
     ? w.id === agent.workspace_id : circles.some(c => c.workspace_id === w.id)));
   const chosen = input.workspace === undefined ? reachable : reachable.filter(w => w.slug === input.workspace);
@@ -111,6 +112,8 @@ export async function propose(db: Store, p: Principal, input: z.output<typeof pr
   const target = circle ? reachable.find(w => w.id === circle.workspace_id) : chosen[0];
   check(circle || chosen.length <= 1, 400, 'Choose a workspace for the proposal');
   check(target, 403, 'Workspace access required');
+  if (!circle && agent && agent.write_circle_ids != null)
+    check(circles.some(c => c.workspace_id === target.id && canWriteCircle(agent, c)), 403, 'Write scope required');
   usage.workspace_id = target.id;
   usage.circle_id = circle?.id;
   const id = crypto.randomUUID();
@@ -148,6 +151,10 @@ export async function decideProposal(db: Store, p: Principal, id: string, action
      WHERE id=$1 AND workspace_id=$2 FOR NO KEY UPDATE`, [id, w.id],
   ))[0]);
   check(proposal.status === 'pending', 409, 'Proposal has already been decided');
+  if (p.agent && p.agent.write_circle_ids != null) {
+    check(proposal.circle_id && canWriteCircle(p.agent, { id: proposal.circle_id, workspace_id: w.id }),
+      403, 'Write access to the proposed circle required');
+  }
   if (action === 'approve') assertNoSecrets(proposal.name, proposal.description, proposal.seed_sql);
   let created: string | null = null;
   if (action === 'approve' && proposal.kind === 'create_circle') {
@@ -156,7 +163,7 @@ export async function decideProposal(db: Store, p: Principal, id: string, action
     if (sql) seeds.push({ sql, message: 'Seed from approved circle proposal' });
     // Provisioning a newly approved circle runs as the approving human's authority so initial
     // table seeding succeeds even when an admin-scoped agent approves a proposal.
-    const circle = await provisionCircle(db, { user: p.user }, w.id, { ...proposal, explicitSlug: false, allow_agent_ddl: false }, seeds);
+    const circle = await provisionCircle(db, p, w.id, { ...proposal, explicitSlug: false, allow_agent_ddl: false }, seeds);
     created = circle.id;
   } else if (action === 'approve') {
     await lockActiveCircle(db.query, proposal.circle_id);
@@ -165,12 +172,16 @@ export async function decideProposal(db: Store, p: Principal, id: string, action
       [proposal.description, proposal.circle_id, w.id],
     );
     found(result[0]);
+    await audit(db.query, p, w.id, 'circle.updated', { circle: proposal.circle_id, details: { fields: ['description'] } });
   }
   const [decided] = await db.query(
     `UPDATE circle_proposals SET status=$2,decided_by_user_id=$3,decided_at=now(),created_circle_id=$4
      WHERE id=$1 RETURNING id,status,decided_by_user_id,decided_at,created_circle_id`,
     [id, action === 'approve' ? 'approved' : 'declined', p.user.id, created],
   );
+  await audit(db.query, p, w.id, 'proposal.decided', {
+    circle: created ?? proposal.circle_id, target: id, details: { decision: action },
+  });
   usage.workspace_id = w.id;
   usage.circle_id = created ?? proposal.circle_id ?? undefined;
   return { proposal: decided };

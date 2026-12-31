@@ -2,6 +2,7 @@ import { reviewColumn, reviewFlags, type ReviewTable } from './review.ts';
 import { recordHead } from './head-cache.ts';
 import { clipText, jsonBytes, LIST_BYTES, parseExact, previewText, takeWithin } from './bounds.ts';
 import {
+  canWriteCircle,
   check,
   found,
   id as uuid,
@@ -412,8 +413,8 @@ async function rowPredicate(q: Query, c: Pick<Circle, 'id' | 'schema_name'>, inp
       AND (h.seq,d.id)>(s.lo,s.first_id) AND (h.seq,d.id)<=(s.hi,s.last_id))`;
 }
 
-export async function redact(q: Query, c: Pick<Circle, 'id' | 'schema_name'>, p: Principal, input: History) {
-  check(!p.agent || p.agent.scopes.includes('write'), 403, 'Write scope required');
+export async function redact(q: Query, c: Pick<Circle, 'id' | 'schema_name' | 'workspace_id'>, p: Principal, input: History) {
+  check(!p.agent || canWriteCircle(p.agent, c), 403, 'Write scope required');
   await q("SET LOCAL statement_timeout = '5000ms'");
   await lockSchema(q, c.id);
   await lockActiveCircle(q, c.id);

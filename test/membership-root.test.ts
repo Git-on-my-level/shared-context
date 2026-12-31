@@ -245,10 +245,20 @@ test('privilege reductions reap affected pipes and workspace offboarding preserv
     await owner(roster, 'POST', { email: bobEmail, role: 'owner' }, 201);
     await owner('/circles/source/members', 'POST', reader(bobEmail), 201);
     await owner('/circles/target/members', 'POST', { email: bobEmail, role: 'editor' }, 201);
-    const { projection } = await bob('/projections', 'POST', {
+    const publish = {
       source_circle: source.slug, target_circle: target.slug,
       view_name: 'shared_files', select_sql: 'SELECT file_id,title FROM files',
+    };
+    const writer = await bob('/tokens', 'POST', {
+      label: 'Publisher', scopes: ['read', 'write'], workspace_id: workspace.id, write_circle_ids: [target.id],
     }, 201);
+    for (const denied of [
+      await bob('/projections', 'POST', publish, 403),
+      await f.call(writer.token, 'projections', { action: 'create', ...publish }, 403),
+    ]) assert.equal(denied.error, 'Owner or editor access on the source circle is required to publish a projection');
+    await owner('/circles/source/members/' + bobEmail, 'PATCH', { role: 'editor' });
+    const { projection } = await f.call(writer.token, 'projections', { action: 'create', ...publish });
+    await owner('/circles/source/members/' + bobEmail, 'PATCH', { role: 'reader' });
     const token = await bob('/tokens', 'POST', mint([source.id, target.id]), 201);
     for (const circle of [source, target])
       await f.call(token.token, 'webhooks', { action: 'create', circle: circle.slug, url: 'https://bob.example.com/hook' });
@@ -273,6 +283,19 @@ test('privilege reductions reap affected pipes and workspace offboarding preserv
     assert.equal(await inviteState(invitedMember.invite.id), 'revoked');
     await owner(roster + '/' + bobEmail, 'DELETE');
     assert.equal((await owner('/circles/target/projections')).projections[0].id, projection.id);
+    const [outgoing] = (await owner('/circles/source/projections')).projections;
+    assert.equal(outgoing.direction, 'outgoing');
+    assert.equal(outgoing.can_revoke, true);
+    const limited = await owner('/tokens', 'POST', {
+      label: 'Source review', scopes: ['read', 'write'], allowed_circle_ids: [source.id], write_circle_ids: [],
+    }, 201);
+    const list = () => f.call(limited.token, 'projections', { action: 'list', circle: source.id });
+    assert.equal((await list()).projections[0].can_revoke, false);
+    const revoke = { action: 'revoke', projection_id: projection.id };
+    await f.call(limited.token, 'projections', revoke, 403);
+    await owner('/tokens/' + limited.id, 'PATCH', { write_circle_ids: [source.id] });
+    assert.equal((await list()).projections[0].can_revoke, true);
+    await f.call(limited.token, 'projections', revoke);
     assert.equal((await owner('/circles/target/webhooks')).webhooks.length, 0);
   } finally {
     await pg.close();

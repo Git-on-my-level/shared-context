@@ -1,5 +1,6 @@
+import { audit } from './audit.ts';
 import { clipText, jsonBytes, LIST_BYTES, takeWithin } from './bounds.ts';
-import { lockActiveCircle, check, Problem, reaches, type Circle, type Principal, type Query } from './model.ts';
+import { lockActiveCircle, canWriteCircle, check, Problem, reaches, type Circle, type Principal, type Query } from './model.ts';
 import { assertNoSecrets } from './secret-guard.ts';
 import { guardQuery, hasParameters, hasSelectWildcard, isAllowedRelationName } from './sql-guard.ts';
 import { identifier as quote, lockSchema, protectProjectionSource, validateViewDependencies } from './schema-refactor.ts';
@@ -93,22 +94,28 @@ export async function createProjection(
   check(source.id !== target.id, 400, 'Source and target circles must be different');
   check(source.workspace_id === target.workspace_id, 400, 'Projections stay inside one workspace');
   check(viewIdent.test(viewName) && isAllowedRelationName(viewName), 400, 'Invalid or reserved view_name');
+  if (p.agent) {
+    check(reaches(p.agent, source), 403, 'Read access to source circle required');
+    check(canWriteCircle(p.agent, target), 403, 'Write access to target circle required');
+  }
   const guarded = validateProjectionSql(selectSql);
 
   const ordered = await lockProjectionCircles(q, source.id, target.id);
 
-  const [lockedTarget] = await q<{ allow_agent_ddl: boolean; target_role: string | null; has_source: boolean }>(
+  const [lockedTarget] = await q<{ allow_agent_ddl: boolean; target_role: string | null; source_role: string | null }>(
     `SELECT c.allow_agent_ddl,
        (SELECT m.role FROM circle_members m JOIN workspace_members wm
           ON wm.workspace_id=c.workspace_id AND wm.user_id=m.user_id
-        WHERE m.circle_id=c.id AND m.user_id=$2) AS target_role,
-       EXISTS (SELECT 1 FROM circle_members m JOIN workspace_members wm
+        WHERE m.circle_id=c.id AND m.user_id=$2 FOR SHARE OF m,wm) AS target_role,
+       (SELECT m.role FROM circle_members m JOIN workspace_members wm
           ON wm.workspace_id=c.workspace_id AND wm.user_id=m.user_id
-        WHERE m.circle_id=$3 AND m.user_id=$2) AS has_source
+        WHERE m.circle_id=$3 AND m.user_id=$2 FOR SHARE OF m,wm) AS source_role
      FROM circles c WHERE c.id=$1`,
     [target.id, p.user.id, source.id],
   );
-  check(lockedTarget?.has_source, 404, 'Circle not found');
+  check(lockedTarget?.source_role, 404, 'Circle not found');
+  check(lockedTarget.source_role === 'owner' || lockedTarget.source_role === 'editor', 403,
+    'Owner or editor access on the source circle is required to publish a projection');
   check(lockedTarget.target_role === 'owner' || lockedTarget.target_role === 'editor', 403, 'Write access to target circle required');
   if (p.agent && !lockedTarget.allow_agent_ddl) {
     throw new Problem(
@@ -188,6 +195,9 @@ export async function createProjection(
   const warnings = hasSelectWildcard(guarded)
     ? ['Projection columns are frozen at creation time. New source columns will not appear in this view.']
     : [];
+  await audit(q, p, source.workspace_id, 'projection.created', {
+    circle: source.id, target: row.id, details: { target_circle_id: target.id },
+  });
   const commits = await projectionCommits(q, p, ordered, viewName, source.slug, target.slug, 'published', attribution);
   return {
     commits,
@@ -229,9 +239,9 @@ export async function revokeProjection(q: Query, proj: ProjectionDetailRow, p: P
     [proj.source_circle_id, proj.target_circle_id, p.user.id],
   );
   if (p.agent) {
-    const canRevoke = p.agent.scopes.includes('write') && (
-      (auth?.source_role === 'owner' && reaches(p.agent, { id: proj.source_circle_id, workspace_id: proj.source_workspace_id })) ||
-      (auth?.target_role === 'owner' && reaches(p.agent, { id: proj.target_circle_id, workspace_id: proj.target_workspace_id }))
+    const canRevoke = (
+      (auth?.source_role === 'owner' && canWriteCircle(p.agent, { id: proj.source_circle_id, workspace_id: proj.source_workspace_id })) ||
+      (auth?.target_role === 'owner' && canWriteCircle(p.agent, { id: proj.target_circle_id, workspace_id: proj.target_workspace_id }))
     );
     check(canRevoke, 403, 'Owner write access to source or target circle required');
   } else {
@@ -245,6 +255,9 @@ export async function revokeProjection(q: Query, proj: ProjectionDetailRow, p: P
   await q(`DROP VIEW IF EXISTS ${quote('r_' + proj.target_schema)}.${quote(proj.view_name)} CASCADE`);
   await q(`DROP VIEW IF EXISTS ${quote(proj.target_schema)}.${quote(proj.view_name)} CASCADE`);
   await q('DELETE FROM circle_projections WHERE id=$1', [proj.id]);
+  await audit(q, p, proj.source_workspace_id, 'projection.revoked', {
+    circle: proj.source_circle_id, target: proj.id, details: { target_circle_id: proj.target_circle_id },
+  });
   return projectionCommits(q, p, ordered, proj.view_name, proj.source_slug, proj.target_slug, 'revoked', attribution);
 }
 

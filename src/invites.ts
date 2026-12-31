@@ -1,3 +1,4 @@
+import { audit } from './audit.ts';
 import { membershipChanged } from './head-cache.ts';
 import { hash, random } from './crypto.ts';
 import { lockActiveCircle, lockCircleArchive, check, found, inviteInput, personName, type Store, type User, type Workspace } from './model.ts';
@@ -106,14 +107,19 @@ export async function redeem(db: Store, token: string, user: User) {
   const i = await activeInvite(db, token, true);
   membershipChanged(db.query, user.id);
   check(!i.email || i.email === user.email, 403, 'Invite is for a different account');
+  const [prior] = await db.query<{ role: string }>(
+    'SELECT role FROM workspace_members WHERE workspace_id=$1 AND email=$2', [i.workspace_id, user.email]);
   // A weaker invitation must never demote an existing member or the last owner.
-  await db.query(
+  const [member] = await db.query<{ role: string }>(
     `INSERT INTO workspace_members(workspace_id,email,user_id,role,invited_by)
       VALUES($1,$2,$3,$4,$5) ON CONFLICT(workspace_id,email) DO UPDATE SET
       user_id=excluded.user_id,role=CASE WHEN workspace_members.role='owner' OR excluded.role='member'
-      THEN workspace_members.role ELSE excluded.role END`,
+      THEN workspace_members.role ELSE excluded.role END RETURNING role`,
     [i.workspace_id, user.email, user.id, i.workspace_role, i.created_by],
   );
+  if (prior?.role !== member.role)
+    await audit(db.query, { user }, i.workspace_id, prior ? 'workspace.member_updated' : 'workspace.member_added',
+      { target: user.email, details: { role: member.role, invite_id: i.id } });
   let skipped_archived_circles: { circle_id: string; slug: string }[] = [];
   if (i.circle_ids.length) {
     for (const id of [...i.circle_ids].sort()) await lockCircleArchive(db.query, id);
@@ -121,15 +127,23 @@ export async function redeem(db: Store, token: string, user: User) {
       'SELECT id AS circle_id,slug FROM circles WHERE workspace_id=$1 AND id=ANY($2::uuid[]) AND archived_at IS NOT NULL ORDER BY id',
       [i.workspace_id, i.circle_ids],
     );
-    const granted = await db.query(
+    const existing = await db.query<{ circle_id: string; role: string }>(
+      'SELECT circle_id,role FROM circle_members WHERE email=$1 AND circle_id=ANY($2::uuid[])', [user.email, i.circle_ids]);
+    const granted = await db.query<{ circle_id: string; role: string }>(
       `INSERT INTO circle_members(circle_id,email,user_id,role,invited_by)
         SELECT id,$3,$4,$5,$6 FROM circles WHERE workspace_id=$1 AND id=ANY($2::uuid[]) AND archived_at IS NULL
         ORDER BY id
         ON CONFLICT(circle_id,email) DO UPDATE SET
         user_id=excluded.user_id,role=CASE WHEN circle_members.role='owner' OR excluded.role='reader'
-        THEN circle_members.role ELSE excluded.role END RETURNING circle_id`,
+        THEN circle_members.role ELSE excluded.role END RETURNING circle_id,role`,
       [i.workspace_id, i.circle_ids, user.email, user.id, i.circle_role, i.created_by],
     );
+    for (const grant of granted) {
+      const before = existing.find(r => r.circle_id === grant.circle_id);
+      if (before?.role !== grant.role)
+        await audit(db.query, { user }, i.workspace_id, before ? 'circle.member_updated' : 'circle.member_added',
+          { circle: grant.circle_id, target: user.email, details: { role: grant.role, invite_id: i.id } });
+    }
     check(granted.length + skipped_archived_circles.length === i.circle_ids.length, 410, 'Invited circle unavailable');
   }
   const used = await db.query(

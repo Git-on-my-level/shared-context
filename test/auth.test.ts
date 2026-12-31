@@ -49,7 +49,7 @@ test('cookie mutations require same origin and JSON', async () => {
   await json(await request('/auth/logout', { method: 'POST', headers: { origin, cookie } }));
 });
 test('OAuth registration, consent, PKCE S256 binding, one-time exchange and revocation', async () => {
-  const { request, rpc, a, cookie, circle, call } = await setup();
+  const { request, rpc, a, cookie, circle, call, sql, env } = await setup();
   const challenge = await rpc('invalid', 'ping');
   assert.equal(challenge.status, 401);
   assert.ok(
@@ -60,6 +60,7 @@ test('OAuth registration, consent, PKCE S256 binding, one-time exchange and revo
   const { resource } = await json(await request('/.well-known/oauth-protected-resource'));
   const meta = await json(await request('/.well-known/oauth-authorization-server'));
   assert.deepEqual(meta.code_challenge_methods_supported, ['S256']);
+  assert.deepEqual(meta.grant_types_supported, ['authorization_code', 'refresh_token']);
   const register = (uri: string) =>
     request('/oauth/register', {
       method: 'POST',
@@ -132,8 +133,60 @@ test('OAuth registration, consent, PKCE S256 binding, one-time exchange and revo
   assert.equal((await call(access.access_token, 'discover')).circles[0].id, circle.id);
   assert.equal((await json(await swap(), 400)).error, 'invalid_grant');
   const oauth = (await a('/tokens')).tokens.find((t: { label: string }) => t.label === 'Client');
-  await a('/tokens/' + oauth.id, 'DELETE');
+  assert.equal(access.expires_in, 3600);
+  assert.match(access.refresh_token, /^scr_[\w-]{43}$/);
+  const stored = sql.prepare('SELECT * FROM agent_tokens WHERE id=?').get(oauth.id)!;
+  const sha = (value: string) => createHash('sha256').update(value).digest('hex');
+  assert.equal(stored.refresh_token_hash, sha(access.refresh_token));
+  assert.equal(stored.oauth_client_id, client_id);
+  assert.ok(Math.abs(Date.parse(String(stored.refresh_expires_at)) - Date.now() - 30 * 86400000) < 5000);
+  assert.ok(!JSON.stringify(stored).includes(access.refresh_token));
+  assert.ok(!JSON.stringify(oauth).includes(String(stored.refresh_token_hash)));
+  const refresh = (refresh_token: string, client = client_id) => request('/oauth/token', {
+    method: 'POST', body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token, client_id: client }),
+  });
+  const invalid = async (response: Response) => assert.equal((await json(response, 400)).error, 'invalid_grant');
+  await invalid(await refresh(access.refresh_token, crypto.randomUUID()));
+  await invalid(await refresh('stale'));
+  sql.prepare("UPDATE circle_members SET user_id=NULL WHERE circle_id=?").run(circle.id);
+  await invalid(await refresh(access.refresh_token));
+  sql.prepare("UPDATE circle_members SET user_id=? WHERE circle_id=?").run(oauth.user_id, circle.id);
+  await call(access.access_token, 'webhooks', { action: 'create', url: 'https://listener.example.com/events' });
+  sql.prepare("UPDATE agent_tokens SET refresh_expires_at='2000-01-01' WHERE id=?").run(oauth.id);
+  await invalid(await refresh(access.refresh_token));
+  sql.prepare("UPDATE agent_tokens SET expires_at='2000-01-01', refresh_expires_at=? WHERE id=?")
+    .run(new Date(Date.now() + 60000).toISOString(), oauth.id);
+  assert.equal((await a('/circles/' + circle.id + '/webhooks')).webhooks[0].paused, undefined);
+  const invalidated: string[] = [];
+  env.HEAD_CACHE = {
+    getByName: (name: string) => ({ invalidateAuth: async () => { invalidated.push(name); } }),
+  } as unknown as typeof env.HEAD_CACHE;
+  const results = await Promise.all([refresh(access.refresh_token), refresh(access.refresh_token)]);
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 400]);
+  await invalid(results.find(r => r.status === 400)!);
+  assert.deepEqual(invalidated, ['auth:' + sha(access.access_token)]);
+  delete env.HEAD_CACHE;
+  const next = await json(results.find(r => r.ok)!);
+  assert.notEqual(next.access_token, access.access_token);
+  assert.notEqual(next.refresh_token, access.refresh_token);
+  assert.equal((await call(next.access_token, 'discover')).caller.token_id, oauth.id);
+  assert.equal((await call(next.access_token, 'webhooks', { action: 'list' })).webhooks[0].mine, true);
+  const renewed = sql.prepare('SELECT * FROM agent_tokens WHERE id=?').get(oauth.id)!;
+  assert.ok(Math.abs(Date.parse(String(renewed.refresh_expires_at)) - Date.now() - 30 * 86400000) < 5000);
+  assert.equal(renewed.token_hash, sha(next.access_token));
+  assert.equal(renewed.refresh_token_hash, sha(next.refresh_token));
+  await invalid(await refresh(access.refresh_token));
   await call(access.access_token, 'discover', {}, 401);
+  const last = await json(await refresh(next.refresh_token));
+  const audit = (await a('/workspaces/' + circle.workspace_slug + '/audit-log?action=token.rotated')).events;
+  assert.equal(audit.length, 2);
+  assert.ok(audit.every((e: { actor_token_id: string; target: string }) => e.actor_token_id === oauth.id && e.target === oauth.id));
+  for (const secret of [next.access_token, next.refresh_token, renewed.token_hash, renewed.refresh_token_hash])
+    assert.ok(!JSON.stringify(audit).includes(secret));
+  await call(next.access_token, 'discover', {}, 401);
+  await a('/tokens/' + oauth.id, 'DELETE');
+  await invalid(await refresh(last.refresh_token));
+  await call(last.access_token, 'discover', {}, 401);
 });
 test('pending email invitations link on first login, live membership and token changes take effect', async () => {
   const { api, login, a, circle, call, run, sql } = await setup();

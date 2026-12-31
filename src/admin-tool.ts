@@ -1,7 +1,9 @@
+import { audit, auditToken } from './audit.ts';
 import { circleChanged } from './head-cache.ts';
 import { hash, random } from './crypto.ts';
 import { exchangePath } from './bootstrap.ts';
 import {
+  canWriteCircle,
   check,
   found,
   lockActiveCircle,
@@ -48,6 +50,7 @@ function summarizeToken(t: Token) {
     scopes: t.scopes,
     workspace_id: t.workspace_id,
     allowed_circle_ids: t.allowed_circle_ids,
+    write_circle_ids: t.write_circle_ids ?? null,
     last_used_at: t.last_used_at,
     last_host: t.last_host,
     last_client: t.last_client,
@@ -128,15 +131,21 @@ export async function runAdmin(
     const id = crypto.randomUUID();
     // Admin agents may only mint read or read+write tokens—never another admin token.
     const grantedScopes = input.scopes ?? ['read', 'write'];
+    // Delegation can narrow the parent's write set, never reset it to unrestricted.
+    const writes = grantedScopes.includes('write') && agent.write_circle_ids != null
+      ? liveReachable.filter(c => (workspaceId === c.workspace_id || allowedCircleIds.includes(c.id)) && canWriteCircle(agent, c)).map(c => c.id)
+      : null;
     await q(
       `INSERT INTO bootstrap_tokens(id,token_hash,user_id,workspace_id,label,allowed_circle_ids,scopes,
-        token_expires_at,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-      [id, await hash(code), p.user.id, workspaceId, input.label, allowedCircleIds, grantedScopes, input.expires_at ?? null, expiresAt],
+        token_expires_at,expires_at,write_circle_ids) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      [id, await hash(code), p.user.id, workspaceId, input.label, allowedCircleIds, grantedScopes, input.expires_at ?? null, expiresAt, writes],
     );
+    await auditToken(q, p, 'bootstrap.created', { id, workspace_id: workspaceId, allowed_circle_ids: allowedCircleIds });
     return {
       id,
       label: input.label,
       scopes: grantedScopes,
+      write_circle_ids: writes,
       ...(grantedWorkspaceSlug ? { workspace: grantedWorkspaceSlug } : {}),
       ...(grantedCircleSlugs ? { circles: grantedCircleSlugs } : {}),
       bootstrap_token: code,
@@ -198,7 +207,7 @@ export async function runAdmin(
         'Circle owner or workspace admin required',
       );
     }
-    found(await db.revoke(p.user.id, input.token_id!));
+    await auditToken(q, p, 'token.revoked', found(await db.revoke(p.user.id, input.token_id!)));
     await q(
       'DELETE FROM circle_webhooks WHERE created_by_token_id=$1 AND created_by_user_id=$2',
       [input.token_id, p.user.id],
@@ -208,6 +217,7 @@ export async function runAdmin(
 
   if (input.action === 'set_circle_ddl') {
     const c = resolveCircle(reachableCircles, input.circle!, { agent, memberships: opts.memberships });
+    check(canWriteCircle(agent, c), 403, 'Write access required');
     await q('SELECT pg_advisory_xact_lock(hashtext($1))', ['circle_roster:' + c.id]);
     await lockActiveCircle(q, c.id);
     const [access] = await q<{ allowed: boolean }>(
@@ -218,6 +228,7 @@ export async function runAdmin(
     );
     check(access?.allowed, 403, 'Circle owner or workspace admin required');
     await q('UPDATE circles SET allow_agent_ddl=$1 WHERE id=$2', [input.allow_agent_ddl, c.id]);
+    await audit(q, p, c.workspace_id, 'circle.ddl_changed', { circle: c.id, details: { allow_agent_ddl: input.allow_agent_ddl } });
     usage.workspace_id = c.workspace_id;
     usage.circle_id = c.id;
     return { ok: true, circle: c.workspace_slug + '/' + c.slug, circle_id: c.id, allow_agent_ddl: input.allow_agent_ddl };
@@ -225,6 +236,7 @@ export async function runAdmin(
 
   if (input.action === 'archive_circle' || input.action === 'unarchive_circle') {
     const c = resolveCircle(reachableCircles, input.circle!, { agent, memberships: opts.memberships });
+    check(canWriteCircle(agent, c), 403, 'Write access required');
     await q('SELECT pg_advisory_xact_lock(hashtext($1))', ['circle_roster:' + c.id]);
     await q('SELECT pg_advisory_xact_lock(hashtext($1))', ['circle_archive:' + c.id]);
     const [access] = await q<{ allowed: boolean }>(
@@ -240,6 +252,7 @@ export async function runAdmin(
       'UPDATE circles SET archived_at=CASE WHEN $2 THEN coalesce(archived_at,now()) ELSE NULL END WHERE id=$1',
       [c.id, archiving],
     );
+    await audit(q, p, c.workspace_id, archiving ? 'circle.archived' : 'circle.unarchived', { circle: c.id });
     usage.workspace_id = c.workspace_id;
     usage.circle_id = c.id;
     return { ok: true, circle: c.workspace_slug + '/' + c.slug, circle_id: c.id, archived: archiving };

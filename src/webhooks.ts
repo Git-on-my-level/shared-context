@@ -381,7 +381,7 @@ export function formatWebhook(w: WebhookRow, c: Pick<Circle, 'id' | 'slug'> & Pa
 }
 export function listWebhooks(q: Query, circleId: string) {
   return q<WebhookRow>(
-    `SELECT ${fields},t.expires_at AS creator_expires_at,t.revoked_at AS creator_revoked_at
+    `SELECT ${fields},coalesce(t.refresh_expires_at,t.expires_at) AS creator_expires_at,t.revoked_at AS creator_revoked_at
      FROM circle_webhooks w LEFT JOIN users u ON u.id=w.created_by_user_id
      LEFT JOIN agent_tokens t ON t.id=w.created_by_token_id
      WHERE w.circle_id=$1 ORDER BY w.created_at,w.id`,
@@ -624,7 +624,8 @@ export async function deliverWebhooks(db: Database, sessionSecret: string, send:
     const tokenIds = [...new Set(hooks.map((h) => h.created_by_token_id).filter((t): t is string => !!t))];
     const tokens = tokenIds.length
       ? await s.query<Pick<Token, 'id' | 'allowed_circle_ids' | 'workspace_id' | 'scopes' | 'revoked_at' | 'expires_at'>>(
-          'SELECT id,allowed_circle_ids,workspace_id,scopes,revoked_at,expires_at FROM agent_tokens WHERE id=ANY($1::uuid[])',
+          // OAuth hooks belong to the live grant even between access-token renewals.
+          'SELECT id,allowed_circle_ids,workspace_id,scopes,revoked_at,coalesce(refresh_expires_at,expires_at) AS expires_at FROM agent_tokens WHERE id=ANY($1::uuid[])',
           [tokenIds],
         )
       : [];
