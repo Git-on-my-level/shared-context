@@ -407,6 +407,25 @@ test('hub errors map to exit codes, and write_sent is true only when a write may
   failed(await hub.run(['doctor']), 6, 'transport');
 });
 
+test('ctx reports a committed file deletion and directs retries to cleanup', async () => {
+  const body = { action: 'delete', file_id: crypto.randomUUID(), unregister: true };
+  const hub = await mockHub(() => value({
+    error: 'Storage delete failed', status: 502, code: 'storage_delete_pending', retryable: true, file_id: body.file_id,
+  }, true));
+  try {
+    const result = await hub.run(['call', 'files', '--workspace', 'team', '--json-body', '-', '--yes'],
+      { stdin: JSON.stringify(body) });
+    const error = failed(result, 6, 'storage_delete_pending');
+    assert.equal(error.write_sent, true);
+    assert.equal(error.retryable, true);
+    assert.match(error.message, /committed.*cleanup.*same file_id/i);
+    assert.equal(error.next, 'ctx call files --workspace team --json-body - --yes');
+    assert.deepEqual(hub.calls, [{ name: 'files', args: body }]);
+  } finally {
+    await hub.close();
+  }
+});
+
 test('call reaches any tool and needs --yes for destructive actions', { timeout: 30_000 }, async () => {
   const hub = await mockHub((name) => name === 'bogus' ? { error: { code: -32602, message: 'Unknown tool' } } : value({ hooks: [], raw: null }));
   try {

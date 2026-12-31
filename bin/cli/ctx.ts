@@ -651,6 +651,9 @@ function explain(error: unknown): CliError {
     const code = typeof error.details.code === 'string' && error.details.code ? error.details.code : undefined;
     const head = typeof error.details.head === 'number' || typeof error.details.head === 'string' ? error.details.head : undefined;
     const retryable = error.details.retryable === true;
+    if (code === 'storage_delete_pending')
+      return new CliError('transport', 'Deletion committed. Retry cleanup with the same delete JSON on stdin (same file_id).',
+        again('call', 'files') + ' --json-body - --yes', { code, retryable: true });
     if (rpc === -32602) return usage(message + (message === 'Unknown tool' ? ': ' + positionals[0] : ''));
     if (status === 401 || status === 403) return new CliError('auth', message, again(status === 401 ? 'doctor' : 'discover'), { code });
     if (status === 404) return new CliError('not_found', message + (circle && !message.includes(circle) ? ' (' + circle + ')' : ''), again('discover'), { code });

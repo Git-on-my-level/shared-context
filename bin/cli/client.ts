@@ -137,6 +137,8 @@ export function createClient({ url, source, fetchImpl = fetch, timeoutMs = 60_00
           : typeof value === 'string' && value
             ? sender.redactPayload(value)
             : 'MCP tool failed';
+        // The hub committed the deletion and any unregister audit before contacting S3.
+        if (details.code === 'storage_delete_pending') wrote = true;
         throw new McpError(sender.redactPayload(message), details);
       }
       wrote ||= write;

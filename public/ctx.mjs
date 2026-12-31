@@ -1289,6 +1289,7 @@ function createClient({ url, source, fetchImpl = fetch, timeoutMs: timeoutMs2 = 
       if (reply?.isError) {
         const details = value && typeof value === "object" && !Array.isArray(value) ? sender.redactValue(value) : {};
         const message = typeof details.error === "string" && details.error ? details.error : typeof value === "string" && value ? sender.redactPayload(value) : "MCP tool failed";
+        if (details.code === "storage_delete_pending") wrote = true;
         throw new McpError(sender.redactPayload(message), details);
       }
       wrote ||= write2;
@@ -2870,6 +2871,13 @@ function explain(error) {
     const code = typeof error.details.code === "string" && error.details.code ? error.details.code : void 0;
     const head = typeof error.details.head === "number" || typeof error.details.head === "string" ? error.details.head : void 0;
     const retryable = error.details.retryable === true;
+    if (code === "storage_delete_pending")
+      return new CliError(
+        "transport",
+        "Deletion committed. Retry cleanup with the same delete JSON on stdin (same file_id).",
+        again("call", "files") + " --json-body - --yes",
+        { code, retryable: true }
+      );
     if (rpc === -32602) return usage(message + (message === "Unknown tool" ? ": " + positionals[0] : ""));
     if (status === 401 || status === 403) return new CliError("auth", message, again(status === 401 ? "doctor" : "discover"), { code });
     if (status === 404) return new CliError("not_found", message + (circle && !message.includes(circle) ? " (" + circle + ")" : ""), again("discover"), { code });
