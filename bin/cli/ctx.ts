@@ -271,7 +271,7 @@ type Circle = {
   tables?: Table[]; tables_total: number; tables_next_offset?: number;
   freshness?: { last_commit_at: string | null; stale_count: number | null; unregistered_files_count: number | null; files_table_issue?: string };
 };
-type Discovery = { circles: Circle[]; caller?: { label: string; scopes: string[]; expires_at: string | null; reach: unknown } };
+type Discovery = { workspace_guidance?: Record<string, string>; circles: Circle[]; caller?: { label: string; scopes: string[]; expires_at: string | null; reach: unknown } };
 const clip = (text: string | null | undefined, max: number) => text && text.length > max ? text.slice(0, max - 1) + '…' : text;
 
 function describe(c: Circle) {
@@ -288,22 +288,24 @@ async function discover() {
   integer('limit', 1, HUB_ROWS, DEFAULT_ROWS);
   const hub = connect();
   if (!circle) {
-    const { circles, caller } = await hub.call<Discovery>('discover', {});
+    const { circles, caller, workspace_guidance } = await hub.call<Discovery>('discover', {});
     const page = pageOf(circles.slice(cursor).map((c) => ({ ...describe(c), ...compact({ description: clip(c.description, 160) }) })));
     const more = cursor + page.length < circles.length;
     return show('circles', {
-      circles: page, circles_total: circles.length,
+      ...compact({ workspace_guidance }), circles: page, circles_total: circles.length,
       ...(more ? { truncated: true, next_cursor: cursor + page.length } : {}),
       ...(caller ? { caller: compact({ label: caller.label, scopes: caller.scopes, expires_at: caller.expires_at, reach: caller.reach }) } : {}),
     });
   }
   let first: Circle | undefined;
+  let workspace_guidance: Discovery['workspace_guidance'];
   const tables: Json[] = [];
   let next: number | undefined = cursor;
   do {
-    const { circles: [c] }: Discovery = await hub.call('discover', { circle, ...(next ? { tables_offset: next } : {}) });
+    const { circles: [c], workspace_guidance: notes }: Discovery = await hub.call('discover', { circle, ...(next ? { tables_offset: next } : {}) });
     if (!c) throw new McpError('Circle not found: ' + circle, { status: 404 });
     first ??= c;
+    workspace_guidance ??= notes;
     tables.push(...(c.tables ?? []).map((t) => compact({
       name: t.name, kind: t.kind === 'table' ? undefined : t.kind, rows: t.approx_rows,
       // * marks a primary key column.
@@ -318,7 +320,7 @@ async function discover() {
   const page = pageOf(tables);
   const end = cursor + page.length;
   show('tables', {
-    ...describe(first), ...compact({ description: first.description }), tables: page,
+    ...describe(first), ...compact({ workspace_guidance, description: first.description }), tables: page,
     ...(end < first.tables_total && page.length ? { truncated: true, next_cursor: end } : {}),
   });
 }

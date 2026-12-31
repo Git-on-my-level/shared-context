@@ -71,6 +71,28 @@ class SubscriberTests(unittest.TestCase):
     def state(self):
         return json.loads(self.path.read_text())
 
+    def test_exclusions_on_waiting_and_legacy_inboxes(self):
+        self.config.update(exclude_from_agents=["muted"], exclude_topics=["quiet"],
+                           max_wakes_per_tick=1)
+        for waiting in (True, False):
+            self.views = [{"name": "v_waiting_on", "kind": "view"}] if waiting else []
+            self.rows = [item("starter", from_agent="muted"),
+                         item("author", last_message_by="muted", needs_reply_from="local"),
+                         item("topic", topic="quiet"),
+                         item("allowed", message=str(waiting), needs_reply_from="local")]
+            self.assertEqual([r["thread_id"] for r in self.tick()], ["allowed"])
+            self.assertEqual("v_waiting_on" in self.calls[-1][1]["sql"], waiting)
+        self.assertEqual(list(self.state()["thread_wakes"]), ["allowed"])
+
+    def test_exclusion_config(self):
+        config = Path(self.argv[-1])
+        for field in ("exclude_from_agents", "exclude_topics"):
+            self.assertEqual(self.config[field], [])
+            for invalid in ("agent", None, ["ok", 1]):
+                config.write_text(json.dumps({**self.config, field: invalid}))
+                with self.assertRaises(ValueError):
+                    board.load_config(config)
+
     def test_quiet_tick(self):
         self.page = {"changes": [], "head": 5}
         self.assertEqual(self.tick(), [])

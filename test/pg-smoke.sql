@@ -180,6 +180,7 @@ END $$;
 \ir ../migrations/027_compaction_circle_index.sql
 CREATE TEMP VIEW legacy_history AS SELECT * FROM c_111111111111._commits;
 \ir ../migrations/028_history_skeleton_and_views.sql
+\ir ../migrations/032_protect_revert_requires_admin.sql
 DO $$
 BEGIN
   IF (SELECT count(*) FROM legacy_history)<>1 OR
@@ -269,6 +270,23 @@ BEGIN
     RAISE EXCEPTION 'Upsert update after capture limit missed';
   END IF;
 END $$;
+SAVEPOINT replay_test;
+SELECT set_config('app.replaying','yes',true), set_config('app.replay_table','entries',true),
+       set_config('app.circle_admin','no',true);
+DO $$
+BEGIN
+  UPDATE c_111111111111.entries SET note='allowed' WHERE k=1;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Missing replay fixture'; END IF;
+  BEGIN
+    UPDATE c_111111111111.entries SET kept='blocked' WHERE k=1;
+    RAISE EXCEPTION 'Protected replay allowed without admin scope';
+  EXCEPTION WHEN check_violation THEN
+    IF SQLERRM NOT LIKE '%admin token scope%' THEN RAISE; END IF;
+  END;
+  PERFORM set_config('app.circle_admin','yes',true);
+  UPDATE c_111111111111.entries SET kept='allowed' WHERE k=1;
+END $$;
+ROLLBACK TO replay_test;
 RESET ROLE;
 UPDATE commit_changes SET before_diff=NULL,after_diff=NULL WHERE circle_id='00000000-0000-4000-8000-000000000001';
 DO $$

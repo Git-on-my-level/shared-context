@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-31.5',
+    date: '2026-12-31',
+    title: 'Protected reverts and board messages',
+    summary: 'Protected reverts and undoing another author’s commit require circle owner or workspace admin access and admin token scope for agents. New boards enforce append-only messages and omit promoted answers from v_overdue. ctx discover includes workspace guidance.',
+  },
+  {
     version: '2026-12-31.4',
     date: '2026-12-31',
     title: 'Workspace OAuth consent',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-30',
     title: 'Webhook row filters and undo retention',
     summary: 'Use row_match to filter metadata-only webhooks. Usage reports history_retention_days. Compacted commits keep their metadata and reject revert with history_compacted.',
-  },
-  {
-    version: '2026-12-30.2',
-    date: '2026-12-30',
-    title: 'Reversible constraints and protected writes',
-    summary: 'Add, validate or drop constraints and set NOT NULL with history undo. sc_tpl_protect guards columns or whole tables. Admin overrides require allow_protected. Destructive batches over 500 changes warn before allow_irreversible becomes required.',
   },
 ] as const;
 

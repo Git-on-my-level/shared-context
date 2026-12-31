@@ -529,7 +529,9 @@ test('ctx mcp and sc-mcp behave alike, and a bridge that never had a token exits
 test('ctx works against the real hub: discover, commit, replay, query, history and sync', { timeout: 60_000 }, async () => {
   const dev = await startDevServer({ port: 0, quiet: true });
   try {
+    const guidance = 'Read before writing. '.repeat(190) + 'End of guidance.';
     const { token } = await dev.database.transaction(async (db) => {
+      await db.query("UPDATE workspaces SET guidance=$1 WHERE slug='dev'", [guidance]);
       const [circle] = await db.query<{ id: string; created_by: string }>("UPDATE circles SET allow_agent_ddl=true WHERE slug='family' RETURNING id, created_by");
       return issue(db, { user: (await db.user(circle.created_by))! }, tokenInput.parse({ label: 'CLI', scopes: ['read', 'write'], allowed_circle_ids: [circle.id] }));
     });
@@ -537,6 +539,12 @@ test('ctx works against the real hub: discover, commit, replay, query, history a
     const ctx = (args: string[], stdin?: string) => run([...args, '--workspace', 'dev'], { home, stdin, env: { SHARED_CONTEXT_URL: dev.origin } });
     assert.deepEqual(ok(await ctx(['doctor'])).scopes, ['read', 'write']);
     const listed = ok(await ctx(['discover']));
+    assert.deepEqual(listed.workspace_guidance, { dev: guidance });
+    for (const args of [[], ['family']]) {
+      const text = await ctx(['discover', ...args, '--text']);
+      assert.equal(text.code, 0, text.stderr);
+      assert.ok(text.stdout.includes('# workspace_guidance: ' + JSON.stringify({ dev: guidance })));
+    }
     assert.deepEqual(listed.circles.map((c: { circle: string; head: number }) => [c.circle, c.head]), [['dev/family', 0]]);
     const create = ['commit', 'family', '--sql', 'CREATE TABLE notes (id int PRIMARY KEY, title text)', '--expected-head', '0', '--key', 'create-notes'];
     assert.equal(ok(await ctx([...create, '--dry-run'])).would_commit, true);
@@ -547,6 +555,7 @@ test('ctx works against the real hub: discover, commit, replay, query, history a
     assert.equal(ok(await ctx(['commit', 'family', '-', '--expected-head', '1'], "INSERT INTO notes VALUES (1, 'a'), (2, NULL)")).head, 2);
     failed(await ctx(['commit', 'family', '--sql', 'DELETE FROM notes', '--expected-head', '1']), 4, 'head_conflict');
     const circle = ok(await ctx(['discover', 'family']));
+    assert.deepEqual(circle.workspace_guidance, { dev: guidance });
     assert.deepEqual(circle.tables.find((t: { name: string }) => t.name === 'notes'), { name: 'notes', rows: 2, columns: ['id* integer', 'title text'] });
     const first = ok(await ctx(['discover', 'family', '--limit', '1']));
     assert.equal(first.next_cursor, 1);
