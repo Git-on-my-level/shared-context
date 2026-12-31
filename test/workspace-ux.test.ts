@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from './runner.ts';
-import { openPglite } from '../dev/pglite.ts';
+import { openFreshPglite, openPglite } from '../dev/pglite.ts';
 import { personName, type User } from '../src/model.ts';
 import { preview, createInvite } from '../src/invites.ts';
 import { inviteInput } from '../src/model.ts';
@@ -95,7 +95,7 @@ test('a rename keeps the slug, circle references and workspace-wide tokens worki
 });
 
 test('migration 018 renames only untouched default workspaces and is re-runnable', { timeout: 60_000 }, async () => {
-  const { pg } = await openPglite();
+  const { pg } = await openFreshPglite();
   try {
     const user = async (email: string, name: string) =>
       (await pg.query<{ id: string }>('INSERT INTO users(email,display_name) VALUES($1,$2) RETURNING id', [email, name])).rows[0].id;

@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
 import { openPglite } from '../dev/pglite.ts';
-import { appFixture, json, setupAgent } from './fixture.ts';
+import { appFixture, json, setup, setupAgent } from './fixture.ts';
 import { test } from './runner.ts';
+
+test('SQLite replays keyed commits and expires old keys on the next write', async () => {
+  const f = await setup();
+  const input = { message: 'create', idempotency_key: 'create', sql: 'CREATE TABLE tasks (id int PRIMARY KEY)' };
+  const first = await f.run('commit', input);
+  assert.deepEqual(await f.run('commit', input), { ...first, idempotent_replay: true });
+  f.sql.exec("UPDATE commit_idempotency SET created_at='2000-01-01T00:00:00.000Z'");
+  await f.run('commit', { message: 'insert', idempotency_key: 'insert', sql: 'INSERT INTO tasks VALUES (1)' });
+  assert.deepEqual(f.sql.prepare('SELECT idempotency_key FROM commit_idempotency').all().map(r => r.idempotency_key), ['insert']);
+});
 
 test('keyed commits replay across transports, including skipped writes, and enforce row counts atomically', async () => {
   const { pg, database } = await openPglite();

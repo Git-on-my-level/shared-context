@@ -10,7 +10,7 @@ import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { createApp } from '../src/app.ts';
 import type { Env } from '../src/auth.ts';
-import { openPglite } from './pglite.ts';
+import { openFreshPglite } from './pglite.ts';
 import { nodeWebhookDeliver, nodeEventWebhookDeliver } from './webhooks.ts';
 import { devStorage } from './storage.ts';
 import { fakeGoogleFetch, handleGoogle, rewriteGoogleRedirect } from './google.ts';
@@ -78,7 +78,7 @@ export async function startDevServer(options: DevOptions = {}) {
   const host = options.host ?? '127.0.0.1';
   if (!loopback.has(host)) throw Error('dev:local only binds to loopback, not ' + host);
   const started = Date.now();
-  const { pg, database, applied } = await openPglite(options.pgDir);
+  const { pg, database, applied } = await openFreshPglite(options.pgDir);
   const pending = new Set<Promise<unknown>>();
   const server = createServer();
   await new Promise<void>((ok, fail) => {

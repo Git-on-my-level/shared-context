@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { openPglite } from '../dev/pglite.ts';
+import { openFreshPglite, openPglite } from '../dev/pglite.ts';
 import { guardCommit, guardQuery } from '../src/sql-guard.ts';
 import { appFixture, json, origin, setup, setupAgent } from './fixture.ts';
 import { test } from './runner.ts';
@@ -243,7 +243,7 @@ test('SQLite audits and reverts schema refactors and purges expired trash', asyn
 });
 
 test('real PostgreSQL migrations, proposals, refactors, data recovery and retention', { timeout: 60_000 }, async () => {
-  const { database, pg } = await openPglite();
+  const { database, pg } = await openFreshPglite();
   try {
     const f = await setupAgent(appFixture(database));
     await exerciseRefactors(f, true);
