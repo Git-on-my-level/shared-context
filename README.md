@@ -81,7 +81,7 @@ Monthly operations and storage limits are advisory. Storage includes live circle
 
 Free keeps at least 30 days of undo history and Pro keeps at least 90 days. Scale and Swarm have no expiry (`history_retention_days: null`). Compaction permanently removes older row changes and clears SQL for data-only commits. It preserves commit IDs, heads, metadata and schema SQL. Blame can only find retained rows. Log and diff show `compacted: true`, `compacted_at` and `revertable: false`. Revert returns 409 `history_compacted`.
 
-After migration 026, run `node scripts/compact-history.mjs --dry-run` with `DATABASE_URL_UNPOOLED` or `--url` to preview one batch and its estimated savings. The default is 100 commits. Set `--max-commits N` (1–1000) to change it. Only `--apply` writes changes. Automatic compaction is off by default. It requires both a scheduled trigger and `AUTO_COMPACT_HISTORY="1"`. No cron is configured.
+After migration 026, run `node scripts/compact-history.mjs --dry-run` with `DATABASE_URL_UNPOOLED` or `--url` to preview one batch and its estimated savings. The default is 100 commits. Set `--max-commits N` (1–1000) to change it. Only `--apply` writes changes. Scheduled compaction runs every 6 hours (`17 */6 * * *`, up to 250 commits per run) when `AUTO_COMPACT_HISTORY="1"` and outside maintenance freeze.
 
 ## Workspaces and invites
 

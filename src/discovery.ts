@@ -309,7 +309,7 @@ function agentsMd(origin: string) {
     '',
     'With `allow_agent_ddl` enabled, use one clause per `ALTER TABLE` to add a named CHECK, UNIQUE or same-circle FOREIGN KEY, validate or drop a constraint, or set or drop a column’s NOT NULL requirement. CHECK and foreign keys accept `NOT VALID` to defer scanning existing rows until `VALIDATE CONSTRAINT`. New writes are checked immediately. Primary keys are required and referential actions are unsupported. Inspect `commit.schema_changes` in history diff and use history revert to undo.',
     '',
-    'A commit or dry run exceeding 500 audited row changes that includes an UPDATE or DELETE (including an upsert update) returns a warning. Split the batch to keep undo, or pass `allow_irreversible: true` to accept loss of undo. Enforcement will return 409 `irreversible_commit` without that flag. Insert-only loads and reverts are exempt. Truncated commits still cannot be reverted.',
+    'A commit or dry run exceeding 500 audited row changes that includes an UPDATE or DELETE (including an upsert update) returns 409 `irreversible_commit` unless `allow_irreversible: true` is passed. Split the batch to keep undo, or pass `allow_irreversible: true` to accept loss of undo. Insert-only loads and reverts are exempt. Truncated commits still cannot be reverted.',
     '',
     '### Actor identity',
     '',

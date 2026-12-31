@@ -172,10 +172,14 @@ test('warn and enforce use actual audit operations, including upserts and mutati
     assert.equal(bulk.warning, undefined);
     assert.equal(bulk.revertable, false);
     const upsert = load + ' ON CONFLICT (id) DO UPDATE SET n=items.n+1';
+    const defaultRejected = await f.run('commit', { sql: upsert, dry_run: true, message: 'Default enforce' }, 409);
+    assert.equal(defaultRejected.code, 'irreversible_commit');
+    assert.equal(defaultRejected.row_changes_count, 501);
+    assert.equal(defaultRejected.capture_limit, 500);
+    f.env.IRREVERSIBLE_COMMIT_GUARD = 'warn';
     const preview = await f.run('commit', { sql: upsert, dry_run: true, message: 'Preview' });
     assert.match(preview.warning, /501.*500-row.*allow_irreversible: true/);
     assert.equal(preview.head, bulk.head);
-    f.env.IRREVERSIBLE_COMMIT_GUARD = 'warn';
     const warned = await f.commit(upsert);
     assert.match(warned.warning, /cannot be reverted.*allow_irreversible/);
     f.env.IRREVERSIBLE_COMMIT_GUARD = 'enforce';

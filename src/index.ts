@@ -20,7 +20,7 @@ export default {
   fetch: createApp(connect).fetch,
   async scheduled(_controller: ScheduledController, env: Env) {
     if (env.AUTO_COMPACT_HISTORY === '1' && env.MAINTENANCE_FREEZE !== '1' && env.MAINTENANCE_FREEZE !== 'true')
-      await compactExpiredHistory(connect(env));
+      await compactExpiredHistory(connect(env), { maxCommits: 250 });
   },
 };
 export { HeadCacheDO } from './head-cache-do.ts';

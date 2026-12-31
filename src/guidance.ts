@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-30.4',
+    date: '2026-12-30',
+    title: 'Enforced irreversible-commit guard and scheduled compaction',
+    summary: 'Destructive commits or dry runs exceeding 500 audited row changes now return 409 irreversible_commit unless allow_irreversible: true is passed (insert-only loads and reverts remain exempt). Scheduled plan-based history compaction is active every 6 hours.',
+  },
+  {
     version: '2026-12-30.3',
     date: '2026-12-30',
     title: 'Webhook row filters and undo retention',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-29',
     title: 'Workspace plans',
     summary: 'Workspace responses include plan_source and subscription status. Usage limits remain advisory. Workspace owners and admins manage optional Stripe billing in the browser.',
-  },
-  {
-    version: '2026-12-28.8',
-    date: '2026-12-28',
-    title: 'Stamp repair and history restoration',
-    summary: 'Commits upgrade legacy stamps and restore missing binding guards. Removing the last dependent stamp removes its guard. History can restore audited authorship changes from older commits.',
   },
 ] as const;
 

@@ -210,7 +210,7 @@ test('RETURNING output is capped by rows and bytes while the row change still ru
   try {
     await h.commit('CREATE TABLE tasks (id int PRIMARY KEY, title text NOT NULL, claimed_by text, payload text)');
     await h.commit("INSERT INTO tasks (id,title) SELECT n, 'task ' || n FROM generate_series(1, 2000) AS n");
-    const big = await h.raw('commit', { circle: 'family', message: 'Drain', sql: 'DELETE FROM tasks RETURNING id' });
+    const big = await h.raw('commit', { circle: 'family', message: 'Drain', sql: 'DELETE FROM tasks RETURNING id', allow_irreversible: true });
     assert.equal(big.isError, false);
     assert.ok(big.size <= 32 * 1024, 'MCP envelope stays within 32 KiB: ' + big.size);
     const [r] = big.value.returning;

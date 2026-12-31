@@ -27,8 +27,8 @@ EMAIL_FROM = "invites@notify.scalingforever.com"
 DB_PROVIDER = "planetscale"
 CACHE_EPOCH = "1"
 MAINTENANCE_FREEZE = "0"
-AUTO_COMPACT_HISTORY = "0"
-IRREVERSIBLE_COMMIT_GUARD = "warn"
+AUTO_COMPACT_HISTORY = "1"
+IRREVERSIBLE_COMMIT_GUARD = "enforce"
 
 [[hyperdrive]]
 binding = "HYPERDRIVE"
@@ -47,3 +47,6 @@ class_name = "HeadCacheDO"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["HeadCacheDO"]
+
+[triggers]
+crons = ["17 */6 * * *"]
