@@ -1,5 +1,6 @@
 import { membershipChanged, tokenChanging, tokenIssued, tokenMetadataChanged } from './head-cache.ts';
-import type { Database, Store, Query, User, Token, Circle, Code, ClientInfo, Seen } from './model.ts';
+import { Problem } from './model.ts';
+import type { Database, TransactionOptions, Store, Query, User, Token, Circle, Code, ClientInfo, Seen } from './model.ts';
 export interface SqlConnection {
   connect(): Promise<unknown>;
   query(sql: string, params?: unknown[]): Promise<{ rows: Record<string, unknown>[]; rowCount?: number | null }>;
@@ -17,14 +18,25 @@ function sqlComment(tags?: SqlTags) {
 // Client is request-local. Interactive transactions keep authorization, locks,
 // snapshots, metadata and batch writes on one connection until commit.
 export function postgres(open: () => SqlConnection, { simpleQuery = false, tags }: { simpleQuery?: boolean; tags?: SqlTags } = {}): Database {
-  return {
-    async transaction(fn, options = false) {
+  const database: Database = {
+    async transaction<T>(fn: (db: Store) => Promise<T>, options: TransactionOptions = false) {
+      const tasks: Array<(database: Database) => Promise<void>> = [];
+      let result: T;
       const readOnly = typeof options === 'boolean' ? options : !!options.readOnly;
       const repeatableRead = typeof options === 'object' && !!options.repeatableRead;
       const client = open();
       let began = false;
       try {
         await client.connect();
+        const budget = (typeof options === 'object' ? options.deadlineMs : undefined) ?? 15_000;
+        const deadline = Date.now() + budget;
+        const expired = new Problem(504, 'Transaction deadline exceeded. Reduce the batch size and retry.', {
+          code: 'transaction_timeout', retryable: true,
+        });
+        let closed = false;
+        const checkDeadline = () => {
+          if (closed || Date.now() >= deadline) throw expired;
+        };
         const begin = repeatableRead
           ? (readOnly ? 'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ')
           : (readOnly ? 'BEGIN TRANSACTION READ ONLY' : 'BEGIN');
@@ -38,21 +50,41 @@ export function postgres(open: () => SqlConnection, { simpleQuery = false, tags 
           await client.query("SELECT pg_catalog.set_config('search_path','public',true), pg_catalog.set_config('standard_conforming_strings','on',true)");
         }
         const query: Query = async <T>(sql: string, params?: unknown[], count?: (rowCount: number) => void) => {
+          checkDeadline();
           const result = await client.query(sqlComment(tags) + sql, params);
+          checkDeadline();
           count?.(result.rowCount ?? 0);
           return result.rows as T[];
         };
-        const result = await fn(store(query, readOnly));
-        await client.query('COMMIT');
-        return result;
+        checkDeadline();
+        let timer: ReturnType<typeof setTimeout>;
+        const timeout = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(expired), deadline - Date.now());
+        });
+        // Stop late callbacks issuing SQL after rollback. Never race COMMIT itself:
+        // once submitted, its outcome must come from the database.
+        try {
+          result = await Promise.race([fn(store(query, readOnly, deadline, task => tasks.push(task))), timeout]);
+          checkDeadline();
+          closed = true;
+          await client.query('COMMIT');
+        } finally {
+          closed = true;
+          clearTimeout(timer!);
+        }
       } catch (error) {
         if (began) await client.query('ROLLBACK').catch(() => {});
         throw error;
       } finally {
         await client.end().catch(() => {});
       }
+      // Release the connection before external effects or follow-up transactions.
+      // A post-commit failure must never attempt ROLLBACK or replay the callback.
+      for (const task of tasks) await task(database);
+      return result;
     },
   };
+  return database;
 }
 
 const tokenFields =
@@ -76,7 +108,7 @@ export async function recordTokenSeen(query: Query, hash: string, seen: Seen, re
   return token;
 }
 
-function store(query: Query, readOnly: boolean): Store {
+function store(query: Query, readOnly: boolean, deadline: number, afterCommit: Store['afterCommit']): Store {
   async function one<T>(sql: string, params: unknown[]): Promise<T | undefined> {
     return (await query<T>(sql, params))[0];
   }
@@ -89,7 +121,7 @@ function store(query: Query, readOnly: boolean): Store {
   }
 
   return {
-    query,
+    query, deadline, afterCommit,
     async login(u) {
       await query('SELECT pg_advisory_xact_lock(hashtext($1))', [u.email]);
       const user = (await one<User & { session_epoch: number }>(

@@ -166,3 +166,30 @@ test('Postgres debounces both auth paths and isolates all three background write
     await pg.close();
   }
 });
+
+test('aggregate transaction deadline rolls back earlier SQL, blocks late queries and accepts an override', async () => {
+  const { database, pg } = await openPglite();
+  try {
+    await pg.exec('CREATE TABLE deadline_test (id int)');
+    let resume!: () => void;
+    const pause = new Promise<void>(resolve => { resume = resolve; });
+    let late!: Promise<unknown>;
+    await assert.rejects(database.transaction(async ({ query }) => {
+      await query('INSERT INTO deadline_test VALUES (1)');
+      await query('INSERT INTO deadline_test VALUES (2)');
+      late = pause.then(() => query('INSERT INTO deadline_test VALUES (3)'));
+      await late;
+    }, { deadlineMs: 150 }), { status: 504, details: { code: 'transaction_timeout', retryable: true } });
+    resume();
+    await assert.rejects(late, /deadline exceeded/);
+    assert.deepEqual((await pg.query('SELECT * FROM deadline_test')).rows, []);
+    await database.transaction(async ({ query }) => {
+      await query('INSERT INTO deadline_test VALUES (4)');
+      await new Promise(resolve => setTimeout(resolve, 160));
+      await query('INSERT INTO deadline_test VALUES (5)');
+    }, { deadlineMs: 30_000 });
+    assert.deepEqual((await pg.query('SELECT * FROM deadline_test ORDER BY id')).rows, [{ id: 4 }, { id: 5 }]);
+  } finally {
+    await pg.close();
+  }
+});

@@ -1096,3 +1096,44 @@ test('radar and circle summary hide soft-dropped __sc_trash_ tables in Postgres'
     await pg.close();
   }
 });
+
+test('export keeps completed pages when the transaction reaches its soft cutoff', async () => {
+  const { database, pg } = await openPglite();
+  const now = Date.now;
+  try {
+    await seed(database, origin);
+    let paged = false;
+    const f = appFixture({
+      transaction(fn, options) {
+        return database.transaction(store => fn({
+          ...store,
+          async query<T>(sql: string, params?: unknown[], count?: (n: number) => void) {
+            const rows = await store.query<T>(sql, params, count);
+            if (sql.includes('FROM "aaa_pages"') && sql.includes('next_key')) {
+              assert.ok(store.deadline - now() > 25_000);
+              paged = true;
+              Date.now = () => store.deadline - 2_500;
+            }
+            return rows;
+          },
+        }), options);
+      },
+    });
+    const cookie = await f.login('owner@dev.local');
+    const owner = f.api(cookie);
+    const { circle } = await owner('/circles/family');
+    const token = await owner('/tokens', 'POST', { label: 'export', scopes: ['read', 'write'], allowed_circle_ids: [circle.id] }, 201);
+    await f.call(token.token, 'commit', { circle: 'family', message: 'Pages', sql:
+      'CREATE TABLE aaa_pages(id int PRIMARY KEY); INSERT INTO aaa_pages SELECT generate_series(1,600)' });
+    const response = await f.request('/api/circles/family/export', { headers: { cookie, origin } });
+    assert.equal(response.status, 200);
+    const body = await response.json() as any;
+    assert.ok(paged);
+    assert.equal(body.truncated, true);
+    assert.equal(body.tables.aaa_pages.truncated, true);
+    assert.equal(body.tables.aaa_pages.rows.length, 512);
+  } finally {
+    Date.now = now;
+    await pg.close();
+  }
+});

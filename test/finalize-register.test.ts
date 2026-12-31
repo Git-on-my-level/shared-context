@@ -345,7 +345,7 @@ test('a failed registration savepoint release leaves the upload ready without co
   }
 });
 
-test('delete with unregister audits the row removal and rolls it back if storage fails', async () => {
+test('delete with unregister audits once and retries only cleanup if storage fails', async () => {
   const { pg, database } = await openPglite();
   try {
     const f = await setupAgent(appFixture(database));
@@ -354,17 +354,19 @@ test('delete with unregister audits the row removal and rolls it back if storage
     const registered = await f.run('files', { action: 'finalize_upload', file_id: up.file_id, register: {} });
     const input = { action: 'delete', file_id: up.file_id, unregister: true };
     f.deleteStatus.value = 502;
-    await f.run('files', input, 502);
-    assert.deepEqual((await f.run('query', { sql: 'SELECT file_id FROM files' })).rows, [{ file_id: up.file_id }]);
-    assert.equal((await f.run('discover')).circles[0].head, registered.head);
+    const failed = await f.run('files', input, 502);
+    assert.equal(failed.code, 'storage_delete_pending');
+    assert.deepEqual((await f.run('query', { sql: 'SELECT file_id FROM files' })).rows, []);
+    assert.equal((await f.run('discover')).circles[0].head, registered.head + 1);
+    const audit = (await f.run('history', { action: 'log' })).commits[0];
 
     f.deleteStatus.value = 204;
     const removed = await f.run('files', input);
-    assert.equal(removed.unregistered, true);
+    assert.equal(removed.cleanup_retry, true);
     assert.equal(removed.warning, undefined);
     assert.deepEqual((await f.run('query', { sql: 'SELECT * FROM files' })).rows, []);
     const log = await f.run('history', { action: 'log' });
-    assert.equal(log.commits[0].id, removed.commit_id);
+    assert.equal(log.commits[0].id, audit.id);
     assert.equal(log.commits[0].row_changes_count, 1);
     assert.equal(log.commits[0].head, registered.head + 1);
 
@@ -373,6 +375,37 @@ test('delete with unregister audits the row removal and rolls it back if storage
     assert.equal(pending.unregistered, false);
     assert.equal(pending.commit_id, null);
     assert.equal((await f.run('discover')).circles[0].head, log.commits[0].head);
+  } finally {
+    await pg.close();
+  }
+});
+
+test('slow S3 deletion starts after commit and cannot time out the unregister audit', async () => {
+  const { database, pg } = await openPglite();
+  try {
+    let deleting = false;
+    const f = await setupAgent(appFixture({
+      transaction(fn, options) {
+        return database.transaction(fn, deleting ? { deadlineMs: 250 } : options);
+      },
+    }));
+    const up = await f.run('files', { action: 'request_upload', ...file });
+    f.objects.set(up.upload_url.split('/put/')[1], file.size_bytes);
+    const registered = await f.run('files', { action: 'finalize_upload', file_id: up.file_id, register: {} });
+    const remove = f.s3.delete;
+    f.s3.delete = async key => {
+      await new Promise(resolve => setTimeout(resolve, 300));
+      const rows = await database.transaction(db => db.query('SELECT status FROM files WHERE id=$1', [up.file_id]), true);
+      assert.deepEqual(rows, [{ status: 'deleted' }]);
+      return remove(key);
+    };
+    deleting = true;
+    const result = await f.run('files', { action: 'delete', file_id: up.file_id, unregister: true });
+    deleting = false;
+    assert.equal(result.unregistered, true);
+    assert.equal(f.objects.size, 0);
+    assert.equal((await f.run('discover')).circles[0].head, registered.head + 1);
+    assert.deepEqual((await pg.query('SELECT id FROM files WHERE id=$1', [up.file_id])).rows, []);
   } finally {
     await pg.close();
   }

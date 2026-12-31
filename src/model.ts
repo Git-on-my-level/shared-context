@@ -4,7 +4,7 @@ import { assertNoSecrets, findSecret } from './secret-guard.ts';
 
 export class Problem extends Error {
   details: Record<string, unknown>;
-  status: 400 | 401 | 403 | 404 | 410 | 409 | 413 | 415 | 502;
+  status: 400 | 401 | 403 | 404 | 410 | 409 | 413 | 415 | 502 | 504;
   constructor(status: Problem['status'], message: string, details: Record<string, unknown> = {}) {
     super(message);
     this.details = details;
@@ -640,6 +640,8 @@ export type Query = <T = Record<string, unknown>>(sql: string, params?: unknown[
 export type Seen = { host?: string; client?: string };
 type Grant = Pick<Token, 'scopes' | 'allowed_circle_ids' | 'workspace_id' | 'write_circle_ids'>;
 export interface Store {
+  readonly deadline: number;
+  afterCommit(task: (database: Database) => Promise<void>): void;
   query: Query;
   login(profile: Omit<User, 'id'>): Promise<User & { session_epoch: number }>;
   user(id: string): Promise<(User & { session_epoch: number }) | undefined>;
@@ -657,7 +659,7 @@ export interface Store {
   rekey(user: string, id: string, hash: string, prefix?: string): Promise<Token | undefined>;
   memberships(p: Principal, includeArchived?: boolean): Promise<Circle[]>;
 }
-export type TransactionOptions = boolean | { readOnly?: boolean; repeatableRead?: boolean };
+export type TransactionOptions = boolean | { readOnly?: boolean; repeatableRead?: boolean; deadlineMs?: number };
 export interface Database {
   transaction<T>(fn: (db: Store) => Promise<T>, options?: TransactionOptions): Promise<T>;
 }

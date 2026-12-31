@@ -5,7 +5,7 @@ import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MAX_ERROR_BYTES, normalizeUrl, readBoundedText, readEvents, verifyToken } from '../bin/sc-mcp.mjs';
+import { createBridge, rpcTimeoutMs, MAX_ERROR_BYTES, normalizeUrl, readBoundedText, readEvents, verifyToken } from '../bin/sc-mcp.mjs';
 import { test } from './runner.ts';
 import { setup } from './fixture.ts';
 
@@ -990,4 +990,34 @@ test('Pass 7 bridge hardening: parseArgs prototype safety, normalizeUrl credenti
   const parsed: unknown[] = [];
   for await (const ev of readEvents(splitSse, () => { throw Error('unexpected bad event'); }, 1024)) parsed.push(ev);
   assert.deepEqual(parsed, [{ ok: 'café €' }]);
+});
+
+test('stdio bounds ordinary RPCs and allows long tools a margin, including batches', async () => {
+  const call = (name: string, args = {}) => ({ method: 'tools/call', params: { name, arguments: args } });
+  assert.equal(rpcTimeoutMs(call('query', { timeout_seconds: 900 })), 60_000);
+  assert.equal(rpcTimeoutMs(call('export')), 120_000);
+  assert.equal(rpcTimeoutMs(call('wait', { timeout_seconds: 300 })), 310_000);
+  assert.equal(rpcTimeoutMs([call('query'), call('export', { timeout_ms: 120_000 })]), 130_000);
+});
+
+test('stdio timeout warns only unanswered writes to check their outcome', async () => {
+  const errors: string[] = [];
+  const bridge = createBridge({
+    url: 'https://example.test', timeoutMs: 10, log() {},
+    write: (m: any) => errors.push(m.error.message),
+    sender: {
+      redact: String,
+      send: (_body: string, { signal }: { signal: AbortSignal }) => new Promise((_, reject) => {
+        const timer = setTimeout(() => reject(Error('missing timeout')), 1000);
+        signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason); });
+      }),
+    },
+  });
+  await bridge.handle(JSON.stringify([
+    ['query'], ['commit'], ['history', 'revert'], ['files', 'finalize_upload'],
+  ].map(([name, action], id) => ({ id, method: 'tools/call', params: { name, arguments: { action } } }))));
+  assert.equal(errors.length, 4);
+  assert.match(errors[0], /timeout/i);
+  assert.doesNotMatch(errors[0], /outcome unknown/i);
+  for (const message of errors.slice(1)) assert.match(message, /outcome unknown.*before retrying/i);
 });

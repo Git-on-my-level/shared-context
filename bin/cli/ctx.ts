@@ -10,7 +10,7 @@ import {
 } from '../sc-mcp.mjs';
 import { exportVault, importVault, previewVault } from '../md-sync/migration.ts';
 import { VaultRootError } from '../md-sync/vault.ts';
-import { createClient, isWrite, McpError, TransportError, type Client, type TokenSource } from './client.ts';
+import { createClient, preflight, isWrite, McpError, TransportError, type Client, type TokenSource } from './client.ts';
 import { catalog, commandHelp, commands, flags, globalFlags, rootHelp } from './help.ts';
 
 type Json = Record<string, unknown>;
@@ -374,6 +374,7 @@ async function query() {
   if (sql === '-') sql = await input('-', 'sql');
   if (!sql.trim()) throw usage('The SQL is empty');
   integer('limit', 1, HUB_ROWS, DEFAULT_ROWS);
+  if (has('key')) preflight('query', { circle, sql });
   if (has('key')) return queryAll(circle, sql, options.values.key!);
   const { head, rows, truncated, truncated_by, matched_at_least } = await connect().call<Result>('query', { circle, sql });
   const page = pageOf(rows);
@@ -439,6 +440,11 @@ async function commit() {
   const title = values.message ?? 'ctx commit: ' + (values.file && values.file !== '-' ? basename(values.file) : sql.trim().split(/\r?\n/)[0]).slice(0, 100);
   if (title.length > 500) throw usage('--message is too long');
 
+  const args = {
+    circle, sql, message: title, idempotency_key: key, expected_head: /^\d+$/.test(head) ? Number(head) : head.toLowerCase() === 'null' ? null : head,
+    ...(has('dry-run') ? { dry_run: true } : {}),
+  };
+  if (key && !has('dry-run')) preflight('commit', args);
   const hub = connect();
   if (key && !has('dry-run')) {
     // Deprecation window: honor legacy message-tagged [key:...] commits created before migration 030.
@@ -457,10 +463,7 @@ async function commit() {
       });
     }
   }
-  const { circle: _c, source_actor: _s, untrusted_content: _u, ...result } = await hub.call<Json>('commit', {
-    circle, sql, message: title, idempotency_key: key, expected_head: /^\d+$/.test(head) ? Number(head) : head.toLowerCase() === 'null' ? null : head,
-    ...(has('dry-run') ? { dry_run: true } : {}),
-  });
+  const { circle: _c, source_actor: _s, untrusted_content: _u, ...result } = await hub.call<Json>('commit', args);
   print(compact({ ...result, ...(result.idempotent_replay ? { replayed: true } : {}), truncated: result.truncated || undefined }));
 }
 
@@ -648,6 +651,9 @@ function explain(error: unknown): CliError {
     const code = typeof error.details.code === 'string' && error.details.code ? error.details.code : undefined;
     const head = typeof error.details.head === 'number' || typeof error.details.head === 'string' ? error.details.head : undefined;
     const retryable = error.details.retryable === true;
+    if (code === 'storage_delete_pending')
+      return new CliError('transport', 'Deletion committed. Retry cleanup with the same delete JSON on stdin (same file_id).',
+        again('call', 'files') + ' --json-body - --yes', { code, retryable: true });
     if (rpc === -32602) return usage(message + (message === 'Unknown tool' ? ': ' + positionals[0] : ''));
     if (status === 401 || status === 403) return new CliError('auth', message, again(status === 401 ? 'doctor' : 'discover'), { code });
     if (status === 404) return new CliError('not_found', message + (circle && !message.includes(circle) ? ' (' + circle + ')' : ''), again('discover'), { code });

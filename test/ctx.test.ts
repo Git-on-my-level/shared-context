@@ -407,6 +407,25 @@ test('hub errors map to exit codes, and write_sent is true only when a write may
   failed(await hub.run(['doctor']), 6, 'transport');
 });
 
+test('ctx reports a committed file deletion and directs retries to cleanup', async () => {
+  const body = { action: 'delete', file_id: crypto.randomUUID(), unregister: true };
+  const hub = await mockHub(() => value({
+    error: 'Storage delete failed', status: 502, code: 'storage_delete_pending', retryable: true, file_id: body.file_id,
+  }, true));
+  try {
+    const result = await hub.run(['call', 'files', '--workspace', 'team', '--json-body', '-', '--yes'],
+      { stdin: JSON.stringify(body) });
+    const error = failed(result, 6, 'storage_delete_pending');
+    assert.equal(error.write_sent, true);
+    assert.equal(error.retryable, true);
+    assert.match(error.message, /committed.*cleanup.*same file_id/i);
+    assert.equal(error.next, 'ctx call files --workspace team --json-body - --yes');
+    assert.deepEqual(hub.calls, [{ name: 'files', args: body }]);
+  } finally {
+    await hub.close();
+  }
+});
+
 test('call reaches any tool and needs --yes for destructive actions', { timeout: 30_000 }, async () => {
   const hub = await mockHub((name) => name === 'bogus' ? { error: { code: -32602, message: 'Unknown tool' } } : value({ hooks: [], raw: null }));
   try {
@@ -979,6 +998,27 @@ test('Pass 7 CLI hardening: prototype-named flag values work, credential URLs fa
     const over = await hub.run(['commit', 'c', '-', '--expected-head', '1'], { stdin: bigStdin });
     failed(over, 2, 'usage');
     assert.match(over.stderr, /stdin exceeds 4 MiB/);
+  } finally {
+    await hub.close();
+  }
+});
+
+test('ctx rejects oversized SQL and encoded request bytes before initialization or key lookup', async () => {
+  const hub = await mockHub(() => value({}));
+  try {
+    const sql = 'x'.repeat(250_001);
+    for (const args of [['query', 'c', '-'], ['commit', 'c', '--expected-head', '1', '--key', 'k', '-']]) {
+      const error = failed(await hub.run(args, { stdin: sql }), 2);
+      assert.equal(error.write_sent, false);
+      assert.match(error.message, /250,000/);
+    }
+    const call = ['call', 'commit', '--json-body', '-'];
+    const oversized = failed(await hub.run(call, { stdin: JSON.stringify({ params: ['é'.repeat(524_288)] }) }), 2);
+    assert.match(oversized.message, /1 MiB/);
+    assert.equal(oversized.write_sent, false);
+    assert.deepEqual(hub.methods, []);
+    ok(await hub.run(call, { stdin: JSON.stringify({ sql: sql.slice(1) }) }));
+    assert.equal(hub.calls.length, 1);
   } finally {
     await hub.close();
   }

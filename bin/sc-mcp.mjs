@@ -406,7 +406,32 @@ function modernHeaders(message) {
   return headers;
 }
 
-function createBridge({ url, sender, write, log, timeoutMs }) {
+const readActions = {
+  history: new Set(['log', 'diff', 'blame', 'trash']),
+  files: new Set(['list', 'get_download_url']),
+  proposals: new Set(['list']),
+  projections: new Set(['list']),
+  webhooks: new Set(['list']),
+};
+const readTools = new Set(['discover', 'query', 'search', 'changes', 'wait', 'export']);
+/** Whether a call can change hub state. Unknown tools count as writes. */
+export const isWrite = (tool, args) =>
+  !readTools.has(tool) &&
+  !(tool === 'commit' && args.dry_run === true) &&
+  !(Object.hasOwn(readActions, tool) && readActions[tool].has(String(args.action)));
+
+const defaultRpcTimeoutMs = 60_000;
+export function rpcTimeoutMs(message, budget = defaultRpcTimeoutMs) {
+  for (const rpc of Array.isArray(message) ? message : [message]) {
+    if (rpc?.method !== 'tools/call' || !['wait', 'export'].includes(rpc.params?.name)) continue;
+    const args = rpc.params.arguments;
+    const requested = [args?.timeout_ms, args?.timeout_seconds * 1000].filter(Number.isFinite);
+    budget = Math.max(budget, 120_000, Math.min(2_147_483_647, Math.ceil(Math.max(0, ...requested)) + 10_000));
+  }
+  return budget;
+}
+
+export function createBridge({ url, sender, write, log, timeoutMs }) {
   let gate = Promise.resolve();
   const inflight = new Set();
 
@@ -427,13 +452,22 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
     }
   };
 
-  async function forward(message, ids) {
+  function interrupted(message, answered, reason, code = -32000) {
+    for (const rpc of Array.isArray(message) ? message : [message]) {
+      if (!rpc?.method || rpc.id == null || answered.has(rpc.id)) continue;
+      const write = rpc.method === 'tools/call' && isWrite(rpc.params?.name, rpc.params?.arguments ?? {});
+      const hint = write ? ' Write outcome unknown. Check history or file status before retrying.' : '';
+      fail([rpc.id], code, reason + hint);
+    }
+  }
+
+  async function forward(message, ids, answered) {
     const headers = modernHeaders(message);
     const init = {
       ...(headers ? { headers } : {}),
-      ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+      signal: AbortSignal.timeout(rpcTimeoutMs(message, timeoutMs)),
     };
-    const response = await sender.send(JSON.stringify(message), Object.keys(init).length ? init : undefined);
+    const response = await sender.send(JSON.stringify(message), init);
     if (response.status === 202 || response.status === 204) {
       await response.body?.cancel().catch(() => {});
       return;
@@ -460,9 +494,9 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
       const code = typeof payload?.code === 'string' ? ' [' + sender.redact(payload.code) + ']' : '';
       const detail = payload && typeof payload.error === 'string' ? ': ' + sender.redact(payload.error) + code : '';
       log('HTTP ' + response.status + ' from ' + url + detail);
-      return fail(ids, -32000, 'Hub returned HTTP ' + response.status + detail + hint);
+      const reason = 'Hub returned HTTP ' + response.status + detail + hint;
+      return response.status >= 500 ? interrupted(message, answered, reason) : fail(ids, -32000, reason);
     }
-    const answered = new Set();
     if (type.includes('text/event-stream')) {
       if (response.body)
         for await (const payload of readEvents(response.body, () => log('ignored a non-JSON event from the server')))
@@ -471,7 +505,7 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
       const text = await readBoundedText(response, MAX_RESPONSE_BYTES);
       if (text.trim()) emit(JSON.parse(text), answered);
     }
-    fail(ids.filter((id) => !answered.has(id)), -32000, 'Hub closed the response without answering');
+    interrupted(message, answered, 'Hub closed the response without answering');
   }
 
   /** Handle one raw stdin line. Returns a promise that settles when its response was written. */
@@ -494,14 +528,15 @@ function createBridge({ url, sender, write, log, timeoutMs }) {
     const waitFor = gate;
     const run = (async () => {
       await waitFor.catch(() => {});
+      const answered = new Set();
       try {
-        await forward(message, ids);
+        await forward(message, ids, answered);
       } catch (error) {
         const reason = error instanceof BridgeError
           ? error.message
           : 'Could not reach ' + url + ': ' + sender.redact(error?.cause?.code || error?.message || String(error));
         log(reason);
-        fail(ids, error instanceof BridgeError ? error.code : -32000, reason);
+        interrupted(message, answered, reason, error instanceof BridgeError ? error.code : -32000);
       }
     })();
     // Hold later messages until initialize or server/discover has returned, so they carry its session id.
@@ -1501,7 +1536,7 @@ async function main() {
 }
 
 /** Serve stdio until stdin closes. Returns 3 when there was no token and no request to report that to. */
-export async function runBridge({ url, source, log, timeoutMs = 0, tool = 'sc-mcp', scriptPath = fileURLToPath(import.meta.url) }) {
+export async function runBridge({ url, source, log, timeoutMs = defaultRpcTimeoutMs, tool = 'sc-mcp', scriptPath = fileURLToPath(import.meta.url) }) {
   log('Token source: ' + source.source);
   let updateChecked = false;
   const sender = createSender({

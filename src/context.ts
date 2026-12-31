@@ -41,9 +41,9 @@ import {
   type commit,
 } from './model.ts';
 import { getPlan } from './plans.ts';
-import { fileKey, gone, ttl, type Storage } from './s3.ts';
+import { fileKey, ttl, type Storage } from './s3.ts';
 import { bearer, type Ctx } from './auth.ts';
-import { verifyUpload, type VerifiedUpload, filesColumns, filesColumnsBySchema, freshness, registeredIds, registerSql, sweepExpiredPendingFiles } from './files.ts';
+import { deleteAfterCommit, verifyUpload, type VerifiedUpload, filesColumns, filesColumnsBySchema, freshness, registeredIds, registerSql, sweepExpiredPendingFiles } from './files.ts';
 import { listTrash, lockSchema, purgeExpiredTrash } from './schema-refactor.ts';
 import { describe, describeCatalog, diff, log, read, redact, write, SUMMARY_TABLES } from './engine.ts';
 import { createProjection, boundProjections, formatProjection, projectionDetailSql, revokeProjection, type ProjectionDetailRow } from './projections.ts';
@@ -97,8 +97,9 @@ type FileListRow = {
 const iso = (v: string | Date) => new Date(v).toISOString();
 const fileFields = 'id,circle_id,s3_key,filename,mime_type,size_bytes::int,status,uploaded_by,sha256';
 
-export async function listFiles(q: Store['query'], s3: Storage, c: Circle, input: z.output<typeof fileList>) {
-  if (!c.archived_at) await sweepExpiredPendingFiles(q, s3, c.id);
+export async function listFiles(db: Store, s3: Storage, c: Circle, input: z.output<typeof fileList>) {
+  const q = db.query;
+  if (!c.archived_at) await sweepExpiredPendingFiles(db, s3, c.id);
   const statuses = input.status === 'all' ? ['ready', 'pending'] : [input.status];
   const page = await q<(FileListRow | { file_id: null }) & { total: number }>(
     `WITH matching AS NOT MATERIALIZED (
@@ -457,7 +458,7 @@ export async function context(
   async function findFile(input: Extract<FileAction, { file_id: string }>) {
     const ids = input.circle ? [select(input.circle).id] : circles.map((c) => c.id);
     const [row] = await q<FileRow>(
-      `SELECT ${fileFields} FROM files WHERE id=$1 AND circle_id=ANY($2::uuid[]) AND status<>'deleted'`,
+      `SELECT ${fileFields} FROM files WHERE id=$1 AND circle_id=ANY($2::uuid[])${input.action === 'delete' ? '' : " AND status<>'deleted'"}`,
       [input.file_id, ids],
     );
     const file = found(row);
@@ -495,7 +496,7 @@ export async function context(
       const id = crypto.randomUUID();
       const { filename, mime_type, size_bytes } = input;
       const key = fileKey(c.id, id, filename);
-      await sweepExpiredPendingFiles(q, s3, c.id);
+      await sweepExpiredPendingFiles(db, s3, c.id);
       await q(
         'INSERT INTO files(id,circle_id,s3_key,filename,mime_type,size_bytes,uploaded_by) VALUES($1,$2,$3,$4,$5,$6,$7)',
         [id, c.id, key, filename, mime_type, size_bytes, actor],
@@ -512,7 +513,7 @@ export async function context(
         expires_in: ttl,
       };
     }
-    if (input.action === 'list') return listFiles(q, s3, select(input.circle), input);
+    if (input.action === 'list') return listFiles(db, s3, select(input.circle), input);
     const { c, file } = await findFile(input);
     let f = file;
     if (input.action !== 'get_download_url') {
@@ -521,10 +522,18 @@ export async function context(
         await lockSchema(q, c.id);
       await lockActiveCircle(q, c.id);
       // Serialize finalization, registration retries and deletion for this upload.
-      f = found((await q<FileRow>(
-        `SELECT ${fileFields} FROM files WHERE id=$1 AND circle_id=$2 AND status<>'deleted' FOR UPDATE`,
+      const locked = found((await q<Omit<FileRow, 'status'> & { status: FileRow['status'] | 'deleted'; finalized_at: unknown }>(
+        `SELECT ${fileFields},finalized_at FROM files WHERE id=$1 AND circle_id=$2 FOR UPDATE`,
         [f.id, c.id],
       ))[0]);
+      const { status, finalized_at, ...fields } = locked;
+      if (status === 'deleted') {
+        check(input.action === 'delete', 404, 'File not found');
+        deleteAfterCommit(db, s3, [locked], true);
+        return { ...provenance(c, actor), deleted: true, file_id: locked.id, filename: locked.filename,
+          status_was: finalized_at ? 'ready' : 'pending', cleanup_retry: true };
+      }
+      f = { ...fields, status };
     }
     const { s3_key, id, ...info } = f;
     if (input.action === 'delete') {
@@ -541,10 +550,9 @@ export async function context(
           }, label, irreversibleGuard);
         }
       }
-      await q('DELETE FROM files WHERE id=$1 AND circle_id=$2', [id, c.id]);
+      await q("UPDATE files SET status='deleted' WHERE id=$1 AND circle_id=$2", [id, c.id]);
       const registered = input.unregister ? null : await registeredIds(q, c.schema_name, [id]);
-      const status = await s3.delete(s3_key);
-      check(gone(status), 502, 'Storage delete failed (HTTP ' + status + ')');
+      deleteAfterCommit(db, s3, [f], true);
       if (removal) await committed(c, removal);
       return {
         ...provenance(c, actor),

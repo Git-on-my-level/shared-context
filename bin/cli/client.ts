@@ -1,5 +1,5 @@
 // MCP client for the ctx CLI, on top of the token and transport code in ../sc-mcp.mjs.
-import { createSender, MAX_ERROR_BYTES, MAX_RESPONSE_BYTES, readBoundedText, readEvents, VERSION } from '../sc-mcp.mjs';
+import { isWrite, createSender, MAX_ERROR_BYTES, MAX_RESPONSE_BYTES, readBoundedText, readEvents, VERSION } from '../sc-mcp.mjs';
 
 type Json = Record<string, unknown>;
 export type TokenSource = { value?: string; file?: string; source: string };
@@ -32,19 +32,22 @@ export type Transport = {
   fetch: typeof fetch;
 };
 
-const readActions: Record<string, Set<string>> = {
-  history: new Set(['log', 'diff', 'blame', 'trash']),
-  files: new Set(['list', 'get_download_url']),
-  proposals: new Set(['list']),
-  projections: new Set(['list']),
-  webhooks: new Set(['list']),
-};
-const readTools = new Set(['discover', 'query', 'search', 'changes']);
-/** Whether a call can change hub state. Unknown tools count as writes. */
-export const isWrite = (tool: string, args: Json) =>
-  !readTools.has(tool) &&
-  !(tool === 'commit' && args.dry_run === true) &&
-  !(Object.hasOwn(readActions, tool) && readActions[tool].has(String(args.action)));
+export { isWrite };
+
+function serialize(method: string, id: number | undefined, params?: Json) {
+  const body = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+  if (Buffer.byteLength(body) > 1_048_576)
+    throw new McpError('Request exceeds 1 MiB including JSON encoding. Split the batch or upload large data as a file.', { rpc: -32602 });
+  return body;
+}
+
+export function preflight(name: string, args: Json, checkBody = true) {
+  const length = (sql: unknown) => typeof sql === 'string' ? sql.length : 0;
+  const batch = Array.isArray(args.statements) ? args.statements.reduce((n, item) => n + length(item?.sql), 0) : 0;
+  if (Math.max(length(args.sql), length(args.seed_sql), length(args.select_sql), batch) > 250_000)
+    throw new McpError('SQL exceeds 250,000 characters. Shorten the SQL or split the batch.', { rpc: -32602 });
+  if (checkBody) serialize('tools/call', 1, { name, arguments: args });
+}
 
 const unsentCodes = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
 
@@ -69,7 +72,7 @@ export function createClient({ url, source, fetchImpl = fetch, timeoutMs = 60_00
   async function rpc(method: string, params?: Json, notification = false) {
     const requestId = notification ? undefined : ++id;
     try {
-      const response: Response = await sender.send(JSON.stringify({ jsonrpc: '2.0', id: requestId, method, params }), {
+      const response: Response = await sender.send(serialize(method, requestId, params), {
         redirect: 'error',
         signal: AbortSignal.timeout(timeoutMs),
         headers: { 'MCP-Protocol-Version': protocol },
@@ -111,6 +114,7 @@ export function createClient({ url, source, fetchImpl = fetch, timeoutMs = 60_00
     redact: sender.redactPayload,
     redactExact: sender.redactExact,
     async call<T>(name: string, args: Json) {
+      preflight(name, args, !initialized);
       await (initialized ??= initialize().catch((error) => { initialized = undefined; throw error; }));
       const write = isWrite(name, args);
       let reply;
@@ -133,6 +137,8 @@ export function createClient({ url, source, fetchImpl = fetch, timeoutMs = 60_00
           : typeof value === 'string' && value
             ? sender.redactPayload(value)
             : 'MCP tool failed';
+        // The hub committed the deletion and any unregister audit before contacting S3.
+        if (details.code === 'storage_delete_pending') wrote = true;
         throw new McpError(sender.redactPayload(message), details);
       }
       wrote ||= write;

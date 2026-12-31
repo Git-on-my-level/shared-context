@@ -7,11 +7,12 @@ import { compactExpiredHistory } from './compaction.ts';
 import { postgres, type SqlTags } from './postgres.ts';
 
 const connect = (env: Env, tags?: SqlTags) => postgres(() => {
-  if (env.DB_PROVIDER !== 'planetscale') return new NeonClient({ connectionString: env.DATABASE_URL });
+  if (env.DB_PROVIDER !== 'planetscale') return new NeonClient({ connectionString: env.DATABASE_URL, connectionTimeoutMillis: 5_000 });
   const url = env.HYPERDRIVE?.connectionString;
   if (!url) throw new Error('DB_PROVIDER=planetscale requires the HYPERDRIVE binding');
   return new Client({
     connectionString: sanitizePgConnectionString(url),
+    connectionTimeoutMillis: 5_000,
     application_name: 'shared-context-worker',
   });
 }, { simpleQuery: true, tags });

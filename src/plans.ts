@@ -52,7 +52,7 @@ export function getPlan(id: string) {
 export type RateLimit = { rpm: number; burst: number };
 export const rateLimits: Record<PlanId, RateLimit> = {
   free: { rpm: 60, burst: 20 },
-  pro: { rpm: 600, burst: 100 },
-  scale: { rpm: 12_000, burst: 2_000 },
-  swarm: { rpm: 60_000, burst: 10_000 },
+  pro: { rpm: 300, burst: 30 },
+  scale: { rpm: 1_200, burst: 60 },
+  swarm: { rpm: 3_000, burst: 120 },
 };

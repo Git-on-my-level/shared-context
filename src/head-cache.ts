@@ -343,6 +343,18 @@ export function cacheTransactions(db: Database, ns?: HeadCacheNamespace, rateEna
       if (rateEnabled) changes.issued = [];
       const result = await db.transaction(async store => {
         const q = store.query;
+        // Publish committed heads even if subsequent object cleanup fails.
+        store.afterCommit(async () => {
+          await publish(ns, changes);
+          // New credentials join the same workspace bucket from their first call.
+          if (changes.issued) {
+            for (const { hash, routes } of changes.issued) {
+              if (!routes?.length) continue;
+              try { await authCache(ns, hash).setRateRoutes(routes); }
+              catch { console.warn('Rate limit routing unavailable'); }
+            }
+          }
+        });
         pending.set(q, changes);
         try {
           const value = await fn(store);
@@ -369,15 +381,6 @@ export function cacheTransactions(db: Database, ns?: HeadCacheNamespace, rateEna
           pending.delete(q);
         }
       }, readOnly);
-      await publish(ns, changes);
-      // New credentials join the same workspace bucket from their first call.
-      if (changes.issued) {
-        for (const { hash, routes } of changes.issued) {
-          if (!routes?.length) continue;
-          try { await authCache(ns, hash).setRateRoutes(routes); }
-          catch { console.warn('Rate limit routing unavailable'); }
-        }
-      }
       return result;
     },
   };

@@ -728,7 +728,7 @@ test('Pass 7 hardening: bounds, prototype safety, unread stream cancel, timeout-
   assert.deepEqual(cancelledPaths, ['/ctx.mjs', '/landing.html', '/workspace/team']);
 
   // 5. Real Postgres (PGlite): timeouts before lockSchema, revokeProjection TOCTOU re-check,
-  // legacy proposal secret guard, S3 delete failure rollback, __sc_trash_ exclusion in filesColumns,
+  // legacy proposal secret guard, S3 cleanup failure, __sc_trash_ exclusion in filesColumns,
   // SKIP LOCKED in pending sweep, mcp-event subscribe lock ordering, webhook outcome sort order,
   // __proto__ export safety, prototype-named column search safety, and 32 KiB human query cap.
   const { pg, database } = await openPglite();
@@ -813,7 +813,7 @@ test('Pass 7 hardening: bounds, prototype safety, unread stream cancel, timeout-
     const listSweep = await trace(() => p.run('files', { action: 'list', status: 'all' }));
     assert.ok(listSweep.calls.some((c) => c.sql.includes('FOR UPDATE SKIP LOCKED')));
 
-    // files delete with unregister: true must not record usage/outbox when S3 delete returns 500.
+    // files delete with unregister: true keeps the committed audit and usage when S3 cleanup returns 500.
     const up = await p.run('files', { action: 'request_upload', filename: 'fail.txt', mime_type: 'text/plain', size_bytes: 5 });
     await p.commit(`INSERT INTO files(file_id,title) VALUES ('${up.file_id}','fail.txt')`, 'Register');
     const failOutbox: unknown[] = [];
@@ -829,7 +829,7 @@ test('Pass 7 hardening: bounds, prototype safety, unread stream cancel, timeout-
       /Storage delete failed/,
     );
     assert.equal(failOutbox.length, 0);
-    assert.equal(failUsage.commits, undefined);
+    assert.equal(failUsage.commits, 1);
 
     // subscribe() acquires circle_archive BEFORE mcp_events advisory lock.
     const subTrace = await trace(async () => {

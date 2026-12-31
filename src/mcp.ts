@@ -256,6 +256,7 @@ export function mcp(app: Hono<Bindings>) {
     const version = c.req.header('MCP-Protocol-Version');
     check(!version || version === modernVersion || versions.includes(version) || c.req.header('Mcp-Method'), 400, 'Unsupported MCP version');
     check(isJsonContentType(c.req.header('content-type')), 415, 'JSON required');
+    const outbox: CommitEvent[] = [];
     let principal: Awaited<ReturnType<typeof bearer>> | undefined;
     let request: z.infer<typeof rpc> | undefined;
     let modern = version === modernVersion;
@@ -290,7 +291,6 @@ export function mcp(app: Hono<Bindings>) {
         typeof args === 'object' && args !== null && 'action' in args && args.action === 'create';
       const lockToken = makeWebhook || request?.method === 'events/subscribe' ||
         (request?.method === 'tools/call' && name === 'admin' && !readOnly);
-      const outbox: CommitEvent[] = [];
       const refreshCircles: string[]=[];
       // The draft and final webhook profiles have different delivery IDs and error codes.
       // For native callbacks, an explicit final extension capability selects final. A modern
@@ -451,6 +451,10 @@ export function mcp(app: Hono<Bindings>) {
     } catch (e) {
       const id = request?.id ?? null;
       if (e instanceof CommitPreview) return c.json(wire(fitPreview(id, e.result)));
+      if (e instanceof Problem && e.details.code === 'storage_delete_pending') {
+        await scheduleUsage(c, principal);
+        scheduleWebhooks(c, outbox);
+      }
       if (e instanceof Problem && e.status === 401) throw e;
       if (e instanceof z.ZodError)
         return c.json(
