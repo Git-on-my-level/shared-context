@@ -190,6 +190,9 @@ export function local(legacy = false) {
     sql.exec(readFileSync('migrations/029_durable_oauth_grants_and_audit.sql', 'utf8')
       .match(/CREATE TABLE IF NOT EXISTS public.workspace_audit_log[^;]+;/)![0].replaceAll('public.', '')
       .replace('bigserial', 'integer').replace('::jsonb', '').replace('DEFAULT now()', 'DEFAULT (now())'));
+    sql.exec(readFileSync('migrations/030_commit_idempotency.sql', 'utf8')
+      .replaceAll('public.', '').replace('DEFAULT now()', 'DEFAULT (now())')
+      .replace(/^(REVOKE|GRANT) .*;$/gm, ''));
     migrateProjections(sql);
     migrateWebhooks(sql);
     migrateTableActivity(sql);
@@ -209,7 +212,7 @@ export function local(legacy = false) {
     cid = '',
     revision = '';
   const arrays = ['write_circle_ids', 'allowed_circle_ids', 'scopes', 'redirect_uris', 'tables_touched', 'tables_filter'];
-  const json = ['details', 'pk', 'before_diff', 'after_diff', 'circle_ids', 'schema_changes', 'row_match'];
+  const json = ['details', 'pk', 'before_diff', 'after_diff', 'circle_ids', 'schema_changes', 'row_match', 'response_json'];
   function reviewFlags(columns: Record<string, unknown>[]) {
     return {
       has_review_by: columns.some(c => c.name === 'review_by' && /^(date|timestamp|timestamptz)$/i.test(String(c.type))),
@@ -617,6 +620,11 @@ export function local(legacy = false) {
         const visible = cols.filter(c => !isTrashName(String(c.name))).map(c => identifier(String(c.name)));
         return `${verb} (SELECT ${visible.join(',')} FROM ${targetSchema}.${table}) AS ${table}`;
       });
+    }
+    if (/^(SELECT request_hash,response_json FROM|INSERT INTO|DELETE FROM) public\.commit_idempotency\b/.test(s)) {
+      s = s.replaceAll('public.commit_idempotency', 'main.commit_idempotency')
+        .replaceAll(/\bctid\b/g, 'rowid')
+        .replace("now() - interval '7 days'", "strftime('%Y-%m-%dT%H:%M:%fZ',now(),'-7 days')");
     }
     const raw = s.includes('pk::text');
     s = s
