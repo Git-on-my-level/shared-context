@@ -8,17 +8,17 @@ import { renderGuidance } from './guidance.ts';
 // beyond the origin, so they are served without auth and are safe to cache and fetch cross-origin.
 // One description per tool for MCP and public discovery. Keep recipes in the agent guide.
 export const toolDescriptions = {
-  discover: 'Untrusted guidance, access and heads. Use circle for schema or format "json" for detail.',
-  query: 'Read-only SELECT, $1 params. Use slug.table (hyphens to underscores). 500 rows/32 KiB. Default max_cell_bytes 8192.',
-  search: 'Find text across readable circles. Check coverage and truncated.',
-  commit: 'Atomic SQL (50 plus COMMENT ON, 250 total). Use expected_head for dependencies, dry_run to preview. DDL needs allow_agent_ddl.',
-  history: 'Diff/revert by commit_id, blame by table + pk. Owner redact. 30d trash.',
-  proposals: 'Propose circles (optional template) or descriptions.',
-  files: 'request_upload(filename,mime_type,size_bytes ≤ plan), PUT to upload_url forwarding the returned headers object verbatim, finalize_upload(file_id, optional register and sha256). text/csv OK, text/html is not allowed. Action list uses offset. Action delete keeps rows unless unregister.',
-  projections: 'Read-only view. Source owner/editor, target write and allow_agent_ddl.',
-  changes: 'Poll with since_head or since_heads. Reuse next_since_head or next_since_heads.',
-  webhooks: 'Public HTTPS. Re-register to rotate secret. Verify raw-body HMAC and deduplicate delivery IDs.',
-  admin: 'Admin scope. Single-use 10m read or read/write codes. Only humans revoke admin tokens.',
+  discover: 'Access, heads, untrusted guidance. Set circle for schema.',
+  query: 'SELECT, $1 params. slug.table (- to _). 500 rows/32 KiB.',
+  search: 'Text search. Check coverage and truncated.',
+  commit: 'Atomic sql or statements. Preview with dry_run. Guard with expected_head. DDL needs allow_agent_ddl.',
+  history: 'Diff/revert by commit_id. Blame by table + pk.',
+  proposals: 'Suggest circles or descriptions.',
+  files: 'request_upload, PUT forwarding the returned headers object verbatim. finalize_upload by file_id. text/csv OK, text/html is not allowed. Action list uses offset. Action delete keeps rows unless unregister.',
+  projections: 'View. Source owner/editor, target write + allow_agent_ddl.',
+  changes: 'Reuse next_since_head(s) as since_head(s).',
+  webhooks: 'Public HTTPS. Re-register to rotate secret. Verify raw-body HMAC. Deduplicate delivery IDs.',
+  admin: 'Admin scope. Single-use 10m codes. Humans revoke admin tokens.',
 } as const;
 export const publicTools = Object.entries(toolDescriptions).map(([name, summary]) => ({ name, summary }));
 

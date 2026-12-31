@@ -2,7 +2,7 @@ import { audit } from './audit.ts';
 import * as z from 'zod';
 import { LIST_BYTES, takeWithin } from './bounds.ts';
 import { provisionCircle } from './circles.ts';
-import { canWriteCircle, check, circleInput, circleKey, found, lockActiveCircle, reaches, resolveCircle, slug, type Circle, type Principal, type Store } from './model.ts';
+import { canWriteCircle, check, circleInput, circleSelector, found, lockActiveCircle, reaches, resolveCircle, slug, type Circle, type Principal, type Store } from './model.ts';
 import { assertNoSecrets } from './secret-guard.ts';
 import { guardCommit, hasParameters } from './sql-guard.ts';
 import { templateName, templateSeed, templates } from './templates.ts';
@@ -18,7 +18,7 @@ const fields = {
 export const proposalInput = z.strictObject({
   action: z.enum(['propose_circle', 'propose_description', 'list']),
   workspace: slug.optional(),
-  circle: circleKey.optional(),
+  ...circleSelector,
   name: circleInput.shape.name.optional(),
   description: z.string().max(4000).optional(),
   template: templateName.optional(),
