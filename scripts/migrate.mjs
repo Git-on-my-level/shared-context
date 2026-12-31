@@ -9,6 +9,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   buildLegacyProbeSql,
+  configuredProvider,
   DEFAULT_NEON_DATABASE_NAME,
   DEFAULT_NEON_PROJECT_NAME,
   ENSURE_SCHEMA_MIGRATIONS_SQL,
@@ -116,7 +117,7 @@ function usage() {
     '  --statement-timeout=<dur>  Postgres statement_timeout per migration (default: 60s)',
     '  --project-id=<id>     Neon project ID (auto-resolved from project "shared-context" via neonctl)',
     '  --database-name=<db>  Neon database name when resolving via neonctl (default: shared_context)',
-    '  --provider=<name>     neon or planetscale (default DB_PROVIDER, then detect from URL)',
+    '  --provider=<name>     neon or planetscale (default DB_PROVIDER, URL, or wrangler.toml [vars])',
     '  --pscale-org=<org>    Defaults to PLANETSCALE_ORG or david-scalingforever',
     '  --pscale-db=<db>      Defaults to PLANETSCALE_DB or shared-context',
     '  --pscale-branch=<br>  Defaults to PLANETSCALE_BRANCH or main',
@@ -445,12 +446,20 @@ function planetScaleAdminUrl() {
   }
 }
 
+export function defaultMigrateProvider(
+  { provider, url, projectId },
+  toml = readFileSync(new URL('../wrangler.toml', import.meta.url), 'utf8'),
+) {
+  return provider ?? (url || projectId ? undefined : configuredProvider(toml));
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
     console.log(usage());
     return;
   }
+  args.provider = defaultMigrateProvider(args);
   if (args.provider === 'planetscale' && !args.url) args.url = planetScaleAdminUrl();
   const provider = migrationProvider(args.url, args.provider);
   const target = resolveDirectDatabaseTarget({

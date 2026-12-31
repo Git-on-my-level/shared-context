@@ -4,20 +4,9 @@
 // and verifies the live /api/health endpoint reports the newly uploaded Worker version ID.
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { REPO_ROOT } from './lib/migrations.mjs';
+import { configuredProvider, REPO_ROOT } from './lib/migrations.mjs';
 
 const DEFAULT_ORIGIN = 'https://ctx.scalingforever.com';
-
-function configuredProvider(toml) {
-  let vars = false;
-  for (const line of toml.split(/\r?\n/)) {
-    if (/^\s*\[/.test(line)) vars = /^\s*\[\s*vars\s*\]\s*(?:#.*)?$/.test(line);
-    if (vars) {
-      const match = /^\s*DB_PROVIDER\s*=\s*(["'])(neon|planetscale)\1\s*(?:#.*)?$/.exec(line);
-      if (match) return match[2];
-    }
-  }
-}
 
 export function parseArgs(argv, toml = readFileSync(new URL('../wrangler.toml', import.meta.url), 'utf8')) {
   const args = {

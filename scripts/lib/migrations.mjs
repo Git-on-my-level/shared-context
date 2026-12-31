@@ -370,6 +370,17 @@ export function findNeonProjectId(projectsJson, projectName = DEFAULT_NEON_PROJE
   );
 }
 
+export function configuredProvider(toml) {
+  let vars = false;
+  for (const line of toml.split(/\r?\n/)) {
+    if (/^\s*\[/.test(line)) vars = /^\s*\[\s*vars\s*\]\s*(?:#.*)?$/.test(line);
+    if (vars) {
+      const match = /^\s*DB_PROVIDER\s*=\s*(["'])(neon|planetscale)\1\s*(?:#.*)?$/.exec(line);
+      if (match) return match[2];
+    }
+  }
+}
+
 export function migrationProvider(url, requested) {
   if (requested !== undefined && !['neon', 'planetscale'].includes(requested))
     throw new Error('Expected --provider=neon|planetscale');
