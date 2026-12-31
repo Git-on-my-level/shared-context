@@ -4,6 +4,9 @@
 //   npm run migrate -- status [--check] [--json] [--include-deferred]
 //   npm run migrate -- apply [--dry-run] [--json] [--include-deferred] [--no-backup] [--backup-days=14]
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import {
   buildLegacyProbeSql,
   DEFAULT_NEON_DATABASE_NAME,
@@ -69,8 +72,10 @@ function parseArgs(argv) {
       if (!value || value.startsWith('-')) throw new Error('Missing PlanetScale ' + key);
       args.pscale[key] = value;
     }
-    else if (arg.startsWith('--url=')) args.url = arg.slice('--url='.length);
-    else if (arg === '--url') args.url = argv[++i] ?? '';
+    else if (arg.startsWith('--url=') || arg === '--url') {
+      args.url = arg === '--url' ? argv[++i] : arg.slice('--url='.length);
+      if (!args.url || args.url.startsWith('-')) throw new Error('Missing --url value');
+    }
     else if (arg.startsWith('-')) throw new Error(`Unknown flag: ${arg}`);
     else positional.push(arg);
   }
@@ -115,7 +120,7 @@ function usage() {
     '  --pscale-org=<org>    Defaults to PLANETSCALE_ORG or david-scalingforever',
     '  --pscale-db=<db>      Defaults to PLANETSCALE_DB or shared-context',
     '  --pscale-branch=<br>  Defaults to PLANETSCALE_BRANCH or main',
-    '  --url=<connstr>       Direct Postgres URL (defaults to DATABASE_URL_UNPOOLED, required for PlanetScale)',
+    '  --url=<connstr>       Direct Postgres URL (defaults to DATABASE_URL_UNPOOLED, then local provider credentials)',
     '  --json                Emit compact JSON output',
   ].join('\n');
 }
@@ -130,7 +135,12 @@ function runPsql(url, sql, { tuples = false } = {}) {
   });
   if (res.error) throw new Error(`Failed to run psql: ${res.error.message}`);
   if (res.status !== 0) {
-    throw new Error((res.stderr || res.stdout || `psql exited with status ${res.status}`).trim());
+    let detail = (res.stderr || res.stdout || `psql exited with status ${res.status}`).trim();
+    const password = new URL(url).password;
+    for (const secret of [url, password, decodeURIComponent(password)]) {
+      if (secret) detail = detail.replaceAll(secret, '[redacted]');
+    }
+    throw new Error(detail);
   }
   return res.stdout;
 }
@@ -414,12 +424,34 @@ export function validateDirectUrl(url) {
   }
 }
 
+function planetScaleAdminUrl() {
+  const file = process.env.PLANETSCALE_ADMIN_CREDS_FILE || join(homedir(), '.config/shared-context/pscale-migrate-admin.json');
+  let raw;
+  try {
+    raw = readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return '';
+    throw new Error('Cannot read PlanetScale migration credentials');
+  }
+  try {
+    const { database_url } = JSON.parse(raw);
+    const url = new URL(database_url);
+    if (!['postgres:', 'postgresql:'].includes(url.protocol) || !url.hostname) throw new Error();
+    if (url.pathname === '/postgres') url.pathname = '/' + (process.env.PLANETSCALE_DATABASE_NAME || 'shared_context');
+    return url.href;
+  } catch {
+    // JSON parse errors can include fragments of the input.
+    throw new Error('Invalid PlanetScale migration credentials: expected a direct Postgres database_url');
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
     console.log(usage());
     return;
   }
+  if (args.provider === 'planetscale' && !args.url) args.url = planetScaleAdminUrl();
   const provider = migrationProvider(args.url, args.provider);
   const target = resolveDirectDatabaseTarget({
     url: args.url,

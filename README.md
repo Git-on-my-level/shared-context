@@ -34,7 +34,9 @@ Run migrations as a database owner with role creation and event trigger privileg
 GRANT shared_context_app TO worker_runtime WITH INHERIT TRUE, SET TRUE;
 ```
 
-For PlanetScale PG18, export the direct migration URL as `DATABASE_URL_UNPOOLED` and set `DB_PROVIDER=planetscale` locally. Confirm `PLANETSCALE_ORG`, `PLANETSCALE_DB` and `PLANETSCALE_BRANCH` match that URL (defaults `david-scalingforever`, `shared-context`, `main`). `npm run migrate -- apply --provider=planetscale` waits for a completed `pscale` backup before connecting, even on a no-op apply. The default two-day retention stays in effect. Use `status` or `apply --dry-run` for read-only planning.
+Set `DB_PROVIDER=planetscale` locally for `npm run migrate`. The deploy migration check takes its provider from `wrangler.toml`. Both use the direct URL from `--url` (migrate only), then `DATABASE_URL_UNPOOLED`, then the `database_url` field in `~/.config/shared-context/pscale-migrate-admin.json` (override with `PLANETSCALE_ADMIN_CREDS_FILE`). Keep this admin file private (mode 0600). Only file URLs ending in the default database path `/postgres` switch to `shared_context` or `PLANETSCALE_DATABASE_NAME`. Connection parameters are preserved.
+
+Confirm `PLANETSCALE_ORG`, `PLANETSCALE_DB` and `PLANETSCALE_BRANCH` match that URL (defaults `david-scalingforever`, `shared-context`, `main`). `npm run migrate -- apply --provider=planetscale` checks for pending work and waits for a completed `pscale` backup before writing. The default two-day retention stays in effect. Use `status` or `apply --dry-run` for read-only planning.
 
 On Workers Paid, configure Hyperdrive externally with the runtime login, TLS to the direct origin on port 5432, `caching.disabled = true` and `origin_connection_limit = 10`. Add this binding to `wrangler.toml` once the real resource exists.
 

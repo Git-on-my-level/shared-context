@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { PGlite } from '@electric-sql/pglite';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   applyMigrationsWithClient,
@@ -199,9 +199,9 @@ test('real Postgres: legacy pre-tracker database bootstraps schema_migrations vi
     );
     assert.equal(before.rows[0].exists, false);
 
-    // Bootstrapping detects all 17 legacy migrations and applies 019–026 with 015 still deferred.
+    // Bootstrapping detects all 17 legacy migrations and applies 019–027 with 015 still deferred.
     const result = await applyMigrationsWithClient(pg);
-    assert.deepEqual(result.applied, ['019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql', '022_authorship_hardening.sql', '023_billing_tiers_and_history_storage.sql', '024_runtime_role_separation.sql', '025_protect_trigger_and_irreversible.sql', '026_webhook_row_match_and_compaction.sql']);
+    assert.deepEqual(result.applied, ['019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql', '022_authorship_hardening.sql', '023_billing_tiers_and_history_storage.sql', '024_runtime_role_separation.sql', '025_protect_trigger_and_irreversible.sql', '026_webhook_row_match_and_compaction.sql', '027_compaction_circle_index.sql']);
     assert.deepEqual(result.skippedDeferred, ['015_mcp_events.sql']);
     assert.equal(result.totalTracked, all.length - 1);
 
@@ -414,6 +414,54 @@ test('migration targets and pg connection strings preserve provider and TLS inte
   assert.equal(sanitizePgConnectionString(url), url.replace('&sslrootcert=system', ''));
   const file = url.replace('system', '%2Ftmp%2Fca.pem');
   assert.equal(sanitizePgConnectionString(file), file);
+});
+
+test('PlanetScale migration status uses local credentials only after CLI and environment URLs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'migration-creds-'));
+  try {
+    const file = join(dir, 'admin.json');
+    const base = 'postgresql://admin:fixture%40password@db.psdb.cloud/';
+    const query = '?sslmode=verify-full&sslrootcert=system&options=a%2Bb';
+    writeFileSync(join(dir, 'psql'), `#!${process.execPath}
+      if (process.argv[3] !== process.env.EXPECTED) process.exit(2);
+      if (process.env.FAIL) {
+        console.error(process.argv[3], 'fixture@password');
+        process.exit(1);
+      }
+      console.log('false\\tfalse');
+    `, { mode: 0o700 });
+    function status(expected: string, env = {}, args: string[] = [], error = '') {
+      const run = spawnSync(process.execPath, ['scripts/migrate.mjs', 'status', '--json', ...args], {
+        encoding: 'utf8', env: { PATH: dir, HOME: dir, DB_PROVIDER: 'planetscale',
+          PLANETSCALE_ADMIN_CREDS_FILE: file, EXPECTED: expected, ...env },
+      });
+      assert.doesNotMatch(run.stdout + run.stderr, /fixture|postgresql:\/\//);
+      assert.equal(run.status, error ? 1 : 0, run.stderr);
+      if (error) assert.equal(run.stderr.trim(), error);
+      else assert.equal(JSON.parse(run.stdout).ok, true);
+    }
+    status('', {}, [], 'PlanetScale requires a direct --url or DATABASE_URL_UNPOOLED');
+    writeFileSync(file, JSON.stringify({ database_url: base + 'postgres' + query }));
+    const config = join(dir, '.config/shared-context');
+    mkdirSync(config, { recursive: true });
+    writeFileSync(join(config, 'pscale-migrate-admin.json'), JSON.stringify({ database_url: base + 'default' }));
+    status(base + 'default', { PLANETSCALE_ADMIN_CREDS_FILE: '', DB_PROVIDER: '' }, ['--provider=planetscale']);
+    status(base + 'shared_context' + query);
+    status(base + 'shared_context' + query, { FAIL: '1' }, [], '[redacted] [redacted]');
+    status('', {}, ['--url='], 'Missing --url value');
+    status(base + 'custom' + query, { PLANETSCALE_DATABASE_NAME: 'custom' });
+    writeFileSync(file, JSON.stringify({ database_url: base + 'existing' + query }));
+    status(base + 'existing' + query, { PLANETSCALE_DATABASE_NAME: 'custom' });
+    writeFileSync(file, 'fixture-password is not JSON');
+    status('', {}, [], 'Invalid PlanetScale migration credentials: expected a direct Postgres database_url');
+    const env = { DATABASE_URL_UNPOOLED: base + 'postgres' };
+    status(base + 'postgres', env);
+    status(base + 'cli', env, ['--url', base + 'cli']);
+    writeFileSync(file, JSON.stringify({ database_url: 'postgres://db-pooler.psdb.cloud/postgres' }));
+    status('', {}, [], 'Refusing pooled Neon URL (-pooler.): migrations require the direct unpooled connection string');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('PlanetScale apply probes before backup and waits for completion before writes', async () => {

@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { bearer, type Bindings } from './auth.ts';
 import { bytes } from './crypto.ts';
 import { containsNul, nulInput, isJsonContentType } from './http.ts';
-import { context, fitSummary, type Hub } from './context.ts';
+import { context, fitSummary, prepareUpload, type Hub } from './context.ts';
 import { discoverIndex } from './discover-index.ts';
 import { reaches as reachesForEvent, Problem, check, validationIssues, adminInput, discover, query, commit, history, fileAction, projectionAction, changesInput, webhookAction, webhookInput } from './model.ts';
 import { scheduleWebhooks, type CommitEvent } from './webhooks.ts';
@@ -359,6 +359,8 @@ export function mcp(app: Hono<Bindings>) {
         }
       };
       const hit = stateless && await cachedStateless(c, clientInfo);
+      const verifiedUpload = request?.method === 'tools/call' && name === 'files' && action === 'finalize_upload' &&
+        prelude() === undefined && !containsNul(args) ? await prepareUpload(c, args, clientInfo) : undefined;
       const response = hit ? prelude() : await withViewRepair(c.var.db, async (db) => {
         outbox.length = 0;
         refreshCircles.length = 0;
@@ -416,7 +418,7 @@ export function mcp(app: Hono<Bindings>) {
               headReader: polling ? databaseHead(c, db.query) : undefined,
               irreversibleGuard: c.env.IRREVERSIBLE_COMMIT_GUARD,
               sessionSecret: c.env.SESSION_SECRET,
-              outbox, eventDelivery: !!c.var.eventTransport,
+              verifiedUpload, outbox, eventDelivery: !!c.var.eventTransport,
               origin: originOf(c.env, c.req.url),
             });
             return t.call(id, hub, params.arguments ?? {});

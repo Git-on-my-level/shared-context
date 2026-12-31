@@ -24,6 +24,7 @@ import {
   agentLabel,
   reaches,
   type FileRow,
+  fileAction,
   type FileAction,
   type fileList,
   type ProjectionAction,
@@ -35,8 +36,9 @@ import {
   type commit,
 } from './model.ts';
 import { getPlan } from './plans.ts';
-import { fileKey, gone, HASH_MAX_BYTES, ttl, type Storage } from './s3.ts';
-import { filesColumns, filesColumnsBySchema, freshness, registeredIds, registerSql, sweepExpiredPendingFiles } from './files.ts';
+import { fileKey, gone, ttl, type Storage } from './s3.ts';
+import { bearer, type Ctx } from './auth.ts';
+import { verifyUpload, type VerifiedUpload, filesColumns, filesColumnsBySchema, freshness, registeredIds, registerSql, sweepExpiredPendingFiles } from './files.ts';
 import { listTrash, lockSchema, purgeExpiredTrash } from './schema-refactor.ts';
 import { describe, describeCatalog, diff, log, read, write, SUMMARY_TABLES } from './engine.ts';
 import { createProjection, boundProjections, formatProjection, projectionDetailSql, revokeProjection, type ProjectionDetailRow } from './projections.ts';
@@ -117,6 +119,7 @@ export async function listFiles(q: Store['query'], s3: Storage, c: Circle, input
 
 // outbox collects committed changes; the caller delivers webhooks only after the transaction commits.
 type HubOptions = {
+  verifiedUpload?: VerifiedUpload;
   irreversibleGuard?: IrreversibleCommitGuard;
   onMemberships?: (circles: Circle[]) => Promise<void>;
   headReader?: import('./webhooks.ts').HeadReader;
@@ -322,13 +325,26 @@ export async function discoverCircles(
   return { ...pageResponse, ...(truncated ? { truncated: true, ...(hint ? { hint } : {}) } : {}) };
 }
 
+// Leave invalid inputs to the authenticated route so its normal validation errors take precedence.
+export async function prepareUpload(c: Ctx, raw: unknown, clientInfo?: unknown) {
+  const parsed = fileAction.safeParse(raw);
+  if (!parsed.success || parsed.data.action !== 'finalize_upload') return;
+  const input = parsed.data;
+  const file = await c.var.db.transaction(async db => {
+    const p = await bearer(c, db, clientInfo);
+    const hub = await context(db, p, c.var.s3, {}, c.req.header('x-agent-label'));
+    return hub.pendingUpload(input);
+  }, true);
+  if (file) return verifyUpload(c.var.s3, file, input.sha256);
+}
+
 export async function context(
   db: Store,
   p: Principal,
   s3: Storage,
   usage: Activity,
   labelHeader?: string | null,
-  { irreversibleGuard, sessionSecret = '', outbox = [], eventDelivery = false, origin = '', onMemberships, headReader }: HubOptions = {},
+  { verifiedUpload, irreversibleGuard, sessionSecret = '', outbox = [], eventDelivery = false, origin = '', onMemberships, headReader }: HubOptions = {},
 ) {
   const q = db.query;
   const { agent } = p;
@@ -416,6 +432,37 @@ export async function context(
         { code: 'file_too_large' });
   }
 
+  async function findFile(input: Extract<FileAction, { file_id: string }>) {
+    const ids = input.circle ? [select(input.circle).id] : circles.map((c) => c.id);
+    const [row] = await q<FileRow>(
+      `SELECT ${fileFields} FROM files WHERE id=$1 AND circle_id=ANY($2::uuid[]) AND status<>'deleted'`,
+      [input.file_id, ids],
+    );
+    const file = found(row);
+    return { c: select(file.circle_id, input.action !== 'get_download_url'), file };
+  }
+
+  type Finalize = Extract<FileAction, { action: 'finalize_upload' }>;
+  function finalizeControls(input: Finalize, f: FileRow) {
+    check(f.uploaded_by === actor, 403, 'Only the uploader can finalize');
+    const controls = {
+      expected_head: input.expected_head,
+      agent_label: attribution(input.agent_label ?? (input.register ? labelHeader : undefined)),
+    };
+    // Registration copies the stored filename into the row title and commit message.
+    if (input.register) assertNoSecrets(input.register, f.filename);
+    return controls;
+  }
+
+  async function pendingUpload(input: Finalize) {
+    const { c, file } = await findFile(input);
+    finalizeControls(input, file);
+    if (file.status === 'ready' && input.register) return;
+    check(file.status === 'pending', 409, 'Already finalized');
+    await checkUploadSize(c, file.size_bytes);
+    return file;
+  }
+
   async function files(input: FileAction) {
     if (input.action === 'request_upload') {
       const c = select(input.circle, true);
@@ -443,16 +490,8 @@ export async function context(
       };
     }
     if (input.action === 'list') return listFiles(q, s3, select(input.circle), input);
-    const ids = input.circle ? [select(input.circle).id] : circles.map((c) => c.id);
-    let f = found(
-      (
-        await q<FileRow>(
-          `SELECT ${fileFields} FROM files WHERE id=$1 AND circle_id=ANY($2::uuid[]) AND status<>'deleted'`,
-          [input.file_id, ids],
-        )
-      )[0],
-    );
-    const c = select(f.circle_id, input.action !== 'get_download_url');
+    const { c, file } = await findFile(input);
+    let f = file;
     if (input.action !== 'get_download_url') {
       // Canonical lock order across the hub: lockSchema -> lockActiveCircle -> row locks.
       if ((input.action === 'delete' && input.unregister) || (input.action === 'finalize_upload' && input.register))
@@ -504,13 +543,7 @@ export async function context(
       check(f.status === 'ready', 409, 'File is not ready');
       return { ...tagged, download_url: await s3.get(s3_key), expires_in: ttl };
     }
-    check(f.uploaded_by === actor, 403, 'Only the uploader can finalize');
-    const controls = {
-      expected_head: input.expected_head,
-      agent_label: attribution(input.agent_label ?? (input.register ? labelHeader : undefined)),
-    };
-    // Registration copies the stored filename into the row title and commit message.
-    if (input.register) assertNoSecrets(input.register, f.filename);
+    const controls = finalizeControls(input, f);
     if (f.status === 'ready' && input.register) {
       // A retry after a failed registration (for example a head conflict): the bytes are already verified, so only register.
       const again = await probeRegister(c, { id, filename: f.filename, mime_type: f.mime_type }, input.register, controls);
@@ -518,35 +551,12 @@ export async function context(
     }
     check(f.status === 'pending', 409, 'Already finalized');
     await checkUploadSize(c, f.size_bytes);
-    const seen = await s3.verify(s3_key, f);
-    if (!seen.ok)
-      throw new Problem(409, 'Upload missing or metadata mismatch', {
-        reason: seen.reason,
-        expected_size: seen.expected_size,
-        actual_size: seen.actual_size,
-        expected_mime: seen.expected_mime,
-        actual_mime: seen.actual_mime,
-        storage_status: seen.status,
-      });
-    check(
-      !input.sha256 || f.size_bytes <= HASH_MAX_BYTES,
-      400,
-      'sha256 can only be verified for files up to ' + HASH_MAX_BYTES / 1024 / 1024 + ' MiB; omit it for larger files',
-    );
-    // Files up to the cap are hashed from storage, so a stored sha256 is always verified, never just declared.
-    let sha256: string | null = null;
-    if (f.size_bytes <= HASH_MAX_BYTES) {
-      sha256 = await s3.sha256(s3_key);
-      if (input.sha256) {
-        check(sha256, 502, 'Could not read the upload to verify sha256; retry finalize_upload');
-        if (sha256 !== input.sha256)
-          throw new Problem(409, 'sha256 does not match the uploaded bytes', {
-            code: 'sha256_mismatch',
-            expected_sha256: input.sha256,
-            actual_sha256: sha256,
-          });
-      }
-    }
+    // The locked row must still describe exactly the object checked outside the transaction.
+    const checked = verifiedUpload?.file;
+    check(verifiedUpload && checked && checked.id === id && checked.circle_id === c.id && checked.s3_key === s3_key &&
+      checked.size_bytes === f.size_bytes && checked.mime_type === f.mime_type,
+      409, 'Upload missing or metadata mismatch');
+    const { sha256 } = verifiedUpload;
     const updated = await q(
       "UPDATE files SET status='ready', finalized_at=now(), sha256=$2 WHERE id=$1 AND status='pending' RETURNING id",
       [id, sha256],
@@ -666,6 +676,7 @@ export async function context(
       return runAdmin(db, p, input, usage, { origin, memberships });
     },
     files,
+    pendingUpload,
     projections,
     webhooks,
     head(key: string) {

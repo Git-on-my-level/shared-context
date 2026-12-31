@@ -188,7 +188,7 @@ export function appFixture(db: Database) {
     } else assert.deepEqual(JSON.parse(content[0].text), structuredContent);
     return structuredContent;
   };
-  return { request, login, api, rpc, call, db, objects, contents, mimes, deleted, deleteStatus, profile, env, deliveries, webhook, stripe };
+  return { request, login, api, rpc, call, db, s3, objects, contents, mimes, deleted, deleteStatus, profile, env, deliveries, webhook, stripe };
 }
 export function setup() {
   return setupAgent(fixture());
