@@ -106,9 +106,8 @@ test('real Postgres: tracked migrations skip deferred 015, stay idempotent, and 
       `SELECT has_column_privilege('shared_context_app','public.oauth_codes','workspace_id','INSERT') AS grantable,
               has_column_privilege('shared_context_app','public.oauth_codes','workspace_id','SELECT') AS readable,
               has_table_privilege('shared_context_app','public.oauth_codes','DELETE') AS consumable,
-              has_column_privilege('shared_context_app','public.circle_members','circle_only','INSERT') AS guest,
               has_table_privilege('shared_context_sql_exec','public.oauth_codes','SELECT,INSERT,UPDATE,DELETE') AS exposed`);
-    assert.deepEqual(grantPrivileges.rows, [{ grantable: true, readable: true, consumable: true, guest: true, exposed: false }]);
+    assert.deepEqual(grantPrivileges.rows, [{ grantable: true, readable: true, consumable: true, exposed: false }]);
 
     const auditPrivileges = await pg.query(
       `SELECT has_table_privilege('shared_context_app','public.workspace_audit_log','SELECT') AS readable,

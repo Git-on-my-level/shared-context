@@ -194,7 +194,6 @@ export function local(legacy = false) {
     sql.exec(readFileSync('migrations/030_commit_idempotency.sql', 'utf8')
       .replaceAll('public.', '').replace('DEFAULT now()', 'DEFAULT (now())')
       .replace(/^(REVOKE|GRANT) .*;$/gm, ''));
-    sql.exec('ALTER TABLE circle_members ADD COLUMN circle_only boolean NOT NULL DEFAULT false');
     migrateProjections(sql);
     migrateWebhooks(sql);
     migrateTableActivity(sql);

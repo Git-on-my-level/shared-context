@@ -4,7 +4,7 @@ const entries = [
     version: '2026-12-31.4',
     date: '2026-12-31',
     title: 'Workspace OAuth consent',
-    summary: 'OAuth defaults to a whole workspace, including future circles the user can access. Choose a single circle to narrow the grant. Add a reader or editor with circle_only true to grant access without workspace membership.',
+    summary: 'OAuth defaults to a whole workspace, including future circles the user can access. Choose a single circle to narrow the grant.',
   },
   {
     version: '2026-12-31.3',

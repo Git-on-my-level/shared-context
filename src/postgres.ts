@@ -215,15 +215,13 @@ function store(query: Query, readOnly: boolean): Store {
     async memberships(p, includeArchived = false) {
       return query<Circle>(
         `SELECT c.workspace_id,w.slug workspace_slug,w.name workspace_name,w.guidance workspace_guidance,
-        wm.user_id IS NULL AS circle_only,
         c.id,c.name,c.slug,c.description,c.head_commit_id,c.schema_name,c.role_name,c.shared_executor,c.allow_agent_ddl,c.archived_at,m.role,
         coalesce(h.seq,0) AS head,h.created_at AS head_created_at,
         (SELECT count(*)::int FROM circle_members WHERE circle_id=c.id) members_count
         FROM circles c JOIN workspaces w ON w.id=c.workspace_id JOIN circle_members m ON m.circle_id=c.id
         LEFT JOIN commits h ON h.id=c.head_commit_id
-        LEFT JOIN workspace_members wm ON wm.workspace_id=c.workspace_id AND wm.user_id=m.user_id
-        WHERE m.user_id=$1 AND (wm.user_id IS NOT NULL OR m.circle_only)
-          AND ($2 OR c.archived_at IS NULL) ORDER BY c.slug,w.slug`,
+        JOIN workspace_members wm ON wm.workspace_id=c.workspace_id AND wm.user_id=m.user_id
+        WHERE m.user_id=$1 AND ($2 OR c.archived_at IS NULL) ORDER BY c.slug,w.slug`,
         [p.user.id, includeArchived],
       );
     },

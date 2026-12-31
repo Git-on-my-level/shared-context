@@ -115,24 +115,19 @@ test('Empty workspaces support renewal and exchange checks current membership', 
   await auth.refresh(next.refresh_token, 400);
 });
 
-test('Circle-only guests can delegate a reader grant but cannot grant the workspace or write', async () => {
+test('Workspace OAuth grants cannot exceed a reader membership', async () => {
   const f = await setup();
   const workspaceId = (await f.a('/workspaces')).workspaces[0].id;
   const email = 'bob@example.test';
   const cookie = await f.login(email);
-  await f.a('/circles/family/members', 'POST', { email, role: 'reader', circle_only: true }, 201);
+  await f.a('/circles/family/members', 'POST', { email, role: 'reader' }, 201);
   const auth = await oauth(f, cookie);
-  const page = await auth.consent();
-  assert.ok(page.includes('circle:' + f.circle.id));
-  assert.ok(!page.includes('workspace:' + workspaceId));
-  await auth.approve({ grant: 'workspace:' + workspaceId }, 403);
-  const access = await auth.exchange(await auth.approve({ grant: 'circle:' + f.circle.id }));
+  const access = await auth.exchange(await auth.approve({ grant: 'workspace:' + workspaceId }));
   const { circles } = await f.call(access.access_token, 'discover');
-  assert.equal(circles.length, 1);
-  assert.equal(circles[0].permissions.write, false);
+  const shared = circles.find((c: {id: string}) => c.id === f.circle.id);
+  assert.equal(shared.permissions.write, false);
   await f.call(access.access_token, 'commit', { circle: f.circle.id, sql: 'DELETE FROM notes', message: 'Write' }, 403);
   const pending = await auth.approve({ grant: 'circle:' + f.circle.id });
   await f.a('/circles/family/members/' + email, 'DELETE');
   await auth.exchange(pending, 403);
-  await auth.refresh(access.refresh_token, 400);
 });

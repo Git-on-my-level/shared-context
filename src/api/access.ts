@@ -7,10 +7,9 @@ export async function circleAccess(c: Ctx, db: Store, p: Principal, key = circle
   const row = resolveCircle(await db.query<CircleAccess>(
     `SELECT c.id,c.slug,ws.slug AS workspace_slug,c.workspace_id,c.schema_name,m.role,CASE WHEN w.role IN ('owner','admin') THEN w.role END AS admin
       FROM circles c JOIN workspaces ws ON ws.id=c.workspace_id
-      LEFT JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
+      JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
       LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=$2
-      WHERE (c.slug=$1 OR c.id::text=$1 OR ws.slug || '/' || c.slug=$1)
-        AND (m.circle_only OR (w.user_id IS NOT NULL AND (m.user_id IS NOT NULL OR w.role IN ('owner','admin'))))`,
+      WHERE (c.slug=$1 OR c.id::text=$1 OR ws.slug || '/' || c.slug=$1) AND (m.user_id IS NOT NULL OR w.role IN ('owner','admin'))`,
     [key, p.user.id],
   ), key);
   c.var.usage.workspace_id = row.workspace_id;
