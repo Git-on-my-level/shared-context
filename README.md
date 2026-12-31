@@ -83,7 +83,7 @@ Monthly operations and storage limits are advisory by default. Storage includes 
 
 Both Worker variables are enabled (`"1"`) in `wrangler.toml` (`"0"` disables either safeguard with no rate-limit RPCs or storage checks).
 
-- `ENFORCE_RATE_LIMITS` shares one token bucket across MCP and API data requests per workspace. The default requests per minute and burst are 60/20 on Free, 600/100 on Pro, 12,000/2,000 on Scale and 60,000/10,000 on Swarm. Complimentary workspaces get at least the Scale tier. Set `RATE_LIMITS_JSON` to override individual tiers, for example `{"free":{"rpm":120,"burst":30}}`. On HTTP 429 `rate_limited`, wait the number of seconds in `Retry-After` or `retry_after_seconds` before retrying. Health checks and static assets are exempt. A missing routing hint admits the request while authentication populates the cache. Durable Object failures allow requests through.
+- `ENFORCE_RATE_LIMITS` shares one token bucket across MCP and API data requests per workspace. The default requests per minute and burst are 60/20 on Free, 300/30 on Pro, 1,200/60 on Scale and 3,000/120 on Swarm. Complimentary workspaces get at least the Scale tier. Set `RATE_LIMITS_JSON` to override individual tiers, for example `{"free":{"rpm":120,"burst":30}}`. On HTTP 429 `rate_limited`, wait the number of seconds in `Retry-After` or `retry_after_seconds` before retrying. Health checks and static assets are exempt. A missing routing hint admits the request while authentication populates the cache. Durable Object failures allow requests through.
 - `ENFORCE_FREE_STORAGE_LIMIT` checks current usage on non-complimentary Free workspaces. Above the workspace limit (normally 100 MiB), growth commits and new upload URLs return `storage_limit_exceeded` with HTTP 413 on REST or status 413 in the MCP tool error. Delete rows or files, use the applicable history recovery tools, or upgrade. Reads, exports, DELETE-only commits, history operations, file deletion and circle archive or deletion stay available under normal permissions. Existing upload URLs can still be finalized.
 
 See [Usage in the design notes](DESIGN.md#usage) for routing, accounting and recovery details.
@@ -147,6 +147,8 @@ mkdir -p ~/.local/bin && curl -fsSL https://<hub>/sc-mcp.mjs -o ~/.local/bin/sc-
 sc-mcp --url https://<hub>/mcp --workspace <handle>   # reads ~/.config/shared-context/<handle>.token
 ```
 
+Ordinary RPCs time out after 60 seconds. For `wait` and `export`, the bridge allows at least 120 seconds and adds 10 seconds to a longer requested `timeout_seconds` or `timeout_ms`. After an interrupted write, check history or file status before retrying.
+
 The bridge checks explicit CLI flags first: `--token-file`, then `--workspace` (`~/.config/shared-context/<handle>.token`, failing if missing). Next it checks `SHARED_CONTEXT_TOKEN_FILE`, nonblank `SHARED_CONTEXT_TOKEN`, then `SHARED_CONTEXT_WORKSPACE`. With none set, it uses `~/.config/shared-context/token` (a blank `SHARED_CONTEXT_TOKEN` with no explicit flag reports an error). The URL comes from `--url`, then `SHARED_CONTEXT_URL`. A 401 re-reads the selected token file once, so rotated tokens need no restart. Startup logs the credential source name to stderr, and stdout carries JSON-RPC.
 
 ### Shell agents: `ctx`
@@ -172,6 +174,8 @@ Results are compact JSON on stdout. An error is one JSON line on stderr: `{"code
 On `ctx commit`, `--key` sends the server-side `idempotency_key`. Retries of older message-tagged commits require checking history first.
 
 Run `ctx wait research --since-head 12 --timeout 300` to exit 0 on a newer head or 124 on timeout. Omit `--since-head` to start at the current head. REST accepts `wait_seconds=0..25` on GET /api/circles/:id/head and on GET /api/circles/:slug/changes with `since_head`. A timeout returns `changed: false` and the head.
+
+The CLI rejects requests over 1 MiB including JSON encoding, and SQL over 250,000 characters. Split large batches or upload data as files. The hub allows 5 seconds to connect to Postgres and 15 seconds for transaction work (30 seconds for export). A transaction deadline rolls back the batch and reports `transaction_timeout`.
 
 The source is `bin/cli/`, which shares its token, transport and auto-update code with `bin/sc-mcp.mjs`. `npm run build:cli` bundles it into `public/ctx.mjs`, syncs `public/sc-mcp.mjs`, stamps the version from `package.json`, and writes their SHA-256 digests to `src/cli-manifest.ts` (tests fail if any artifact is stale). `bin/ctx` links to the bundle. `ctx version` prints the build ID (first 12 hex chars of the file’s SHA-256).
 

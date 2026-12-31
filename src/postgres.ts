@@ -1,4 +1,5 @@
 import { membershipChanged, tokenChanging, tokenIssued, tokenMetadataChanged } from './head-cache.ts';
+import { Problem } from './model.ts';
 import type { Database, Store, Query, User, Token, Circle, Code, ClientInfo, Seen } from './model.ts';
 export interface SqlConnection {
   connect(): Promise<unknown>;
@@ -25,6 +26,15 @@ export function postgres(open: () => SqlConnection, { simpleQuery = false, tags 
       let began = false;
       try {
         await client.connect();
+        const budget = (typeof options === 'object' ? options.deadlineMs : undefined) ?? 15_000;
+        const deadline = Date.now() + budget;
+        const expired = new Problem(504, 'Transaction deadline exceeded. Reduce the batch size and retry.', {
+          code: 'transaction_timeout', retryable: true,
+        });
+        let closed = false;
+        const checkDeadline = () => {
+          if (closed || Date.now() >= deadline) throw expired;
+        };
         const begin = repeatableRead
           ? (readOnly ? 'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ')
           : (readOnly ? 'BEGIN TRANSACTION READ ONLY' : 'BEGIN');
@@ -38,13 +48,29 @@ export function postgres(open: () => SqlConnection, { simpleQuery = false, tags 
           await client.query("SELECT pg_catalog.set_config('search_path','public',true), pg_catalog.set_config('standard_conforming_strings','on',true)");
         }
         const query: Query = async <T>(sql: string, params?: unknown[], count?: (rowCount: number) => void) => {
+          checkDeadline();
           const result = await client.query(sqlComment(tags) + sql, params);
+          checkDeadline();
           count?.(result.rowCount ?? 0);
           return result.rows as T[];
         };
-        const result = await fn(store(query, readOnly));
-        await client.query('COMMIT');
-        return result;
+        checkDeadline();
+        let timer: ReturnType<typeof setTimeout>;
+        const timeout = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(expired), deadline - Date.now());
+        });
+        // Stop late callbacks issuing SQL after rollback. Never race COMMIT itself:
+        // once submitted, its outcome must come from the database.
+        try {
+          const result = await Promise.race([fn(store(query, readOnly)), timeout]);
+          checkDeadline();
+          closed = true;
+          await client.query('COMMIT');
+          return result;
+        } finally {
+          closed = true;
+          clearTimeout(timer!);
+        }
       } catch (error) {
         if (began) await client.query('ROLLBACK').catch(() => {});
         throw error;

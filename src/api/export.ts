@@ -10,6 +10,7 @@ import { circleKey, reaches, resolveCircle, savepoint, check, type Store, type P
 import { route } from './routes.ts';
 import { memberCircle } from './access.ts';
 
+const exportBudgetMs = 30_000;
 const searchQuery = z.object({
   q: z.string().trim().min(1).max(200),
   limit: z.coerce.number().int().min(1).max(50).default(25),
@@ -25,7 +26,7 @@ async function buildExport(db: Store, p: Principal, member: Parameters<typeof re
     workspace: member.workspace_slug, circle: member.slug, head: Number(member.head),
     allow_agent_ddl: !!member.allow_agent_ddl,
   };
-  const deadline = Date.now() + 30_000;
+  const deadline = Date.now() + exportBudgetMs;
   let remaining = 16 * 1024 * 1024 - jsonBytes({ ...metadata, truncated: false, tables: {} });
   const parts: BlobPart[] = [];
   let truncated = false;
@@ -96,7 +97,7 @@ export function searchAndExportRoutes(app: Hono<Bindings>) {
       }
       const payload = await buildExport(db, p, member);
       return { payload, member, principal: p };
-    }, { readOnly: true, repeatableRead: true });
+    }, { readOnly: true, repeatableRead: true, deadlineMs: exportBudgetMs });
     scheduleUsage(c, principal);
     exportHeaders(c, member);
     return c.body(payload);

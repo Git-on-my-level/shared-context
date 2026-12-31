@@ -983,3 +983,24 @@ test('Pass 7 CLI hardening: prototype-named flag values work, credential URLs fa
     await hub.close();
   }
 });
+
+test('ctx rejects oversized SQL and encoded request bytes before initialization or key lookup', async () => {
+  const hub = await mockHub(() => value({}));
+  try {
+    const sql = 'x'.repeat(250_001);
+    for (const args of [['query', 'c', '-'], ['commit', 'c', '--expected-head', '1', '--key', 'k', '-']]) {
+      const error = failed(await hub.run(args, { stdin: sql }), 2);
+      assert.equal(error.write_sent, false);
+      assert.match(error.message, /250,000/);
+    }
+    const call = ['call', 'commit', '--json-body', '-'];
+    const oversized = failed(await hub.run(call, { stdin: JSON.stringify({ params: ['é'.repeat(524_288)] }) }), 2);
+    assert.match(oversized.message, /1 MiB/);
+    assert.equal(oversized.write_sent, false);
+    assert.deepEqual(hub.methods, []);
+    ok(await hub.run(call, { stdin: JSON.stringify({ sql: sql.slice(1) }) }));
+    assert.equal(hub.calls.length, 1);
+  } finally {
+    await hub.close();
+  }
+});

@@ -4,7 +4,7 @@ import { assertNoSecrets, findSecret } from './secret-guard.ts';
 
 export class Problem extends Error {
   details: Record<string, unknown>;
-  status: 400 | 401 | 403 | 404 | 410 | 409 | 413 | 415 | 502;
+  status: 400 | 401 | 403 | 404 | 410 | 409 | 413 | 415 | 502 | 504;
   constructor(status: Problem['status'], message: string, details: Record<string, unknown> = {}) {
     super(message);
     this.details = details;
@@ -657,7 +657,7 @@ export interface Store {
   rekey(user: string, id: string, hash: string, prefix?: string): Promise<Token | undefined>;
   memberships(p: Principal, includeArchived?: boolean): Promise<Circle[]>;
 }
-export type TransactionOptions = boolean | { readOnly?: boolean; repeatableRead?: boolean };
+export type TransactionOptions = boolean | { readOnly?: boolean; repeatableRead?: boolean; deadlineMs?: number };
 export interface Database {
   transaction<T>(fn: (db: Store) => Promise<T>, options?: TransactionOptions): Promise<T>;
 }

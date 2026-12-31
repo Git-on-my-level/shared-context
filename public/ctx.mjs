@@ -302,6 +302,25 @@ function modernHeaders(message) {
   if (isHeaderValue(message.params?.name)) headers["Mcp-Name"] = message.params.name;
   return headers;
 }
+var readActions = {
+  history: /* @__PURE__ */ new Set(["log", "diff", "blame", "trash"]),
+  files: /* @__PURE__ */ new Set(["list", "get_download_url"]),
+  proposals: /* @__PURE__ */ new Set(["list"]),
+  projections: /* @__PURE__ */ new Set(["list"]),
+  webhooks: /* @__PURE__ */ new Set(["list"])
+};
+var readTools = /* @__PURE__ */ new Set(["discover", "query", "search", "changes", "wait", "export"]);
+var isWrite = (tool, args) => !readTools.has(tool) && !(tool === "commit" && args.dry_run === true) && !(Object.hasOwn(readActions, tool) && readActions[tool].has(String(args.action)));
+var defaultRpcTimeoutMs = 6e4;
+function rpcTimeoutMs(message, budget = defaultRpcTimeoutMs) {
+  for (const rpc of Array.isArray(message) ? message : [message]) {
+    if (rpc?.method !== "tools/call" || !["wait", "export"].includes(rpc.params?.name)) continue;
+    const args = rpc.params.arguments;
+    const requested = [args?.timeout_ms, args?.timeout_seconds * 1e3].filter(Number.isFinite);
+    budget = Math.max(budget, 12e4, Math.min(2147483647, Math.ceil(Math.max(0, ...requested)) + 1e4));
+  }
+  return budget;
+}
 function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }) {
   let gate = Promise.resolve();
   const inflight = /* @__PURE__ */ new Set();
@@ -315,13 +334,21 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
       write2(m);
     }
   };
-  async function forward(message, ids) {
+  function interrupted(message, answered, reason, code = -32e3) {
+    for (const rpc of Array.isArray(message) ? message : [message]) {
+      if (!rpc?.method || rpc.id == null || answered.has(rpc.id)) continue;
+      const write3 = rpc.method === "tools/call" && isWrite(rpc.params?.name, rpc.params?.arguments ?? {});
+      const hint = write3 ? " Write outcome unknown. Check history or file status before retrying." : "";
+      fail([rpc.id], code, reason + hint);
+    }
+  }
+  async function forward(message, ids, answered) {
     const headers = modernHeaders(message);
     const init = {
       ...headers ? { headers } : {},
-      ...timeoutMs2 ? { signal: AbortSignal.timeout(timeoutMs2) } : {}
+      signal: AbortSignal.timeout(rpcTimeoutMs(message, timeoutMs2))
     };
-    const response = await sender.send(JSON.stringify(message), Object.keys(init).length ? init : void 0);
+    const response = await sender.send(JSON.stringify(message), init);
     if (response.status === 202 || response.status === 204) {
       await response.body?.cancel().catch(() => {
       });
@@ -349,9 +376,9 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
       const code = typeof payload?.code === "string" ? " [" + sender.redact(payload.code) + "]" : "";
       const detail = payload && typeof payload.error === "string" ? ": " + sender.redact(payload.error) + code : "";
       log("HTTP " + response.status + " from " + url + detail);
-      return fail(ids, -32e3, "Hub returned HTTP " + response.status + detail + hint);
+      const reason = "Hub returned HTTP " + response.status + detail + hint;
+      return response.status >= 500 ? interrupted(message, answered, reason) : fail(ids, -32e3, reason);
     }
-    const answered = /* @__PURE__ */ new Set();
     if (type.includes("text/event-stream")) {
       if (response.body)
         for await (const payload of readEvents(response.body, () => log("ignored a non-JSON event from the server")))
@@ -360,7 +387,7 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
       const text = await readBoundedText(response, MAX_RESPONSE_BYTES);
       if (text.trim()) emit(JSON.parse(text), answered);
     }
-    fail(ids.filter((id) => !answered.has(id)), -32e3, "Hub closed the response without answering");
+    interrupted(message, answered, "Hub closed the response without answering");
   }
   function handle(line) {
     if (!line.trim()) return Promise.resolve();
@@ -382,12 +409,13 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
     const run2 = (async () => {
       await waitFor.catch(() => {
       });
+      const answered = /* @__PURE__ */ new Set();
       try {
-        await forward(message, ids);
+        await forward(message, ids, answered);
       } catch (error) {
         const reason = error instanceof BridgeError ? error.message : "Could not reach " + url + ": " + sender.redact(error?.cause?.code || error?.message || String(error));
         log(reason);
-        fail(ids, error instanceof BridgeError ? error.code : -32e3, reason);
+        interrupted(message, answered, reason, error instanceof BridgeError ? error.code : -32e3);
       }
     })();
     if (first && (first.method === "initialize" || first.method === "server/discover")) gate = run2;
@@ -1109,7 +1137,7 @@ function maybeScheduleAutoUpdate({
     return { scheduled: false, reason: "spawn_failed" };
   }
 }
-async function runBridge({ url, source, log, timeoutMs: timeoutMs2 = 0, tool = "sc-mcp", scriptPath = fileURLToPath(import.meta.url) }) {
+async function runBridge({ url, source, log, timeoutMs: timeoutMs2 = defaultRpcTimeoutMs, tool = "sc-mcp", scriptPath = fileURLToPath(import.meta.url) }) {
   log("Token source: " + source.source);
   let updateChecked = false;
   const sender = createSender({
@@ -1164,15 +1192,19 @@ var TransportError = class extends Error {
     this.unsent = unsent;
   }
 };
-var readActions = {
-  history: /* @__PURE__ */ new Set(["log", "diff", "blame", "trash"]),
-  files: /* @__PURE__ */ new Set(["list", "get_download_url"]),
-  proposals: /* @__PURE__ */ new Set(["list"]),
-  projections: /* @__PURE__ */ new Set(["list"]),
-  webhooks: /* @__PURE__ */ new Set(["list"])
-};
-var readTools = /* @__PURE__ */ new Set(["discover", "query", "search", "changes"]);
-var isWrite = (tool, args) => !readTools.has(tool) && !(tool === "commit" && args.dry_run === true) && !(Object.hasOwn(readActions, tool) && readActions[tool].has(String(args.action)));
+function serialize(method, id, params) {
+  const body = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+  if (Buffer.byteLength(body) > 1048576)
+    throw new McpError("Request exceeds 1 MiB including JSON encoding. Split the batch or upload large data as a file.", { rpc: -32602 });
+  return body;
+}
+function preflight(name, args, checkBody = true) {
+  const length = (sql) => typeof sql === "string" ? sql.length : 0;
+  const batch = Array.isArray(args.statements) ? args.statements.reduce((n, item) => n + length(item?.sql), 0) : 0;
+  if (Math.max(length(args.sql), length(args.seed_sql), length(args.select_sql), batch) > 25e4)
+    throw new McpError("SQL exceeds 250,000 characters. Shorten the SQL or split the batch.", { rpc: -32602 });
+  if (checkBody) serialize("tools/call", 1, { name, arguments: args });
+}
 var unsentCodes = /* @__PURE__ */ new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
 function transportError(error, url, timeoutMs2, redact) {
   if (error instanceof McpError || error instanceof TransportError) return error;
@@ -1192,7 +1224,7 @@ function createClient({ url, source, fetchImpl = fetch, timeoutMs: timeoutMs2 = 
   async function rpc(method, params, notification = false) {
     const requestId = notification ? void 0 : ++id;
     try {
-      const response = await sender.send(JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params }), {
+      const response = await sender.send(serialize(method, requestId, params), {
         redirect: "error",
         signal: AbortSignal.timeout(timeoutMs2),
         headers: { "MCP-Protocol-Version": protocol }
@@ -1238,6 +1270,7 @@ function createClient({ url, source, fetchImpl = fetch, timeoutMs: timeoutMs2 = 
     redact: sender.redactPayload,
     redactExact: sender.redactExact,
     async call(name, args) {
+      preflight(name, args, !initialized);
       await (initialized ??= initialize().catch((error) => {
         initialized = void 0;
         throw error;
@@ -2552,6 +2585,7 @@ async function query() {
   if (sql === "-") sql = await input("-", "sql");
   if (!sql.trim()) throw usage("The SQL is empty");
   integer("limit", 1, HUB_ROWS, DEFAULT_ROWS);
+  if (has("key")) preflight("query", { circle, sql });
   if (has("key")) return queryAll(circle, sql, options.values.key);
   const { head, rows: rows2, truncated, truncated_by, matched_at_least } = await connect2().call("query", { circle, sql });
   const page = pageOf(rows2);
@@ -2616,6 +2650,15 @@ async function commit() {
   if (!sql.trim()) throw usage("The SQL is empty");
   const title = values.message ?? "ctx commit: " + (values.file && values.file !== "-" ? basename5(values.file) : sql.trim().split(/\r?\n/)[0]).slice(0, 100);
   if (title.length > 500) throw usage("--message is too long");
+  const args = {
+    circle,
+    sql,
+    message: title,
+    idempotency_key: key,
+    expected_head: /^\d+$/.test(head) ? Number(head) : head.toLowerCase() === "null" ? null : head,
+    ...has("dry-run") ? { dry_run: true } : {}
+  };
+  if (key && !has("dry-run")) preflight("commit", args);
   const hub2 = connect2();
   if (key && !has("dry-run")) {
     const suffix = " [key:" + key + "]";
@@ -2633,14 +2676,7 @@ async function commit() {
       });
     }
   }
-  const { circle: _c, source_actor: _s, untrusted_content: _u, ...result } = await hub2.call("commit", {
-    circle,
-    sql,
-    message: title,
-    idempotency_key: key,
-    expected_head: /^\d+$/.test(head) ? Number(head) : head.toLowerCase() === "null" ? null : head,
-    ...has("dry-run") ? { dry_run: true } : {}
-  });
+  const { circle: _c, source_actor: _s, untrusted_content: _u, ...result } = await hub2.call("commit", args);
   print(compact({ ...result, ...result.idempotent_replay ? { replayed: true } : {}, truncated: result.truncated || void 0 }));
 }
 async function revert() {

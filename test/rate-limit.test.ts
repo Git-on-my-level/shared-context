@@ -45,6 +45,10 @@ test('durable bucket refills fractionally, caps idle credit and uses distinct pl
   assert.equal(restarted.takeRequest(config, 3099), 1);
   assert.equal(restarted.takeRequest(config, 3100), 0);
   assert.deepEqual([1, 2, 3].map(() => restarted.takeRequest(config, 100_000)), [0, 0, 3]);
+  assert.deepEqual(rateLimits, {
+    free: { rpm: 60, burst: 20 }, pro: { rpm: 300, burst: 30 },
+    scale: { rpm: 1200, burst: 60 }, swarm: { rpm: 3000, burst: 120 },
+  });
   for (const key of ['rpm', 'burst'] as const) {
     assert.ok(rateLimits.free[key] < rateLimits.pro[key]);
     assert.ok(rateLimits.pro[key] < rateLimits.scale[key]);

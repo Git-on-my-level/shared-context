@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-31.6',
+    date: '2026-12-31',
+    title: 'Request and transaction limits',
+    summary: 'Pro, Scale and Swarm default to 300/30, 1,200/60 and 3,000/120 RPM/burst. Transactions have 15s (exports 30s). ctx checks 1 MiB requests and 250,000 SQL characters locally. sc-mcp defaults to 60s. Verify interrupted writes before retrying.',
+  },
+  {
     version: '2026-12-31.5',
     date: '2026-12-31',
     title: 'Protected reverts and board messages',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-30',
     title: 'Enforced irreversible-commit guard and scheduled compaction',
     summary: 'Destructive commits or dry runs exceeding 500 audited row changes now return 409 irreversible_commit unless allow_irreversible: true is passed (insert-only loads and reverts remain exempt). Scheduled plan-based history compaction is active every 6 hours.',
-  },
-  {
-    version: '2026-12-30.3',
-    date: '2026-12-30',
-    title: 'Webhook row filters and undo retention',
-    summary: 'Use row_match to filter metadata-only webhooks. Usage reports history_retention_days. Compacted commits keep their metadata and reject revert with history_compacted.',
   },
 ] as const;
 
