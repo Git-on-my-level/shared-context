@@ -23,7 +23,8 @@
     "build:cli": "node scripts/build-cli.mjs",
     "sync:sc-mcp": "npm run build:cli",
     "migrate": "node scripts/migrate.mjs",
-    "deploy": "node scripts/deploy.mjs"
+    "deploy": "node scripts/deploy.mjs",
+    "bench": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/bench.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.0.2",
