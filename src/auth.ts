@@ -9,6 +9,7 @@ import { primaryWorkspace, workspaces } from './workspaces.ts';
 import * as z from 'zod';
 import { base64, bytes, digest, hash, hmac, hmacKey, random, unbase64 } from './crypto.ts';
 import { isJsonContentType } from './http.ts';
+import { consentPage, continuePage } from './pages.ts';
 import {
   check,
   cleanText,
@@ -234,8 +235,6 @@ export async function issue(db: Store, p: Principal, input: TokenInput, refresh?
   return { ...record, token };
 }
 
-const escape = (s: string) =>
-  s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 const redirect = z
   .string()
   .max(2048)
@@ -508,23 +507,11 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
       if (get) {
         const spaces = await workspaces(db, p.user);
         const circles = await db.memberships(p);
-        const options = [
-          ...spaces.map(w => `<option value="workspace:${escape(w.id)}">Whole workspace — ${escape(w.name)} (${escape(w.slug)})</option>`),
-          ...circles.map(circle => `<option value="circle:${escape(circle.id)}">${escape(circle.workspace_name + ' / ' + circle.name)} (${escape(circle.role)})</option>`),
-        ];
         // Preserve Origin on the same-site consent POST.
         c.header('Referrer-Policy', 'same-origin');
-        c.header(
-          'Content-Security-Policy',
-          "default-src 'none'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-        );
-        return c.html(`<!doctype html><meta name="viewport" content="width=device-width"><title>Shared Context</title><link rel="stylesheet" href="/app.css"><main class="consent panel">
-          <h1>Connect ${escape(client.name)}?</h1><p>Account ${escape(p.user.email)}</p>
-          <p>Return to ${escape(req.redirect_uri)}</p><p>Permissions requested &mdash; ${escape(req.scope)}</p>
-          <p>Whole workspace includes circles you can access now and later.</p>
-          <form method="post"><input type="hidden" name="continuation" value="html"><label>Access to <select name="grant" required>
-          ${options.join('')}
-          </select></label><button name="approve" value="yes" ${options.length ? '' : 'disabled'}>Allow access (renewable until 30 days of inactivity)</button></form><a href="/">Cancel</a></main>`);
+        return consentPage(c, {
+          client: client.name, email: p.user.email, redirectUri: req.redirect_uri, scopes: grantScopes, spaces, circles,
+        });
       }
       const form = await c.req.parseBody({ all: true });
       check(form.approve === 'yes', 403, 'Consent required');
@@ -559,12 +546,7 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
       // otherwise checks form-action on every hop of the client's redirects.
       if (form.continuation === 'html') {
         c.header('Referrer-Policy', 'no-referrer');
-        c.header('Content-Security-Policy',
-          "default-src 'none'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
-        return c.html(`<!doctype html><meta name="viewport" content="width=device-width"><title>Shared Context</title>
-          <link rel="stylesheet" href="/app.css"><main class="consent panel">
-          <a id="callback" href="${escape(to.href)}" rel="noreferrer">Continue to ${escape(client.name)}</a>
-          </main><script src="/oauth-continue.js"></script>`);
+        return continuePage(c, client.name, to);
       }
       return c.redirect(to.toString(), 303);
     }, get);

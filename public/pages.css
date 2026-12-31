@@ -1,0 +1,189 @@
+/* Pages the Worker renders itself (src/pages.ts). Loaded after app.css, which supplies the tokens,
+   controls, .gate and .mark. Everything here must work under a CSP that blocks data: images. */
+.page {
+  padding-block: 24px calc(24px + env(safe-area-inset-bottom));
+  gap: 16px;
+}
+.page-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+.page-card {
+  max-width: 440px;
+  padding: 28px;
+  gap: 20px;
+  align-items: stretch;
+}
+.page-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.page-hero h1 {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+.page-hero > .state-mark,
+.page-hero > .success-mark {
+  margin-bottom: 6px;
+}
+.page-hero .lede {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+.page-hero .lede strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+/* Client tile joined to the Shared Context mark. */
+.page-link {
+  display: flex;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.page-client {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border: 1px solid var(--button-line);
+  border-radius: 12px;
+  background: var(--raised);
+  font-size: 19px;
+  font-weight: 650;
+}
+.page-dots {
+  width: 20px;
+  margin-inline: 6px;
+  border-top: 2px dotted var(--control-line);
+}
+
+.page-scopes {
+  list-style: none;
+  margin: 0;
+  padding: 0 16px;
+  border-radius: 12px;
+  background: var(--sunken);
+  text-align: left;
+}
+.page-scopes li {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 0;
+  text-wrap: pretty;
+}
+.page-scopes li + li {
+  border-top: 1px solid var(--line);
+}
+.page-scopes .ic {
+  width: 18px;
+  height: 18px;
+  color: var(--accent-text);
+}
+.page-card form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.page-card .field {
+  text-align: left;
+}
+.page-select {
+  position: relative;
+}
+.page-select select {
+  height: 44px;
+  background-image: none;
+}
+.page-select::after {
+  content: '';
+  position: absolute;
+  right: 15px;
+  top: 16px;
+  width: 7px;
+  height: 7px;
+  border: solid var(--muted);
+  border-width: 0 1.6px 1.6px 0;
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+
+.page-actions {
+  display: grid;
+  grid-template-columns: 1fr 1.6fr;
+  gap: 10px;
+}
+.page-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.page-card .button,
+.page-card button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+  padding-block: 8px;
+}
+.page-actions .button,
+.page-actions button {
+  padding-inline: 10px;
+}
+.page-account {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  column-gap: 10px;
+  /* The link's 44px target overhangs the card's own bottom padding. */
+  margin-bottom: -14px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 13px;
+}
+.page-account span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.page-account strong {
+  color: var(--ink);
+  font-weight: 550;
+}
+.page-account a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  font-weight: 500;
+}
+@media (max-width: 480px) {
+  .page {
+    padding-inline: 12px;
+  }
+  .page-card {
+    padding: 24px 20px;
+  }
+  .page-hero h1 {
+    font-size: 24px;
+  }
+}
+/* Sign-in popups are often short. Tighten before the buttons fall below the fold. */
+@media (max-height: 680px) {
+  .page {
+    padding-block: 12px;
+  }
+  .page-card {
+    padding-block: 20px;
+    gap: 16px;
+  }
+}

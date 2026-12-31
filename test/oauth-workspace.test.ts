@@ -41,7 +41,7 @@ test('OAuth defaults to one whole workspace and follows live access through refr
   const other = (await a('/workspaces/other/circles', 'POST', { name: 'Other circle' }, 201)).circle;
   const auth = await oauth(f);
   const page = await auth.consent();
-  const grant = page.match(/<option value="([^"]+)">Whole workspace/)![1];
+  const grant = page.match(/<option value="([^"]+)">All of /)![1];
   assert.equal(grant, 'workspace:' + workspaceId);
   assert.ok(page.includes('workspace:' + workspace.id));
   await auth.approve({ grant, circle_id: circle.id }, 400);
