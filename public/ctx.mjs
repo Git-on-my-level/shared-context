@@ -2614,6 +2614,22 @@ async function commit() {
   const title = values.message ?? "ctx commit: " + (values.file && values.file !== "-" ? basename5(values.file) : sql.trim().split(/\r?\n/)[0]).slice(0, 100);
   if (title.length > 500) throw usage("--message is too long");
   const hub2 = connect2();
+  if (key && !has("dry-run")) {
+    const suffix = " [key:" + key + "]";
+    const { rows: [prior] } = await hub2.call("query", {
+      circle,
+      sql: "SELECT id, created_at FROM _commits WHERE right(message, length($1::text)) = $1::text AND reverts_commit_id IS NULL ORDER BY created_at DESC LIMIT 1",
+      params: [suffix]
+    });
+    if (prior) {
+      return print({
+        replayed: true,
+        commit_id: prior.id,
+        committed_at: prior.created_at,
+        notice: "Matched legacy message-tagged [key:...] commit; new keyed commits use server-side idempotency_key (legacy fallback is deprecated)."
+      });
+    }
+  }
   const { circle: _c, source_actor: _s, untrusted_content: _u, ...result } = await hub2.call("commit", {
     circle,
     sql,

@@ -330,8 +330,11 @@ test('wait resolves the initial head, long-polls and exits 124 on timeout', asyn
   }
 });
 
-test('commit sends SQL and server-side keys without scanning history', { timeout: 30_000 }, async () => {
-  const hub = await mockHub(() => value({ circle: {}, source_actor: 'x', untrusted_content: true, head: 8, commit_id: 'abc', truncated: false, returning: [] }));
+test('commit sends SQL and server-side keys while preserving legacy [key:...] replay during deprecation', { timeout: 30_000 }, async () => {
+  let prior: unknown[] = [];
+  const hub = await mockHub((name) => name === 'query'
+    ? value({ rows: prior })
+    : value({ circle: {}, source_actor: 'x', untrusted_content: true, head: 8, commit_id: 'abc', truncated: false, returning: [] }));
   const file = join(hub.home, 'change.sql');
   writeFileSync(file, 'UPDATE t SET a=1');
   try {
@@ -346,7 +349,15 @@ test('commit sends SQL and server-side keys without scanning history', { timeout
       { circle: 'c', sql: 'UPDATE t SET a=3', message: 'ctx commit: UPDATE t SET a=3', expected_head: 7 },
       { circle: 'c', sql: 'UPDATE t SET a=4', message: 'ctx commit: UPDATE t SET a=4', idempotency_key: 'k1', expected_head: 7 },
     ]);
-    assert.deepEqual(hub.calls.map(c => c.name), ['commit', 'commit', 'commit', 'commit']);
+    assert.deepEqual(hub.calls.map(c => c.name), ['commit', 'commit', 'commit', 'query', 'commit']);
+    prior = [{ id: 'legacy-1', created_at: '2026-01-01' }];
+    hub.calls.length = 0;
+    const legacy = ok(await hub.run([...base, '--file', file, '--key', 'k1']));
+    assert.equal(legacy.replayed, true);
+    assert.equal(legacy.commit_id, 'legacy-1');
+    assert.equal(legacy.committed_at, '2026-01-01');
+    assert.match(String(legacy.notice), /deprecated/i);
+    assert.deepEqual(hub.calls.map(c => c.name), ['query']);
     failed(await hub.run([...base, '--file', file + '.missing']), 3, 'not_found');
   } finally {
     await hub.close();

@@ -438,6 +438,23 @@ async function commit() {
   if (title.length > 500) throw usage('--message is too long');
 
   const hub = connect();
+  if (key && !has('dry-run')) {
+    // Deprecation window: honor legacy message-tagged [key:...] commits created before migration 030.
+    const suffix = ' [key:' + key + ']';
+    const { rows: [prior] } = await hub.call<Result>('query', {
+      circle,
+      sql: 'SELECT id, created_at FROM _commits WHERE right(message, length($1::text)) = $1::text AND reverts_commit_id IS NULL ORDER BY created_at DESC LIMIT 1',
+      params: [suffix],
+    });
+    if (prior) {
+      return print({
+        replayed: true,
+        commit_id: prior.id,
+        committed_at: prior.created_at,
+        notice: 'Matched legacy message-tagged [key:...] commit; new keyed commits use server-side idempotency_key (legacy fallback is deprecated).',
+      });
+    }
+  }
   const { circle: _c, source_actor: _s, untrusted_content: _u, ...result } = await hub.call<Json>('commit', {
     circle, sql, message: title, idempotency_key: key, expected_head: /^\d+$/.test(head) ? Number(head) : head.toLowerCase() === 'null' ? null : head,
     ...(has('dry-run') ? { dry_run: true } : {}),
