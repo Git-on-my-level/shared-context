@@ -81,7 +81,7 @@ Monthly operations and storage limits are advisory by default. Storage includes 
 
 ### Optional workspace safeguards
 
-Both Worker variables default to `"0"` in `wrangler.toml`. Only `"1"` enables each safeguard. Leaving them off adds no rate-limit RPCs or storage checks.
+Both Worker variables are enabled (`"1"`) in `wrangler.toml` (`"0"` disables either safeguard with no rate-limit RPCs or storage checks).
 
 - `ENFORCE_RATE_LIMITS` shares one token bucket across MCP and API data requests per workspace. The default requests per minute and burst are 60/20 on Free, 600/100 on Pro, 12,000/2,000 on Scale and 60,000/10,000 on Swarm. Complimentary workspaces get at least the Scale tier. Set `RATE_LIMITS_JSON` to override individual tiers, for example `{"free":{"rpm":120,"burst":30}}`. On HTTP 429 `rate_limited`, wait the number of seconds in `Retry-After` or `retry_after_seconds` before retrying. Health checks and static assets are exempt. A missing routing hint admits the request while authentication populates the cache. Durable Object failures allow requests through.
 - `ENFORCE_FREE_STORAGE_LIMIT` checks current usage on non-complimentary Free workspaces. Above the workspace limit (normally 100 MiB), growth commits and new upload URLs return `storage_limit_exceeded` with HTTP 413 on REST or status 413 in the MCP tool error. Delete rows or files, use the applicable history recovery tools, or upgrade. Reads, exports, DELETE-only commits, history operations, file deletion and circle archive or deletion stay available under normal permissions. Existing upload URLs can still be finalized.
