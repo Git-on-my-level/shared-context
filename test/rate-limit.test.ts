@@ -102,7 +102,8 @@ test('multi-workspace credentials resolve the selected circle and do not pool un
   const query = (circle: string) => f.rpc(token, 'tools/call', { name: 'query', arguments: { circle, sql: 'SELECT 1' } });
   const eventPoll = (circleId: string) => f.rpc(token, 'events/poll', {
     name: 'circle.commit', arguments: { circle_id: circleId },
-  }, 1, { 'MCP-Protocol-Version': '2026-07-28' });
+    _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' },
+  }, 1, { 'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'events/poll', 'Mcp-Name': 'circle.commit' });
   await json(await query(f.circle.id));
   await json(await query('second/family'));
   await json(await eventPoll(circle.id));
