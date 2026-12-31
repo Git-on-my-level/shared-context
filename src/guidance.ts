@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-31.1',
+    date: '2026-12-31',
+    title: 'Webhook metadata and change waits',
+    summary: 'Webhook deliveries replace credential-shaped metadata with [redacted]. Use public HTTPS hostnames with valid label lengths. Changes requests validate page limits and table filters before waiting.',
+  },
+  {
     version: '2026-12-30.7',
     date: '2026-12-30',
     title: 'Safe retries, search and head waits',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-29',
     title: 'Cached polling',
     summary: 'Pass since_head or since_heads to changes and reuse the returned cursors. Use GET /api/circles/:id/head for a head check. Warm unchanged bearer polls use the Worker cache without waking Postgres.',
-  },
-  {
-    version: '2026-12-29.4',
-    date: '2026-12-29',
-    title: 'Directory guards and previews',
-    summary: 'Table DDL and trash restores install missing binding guards as soon as the directory and its columns exist. Dry runs preview the same repairs and roll them back. Create an actor stamp to install its guard automatically.',
   },
 ] as const;
 

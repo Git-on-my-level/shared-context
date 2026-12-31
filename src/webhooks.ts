@@ -57,7 +57,7 @@ function v6Groups(host: string): number[] | null {
   const left = head ? head.split(':') : [];
   const right = tail === undefined ? [] : tail ? tail.split(':') : [];
   const fill = tail === undefined ? 0 : 8 - left.length - right.length;
-  if (fill < 0 || (tail === undefined && left.length !== 8)) return null;
+  if (tail === undefined ? left.length !== 8 : fill < 1) return null;
   const groups = [...left, ...Array(fill).fill('0'), ...right].map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
   return groups.length === 8 && groups.every((g) => !Number.isNaN(g)) ? groups : null;
 }
@@ -117,7 +117,8 @@ export function webhookUrl(raw: string) {
   } else if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
     if (blockedWebhookIp(host)) bad('private, loopback, link-local, metadata and reserved IPv4 addresses are not allowed');
   } else {
-    if (!host.includes('.')) bad('use a public, fully qualified host name');
+    if (!host.includes('.') || host.length > 253 || host.split('.').some(label => !label || label.length > 63))
+      bad('use a public, fully qualified host name');
     if (blockedNames.some((n) => host === n || host.endsWith('.' + n)))
       bad('local and internal host names are not allowed');
   }
@@ -284,7 +285,7 @@ export async function multiChanges(
   }
   const cursors = new Map<string, number>();
   for (const [key, head] of Object.entries(input.since_heads ?? {})) {
-    const safeKey = safeWebhookTable(key);
+    const safeKey = safeMetadata(key);
     const circle = await Promise.resolve().then(() => resolve(key)).catch((error: unknown) => {
       if (error instanceof Problem && [403, 404].includes(error.status))
         throw new Problem(400, `since_heads key "${safeKey}" does not resolve to a readable circle`);
@@ -347,11 +348,11 @@ function redactedOrigin(raw: string) {
   try { return new URL(raw).origin + '/…'; }
   catch { return '[redacted]'; }
 }
-const safeWebhookTable = (name: string) => (findSecret(name) ? '[redacted]' : name);
+const safeMetadata = (value: string) => (findSecret(value) ? '[redacted]' : value);
 export function formatWebhookWarnings(tables: string[], present: ReadonlySet<string>) {
   return tables
     .filter((name) => !present.has(name))
-    .map((name) => `Table "${safeWebhookTable(name)}" does not exist in this circle yet`);
+    .map((name) => `Table "${safeMetadata(name)}" does not exist in this circle yet`);
 }
 // Only the creator sees the full URL (it may carry a receiver token); others see its origin.
 export function formatWebhook(w: WebhookRow, c: Pick<Circle, 'id' | 'slug'> & Partial<Pick<Circle, 'workspace_slug'>>, access: { can_delete: boolean; mine: boolean }) {
@@ -361,7 +362,7 @@ export function formatWebhook(w: WebhookRow, c: Pick<Circle, 'id' | 'slug'> & Pa
     circle_id: c.id,
     url: access.mine ? w.url : redactedOrigin(w.url),
     url_redacted: !access.mine,
-    tables_filter: (w.tables_filter ?? []).map(safeWebhookTable),
+    tables_filter: (w.tables_filter ?? []).map(safeMetadata),
     row_match: w.row_match,
     ignore_self: !!w.ignore_self,
     enabled: !!w.enabled,
@@ -516,8 +517,13 @@ async function post(
   send: Deliver, w: Target, secret: string, authHeader: string | null,
   event: ReturnType<typeof formatCommit>, hasTime: (delay?: number) => boolean,
 ): Promise<Attempt> {
-  const { event: name, ...rest } = event;
-  const body = JSON.stringify({ event: name, circle: w.slug, circle_id: w.circle_id, ...rest });
+  // Use an explicit allowlist even if the pull feed grows new fields. Legacy
+  // rows can predate the credential checks at commit and registration time.
+  const body = JSON.stringify({
+    event: event.event, circle: safeMetadata(w.slug), circle_id: w.circle_id,
+    head: event.head, commit_id: event.commit_id, agent: event.agent === null ? null : safeMetadata(event.agent),
+    summary: safeMetadata(event.summary), tables_touched: event.tables_touched.map(safeMetadata), at: event.at,
+  });
   let url: string;
   try {
     url = webhookUrl(w.url);

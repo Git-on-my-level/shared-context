@@ -260,7 +260,7 @@ async function templateTriggers(q: Query, schema: string) {
       .replace('INSERT OR DELETE OR UPDATE', 'INSERT OR UPDATE OR DELETE')
       .replace('BEFORE DELETE OR UPDATE', 'BEFORE UPDATE OR DELETE')
       .replace(' ON ' + schema + '.', ' ON ').replace(' FUNCTION public.', ' FUNCTION ');
-    const op = catalogTrigger(sql);
+    const op = catalogTrigger(sql, table_name);
     check(op?.kind === 'create_trigger', 409, 'Unexpected template trigger definition');
     // The SQL guard normalizes legacy input. Keep the actual catalog events for repair.
     if (op.trigger.fn === 'sc_tpl_stamp_actor' && insert_only)

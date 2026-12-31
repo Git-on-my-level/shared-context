@@ -248,8 +248,13 @@ const triggerForms = {
   sc_tpl_protect: { events: 'before update or delete', count: null },
 };
 
-export function catalogTrigger(sql: string) {
-  return guardTrigger(split(sql)[0], true).refactor;
+export function catalogTrigger(sql: string, expectedTable?: string) {
+  const statements = split(sql);
+  check(statements.length === 1 && statements[0][0].toLowerCase() === 'create' &&
+    statements[0][1]?.toLowerCase() === 'trigger', 409, 'Unexpected template trigger definition');
+  const parsed = guardTrigger(statements[0], true);
+  check(expectedTable === undefined || parsed.table === expectedTable, 409, 'Unexpected template trigger table');
+  return parsed.refactor;
 }
 
 function guardTrigger(parts: string[], catalog = false) {
@@ -569,6 +574,24 @@ export function hasSchemaStatements(sql: string) {
   }
 }
 
+// Legacy history may contain nested comments. Keep their contents opaque to
+// both feed readers without expanding the executable SQL subset.
+function commentEnd(sql: string, start: number) {
+  if (sql.startsWith('--', start)) {
+    let i = start + 2;
+    while (i < sql.length && sql[i] !== '\r' && sql[i] !== '\n') i++;
+    return i;
+  }
+  if (!sql.startsWith('/*', start)) return start;
+  let depth = 1, i = start + 2;
+  while (depth && i < sql.length) {
+    if (sql.startsWith('/*', i)) { depth++; i += 2; }
+    else if (sql.startsWith('*/', i)) { depth--; i += 2; }
+    else i++;
+  }
+  return i;
+}
+
 // Split a SQL batch into the source text of each statement, respecting string literals, dollar
 // quoting and comments. Used by the DDL feed to inspect each statement independently, instead of
 // a naive regexp on `;\n` that misclassifies `';'` inside a literal. Legacy or malformed entries
@@ -603,17 +626,8 @@ export function splitStatementTexts(sql: string): string[] {
       }
       continue;
     }
-    if (ch === '-' && sql[i + 1] === '-') {
-      i += 2;
-      while (i < sql.length && sql[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/' && sql[i + 1] === '*') {
-      i += 2;
-      while (i < sql.length && !(sql[i] === '*' && sql[i + 1] === '/')) i++;
-      i += 2;
-      continue;
-    }
+    const end = commentEnd(sql, i);
+    if (end !== i) { i = end; continue; }
     if (ch === '$') {
       dollarQuote.lastIndex = i;
       const open = dollarQuote.exec(sql)?.[0];
@@ -643,17 +657,8 @@ export function firstKeyword(statement: string): string {
   while (i < statement.length) {
     const ch = statement[i];
     if (/\s/.test(ch)) { i++; continue; }
-    if (ch === '-' && statement[i + 1] === '-') {
-      i += 2;
-      while (i < statement.length && statement[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/' && statement[i + 1] === '*') {
-      i += 2;
-      while (i < statement.length && !(statement[i] === '*' && statement[i + 1] === '/')) i++;
-      i += 2;
-      continue;
-    }
+    const end = commentEnd(statement, i);
+    if (end !== i) { i = end; continue; }
     const match = /^[A-Za-z_][A-Za-z_0-9]*/.exec(statement.slice(i));
     return match ? match[0].toLowerCase() : '';
   }
