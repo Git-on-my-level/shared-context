@@ -501,18 +501,16 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
       check(client && client.redirect_uris.includes(req.redirect_uri), 400, 'Unregistered redirect');
       const circles = await db.memberships(p);
       if (get) {
-        // Preserve Origin on the same-site consent POST and allow only the
-        // registered destination for the resulting cross-origin redirect.
+        // Preserve Origin on the same-site consent POST.
         c.header('Referrer-Policy', 'same-origin');
         c.header(
           'Content-Security-Policy',
-          "default-src 'none'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' " +
-            new URL(req.redirect_uri).origin,
+          "default-src 'none'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
         );
         return c.html(`<!doctype html><meta name="viewport" content="width=device-width"><title>Shared Context</title><link rel="stylesheet" href="/app.css"><main class="consent panel">
           <h1>Connect ${escape(client.name)}?</h1><p>Account ${escape(p.user.email)}</p>
           <p>Return to ${escape(req.redirect_uri)}</p><p>Permissions requested &mdash; ${escape(req.scope)}</p>
-          <form method="post"><label>Circle <select name="circle_id" required>
+          <form method="post"><input type="hidden" name="continuation" value="html"><label>Circle <select name="circle_id" required>
           ${circles.map((circle) => '<option value="' + circle.id + '">' + escape(circle.workspace_name + ' / ' + circle.name) + ' (' + circle.role + ')</option>').join('')}
           </select></label><button name="approve" value="yes">Allow access (renewable until 30 days of inactivity)</button></form><a href="/">Cancel</a></main>`);
       }
@@ -533,6 +531,17 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
       const to = new URL(req.redirect_uri);
       to.searchParams.set('code', code);
       if (req.state !== undefined) to.searchParams.set('state', req.state);
+      // A fresh document ends the form submission before navigating. Chrome
+      // otherwise checks form-action on every hop of the client's redirects.
+      if (form.continuation === 'html') {
+        c.header('Referrer-Policy', 'no-referrer');
+        c.header('Content-Security-Policy',
+          "default-src 'none'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+        return c.html(`<!doctype html><meta name="viewport" content="width=device-width"><title>Shared Context</title>
+          <link rel="stylesheet" href="/app.css"><main class="consent panel">
+          <a id="callback" href="${escape(to.href)}" rel="noreferrer">Continue to ${escape(client.name)}</a>
+          </main><script src="/oauth-continue.js"></script>`);
+      }
       return c.redirect(to.toString(), 303);
     }, get);
   });
