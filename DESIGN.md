@@ -86,7 +86,7 @@ Members see workspace totals, visible circle details and agent activity for them
 
 ### Optional workspace limits
 
-Both flags in `wrangler.toml` default to `"0"`. Only an exact `"1"` activates a flag. Each can be disabled independently without migrating data.
+Both flags are enabled (`"1"`) in `wrangler.toml`. Only an exact `"1"` activates a flag; setting `"0"` disables either independently without migrating data.
 
 **Request rate.** `ENFORCE_RATE_LIMITS` gates MCP, the agent REST allowlist (including session requests), and circle relation, search and DDL reads before opening a database transaction. Static files, health and liveness checks, sign-in and token issuance bypass the limiter. The existing `HEAD_CACHE` binding stores a SQLite token bucket per workspace. Every request costs one token. Idle credit caps at the burst. Free, Pro, Scale and Swarm refill at 60, 600, 12,000 and 60,000 requests per minute with bursts of 20, 100, 2,000 and 10,000 respectively. Complimentary grants use at least Scale. An optional `RATE_LIMITS_JSON` object maps tier names to positive integer `rpm` and `burst` pairs. Invalid or missing pairs use the defaults.
 
