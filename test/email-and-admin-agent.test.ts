@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { openPglite } from '../dev/pglite.ts';
+import { openFreshPglite } from '../dev/pglite.ts';
 import { json, setup } from './fixture.ts';
 import { test } from './runner.ts';
 
@@ -230,7 +230,7 @@ test('admin agent scope: authorization, mint_setup_code, token lifecycle, DDL lo
 });
 
 test('migration 017 applies cleanly on real Postgres, is re-runnable, and enforces admin scope invariant', async () => {
-  const { pg } = await openPglite();
+  const { pg } = await openFreshPglite();
   try {
     // Re-running 017 must be idempotent.
     const sql017 = readFileSync(join(import.meta.dirname, '..', 'migrations', '017_admin_agent_scope.sql'), 'utf8');

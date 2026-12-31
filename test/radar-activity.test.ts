@@ -4,7 +4,7 @@ import { test } from './runner.ts';
 import { fixture, setup } from './fixture.ts';
 import { readTables } from '../src/sql-guard.ts';
 import { lean } from '../src/radar.ts';
-import { openPglite } from '../dev/pglite.ts';
+import { openFreshPglite } from '../dev/pglite.ts';
 import { startDevServer } from '../dev/server.ts';
 
 type Activity = { reads_7d: number; table_writes_7d: number; reads_30d: number; table_writes_30d: number; lean: string };
@@ -184,7 +184,7 @@ test('008 on real Postgres: additive, idempotent, private and cascades with its 
   assert.doesNotMatch(ddl, /\b(DROP|TRUNCATE)\b|^\s*(DELETE|UPDATE)\b/im);
   assert.match(ddl, /REVOKE ALL ON table_activity_daily FROM PUBLIC, shared_context_sql_exec;/);
 
-  const { pg, applied } = await openPglite();
+  const { pg, applied } = await openFreshPglite();
   try {
     assert.ok(applied.includes('008_table_activity.sql'));
     const id = crypto.randomUUID();

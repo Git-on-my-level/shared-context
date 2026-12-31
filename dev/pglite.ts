@@ -8,18 +8,57 @@ import type { Database } from '../src/model.ts';
 
 export const migrations = listMigrations().map((m) => m.filename);
 
-/** Applies the real migration files unmodified through the shared migration tracker. */
-async function migrate(pg: PGlite) {
-  const { applied } = await applyMigrationsWithClient(pg, { includeDeferred: true });
-  return applied;
+// Keep the same int8 parser as Neon/pg on both fresh and restored connections.
+const parsers = { [types.INT8]: (value: string) => value };
+
+type Inventory = ReturnType<typeof listMigrations>;
+
+async function buildSnapshot(inventory: Inventory) {
+  const pg = await PGlite.create({ parsers });
+  try {
+    await applyMigrationsWithClient(pg, { migrations: inventory, includeDeferred: true });
+    return await pg.dumpDataDir('none');
+  } finally {
+    await pg.close();
+  }
+}
+
+// One immutable, checkpointed archive per worker. Cache the in-flight promise too:
+// concurrent opens can share a build, but never a live connection or writable PGDATA.
+let snapshot: { key: string; data: Promise<Blob> } | undefined;
+
+export function migrationSnapshot(inventory: Inventory) {
+  const key = JSON.stringify(inventory.map(({ filename, sha256 }) => [filename, sha256]));
+  if (snapshot?.key !== key) {
+    const data = buildSnapshot(inventory);
+    snapshot = { key, data };
+    data.catch(() => {
+      if (snapshot?.data === data) snapshot = undefined;
+    });
+  }
+  return snapshot.data;
 }
 
 export async function openPglite(dir?: string) {
-  // Match the Neon/pg driver: int8 as string, timestamptz as Date, json parsed.
-  const pg = await PGlite.create(dir ? 'file://' + dir : undefined, {
-    parsers: { [types.INT8]: (value: string) => value },
-  });
-  const applied = await migrate(pg);
+  if (dir) return openFreshPglite(dir);
+  const inventory = listMigrations();
+  const pg = await PGlite.create({ loadDataDir: await migrationSnapshot(inventory), parsers });
+  return adapt(pg, inventory.map(m => m.filename));
+}
+
+// The dev server, persistent directories and migration tests run the tracker directly.
+export async function openFreshPglite(dir?: string) {
+  const pg = await PGlite.create(dir ? 'file://' + dir : undefined, { parsers });
+  try {
+    const { applied } = await applyMigrationsWithClient(pg, { includeDeferred: true });
+    return adapt(pg, applied);
+  } catch (error) {
+    await pg.close();
+    throw error;
+  }
+}
+
+function adapt(pg: PGlite, applied: string[]) {
   let tail: Promise<void> = Promise.resolve();
   function open(): SqlConnection {
     let release: (() => void) | undefined;

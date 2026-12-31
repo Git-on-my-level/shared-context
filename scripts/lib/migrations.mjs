@@ -222,11 +222,11 @@ export function wrapMigrationSql(migration, { lockTimeout = '5s', statementTimeo
  */
 export async function applyMigrationsWithClient(client, {
   dir = MIGRATIONS_DIR,
+  migrations = listMigrations(dir),
   includeDeferred = false,
   lockTimeout = '5s',
   statementTimeout = '60s',
 } = {}) {
-  const migrations = listMigrations(dir);
   const { rows: stateRows } = await client.query(
     "SELECT to_regclass('public.schema_migrations') IS NOT NULL AS has_tracker, to_regclass('public.users') IS NOT NULL AS has_users",
   );
