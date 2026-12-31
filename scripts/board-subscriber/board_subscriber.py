@@ -91,7 +91,9 @@ def load_config(path):
             raise ValueError
     for field, default in (
         ("wake_timeout_seconds", 120),
-        ("max_wakes_per_thread_24h", 6),
+        ("max_wakes_per_thread_30m", 6),
+        ("max_wakes_per_thread_24h", 24),
+        ("max_wakes_per_24h", 40),
         ("max_wakes_per_tick", 3),
     ):
         value = config.setdefault(field, default)
@@ -145,12 +147,10 @@ def load_state(path):
     return state
 
 
-def prune(state, now):
-    cutoff = now - 2 * DAY
-    expired = any(ts <= cutoff for ts in state["dispatched"].values())
-    state["dispatched"] = {key: ts for key, ts in state["dispatched"].items() if ts > cutoff}
+def prune_wakes(state, now):
+    expired = False
     for thread, times in list(state["thread_wakes"].items()):
-        recent = [ts for ts in times if ts > cutoff]
+        recent = [ts for ts in times if ts > now - DAY]
         if len(recent) != len(times):
             expired = True
         if recent:
@@ -158,6 +158,22 @@ def prune(state, now):
         else:
             del state["thread_wakes"][thread]
     return expired
+
+
+def wake_limit(config, host_times, thread_times, now):
+    for reason, times, window, limit in (
+        ("host_24h_cap", host_times, DAY, config["max_wakes_per_24h"]),
+        ("thread_30m_cap", thread_times, 1800, config["max_wakes_per_thread_30m"]),
+        ("thread_24h_cap", thread_times, DAY, config["max_wakes_per_thread_24h"]),
+    ):
+        recent = [ts for ts in times if ts > now - window]
+        if len(recent) >= limit:
+            return reason, min(recent) + window
+    return None
+
+
+def message_key(row):
+    return json.dumps([row["thread_id"], row["latest_message_id"]])
 
 
 def save_state(path, state):
@@ -198,7 +214,7 @@ def wake(config, row):
 def tick(config, path, call, *, force=False, verbose=False, dry_run=False):
     now = time.time()
     state = load_state(path)
-    pruned = prune(state, now)
+    dirty = prune_wakes(state, now)
     agent = config["agent_id"]
     circle = config["circle"]
     page = call("changes", {"circle": circle, "since_head": state["since_head"],
@@ -211,6 +227,8 @@ def tick(config, path, call, *, force=False, verbose=False, dry_run=False):
     rows = []
     has_more = page.get("has_more") is True
     pending = False
+    scan = state.get("scan", {})
+    more_rows = False
     if commits or force or state["retry"] or has_more:
         def query(sql):
             result = call("query", {"circle": circle, "sql": sql, "params": [agent]})
@@ -226,22 +244,48 @@ def tick(config, path, call, *, force=False, verbose=False, dry_run=False):
         waiting = any(t["name"] == "v_waiting_on" and t["kind"] == "view"
                       for t in catalog["circles"][0]["tables"])
         inbox_sql = WAITING_SQL if waiting else INBOX_SQL
-        # Page through the inbox so already-handled rows cannot hide newer ones.
-        offset = 0
+        # Resume a bounded scan independently of the changes cursor. If rows
+        # shifted between ticks, require another pass from zero before advancing.
+        offset = scan.get("offset", 0)
+        snapshot = None
         for _ in range(MAX_PAGES):
             inbox = query(inbox_sql.format(limit=PAGE_SIZE, offset=offset))
+            if type(inbox["head"]) is not int:
+                raise ValueError
+            if snapshot is None:
+                snapshot = inbox["head"]
+            elif snapshot != inbox["head"]:
+                if not dry_run:
+                    state["retry"] = True
+                    save_state(path, state)
+                raise ValueError("Board head changed during inbox scan")
             page_rows = inbox["rows"]
             rows.extend(page_rows)
             offset += len(page_rows)
             if not page_rows or (len(page_rows) < PAGE_SIZE and inbox.get("truncated") is not True):
                 break
         else:
-            pending = True
-            print("Board inbox has more rows than the subscriber reads per tick", file=sys.stderr)
+            more_rows = True
 
+        pending = scan.get("pending", False) or scan.get("head", snapshot) != snapshot
+        # Refresh last-seen times separately from the successful wake history.
+        # Only collect absent keys after a complete, consistent pass.
+        dispatched = state["dispatched"]
+        for row in rows:
+            key = message_key(row)
+            if key in dispatched:
+                dispatched[key] = int(now)
+                dirty = True
+        if not more_rows and not pending:
+            cutoff = scan.get("started", now) - 15 * DAY
+            state["dispatched"] = {k: ts for k, ts in dispatched.items() if ts > cutoff}
+            dirty |= len(dispatched) != len(state["dispatched"])
+
+    host_times = [ts for times in state["thread_wakes"].values() for ts in times]
     attempts = 0
     failed = False
-    for row in rows:
+    host_blocked = False
+    for index, row in enumerate(rows):
         if (row.get("from_agent") in config["exclude_from_agents"]
                 or row.get("last_message_by") in config["exclude_from_agents"]
                 or row.get("topic") in config["exclude_topics"]):
@@ -252,14 +296,30 @@ def tick(config, path, call, *, force=False, verbose=False, dry_run=False):
         if respondent != agent or row["last_message_by"] == agent:
             continue
         thread = row["thread_id"]
-        key = json.dumps([thread, row["latest_message_id"]])
+        key = message_key(row)
         if key in state["dispatched"]:
             continue
         times = state["thread_wakes"].get(thread, [])
-        if sum(ts > now - DAY for ts in times) >= config["max_wakes_per_thread_24h"]:
+        limit = wake_limit(config, host_times, times, time.time())
+        if limit:
+            pending = True
+            reason, eligible = limit
+            print(json.dumps({"thread_id": thread, "message_id": row["latest_message_id"],
+                              "deferred": True, "reason": reason,
+                              "next_eligible_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(eligible))}))
+            if reason == "host_24h_cap":
+                # Keep the current batch in place until the window opens.
+                host_blocked = True
+                break
             continue
         if attempts >= config["max_wakes_per_tick"]:
-            pending = True
+            # Resume at the first unattempted row in a large scan, even if
+            # earlier commands failed. Revisit those failures on the next pass.
+            if more_rows or scan:
+                offset -= len(rows) - index
+                more_rows = True
+            else:
+                pending = True
             break
         attempts += 1
         if dry_run:
@@ -268,6 +328,7 @@ def tick(config, path, call, *, force=False, verbose=False, dry_run=False):
             ok, detail = wake(config, row)
             if ok:
                 timestamp = int(time.time())
+                host_times.append(timestamp)
                 state["dispatched"][key] = timestamp
                 state["thread_wakes"].setdefault(thread, []).append(timestamp)
                 save_state(path, state)
@@ -275,9 +336,18 @@ def tick(config, path, call, *, force=False, verbose=False, dry_run=False):
                 failed = True
         print(json.dumps({"thread_id": thread, "ok": ok, "detail": detail}))
 
+    if more_rows and not host_blocked:
+        state["scan"] = {"offset": offset, "head": snapshot,
+                         "started": scan.get("started", now), "pending": pending or failed}
+        pending = True
+        dirty = True
+    elif scan and not host_blocked:
+        del state["scan"]
+        dirty = True
+
     retry = failed or pending or has_more
     advance = not failed and not pending and head != state["since_head"]
-    if not dry_run and (advance or pruned or retry != state["retry"]):
+    if not dry_run and (advance or dirty or retry != state["retry"]):
         state["retry"] = retry
         if advance:
             state["since_head"] = head
