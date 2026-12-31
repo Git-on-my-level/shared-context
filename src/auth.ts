@@ -6,7 +6,7 @@ import type { Context, Hono } from 'hono';
 import { activeInvite } from './invites.ts';
 import { lockMembership } from './offboard.ts';
 import { primaryWorkspace } from './workspaces.ts';
-import { z } from 'zod';
+import * as z from 'zod';
 import { base64, bytes, digest, hash, hmac, hmacKey, random, unbase64 } from './crypto.ts';
 import { isJsonContentType } from './http.ts';
 import {

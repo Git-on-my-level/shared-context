@@ -1,5 +1,5 @@
 import { audit } from './audit.ts';
-import { z } from 'zod';
+import * as z from 'zod';
 import { LIST_BYTES, takeWithin } from './bounds.ts';
 import { provisionCircle } from './circles.ts';
 import { canWriteCircle, check, circleInput, circleKey, found, lockActiveCircle, reaches, resolveCircle, slug, type Circle, type Principal, type Store } from './model.ts';

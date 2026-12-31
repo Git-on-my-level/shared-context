@@ -27,7 +27,7 @@ import { deleteArchivedCircle, provisionCircle } from './circles.ts';
 import { decideProposal, listProposals, proposalInput, propose } from './proposals.ts';
 import { createProjection, boundProjections, formatProjection, projectionDetailSql, revokeProjection, type ProjectionDetailRow } from './projections.ts';
 import { templateList, templateName, templateSeed, templates } from './templates.ts';
-import { z } from 'zod';
+import * as z from 'zod';
 import {
   commit, discover, search, history, changesInput, validChangesSelection, circleInput, circleKey, reaches, resolveCircle, lockActiveCircle, savepoint, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
   fileAction, fileList, query, scopes, workspaceInput, workspacePatch, workspaceMember, type Store, type Principal, type Workspace,

@@ -1,7 +1,7 @@
 // Opt-in native delivery transport. No production adapter is installed by default.
 // The injected transport must resolve every connection to a validated public address,
 // pin that address, preserve TLS hostname verification, and reject redirects.
-import { z } from 'zod';
+import * as z from 'zod';
 import { hash, hmac, random } from './crypto.ts';
 import { check, lockActiveCircle, Problem, reaches, type Principal, type Store, type Database } from './model.ts';
 import { openSecret, sealSecret, webhookUrl, type Deliver } from './webhooks.ts';

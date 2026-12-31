@@ -4,7 +4,7 @@ import { largestFit, LIST_BYTES } from './bounds.ts';
 import { boundRow, CommitPreview, RETURNING_BYTES } from './engine.ts';
 import { scheduleUsage } from './usage.ts';
 import type { Hono } from 'hono';
-import { z } from 'zod';
+import * as z from 'zod';
 import { bearer, type Bindings } from './auth.ts';
 import { bytes } from './crypto.ts';
 import { containsNul, nulInput, isJsonContentType } from './http.ts';

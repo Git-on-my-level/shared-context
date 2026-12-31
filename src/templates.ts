@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import * as z from 'zod';
 
 // Starter schemas for new circles. Every statement must pass src/sql-guard.ts
 // unchanged (see test/templates.test.ts): no REFERENCES, no forbidden words

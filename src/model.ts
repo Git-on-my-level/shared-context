@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import * as z from 'zod';
 import { upload, type Upload } from './s3.ts';
 import { assertNoSecrets, findSecret } from './secret-guard.ts';
 
