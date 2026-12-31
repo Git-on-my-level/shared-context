@@ -62,7 +62,7 @@ export const circleInput = z.strictObject({
 });
 const role = z.enum(['owner', 'editor', 'reader']);
 export const email = z.email().max(254).toLowerCase();
-export const membership = z.strictObject({ email, role });
+export const membership = z.strictObject({ email, role, circle_only: z.boolean().optional() });
 export const workspaceGuidance = z.string().trim().max(4096);
 export const workspacePatch = z.strictObject({
   name: label.optional(),
@@ -576,6 +576,7 @@ export const tokenInput = z
   .refine(validGrantReach, { path: ['workspace_id'], message: grantReachError });
 export type User = { id: string; email: string; display_name: string; avatar_url: string | null };
 export type Circle = {
+  circle_only?: boolean;
   workspace_id: string;
   workspace_slug: string;
   workspace_name: string;
@@ -608,8 +609,8 @@ export type Token = TokenInput & {
 };
 export type Principal = { user: User; agent?: Token };
 // Whether a token may see a circle the token's user belongs to.
-export const reaches = (t: Pick<Token, 'allowed_circle_ids' | 'workspace_id'>, c: Pick<Circle, 'id' | 'workspace_id'>) =>
-  t.allowed_circle_ids.length > 0 ? t.allowed_circle_ids.includes(c.id) : c.workspace_id === t.workspace_id;
+export const reaches = (t: Pick<Token, 'allowed_circle_ids' | 'workspace_id'>, c: Pick<Circle, 'id' | 'workspace_id' | 'circle_only'>) =>
+  t.allowed_circle_ids.length > 0 ? t.allowed_circle_ids.includes(c.id) : !c.circle_only && c.workspace_id === t.workspace_id;
 export const canWriteCircle = (t: Grant, c: Pick<Circle, 'id' | 'workspace_id'>) =>
   t.scopes.includes('write') && reaches(t, c) && (t.write_circle_ids == null || t.write_circle_ids.includes(c.id));
 
@@ -622,7 +623,8 @@ export type Code = {
   resource: string;
   challenge: string;
   scopes: Token['scopes'];
-  circle_id: string;
+  circle_id: string | null;
+  workspace_id: string | null;
   expires_at: string;
 };
 

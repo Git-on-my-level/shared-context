@@ -15,7 +15,7 @@ export function circleMemberRoutes(app: Hono<Bindings>) {
       const { id } = await circle(c, db, p, false);
       return {
         members: await db.query(
-          `SELECT ${memberFields} FROM circle_members WHERE circle_id=$1 ORDER BY email`,
+          `SELECT ${memberFields},circle_only FROM circle_members WHERE circle_id=$1 ORDER BY email`,
           [id],
         ),
       };
@@ -27,19 +27,22 @@ export function circleMemberRoutes(app: Hono<Bindings>) {
       const input = membership.parse(await c.req.json());
       await lockMembership(db, input.email);
       const { id, workspace_id } = await circle(c, db, p);
+      check(!input.circle_only || input.role !== 'owner', 400, 'Circle-only guests cannot be owners');
       const [member] = await db.query<{ user_id: string | null }>(
-        `INSERT INTO circle_members(circle_id,email,user_id,role,invited_by)
-      VALUES($1,$2,(SELECT id FROM users WHERE email=$2),$3,$4) RETURNING ${memberFields}`,
-        [id, input.email, input.role, p.user.id],
+        `INSERT INTO circle_members(circle_id,email,user_id,role,invited_by,circle_only)
+      VALUES($1,$2,(SELECT id FROM users WHERE email=$2),$3,$4,$5) RETURNING ${memberFields},circle_only`,
+        [id, input.email, input.role, p.user.id, input.circle_only ?? false],
       );
-      const added = await db.query(
+      const added = input.circle_only ? [] : await db.query(
         `INSERT INTO workspace_members(workspace_id,email,user_id,role,invited_by)
          VALUES($1,$2,$3,'member',$4) ON CONFLICT(workspace_id,email) DO NOTHING RETURNING email`,
         [workspace_id, input.email, member.user_id, p.user.id],
       );
       membershipChanged(db.query, member.user_id);
       if (added.length) await audit(db.query, p, workspace_id, 'workspace.member_added', { target: input.email, details: { role: 'member' } });
-      await audit(db.query, p, workspace_id, 'circle.member_added', { circle: id, target: input.email, details: { role: input.role } });
+      await audit(db.query, p, workspace_id, 'circle.member_added', {
+        circle: id, target: input.email, details: { role: input.role, ...(input.circle_only && { circle_only: true }) },
+      });
       return { member };
     }, 201),
   );
@@ -56,11 +59,12 @@ export function circleMemberRoutes(app: Hono<Bindings>) {
             `DELETE FROM circle_members WHERE circle_id=$1 AND email=$2 RETURNING ${memberFields}`,
             [id, who],
           )
-        : await db.query<{ user_id: string | null; role: string }>(
-            `UPDATE circle_members SET role=$3 WHERE circle_id=$1 AND email=$2 RETURNING ${memberFields}`,
+        : await db.query<{ user_id: string | null; role: string; circle_only: boolean }>(
+            `UPDATE circle_members SET role=$3 WHERE circle_id=$1 AND email=$2 RETURNING ${memberFields},circle_only`,
             [id, who, membership.pick({ role: true }).parse(await c.req.json()).role],
           );
       found(member);
+      check(!('circle_only' in member && member.circle_only && member.role === 'owner'), 400, 'Circle-only guests cannot be owners');
       membershipChanged(db.query, member.user_id);
       check(
         (

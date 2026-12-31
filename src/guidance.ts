@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-31.4',
+    date: '2026-12-31',
+    title: 'Workspace OAuth consent',
+    summary: 'OAuth defaults to a whole workspace, including future circles the user can access. Choose a single circle to narrow the grant. Add a reader or editor with circle_only true to grant access without workspace membership.',
+  },
+  {
     version: '2026-12-31.3',
     date: '2026-12-31',
     title: 'Workspace rate limits and Free storage recovery',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-30',
     title: 'Reversible constraints and protected writes',
     summary: 'Add, validate or drop constraints and set NOT NULL with history undo. sc_tpl_protect guards columns or whole tables. Admin overrides require allow_protected. Destructive batches over 500 changes warn before allow_irreversible becomes required.',
-  },
-  {
-    version: '2026-12-30.1',
-    date: '2026-12-30',
-    title: 'Paged exports and queries, review deadlines and board replies',
-    summary: 'Exports page up to 16 MiB. Query truncation precedes rows. Use ctx query --all --key or ctx revert. Discover includes freshness.review_due. New boards keep answered threads visible and track unanswered requests in v_waiting_on.',
   },
 ] as const;
 

@@ -65,7 +65,7 @@ export async function gate(q: Query, c: Circle, p: Principal, expected?: Expecte
   return { ...state, head };
 }
 export const gateSql = `SELECT c.head_commit_id,c.allow_agent_ddl,c.archived_at,coalesce(h.seq,0) AS head,
-  (SELECT m.role FROM circle_members m JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=m.user_id
-    WHERE m.circle_id=c.id AND m.user_id=$2) AS role
+  (SELECT m.role FROM circle_members m LEFT JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=m.user_id
+    WHERE m.circle_id=c.id AND m.user_id=$2 AND (w.user_id IS NOT NULL OR m.circle_only)) AS role
   ,EXISTS (SELECT 1 FROM workspace_members w WHERE w.workspace_id=c.workspace_id AND w.user_id=$2 AND w.role IN ('owner','admin')) AS admin
   FROM circles c LEFT JOIN commits h ON h.id=c.head_commit_id WHERE c.id=$1`;

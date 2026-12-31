@@ -150,6 +150,7 @@ export function local(legacy = false) {
   for (const [create] of ddl.matchAll(/CREATE TABLE [^;]+;/g)) {
     sql.exec(
       create
+        .replace('circle_id uuid NOT NULL REFERENCES circles,\n  expires_at', 'circle_id uuid REFERENCES circles, workspace_id uuid REFERENCES workspaces,\n  expires_at')
         .replaceAll('uuid[]', 'text')
         .replaceAll('text[]', 'text')
         .replaceAll('DEFAULT gen_random_uuid()', 'DEFAULT (gen_random_uuid())')
@@ -193,6 +194,7 @@ export function local(legacy = false) {
     sql.exec(readFileSync('migrations/030_commit_idempotency.sql', 'utf8')
       .replaceAll('public.', '').replace('DEFAULT now()', 'DEFAULT (now())')
       .replace(/^(REVOKE|GRANT) .*;$/gm, ''));
+    sql.exec('ALTER TABLE circle_members ADD COLUMN circle_only boolean NOT NULL DEFAULT false');
     migrateProjections(sql);
     migrateWebhooks(sql);
     migrateTableActivity(sql);

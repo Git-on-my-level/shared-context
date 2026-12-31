@@ -5,7 +5,7 @@ import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import type { Context, Hono } from 'hono';
 import { activeInvite } from './invites.ts';
 import { lockMembership } from './offboard.ts';
-import { primaryWorkspace } from './workspaces.ts';
+import { primaryWorkspace, workspaces } from './workspaces.ts';
 import * as z from 'zod';
 import { base64, bytes, digest, hash, hmac, hmacKey, random, unbase64 } from './crypto.ts';
 import { isJsonContentType } from './http.ts';
@@ -189,7 +189,7 @@ export async function authorizeGrant(db: Store, p: Principal, input: TokenInput)
         'Workspace owner or admin required to grant admin scope',
       );
     }
-    return circles.filter((c) => c.workspace_id === input.workspace_id);
+    return circles.filter((c) => reaches(input, c));
   }
   check(
     input.allowed_circle_ids.every((id) => circles.some((c) => c.id === id)),
@@ -299,8 +299,14 @@ async function refreshAccess(db: Store, req: z.infer<typeof refreshRequest>) {
   check(token, 400, 'invalid_grant');
   const user = await db.user(token.user_id);
   check(user, 400, 'invalid_grant');
-  const circles = await db.memberships({ user }, true);
-  check(circles.some(c => reaches(token, c)), 400, 'invalid_grant');
+  if (token.workspace_id && !token.allowed_circle_ids.length) {
+    const member = await db.query('SELECT 1 FROM workspace_members WHERE workspace_id=$1 AND user_id=$2',
+      [token.workspace_id, user.id]);
+    check(member.length, 400, 'invalid_grant');
+  } else {
+    const circles = await db.memberships({ user }, true);
+    check(circles.some(c => reaches(token, c)), 400, 'invalid_grant');
+  }
   await tokenChanging(db.query, user.id, token.id);
   const access = 'sc_' + random();
   const accessHash = await hash(access);
@@ -499,8 +505,13 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
       if (!p) return signIn();
       const client = await db.client(req.client_id);
       check(client && client.redirect_uris.includes(req.redirect_uri), 400, 'Unregistered redirect');
-      const circles = await db.memberships(p);
       if (get) {
+        const spaces = await workspaces(db, p.user);
+        const circles = await db.memberships(p);
+        const options = [
+          ...spaces.map(w => `<option value="workspace:${escape(w.id)}">Whole workspace — ${escape(w.name)} (${escape(w.slug)})</option>`),
+          ...circles.map(circle => `<option value="circle:${escape(circle.id)}">${escape(circle.workspace_name + ' / ' + circle.name)} (${escape(circle.role)})</option>`),
+        ];
         // Preserve Origin on the same-site consent POST.
         c.header('Referrer-Policy', 'same-origin');
         c.header(
@@ -510,13 +521,25 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
         return c.html(`<!doctype html><meta name="viewport" content="width=device-width"><title>Shared Context</title><link rel="stylesheet" href="/app.css"><main class="consent panel">
           <h1>Connect ${escape(client.name)}?</h1><p>Account ${escape(p.user.email)}</p>
           <p>Return to ${escape(req.redirect_uri)}</p><p>Permissions requested &mdash; ${escape(req.scope)}</p>
-          <form method="post"><input type="hidden" name="continuation" value="html"><label>Circle <select name="circle_id" required>
-          ${circles.map((circle) => '<option value="' + circle.id + '">' + escape(circle.workspace_name + ' / ' + circle.name) + ' (' + circle.role + ')</option>').join('')}
-          </select></label><button name="approve" value="yes">Allow access (renewable until 30 days of inactivity)</button></form><a href="/">Cancel</a></main>`);
+          <p>Whole workspace includes circles you can access now and later.</p>
+          <form method="post"><input type="hidden" name="continuation" value="html"><label>Access to <select name="grant" required>
+          ${options.join('')}
+          </select></label><button name="approve" value="yes" ${options.length ? '' : 'disabled'}>Allow access (renewable until 30 days of inactivity)</button></form><a href="/">Cancel</a></main>`);
       }
-      const form = await c.req.parseBody();
-      const circle_id = id.parse(form.circle_id);
-      check(form.approve === 'yes' && circles.some((c) => c.id === circle_id), 403, 'Consent required');
+      const form = await c.req.parseBody({ all: true });
+      check(form.approve === 'yes', 403, 'Consent required');
+      // Older pages submit circle_id directly. Reject mixed or repeated targets.
+      check([form.grant, form.circle_id, form.workspace_id].filter(v => v !== undefined).length === 1,
+        400, 'Choose exactly one workspace or circle');
+      const choice = form.grant ?? (form.circle_id !== undefined
+        ? 'circle:' + id.parse(form.circle_id) : 'workspace:' + id.parse(form.workspace_id));
+      const [kind, target] = z.string().regex(/^(workspace|circle):[^:]+$/).parse(choice).split(':');
+      const circle_id = kind === 'circle' ? id.parse(target) : null;
+      const workspace_id = kind === 'workspace' ? id.parse(target) : null;
+      await authorizeGrant(db, p, {
+        label: client.name, scopes: grantScopes, expires_at: null,
+        workspace_id, allowed_circle_ids: circle_id ? [circle_id] : [],
+      });
       const code = random();
       await db.grant(await hash(code), {
         user_id: p.user.id,
@@ -526,6 +549,7 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
         challenge: req.code_challenge,
         scopes: grantScopes,
         circle_id,
+        workspace_id,
         expires_at: future(300),
       });
       const to = new URL(req.redirect_uri);
@@ -576,8 +600,8 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
         {
           label: client.name,
           scopes: grant.scopes,
-          allowed_circle_ids: [grant.circle_id],
-          workspace_id: null,
+          allowed_circle_ids: grant.circle_id ? [grant.circle_id] : [],
+          workspace_id: grant.workspace_id,
           expires_at: future(3600),
         },
         refresh.grant,
