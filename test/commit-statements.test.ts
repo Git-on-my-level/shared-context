@@ -142,7 +142,7 @@ test('RETURNING reports each statement and shares the row budget', () => withIte
     { sql: 'UPDATE items SET note=$1 WHERE id=$2 RETURNING id, note', params: ['ONE', 1] },
     { sql: 'DELETE FROM items WHERE id=$1', params: [2] },
     { sql: 'INSERT INTO items SELECT n, $1 FROM generate_series(10, 509) AS n RETURNING id', params: ['bulk'] },
-  ]);
+  ], { allow_irreversible: true });
   const [first, second] = done.returning;
   assert.equal(done.returning.length, 2);
   assert.deepEqual(first, { statement: 0, rows: [{ id: 1, note: 'ONE' }], row_count: 1, truncated: false });

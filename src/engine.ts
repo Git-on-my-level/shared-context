@@ -824,7 +824,7 @@ export async function write(
   p: Principal,
   input: z.infer<typeof commit> | string,
   attribution = '',
-  irreversibleGuard: IrreversibleCommitGuard = 'warn',
+  irreversibleGuard: IrreversibleCommitGuard = 'enforce',
 ): Promise<Written | Skipped> {
   const expected = typeof input === 'string' ? undefined : input.expected_head;
   const dryRun = typeof input !== 'string' && input.dry_run === true;
