@@ -384,7 +384,7 @@ function agentsMd(origin: string) {
     '',
     'Readers can list by status (ready default, pending, all), limit (50 default, max 200), offset (default 0, advance by returned count). Also `GET /api/circles/<circle>/files`. Check registered, total, truncated.',
     '',
-    'file_id for temporary get_download_url or writer delete. Deletes object and upload record, warns on remaining rows. unregister: true audits row removal, returns unregistered and commit_id (null if none removed).',
+    'file_id for temporary get_download_url or writer delete. Deletes object and upload record, warns on remaining rows. unregister: true audits row removal, returns unregistered and commit_id (null if none removed). On storage_delete_pending the database committed. Retry delete with the same file_id for cleanup.',
     '',
     '### Cross-circle projections',
     '',

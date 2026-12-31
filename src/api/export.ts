@@ -26,7 +26,8 @@ async function buildExport(db: Store, p: Principal, member: Parameters<typeof re
     workspace: member.workspace_slug, circle: member.slug, head: Number(member.head),
     allow_agent_ddl: !!member.allow_agent_ddl,
   };
-  const deadline = Date.now() + exportBudgetMs;
+  // Include authentication and discovery. Reserve a final 2s statement plus session cleanup.
+  const deadline = db.deadline - 3_000;
   let remaining = 16 * 1024 * 1024 - jsonBytes({ ...metadata, truncated: false, tables: {} });
   const parts: BlobPart[] = [];
   let truncated = false;

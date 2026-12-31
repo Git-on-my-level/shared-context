@@ -157,7 +157,7 @@ test('files delete accepts pending and missing objects, fails on a storage error
   const again = await t.upload('x.png');
   t.deleteStatus.value = 500;
   await t.run('files', { action: 'delete', file_id: again }, 502);
-  assert.equal((await t.run('files', { action: 'list' })).total, 1, 'row stays when the store failed');
+  assert.equal((await t.run('files', { action: 'list' })).total, 0, 'failed cleanup never exposes a possibly missing object');
   t.deleteStatus.value = 204;
   // Another user's circle cannot reach this file.
   const b = t.api(await t.login('bob@example.test'));
@@ -179,19 +179,35 @@ test('sweepExpiredPendingFiles removes old pending rows only, and request_upload
   t.age(oldReady, 30 * HOUR);
   const ids = () => (t.sql.prepare('SELECT id FROM files WHERE circle_id=? ORDER BY filename').all(t.circle.id) as { id: string }[]).map((r) => r.id);
   assert.equal(ids().length, 3);
+  await assert.rejects(t.db.transaction(async db => {
+    assert.equal(await sweepExpiredPendingFiles(db, t.s3, t.circle.id), 1);
+    throw Error('abort sweep');
+  }), /abort sweep/);
+  assert.equal(t.deleted.length, 0);
+  assert.equal(ids().length, 3);
   // list sweeps the 3h-old pending row (and its store object) but keeps the rest.
   const list = await t.run('files', { action: 'list', status: 'all' });
   assert.deepEqual(list.files.map((f: { file_id: string }) => f.file_id).sort(), [oldReady, recentPending].sort());
   assert.equal(t.deleted.length, 1);
   assert.ok(t.deleted[0].includes(oldPending));
   assert.equal(PENDING_TTL_MS, 2 * HOUR);
+  // A failed sweep leaves a durable cleanup key and retries it on the next list.
+  assert.equal(ids().includes(oldPending), false);
+  const abandoned = await t.upload('abandoned.png', false);
+  t.age(abandoned, 3 * HOUR);
+  t.deleteStatus.value = 503;
+  await t.run('files', { action: 'list' });
+  assert.ok(ids().includes(abandoned));
+  t.deleteStatus.value = 204;
+  await t.run('files', { action: 'list' });
+  assert.ok(!ids().includes(abandoned));
   // request_upload sweeps too.
   t.age(recentPending, 2 * HOUR + 60_000);
   const fresh = await t.run('files', { action: 'request_upload', ...file, filename: 'new.png' });
   assert.deepEqual(ids().sort(), [oldReady, fresh.file_id].sort());
   // Direct helper: nothing left to sweep; a broken query never throws.
   const s3 = { delete: async () => 204 } as never;
-  assert.equal(await sweepExpiredPendingFiles(async () => { throw Error('boom'); }, s3, t.circle.id), 0);
+  assert.equal(await sweepExpiredPendingFiles({ query: async () => { throw Error('boom'); }, afterCommit: () => assert.fail() }, s3, t.circle.id), 0);
 });
 
 test('discover puts a compact index in content[0].text and the full structure in structuredContent', async () => {

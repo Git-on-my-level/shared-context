@@ -640,6 +640,8 @@ export type Query = <T = Record<string, unknown>>(sql: string, params?: unknown[
 export type Seen = { host?: string; client?: string };
 type Grant = Pick<Token, 'scopes' | 'allowed_circle_ids' | 'workspace_id' | 'write_circle_ids'>;
 export interface Store {
+  readonly deadline: number;
+  afterCommit(task: (database: Database) => Promise<void>): void;
   query: Query;
   login(profile: Omit<User, 'id'>): Promise<User & { session_epoch: number }>;
   user(id: string): Promise<(User & { session_epoch: number }) | undefined>;

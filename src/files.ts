@@ -1,8 +1,8 @@
 import { reviewCounts, type ReviewTable } from './review.ts';
-import { check, Problem, type FileRow, savepoint, timedProbe, type Circle, type Query, type Register } from './model.ts';
+import { check, Problem, type FileRow, type Store, savepoint, timedProbe, type Circle, type Query, type Register } from './model.ts';
 import { clipText } from './bounds.ts';
 import { identifier as quote } from './schema-refactor.ts';
-import { HASH_MAX_BYTES, type Storage } from './s3.ts';
+import { gone, HASH_MAX_BYTES, type Storage } from './s3.ts';
 
 export type VerifiedUpload = { file: FileRow; sha256: string | null };
 
@@ -44,20 +44,40 @@ export async function verifyUpload(s3: Storage, f: FileRow, expectedHash?: strin
 export const PENDING_TTL_MS = 2 * 60 * 60 * 1000;
 const SWEEP_LIMIT = 25;
 
+// A hidden row holds the key until S3 confirms deletion. A failed cleanup or
+// lost response is safe to retry because the key includes the immutable file UUID.
+export function deleteAfterCommit(db: Pick<Store, 'afterCommit'>, s3: Storage, files: { id: string; s3_key: string }[], explicit = false) {
+  if (!files.length) return;
+  db.afterCommit(async database => {
+    const removed: string[] = [];
+    await Promise.all(files.map(async file => {
+      const status = await s3.delete(file.s3_key).catch(() => 0);
+      if (gone(status)) removed.push(file.id);
+      else if (explicit) throw new Problem(502,
+        'Storage delete failed' + (status ? ' (HTTP ' + status + ')' : '') + '. Database deletion committed. Retry delete with the same file_id.',
+        { code: 'storage_delete_pending', file_id: file.id, retryable: true });
+    }));
+    if (removed.length) await database.transaction(async store => {
+      await store.query("DELETE FROM files WHERE status='deleted' AND id=ANY($1::uuid[])", [removed]);
+    }).catch(() => {}); // A later sweep can confirm the missing objects again.
+  });
+}
+
 // Opportunistic cleanup of abandoned uploads in one circle. Never throws: a failure here must not break the request
 // that triggered it. A savepoint keeps a failed statement from aborting the surrounding transaction.
-export async function sweepExpiredPendingFiles(q: Query, s3: Storage, circleId: string): Promise<number> {
+export async function sweepExpiredPendingFiles(db: Pick<Store, 'query' | 'afterCommit'>, s3: Storage, circleId: string): Promise<number> {
+  const q = db.query;
   const swept = await probe(q, 'sweep_pending', () =>
-    q<{ s3_key: string }>(
-      `DELETE FROM files WHERE id IN (
-        SELECT id FROM files WHERE circle_id=$1 AND status='pending' AND created_at < $2
-        ORDER BY created_at,id LIMIT ${SWEEP_LIMIT} FOR UPDATE SKIP LOCKED) RETURNING s3_key`,
+    q<{ id: string; s3_key: string }>(
+      `UPDATE files SET status='deleted' WHERE id IN (
+        SELECT id FROM files WHERE circle_id=$1 AND status IN ('pending','deleted') AND created_at < $2
+        ORDER BY created_at,id LIMIT ${SWEEP_LIMIT} FOR UPDATE SKIP LOCKED) RETURNING id,s3_key`,
       [circleId, new Date(Date.now() - PENDING_TTL_MS).toISOString()],
     ),
   );
   if (!swept) return 0;
   // A client may have PUT bytes without finalizing; remove them too, best effort.
-  await Promise.allSettled(swept.map((f) => s3.delete(f.s3_key)));
+  deleteAfterCommit(db, s3, swept);
   return swept.length;
 }
 

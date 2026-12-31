@@ -23,7 +23,7 @@ export function dataRoutes(app: Hono<Bindings>) {
     })),
     route(async (c, db, p) => {
       const input = fileListQuery.parse(c.req.query());
-      return listFiles(db.query, c.var.s3, await readableCircle(c, db, p), input);
+      return listFiles(db, c.var.s3, await readableCircle(c, db, p), input);
     }),
   ));
   app.post('/api/circles/:slug/files', viaToken(async (hub, c) => {

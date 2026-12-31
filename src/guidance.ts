@@ -1,10 +1,10 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
-    version: '2026-12-31.6',
+    version: '2026-12-31.7',
     date: '2026-12-31',
     title: 'Request and transaction limits',
-    summary: 'Pro, Scale and Swarm default to 300/30, 1,200/60 and 3,000/120 RPM/burst. Transactions have 15s (exports 30s). ctx checks 1 MiB requests and 250,000 SQL characters locally. sc-mcp defaults to 60s. Verify interrupted writes before retrying.',
+    summary: 'Pro, Scale and Swarm default to 300/30, 1,200/60 and 3,000/120 RPM/burst. Transactions have 15s (exports 30s). ctx checks 1 MiB requests and 250,000 SQL characters locally. sc-mcp defaults to 60s. Verify interrupted writes before retrying. On storage_delete_pending, deletion and any unregister audit committed. Retry delete for cleanup.',
   },
   {
     version: '2026-12-31.5',
