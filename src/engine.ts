@@ -19,7 +19,7 @@ import {
 } from './model.ts';
 import { assertNoSecrets, findSecret } from './secret-guard.ts';
 import { guardCommit, guardQuery, hasSchemaStatements, readTables } from './sql-guard.ts';
-import { applyRefactor, checkLegacyViews, identifier as quote, lockSchema, purgeExpiredTrash, reconcileStamps, relation, stampsPending, syncAddedColumns, validateViewDependencies, type SchemaChange } from './schema-refactor.ts';
+import { applyRefactor, checkLegacyViews, historyRenames, identifier as quote, lockSchema, purgeExpiredTrash, reconcileStamps, relation, stampsPending, syncAddedColumns, validateViewDependencies, type SchemaChange } from './schema-refactor.ts';
 import { sqlError } from './sql-errors.ts';
 import type { z } from 'zod';
 
@@ -29,7 +29,10 @@ const summary =
 
 const EXACT_ROWS_LIMIT = 1000;
 const commitsComment =
-  'Read-only commit history (use the history tool). Columns: ' + summary.replaceAll(',', ', ');
+  'Read-only commit history. Columns: id, parent_commit_id, author_email, author_agent_label, message, tables_touched, ' +
+  'row_changes_count, truncated, reverts_commit_id, created_at, author_token_id, head, compacted_at, redacted_at, redacted_by';
+const changesComment = 'Read-only row history. Columns: commit_id, head, table_name, op, pk, before_diff, after_diff, ' +
+  'author_email, author_agent_label, author_token_id, compacted_at, redacted_at, created_at';
 const projectionComment = 'Read-only cross-circle projection';
 // The most tables and views one summary page lists. The caller's byte budget can lower it.
 export const SUMMARY_TABLES = 30;
@@ -52,7 +55,7 @@ export async function describeCatalog(q: Query, circles: Circle[], detail: 'summ
     `SELECT t.relname AS name,CASE t.relkind WHEN 'v' THEN 'view' ELSE 'table' END AS kind,
     ${reviewFlags},
     n.nspname AS schema_name,obj_description(t.oid,'pg_class') AS comment,cp.source_circle_id AS projection_source_id,
-    ${full ? `CASE WHEN t.relkind='v' AND t.relname<>'_commits' AND cp.id IS NULL THEN pg_get_viewdef(t.oid,true) END AS definition,` : ''}
+    ${full ? `CASE WHEN t.relkind='v' AND t.relname NOT IN ('_commits','_changes') AND cp.id IS NULL THEN pg_get_viewdef(t.oid,true) END AS definition,` : ''}
     greatest(0,t.reltuples,coalesce(s.n_live_tup,0))::bigint::float8 AS approx_rows
     ${full ? `,json_agg(json_strip_nulls(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),
       'nullable',NOT a.attnotnull,'pk',coalesce(a.attnum=ANY(p.conkey),false),
@@ -110,10 +113,9 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
     });
   }
   for (const t of tables)
-    if (t.name === '_commits') {
-      // The view's shape is fixed, so describe it once in a comment instead of 10 column objects.
+    if (t.name === '_commits' || t.name === '_changes') {
       t.columns = [];
-      t.comment = commitsComment;
+      t.comment = t.name === '_commits' ? commitsComment : changesComment;
     }
   if (detail === 'summary')
     return {
@@ -333,7 +335,9 @@ async function checkAmbiguousTables(q: Query, circles: Circle[], statement: stri
 
 type History = z.infer<typeof history>;
 const compactedReason = 'History compacted past workspace plan retention window';
-function revertability<T extends { truncated: boolean; compacted_at?: Date | string | null }>(commit: T) {
+function revertability<T extends { truncated: boolean; compacted_at?: Date | string | null; redacted_at?: Date | string | null }>(commit: T) {
+  if (commit.redacted_at)
+    return { ...commit, ...(commit.compacted_at && { compacted: true }), redacted: true, revertable: false as const, warning: 'History redacted' };
   if (commit.compacted_at)
     return { ...commit, compacted: true, revertable: false as const, warning: compactedReason };
   return commit.truncated
@@ -341,46 +345,112 @@ function revertability<T extends { truncated: boolean; compacted_at?: Date | str
     : commit;
 }
 
+// Build disjoint intervals over (head, delta id) in reverse chronological order.
+// Both blame and erasure must use the same exact key, including large numerics.
+async function rowPredicate(q: Query, c: Pick<Circle, 'id' | 'schema_name'>, input: History, params: unknown[]) {
+  let { table, pk } = input;
+  check(table && pk !== undefined && pk !== null && !Array.isArray(pk), 400, 'Supply table and pk');
+  const cols = await q<{ name: string; type: string; is_pk: boolean }>(
+    `SELECT a.attname AS name, format_type(a.atttypid, NULL) AS type,
+      EXISTS (
+        SELECT 1 FROM pg_constraint p
+        WHERE p.conrelid=t.oid AND p.contype='p' AND a.attnum=ANY(p.conkey)
+      ) AS is_pk
+     FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
+     JOIN pg_attribute a ON a.attrelid=t.oid
+     WHERE n.nspname=$1 AND t.relname=$2 AND a.attnum > 0 AND NOT a.attisdropped`,
+    [c.schema_name, table],
+  );
+  if (typeof pk !== 'object') {
+    const keys = cols.filter((col) => col.is_pk);
+    check(keys.length === 1, 400, 'Scalar pk requires a table with a single-column primary key. Supply pk as a record.');
+    pk = { [keys[0].name]: pk };
+  }
+  check(Object.keys(pk).length, 400, 'Supply table and pk');
+  const types = new Map(cols.map(col => [col.name, col.type]));
+  const keys = Object.entries(pk).map(([name, value]) => {
+    const type = types.get(name);
+    const numeric = typeof value === 'string' && (type !== undefined
+      ? ['bigint', 'integer', 'smallint', 'numeric'].includes(type) && /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)
+      : /^-?[1-9]\d{15,}$/.test(value));
+    return { name, value, literal: numeric ? value : JSON.stringify(value) };
+  });
+  const spans = [];
+  let upper = ['9223372036854775807', '9223372036854775807'];
+  function span(lower: string[]) {
+    const original = JSON.stringify(Object.fromEntries(keys.map(k => [k.name, k.value])));
+    const numeric = '{' + keys.map(k => JSON.stringify(k.name) + ':' + k.literal).join(',') + '}';
+    return { name: table, original, numeric, lo: lower[0], first_id: lower[1], hi: upper[0], last_id: upper[1] };
+  }
+  let reused = false;
+  for (const r of (await historyRenames(q, c.id)).reverse()) {
+    const boundary = [r.seq, r.boundary];
+    if (!r.column_name && r.prior === table) {
+      // A later table reused the vacated name. Earlier rows belong to another relation.
+      spans.push(span(boundary));
+      reused = true;
+      break;
+    }
+    if (r.table_name !== table) continue;
+    const key = keys.find(k => k.name === r.column_name);
+    if (r.column_name && !key) continue;
+    spans.push(span(boundary));
+    upper = boundary;
+    if (key) key.name = r.prior;
+    else table = r.prior;
+  }
+  if (!reused && !spans.length) {
+    const key = span(['0', '0']);
+    const n = params.push(table, key.original, key.numeric);
+    return `d.table_name=$${n - 2} AND (d.pk=$${n - 1}::jsonb OR d.pk=$${n}::jsonb)`;
+  }
+  if (!reused) spans.push(span(['0', '0']));
+  const n = params.push(JSON.stringify(spans));
+  return `EXISTS (SELECT FROM jsonb_to_recordset($${n}::jsonb)
+    AS s(name text,original text,numeric text,lo bigint,first_id bigint,hi bigint,last_id bigint)
+    WHERE d.table_name=s.name AND (d.pk=s.original::jsonb OR d.pk=s.numeric::jsonb)
+      AND (h.seq,d.id)>(s.lo,s.first_id) AND (h.seq,d.id)<=(s.hi,s.last_id))`;
+}
+
+export async function redact(q: Query, c: Pick<Circle, 'id' | 'schema_name'>, p: Principal, input: History) {
+  check(!p.agent || p.agent.scopes.includes('write'), 403, 'Write scope required');
+  await q("SET LOCAL statement_timeout = '5000ms'");
+  await lockSchema(q, c.id);
+  await lockActiveCircle(q, c.id);
+  const access = found((await q<Gate>(gateSql, [c.id, p.user.id]))[0]);
+  check((access.role === 'owner' || access.admin) && (!p.agent || access.role), 403, 'Circle owner or workspace admin required');
+  check(input.commit_id || input.table, 400, 'Supply commit_id or table and pk');
+  const params: unknown[] = [c.id, input.commit_id ?? null, !!input.redact_pk, p.agent ? 'agent:' + p.agent.id : 'user:' + p.user.id];
+  const match = input.table ? await rowPredicate(q, c, input, params) : 'true';
+  // Lock the parents before touching deltas, just like revert and compaction.
+  // A partial erase disables undo of the entire batch and clears its shared text.
+  const [result] = await q<{ commits: number; changes: number; redacted_at: Date; redacted_by: string }>(
+    `WITH targets AS MATERIALIZED (
+       SELECT h.id,h.seq FROM commits h WHERE h.circle_id=$1 AND ($2::uuid IS NULL OR h.id=$2)
+       ${input.table ? `AND EXISTS (SELECT FROM commit_changes d WHERE d.circle_id=$1 AND d.commit_id=h.id AND ${match})` : ''}
+       ORDER BY h.seq FOR NO KEY UPDATE
+     ), erased AS (
+       UPDATE commit_changes d SET before_diff=NULL,after_diff=NULL,redacted_at=now(),
+         pk=CASE WHEN $3 THEN '{"$redacted":true}'::jsonb ELSE d.pk END
+       FROM targets h WHERE d.circle_id=$1 AND d.commit_id=h.id AND ${match} RETURNING d.id
+     ), marked AS (
+       UPDATE commits c SET sql_text='',message='[redacted]',redacted_at=now(),redacted_by=$4,
+         schema_changes=CASE WHEN schema_changes IS NOT NULL THEN jsonb_set(schema_changes,'{operations}',
+           coalesce((SELECT jsonb_agg(op ORDER BY ord)
+             FROM jsonb_array_elements(schema_changes->'operations') WITH ORDINALITY a(op,ord)
+             WHERE op->'undo'->>'kind' IN ('rename_table','rename_column')), '[]')) END
+       FROM targets h WHERE c.id=h.id RETURNING c.id
+     ) SELECT count(*)::int AS commits,(SELECT count(*)::int FROM erased) AS changes,
+         now() AS redacted_at,$4::text AS redacted_by FROM marked`, params,
+  );
+  check(result.commits > 0, 404, 'No matching history');
+  return { ...result, redacted: true, revertable: false, commit_id: input.commit_id };
+}
+
 export async function log(q: Query, c: Circle, input: History, metadata: Record<string, unknown> = {}) {
   const blame = input.action === 'blame';
   check(input.token_id === undefined || uuid.safeParse(input.token_id).success, 400, 'Invalid token_id UUID');
   const params: unknown[] = [c.id, input.author ?? null, input.limit ?? (blame ? null : 30), input.agent ?? null, input.token_id ?? null];
-  if (blame) {
-    let pk = input.pk;
-    check(input.table && pk !== undefined && pk !== null && !Array.isArray(pk), 400, 'Supply table and pk');
-    const cols = await q<{ name: string; type: string; is_pk: boolean }>(
-      `SELECT a.attname AS name, format_type(a.atttypid, NULL) AS type,
-        EXISTS (
-          SELECT 1 FROM pg_constraint p
-          WHERE p.conrelid=t.oid AND p.contype='p' AND a.attnum=ANY(p.conkey)
-        ) AS is_pk
-       FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
-       JOIN pg_attribute a ON a.attrelid=t.oid
-       WHERE n.nspname=$1 AND t.relname=$2 AND a.attnum > 0 AND NOT a.attisdropped`,
-      [c.schema_name, input.table],
-    );
-    if (typeof pk !== 'object') {
-      const keys = cols.filter((col) => col.is_pk);
-      check(keys.length === 1, 400, 'Scalar pk requires a table with a single-column primary key. Supply pk as a record.');
-      pk = { [keys[0].name]: pk };
-    }
-    check(Object.keys(pk).length, 400, 'Supply table and pk');
-    // Integers/numerics past 2^53 are returned as strings; coerce only numeric columns back to JSON numbers.
-    const colTypes = new Map(cols.map((col) => [col.name, col.type]));
-    const numericTypes = new Set(['bigint', 'integer', 'smallint', 'numeric']);
-    const numeric = Object.entries(pk)
-      .filter(([, value]) => value !== undefined)
-      .map(([key, value]) => {
-        const type = colTypes.get(key);
-        const isNum = typeof value === 'string' && (
-          type !== undefined
-            ? numericTypes.has(type) && /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)
-            : /^-?[1-9]\d{15,}$/.test(value)
-        );
-        return JSON.stringify(key) + ':' + (isNum ? value : JSON.stringify(value));
-      });
-    params.push(input.table, JSON.stringify(pk), '{' + numeric.join(',') + '}');
-  }
   // Match the stored label first. A token's literal label can itself end in parentheses.
   const agentFilter = `AND (
     $4::text IS NULL OR lower(author_agent_label)=lower($4) OR (
@@ -389,14 +459,16 @@ export async function log(q: Query, c: Circle, input: History, metadata: Record<
         lower(regexp_replace(author_agent_label,'^.* \\(([^()]+)\\)$','\\1')))
     )
   )`;
-  if (input.agent !== undefined) await q(readTimeout);
+  if (blame || input.agent !== undefined) await q(readTimeout);
   try {
+    const match = blame ? await rowPredicate(q, c, input, params) : '';
+    const offset = params.push(input.offset ?? 0);
     const commits = await q<Record<string, unknown> & { truncated: boolean; head: number | string }>(
-      `SELECT seq AS head,compacted_at,${summary} FROM commits h WHERE circle_id=$1 AND ($2::text IS NULL OR author_email=$2 OR lower(author_agent_label)=lower($2))
+      `SELECT seq AS head,compacted_at,redacted_at,redacted_by,${summary} FROM commits h WHERE circle_id=$1 AND ($2::text IS NULL OR author_email=$2 OR lower(author_agent_label)=lower($2))
       ${agentFilter}
       AND ($5::uuid IS NULL OR author_token_id=$5)
-      ${blame ? 'AND EXISTS (SELECT 1 FROM commit_changes d WHERE d.circle_id=$1 AND d.commit_id=h.id AND d.table_name=$6 AND (d.pk=$7::jsonb OR d.pk=$8::jsonb))' : ''}
-      ORDER BY created_at DESC LIMIT $3`,
+      ${blame ? `AND EXISTS (SELECT 1 FROM commit_changes d WHERE d.circle_id=$1 AND d.commit_id=h.id AND ${match})` : ''}
+      ORDER BY seq DESC LIMIT $3 OFFSET $${offset}`,
       params,
     );
     let clipped = false;
@@ -421,15 +493,15 @@ export async function log(q: Query, c: Circle, input: History, metadata: Record<
     return { commits: kept, ...(labels ? { known_agent_labels: labels.map(({ label }) => label) } : {}),
       ...(truncated || clipped ? { truncated: true } : {}) };
   } finally {
-    if (input.agent !== undefined) await q('RESET statement_timeout').catch(() => {});
+    if (blame || input.agent !== undefined) await q('RESET statement_timeout').catch(() => {});
   }
 }
 type DiffChange = { payload: string | null };
 
-export async function diff(q: Query, c: Circle, id: string, provenance: Record<string, unknown> = {}, byteBudget = RETURNING_BYTES) {
+export async function diff(q: Query, c: Circle, id: string, provenance: Record<string, unknown> = {}, byteBudget = RETURNING_BYTES, page: Pick<History, 'offset' | 'limit'> = {}) {
   const commit = found(
     (await q<Record<string, unknown> & { truncated: boolean; head: number | string }>(
-      `SELECT seq AS head,compacted_at,${summary.replace('tables_touched', boundedColumn('to_json(tables_touched)') + ' AS tables_touched')},
+      `SELECT seq AS head,compacted_at,redacted_at,redacted_by,${summary.replace('tables_touched', boundedColumn('to_json(tables_touched)') + ' AS tables_touched')},
         ${boundedColumn('to_json(sql_text)')} AS sql_text,
         ${boundedColumn('to_json(schema_changes)')} AS schema_changes
        FROM commits WHERE circle_id=$1 AND id=$2`,
@@ -447,12 +519,12 @@ export async function diff(q: Query, c: Circle, id: string, provenance: Record<s
   const changes = await q<DiffChange>(
     `WITH bounded_diff AS (SELECT id,table_name,op,${images.map((key) =>
       `CASE WHEN ${key} IS NOT NULL THEN ${boundedObject(key + '::json', true)} END AS ${key}`).join(',')}
-     FROM commit_changes WHERE circle_id=$1 AND commit_id=$2 ORDER BY id LIMIT ${RETURNING_ROWS})
+     FROM commit_changes WHERE circle_id=$1 AND commit_id=$2 ORDER BY id LIMIT $3 OFFSET $4)
      SELECT CASE WHEN seq=1 OR used <= ${RETURNING_BYTES} THEN payload::text END AS payload
      FROM (SELECT row_number() OVER (ORDER BY id) AS seq,
        sum(octet_length(payload::text)) OVER (ORDER BY id) AS used, payload
        FROM (SELECT id,row_to_json(bounded_diff) AS payload FROM bounded_diff) p) b ORDER BY seq`,
-    [c.id, id],
+    [c.id, id, page.limit ?? RETURNING_ROWS, page.offset ?? 0],
   );
   const result = { ...provenance, commit: revertability({ ...commit, head: Number(commit.head) }), changes: [] as Record<string, unknown>[],
     truncated: commit.truncated || isMarker(commit.schema_changes) || isMarker(commit.sql_text) || isMarker(commit.tables_touched) };
@@ -552,6 +624,51 @@ function inverse(d: Delta): Statement {
       WHERE to_jsonb(t.*)->j.key IS DISTINCT FROM j.value) RETURNING 1`,
   };
 }
+// Keep each value as its original JSON text (including bigint and decimal
+// literals). Only the top-level column names participate in a rename.
+function translatedImage(column: string) {
+  return `CASE WHEN ${column} IS NOT NULL THEN
+    (SELECT coalesce(json_object_agg(key,value::text),'{}')::text FROM jsonb_each(${column})) END`;
+}
+
+function replayNames(later: Awaited<ReturnType<typeof historyRenames>>) {
+  type Rename = Pick<(typeof later)[number], 'table_name' | 'column_name' | 'prior'>;
+  const path: Rename[] = [...later];
+  function current(table: string, column?: string) {
+    for (const r of path) {
+      if (!r.column_name && r.prior === table) table = r.table_name;
+      else if (r.column_name && r.table_name === table && r.prior === column) column = r.column_name;
+    }
+    return { table, column };
+  }
+  function delta(d: Delta) {
+    if (!later.length) return inverse(d);
+    function translate(image: string | null) {
+      if (image === null) return null;
+      const fields = Object.entries(JSON.parse(image)).map(([key, value]) =>
+        JSON.stringify(current(d.table_name, key).column) + ':' + value);
+      return '{' + fields.join(',') + '}';
+    }
+    return inverse({ ...d, table_name: current(d.table_name).table, pk: translate(d.pk)!,
+      before_diff: translate(d.before_diff), after_diff: translate(d.after_diff) });
+  }
+  function refactor({ table, undo }: SchemaChange): Statement {
+    const name = current(table, 'column' in undo ? undo.column : undefined);
+    // Earlier statements used the pre-rename name. Trace through the original
+    // operation and the undo just planned, retaining any intervening renames.
+    if (undo.kind === 'rename_table') {
+      path.unshift({ table_name: table, column_name: null, prior: undo.to });
+      path.push({ table_name: undo.to, column_name: null, prior: name.table });
+    } else if (undo.kind === 'rename_column') {
+      path.unshift({ table_name: table, column_name: undo.column, prior: undo.to });
+      path.push({ table_name: name.table, column_name: undo.to, prior: name.column! });
+    }
+    return { table: name.table, refactor: 'column' in undo ? { ...undo, column: name.column! } : undo,
+      ddl: true, instrument: true, sql: 'ALTER TABLE ' + quote(name.table) + ' /* schema revert */' };
+  }
+  return { delta, refactor };
+}
+
 function checkRevertAuthor(author: string | null, p: Principal, gate: Gate) {
   check(author === p.user.id || gate.role === 'owner' || gate.admin, 403,
     'Only the commit author, a circle owner or a workspace admin can revert it');
@@ -562,13 +679,14 @@ async function revertPlan(q: Query, c: Circle, target: string, p: Principal, acc
   // foreign key checks by other commits. Read for a later revert after any lock wait.
   const meta = found(
     (
-      await q<{ message: string; truncated: boolean; compacted_at: Date | null; author_user_id: string | null; sql_text: string; seq: number | string; schema_changes: SchemaMetadata | null }>(
-        'SELECT message,truncated,compacted_at,author_user_id,sql_text,seq,schema_changes FROM commits WHERE circle_id=$1 AND id=$2 FOR NO KEY UPDATE',
+      await q<{ message: string; truncated: boolean; compacted_at: Date | null; redacted_at: Date | null; author_user_id: string | null; sql_text: string; seq: number | string; schema_changes: SchemaMetadata | null }>(
+        'SELECT message,truncated,compacted_at,redacted_at,author_user_id,sql_text,seq,schema_changes FROM commits WHERE circle_id=$1 AND id=$2 FOR NO KEY UPDATE',
         [c.id, target],
       )
     )[0],
   );
   checkRevertAuthor(meta.author_user_id, p, access);
+  if (meta.redacted_at) throw new Problem(409, 'History redacted', { code: 'history_redacted' });
   if (meta.compacted_at) throw new Problem(409, compactedReason, { code: 'history_compacted' });
   const [later] = await q<{ id: string }>(
     'SELECT id FROM commits WHERE circle_id=$1 AND reverts_commit_id=$2 AND seq>$3 ORDER BY seq LIMIT 1',
@@ -576,8 +694,12 @@ async function revertPlan(q: Query, c: Circle, target: string, p: Principal, acc
   );
   if (later) throw new Problem(409, 'This commit has already been reverted', { code: 'already_reverted', reverted_by: later.id });
   check(!meta.truncated, 409, 'Cannot revert a truncated commit');
+  const laterRenames = await historyRenames(q, c.id, meta.seq);
+  const names = replayNames(laterRenames);
+  const images = ['pk', 'before_diff', 'after_diff'].map(key =>
+    laterRenames.length ? translatedImage(key) + ' AS ' + key : key + '::text');
   const changes = await q<Delta>(
-    `SELECT table_name,op,pk::text,before_diff::text,after_diff::text
+    `SELECT table_name,op,${images}
     FROM commit_changes WHERE circle_id=$1 AND commit_id=$2 ORDER BY id DESC`,
     [c.id, target],
   );
@@ -586,15 +708,13 @@ async function revertPlan(q: Query, c: Circle, target: string, p: Principal, acc
   const statements: Statement[] = [];
   let undone = 0;
   for (const change of [...operations].reverse()) {
-    const stmt: Statement = { table: change.table, refactor: change.undo, ddl: true, instrument: true,
-      sql: 'ALTER TABLE ' + quote(change.table) + ' /* schema revert */' };
     // Relax newly added constraints before restoring legacy rows that may violate a NOT VALID check or FK.
     const relaxFirst = change.undo.kind === 'drop_constraint' || change.undo.kind === 'drop_not_null';
-    if (relaxFirst) statements.push(stmt);
-    while (changes.length - undone > change.at) statements.push(inverse(changes[undone++]));
-    if (!relaxFirst) statements.push(stmt);
+    if (relaxFirst) statements.push(names.refactor(change));
+    while (changes.length - undone > change.at) statements.push(names.delta(changes[undone++]));
+    if (!relaxFirst) statements.push(names.refactor(change));
   }
-  statements.push(...changes.slice(undone).map(inverse));
+  statements.push(...changes.slice(undone).map(names.delta));
   return {
     author: meta.author_user_id,
     schema: meta.schema_changes?.other_ddl ?? hasSchemaStatements(meta.sql_text),

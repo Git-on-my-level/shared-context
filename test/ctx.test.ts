@@ -387,6 +387,7 @@ test('call reaches any tool and needs --yes for destructive actions', { timeout:
     assert.deepEqual(hub.calls, [{ name: 'webhooks', args: { action: 'list' } }, { name: 'changes', args: { circle: 'c' } }]);
     const remove = ['call', 'webhooks', '--json-body', '{"action":"delete","webhook_id":"w"}'];
     failed(await hub.run(remove), 4, 'confirmation_required');
+    failed(await hub.run(['call', 'history', '--json-body', '{"action":"redact","commit_id":"c"}']), 4, 'confirmation_required');
     assert.equal(hub.calls.length, 2);
     ok(await hub.run([...remove, '--yes']));
     assert.equal(hub.calls.length, 3);

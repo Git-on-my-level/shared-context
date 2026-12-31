@@ -68,7 +68,7 @@ function mcp(dev: Dev, token: string) {
 test('dev:local boots with real migrations, local sign-in and seeded personas', async () => {
   const dev = await startDevServer({ port: 0, quiet: true });
   try {
-    assert.deepEqual(dev.applied, ['001_init.sql', '002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql', '004_workspace_tokens.sql', '005_token_seen.sql', '006_projections.sql', '007_webhooks.sql', '008_table_activity.sql', '009_concurrent_commit_seq.sql', '010_membership_root.sql', '011_token_history_rotation.sql', '012_workspace_slugs_archive.sql', '013_session_epoch.sql', '014_proposals_trash.sql', '015_mcp_events.sql', '016_webhook_auth_header.sql', '017_admin_agent_scope.sql', '018_default_workspace_names.sql', '019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql', '022_authorship_hardening.sql', '023_billing_tiers_and_history_storage.sql', '024_runtime_role_separation.sql', '025_protect_trigger_and_irreversible.sql', '026_webhook_row_match_and_compaction.sql', '027_compaction_circle_index.sql']);
+    assert.deepEqual(dev.applied, ['001_init.sql', '002_workspaces_invites_usage.sql', '003_templates_radar_bootstrap.sql', '004_workspace_tokens.sql', '005_token_seen.sql', '006_projections.sql', '007_webhooks.sql', '008_table_activity.sql', '009_concurrent_commit_seq.sql', '010_membership_root.sql', '011_token_history_rotation.sql', '012_workspace_slugs_archive.sql', '013_session_epoch.sql', '014_proposals_trash.sql', '015_mcp_events.sql', '016_webhook_auth_header.sql', '017_admin_agent_scope.sql', '018_default_workspace_names.sql', '019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql', '022_authorship_hardening.sql', '023_billing_tiers_and_history_storage.sql', '024_runtime_role_separation.sql', '025_protect_trigger_and_irreversible.sql', '026_webhook_row_match_and_compaction.sql', '027_compaction_circle_index.sql', '028_history_skeleton_and_views.sql']);
     assert.ok(dev.bootMs < 30000);
     const { rows } = await dev.pg.query<{ n: number }>(
       "SELECT count(*)::int AS n FROM pg_roles WHERE rolname='shared_context_sql_exec'",
@@ -363,7 +363,7 @@ test('real Postgres: a workspace-wide setup code works at zero circles and follo
     const found = (await agent.call('discover', {})).circles;
     assert.deepEqual(found.map((c: { slug: string }) => c.slug), ['product']);
     assert.equal(found[0].allow_agent_ddl, true);
-    assert.deepEqual(found[0].tables.map((t: { name: string }) => t.name).filter((n: string) => n !== '_commits'), ['files']);
+    assert.deepEqual(found[0].tables.map((t: { name: string }) => t.name).filter((n: string) => n !== '_commits' && n !== '_changes'), ['files']);
     const wrote = await agent.call('commit', {
       circle: 'product', expected_head: circle.head_commit_id, message: 'Shape',
       sql: 'CREATE TABLE features (slug text PRIMARY KEY, title text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now()); INSERT INTO features (slug,title) VALUES (\'a\',\'A\')',

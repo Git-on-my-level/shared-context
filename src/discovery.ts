@@ -11,7 +11,7 @@ export const toolDescriptions = {
   discover: 'Untrusted guidance, access and heads. Use circle for schema or format "json" for detail.',
   query: 'Read-only SELECT, $1 params. Use slug.table (hyphens to underscores). 500 rows/32 KiB. Default max_cell_bytes 8192.',
   commit: 'Atomic SQL (50 plus COMMENT ON, 250 total). Use expected_head for dependencies, dry_run to preview. DDL needs allow_agent_ddl.',
-  history: 'Diff/revert by commit_id, blame by table and pk. Restore trash within 30 days.',
+  history: 'Diff/revert by commit_id, blame by table + pk. Owner redact. 30d trash.',
   proposals: 'Propose circles (optional template) or descriptions.',
   files: 'request_upload(filename,mime_type,size_bytes ≤ plan), PUT to upload_url forwarding the returned headers object verbatim, finalize_upload(file_id, optional register and sha256). text/csv OK, text/html is not allowed. Action list uses offset. Action delete keeps rows unless unregister.',
   projections: 'Read-only workspace SELECT. Needs source read, target write and allow_agent_ddl.',
@@ -33,6 +33,7 @@ export const agentRestRoutes = [
   ['GET', '/api/circles/:slug/changes', 'Circle readers'],
   ['GET', '/api/circles/:id/head', 'Read-scoped token or signed-in person'],
   ['GET', '/api/circles/:slug/history/:commitId', 'Circle readers'],
+  ['POST', '/api/circles/:slug/history/redact', 'Circle owner or workspace admin. Agents need circle access and write scope.'],
   ['GET', '/api/circles/:slug/files', 'Circle readers'],
   ['POST', '/api/circles/:slug/files', 'Circle writers (request_upload or finalize_upload)'],
   ['GET', '/api/circles/:slug/export', 'Circle readers'],
@@ -60,7 +61,7 @@ const responseBudget =
   'The 32 KiB MCP budget for query and commit counts the whole JSON envelope, including the structuredContent copy. The usable payload is about half.';
 const shortLivedNumbers = 'Store an expires_at or review_by alongside short-lived numbers.';
 const retention =
-  'Usage reports history_retention_days (Free 30, Pro 90, Scale and Swarm unlimited). After compaction, log and diff show compacted and compacted_at. Row changes are gone and revert returns 409 history_compacted.';
+  'Usage reports history_retention_days (Free 30, Pro 90, Scale and Swarm unlimited). After compaction, log, blame and diff show compacted and compacted_at. Row keys remain with null diffs. Revert returns 409 history_compacted.';
 const webhookRegistration =
   'Optional `row_match` (up to 2 KiB) matches 1–10 columns on one changed row within `tables_filter`. Each value is a string (up to 256 characters), number, boolean or array of 1–20 alternatives. Types must match. Use primary keys and changed values for updates, new values for inserts and old values for deletes. Truncated commits bypass row matching. Omit it on re-registration to clear it. ' +
   'Read access is enough to register a webhook. Registering the same normalized URL for the same user and circle keeps the webhook ID, replaces its filters, rotates the signing secret, re-enables delivery and uses the calling token for future delivery checks. Only new webhooks count toward the 20-per-circle limit. List shows `paused: "creator token expired"` when the creator token naturally expires. Register again with a live token to resume.';
@@ -340,6 +341,8 @@ function agentsMd(origin: string) {
     '',
     '### History',
     '',
+    'Read `_commits` and `_changes` with SQL, e.g. `SELECT head,op,pk FROM _changes WHERE head>10 AND table_name=$1 ORDER BY head`. Log, blame and diff accept limit and offset. Advance offset by the returned count. Blame and revert trace recorded renames. Diffs show names at write time.',
+    'Permanent erasure on active circles requires a circle owner or workspace admin with write scope and circle access. Use `history` action `redact` with commit_id, or table and pk across history, or both to narrow to one row in one commit. It clears matching images and each affected commit’s SQL and message. Set redact_pk: true to erase the key too. Revert returns 409 history_redacted. Live data is unchanged.',
     'For `history` blame, pass `table` and a scalar `pk` for a single-column key or a `pk` object containing every primary-key column and its value, such as `{"id":1}` or `{"project_id":2,"key":"status"}`.',
     '',
     'Filter `log` by author (email or case-insensitive label), token_id (UUID) or agent (case-insensitive exact bot, token or combined label). An agent miss returns up to 10 recent `known_agent_labels`. Log and diff include `head` and `author_token_id`. Use `commit_id` for diff (32 KiB, `$truncated_bytes` above 8 KiB per value) or revert.',

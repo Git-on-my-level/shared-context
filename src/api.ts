@@ -18,15 +18,16 @@ import { isPaidPlan } from './plans.ts';
 import { billingAccount, billingSession, isBillingEnabled } from './billing.ts';
 import { scheduleUsage, usageDaily, usageReport, usageStubs, withUsageDrain } from './usage.ts';
 import { identifier, withViewRepair } from './schema-refactor.ts';
-import { CommitPreview, exportRows, read, restoreTrashItem, RETURNING_ROWS } from './engine.ts';
+import { CommitPreview, exportRows, read, redact, restoreTrashItem, RETURNING_ROWS } from './engine.ts';
 import { browse } from './browse.ts';
-import { provisionCircle } from './circles.ts';
+import { gone } from './s3.ts';
+import { deleteArchivedCircle, provisionCircle } from './circles.ts';
 import { decideProposal, listProposals, proposalInput, propose } from './proposals.ts';
 import { createProjection, boundProjections, formatProjection, projectionDetailSql, revokeProjection, type ProjectionDetailRow } from './projections.ts';
 import { templateList, templateName, templateSeed, templates } from './templates.ts';
 import { z } from 'zod';
 import {
-  commit, discover, changesInput, validChangesSelection, circleInput, circleKey, reaches, resolveCircle, lockActiveCircle, savepoint, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
+  commit, discover, history, changesInput, validChangesSelection, circleInput, circleKey, reaches, resolveCircle, lockActiveCircle, savepoint, check, cleanText, tokenLabel, email, found, id, inviteInput, membership, projectionInput, slug, tokenInput, webhookInput,
   fileAction, fileList, query, scopes, workspaceInput, workspacePatch, workspaceMember, type Store, type Principal, type Workspace,
 } from './model.ts';
 
@@ -212,10 +213,23 @@ function changesArgs(c: Ctx) {
 function circleWebhookRoutes(app: Hono<Bindings>) {
   const hooks = '/api/circles/:id/webhooks';
   const key = (c: Ctx) => c.req.param('id') ?? '';
+  const diffPage = (c: Ctx) => z.object({
+    limit: z.coerce.number().int().min(1).max(500).optional(), offset: offsetQuery.optional(),
+  }).parse(c.req.query());
+  const redactInput = async (c: Ctx) => history.parse({
+    action: 'redact', ...z.strictObject({
+      action: z.literal('redact').optional(), commit_id: history.shape.commit_id, table: history.shape.table,
+      pk: history.shape.pk, redact_pk: history.shape.redact_pk,
+    }).parse(await c.req.json()), circle: key(c),
+  });
+  app.post('/api/circles/:id/history/redact', either(
+    viaToken(async (hub, c) => hub.history(await redactInput(c))),
+    route(async (c, db, p) => redact(db.query, await circle(c, db, p, true, true), p, await redactInput(c))),
+  ));
   app.get('/api/circles/:id/history/:commitId', either(
-    viaToken((hub, c) => hub.history({ circle: key(c), action: 'diff', commit_id: id.parse(c.req.param('commitId')) })),
+    viaToken((hub, c) => hub.history({ circle: key(c), action: 'diff', commit_id: id.parse(c.req.param('commitId')), ...diffPage(c) })),
     route(async (c, db, p) =>
-      historyDiff(db, await memberCircle(c, db, p), id.parse(c.req.param('commitId'))),
+      historyDiff(db, await memberCircle(c, db, p), id.parse(c.req.param('commitId')), undefined, diffPage(c)),
     ),
   ));
   const pollRoute = (parse: (c: Ctx) => Promise<z.infer<typeof changesInput>>) => async (c: Ctx) => {
@@ -347,7 +361,7 @@ async function visibleTables(db: Store, schema: string) {
        AND left(lower(a.attname),11)<>'__sc_trash_'
      LEFT JOIN pg_constraint p ON p.conrelid=t.oid AND p.contype='p'
      WHERE n.nspname=$1 AND t.relkind IN ('r','v')
-       AND left(lower(t.relname),11)<>'__sc_trash_' AND t.relname<>'_commits'
+       AND left(lower(t.relname),11)<>'__sc_trash_' AND t.relname NOT IN ('_commits','_changes')
      GROUP BY t.oid,t.relname ORDER BY t.relname`,
     [schema],
   );
@@ -934,6 +948,22 @@ export function api(app: Hono<Bindings>, send: typeof fetch) {
   app.post('/api/circles', route(createCircle, 201));
   const circleTemplates = async () => ({ templates: templateList() });
   app.get('/api/circle-templates', either(viaToken(circleTemplates), route(circleTemplates)));
+  app.delete('/api/circles/:slug', async c => {
+    const { p, files, id } = await c.var.db.transaction(async db => {
+      const p = await human(c, db);
+      const target = await circle(c, db, p, true, true);
+      return { p, files: await deleteArchivedCircle(db, target), id: target.id };
+    });
+    scheduleUsage(c, p);
+    // No Hyperdrive connection or database locks during object-store I/O.
+    let failed = 0;
+    for (let i = 0; i < files.length; i += 6) {
+      await Promise.all(files.slice(i, i + 6).map(async ({ s3_key }) => {
+        if (!s3_key.startsWith('circles/' + id + '/') || !await c.var.s3.delete(s3_key).then(gone, () => false)) failed++;
+      }));
+    }
+    return c.json({ deleted: true, circle_id: id, object_deletes_failed: failed });
+  });
   for (const action of ['archive', 'unarchive']) {
     app.post('/api/circles/:slug/' + action, route(async (c, db, p) => {
       const { id, workspace_id } = await circle(c, db, p, true, true);

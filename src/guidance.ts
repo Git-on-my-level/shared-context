@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-30.5',
+    date: '2026-12-30',
+    title: 'Queryable history and owner redaction',
+    summary: 'Query _commits and _changes. Compaction retains blame. Log and diff accept offset. Blame and revert follow renames. Circle owners and workspace admins can permanently redact history with write scope.',
+  },
+  {
     version: '2026-12-30.4',
     date: '2026-12-30',
     title: 'Enforced irreversible-commit guard and scheduled compaction',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-29',
     title: 'Live subscriptions',
     summary: 'Workspace responses include has_stripe_subscription. Usage reports include billing.has_live_subscription, which can be true on Free while a subscription is incomplete, unpaid or paused.',
-  },
-  {
-    version: '2026-12-29.1',
-    date: '2026-12-29',
-    title: 'Workspace plans',
-    summary: 'Workspace responses include plan_source and subscription status. Usage limits remain advisory. Workspace owners and admins manage optional Stripe billing in the browser.',
   },
 ] as const;
 

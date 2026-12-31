@@ -74,7 +74,7 @@ const tools = [
   ),
   tool(
     'history',
-    'Inspect or undo', destructive,
+    'History', destructive,
     history,
     (h, s, id) => {
       const envelope = diffReply(id, null);
