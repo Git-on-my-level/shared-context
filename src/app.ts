@@ -1,3 +1,4 @@
+import { rateAdmission } from './rate-limit.ts';
 import { cacheTransactions } from './head-cache.ts';
 import { cachedPrincipal, preparePoll } from './poll.ts';
 import { Hono } from 'hono';
@@ -6,7 +7,7 @@ import { bodyLimit } from 'hono/body-limit';
 import * as z from 'zod';
 import { billingWebhook, isBillingEnabled, webhookPath } from './billing.ts';
 import { api } from './api.ts';
-import { agentBearer, auth, bearer, hasSessionCookie, type Bindings, type Env } from './auth.ts';
+import { agentBearer, auth, bearer, hasSessionCookie, sessionCookie, type Bindings, type Env } from './auth.ts';
 import { mcp } from './mcp.ts';
 import { bootstrap, exchangePath } from './bootstrap.ts';
 import { cliBuildHeader, cliManifest } from './cli-manifest.ts';
@@ -100,8 +101,19 @@ export function createApp(
     // The bootstrap exchange is called by curl and authenticated only by its scb_ code.
     const form = (path === '/oauth/authorize' || path === '/auth/logout' || path.startsWith('/api/')) &&
       path !== exchangePath;
+    const rateEnabled = c.env.ENFORCE_RATE_LIMITS === '1';
+    if (rateEnabled && c.env.HEAD_CACHE && (path === '/mcp' ||
+        tokenRoutes.some(route => route.method === c.req.method && route.path.test(path)) ||
+        /^\/api\/circles\/[^/]+\/(relations|search|ddl)\b/.test(path))) {
+      const agent = agentBearer(c);
+      const credential = agent ?? (path !== '/mcp' && sessionCookie(c));
+      if (credential) {
+        const rejection = await rateAdmission(c, c.env.HEAD_CACHE, credential, !agent);
+        if (rejection) return rejection;
+      }
+    }
     c.set('sqlTags', { route: path === '/mcp' ? 'mcp' : path.startsWith('/api/') ? 'api' : 'auth' });
-    const db = cacheTransactions(connect(c.env, c.var.sqlTags), c.env.HEAD_CACHE);
+    const db = cacheTransactions(connect(c.env, c.var.sqlTags), c.env.HEAD_CACHE, rateEnabled);
     c.set('db', db);
     if (path === webhookPath && c.req.method === 'POST') return next();
     const agentRequest = path.startsWith('/api/') && path !== exchangePath && !hasSessionCookie(c);

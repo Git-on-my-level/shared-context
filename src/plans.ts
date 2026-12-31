@@ -47,3 +47,12 @@ export function getPlan(id: string) {
   const plan = isPaidPlan(id) ? plans[id] : plans.free;
   return { ...plan, history_retention_days: historyRetentionDays[plan.id] };
 }
+
+// All data requests share one bucket per workspace.
+export type RateLimit = { rpm: number; burst: number };
+export const rateLimits: Record<PlanId, RateLimit> = {
+  free: { rpm: 60, burst: 20 },
+  pro: { rpm: 600, burst: 100 },
+  scale: { rpm: 12_000, burst: 2_000 },
+  swarm: { rpm: 60_000, burst: 10_000 },
+};

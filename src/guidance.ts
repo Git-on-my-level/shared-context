@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2026-12-31.3',
+    date: '2026-12-31',
+    title: 'Workspace rate limits and Free storage recovery',
+    summary: 'On 429 rate_limited, wait retry_after_seconds before retrying. On 413 storage_limit_exceeded, reclaim storage or upgrade. Reads, exports, DELETE-only commits, file deletion and history recovery remain available.',
+  },
+  {
     version: '2026-12-31.2',
     date: '2026-12-31',
     title: 'Compact MCP tool schemas',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-30',
     title: 'Paged exports and queries, review deadlines and board replies',
     summary: 'Exports page up to 16 MiB. Query truncation precedes rows. Use ctx query --all --key or ctx revert. Discover includes freshness.review_due. New boards keep answered threads visible and track unanswered requests in v_waiting_on.',
-  },
-  {
-    version: '2026-12-29.5',
-    date: '2026-12-29',
-    title: 'Upload limits and history storage',
-    summary: 'Usage includes history_bytes and max_upload_bytes. Storage includes commit history. File uploads enforce 10 MiB on Free, 50 MiB on Pro, 100 MiB on Scale and 250 MiB on Swarm. Circle writers can also request and finalize uploads via POST /api/circles/:slug/files.',
   },
 ] as const;
 

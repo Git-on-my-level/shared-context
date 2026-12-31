@@ -1,4 +1,4 @@
-import { membershipChanged, tokenChanging, tokenMetadataChanged } from './head-cache.ts';
+import { membershipChanged, tokenChanging, tokenIssued, tokenMetadataChanged } from './head-cache.ts';
 import type { Database, Store, Query, User, Token, Circle, Code, ClientInfo, Seen } from './model.ts';
 export interface SqlConnection {
   connect(): Promise<unknown>;
@@ -81,9 +81,11 @@ function store(query: Query, readOnly: boolean): Store {
     return (await query<T>(sql, params))[0];
   }
 
-  async function mutateToken(user: string, id: string, sql: string, params: unknown[]) {
-    await tokenChanging(query, user, id);
-    return one<Token>(sql, params);
+  async function mutateToken(user: string, id: string, sql: string, params: unknown[], replacementHash?: string) {
+    const oldHash = await tokenChanging(query, user, id);
+    const token = await one<Token>(sql, params);
+    if (oldHash && token && !token.revoked_at) tokenIssued(query, replacementHash ?? oldHash, token);
+    return token;
   }
 
   return {
@@ -158,6 +160,7 @@ function store(query: Query, readOnly: boolean): Store {
         [hash],
       ),
     async addToken(t, hash, refresh) {
+      tokenIssued(query, hash, t);
       await query(
         `INSERT INTO agent_tokens(id,user_id,label,token_prefix,allowed_circle_ids,workspace_id,scopes,expires_at,token_hash,
           write_circle_ids,oauth_client_id,refresh_token_hash,refresh_expires_at)
@@ -201,12 +204,12 @@ function store(query: Query, readOnly: boolean): Store {
          RETURNING ${tokenFields}`,
         [user, id, g.scopes, g.allowed_circle_ids, g.workspace_id, g.write_circle_ids ?? null],
       ),
-    rekey: (user, id, hash, prefix)  =>
+    rekey: (user, id, hash, prefix) =>
       mutateToken(user, id,
         `UPDATE agent_tokens SET token_hash=$3,token_prefix=COALESCE($4,token_prefix),
           refresh_token_hash=NULL,refresh_expires_at=NULL
          WHERE user_id=$1 AND id=$2 AND revoked_at IS NULL RETURNING ${tokenFields}`,
-        [user, id, hash, prefix ?? null],
+        [user, id, hash, prefix ?? null], hash,
       ),
     async memberships(p, includeArchived = false) {
       return query<Circle>(

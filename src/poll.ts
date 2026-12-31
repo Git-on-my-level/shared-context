@@ -15,7 +15,7 @@ export async function preparePoll(c: Ctx) {
       !(method === 'GET' && /^\/api\/circles\/[^/]+\/(head|changes)$/.test(path))) return;
   const ns = c.env.HEAD_CACHE;
   const token = agentBearer(c);
-  if (!ns || !token || hasSessionCookie(c)) {
+  if (!ns || !token || hasSessionCookie(c) || c.var.primeRate) {
     c.header(header, 'bypass');
     return;
   }

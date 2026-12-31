@@ -2,7 +2,7 @@ import { circleCache, USAGE_FLUSH_THRESHOLD, type PendingUsage, type UsageBatch,
 import { getPlan, historyRetentionDays, PAID_PLANS } from './plans.ts';
 import type { Ctx } from './auth.ts';
 import { hasLiveSubscription } from './billing.ts';
-import { savepoint, type Principal, type Seen, type Store, type Token, type User, type Workspace } from './model.ts';
+import { Problem, savepoint, type Principal, type Seen, type Store, type Token, type User, type Workspace } from './model.ts';
 import { recordTokenSeen } from './postgres.ts';
 import { primaryMembership } from './workspaces.ts';
 
@@ -208,6 +208,26 @@ export function relationSizes(db: Store, workspace: string) {
        WHERE c.workspace_id=$1 GROUP BY c.id`, [workspace]);
     return new Map(rows.map(r => [r.id, r.bytes]));
   }).catch(() => new Map<string, number>());
+}
+
+// Same accounting as Usage, including archived and non-visible circles. A
+// current-size gate, not a reservation for pending uploads or concurrent writes.
+export async function checkFreeStorage(db: Store, workspace: string) {
+  const [free] = await db.query<{ limit_bytes: number }>(
+    `SELECT storage_limit_bytes::float8 AS limit_bytes FROM workspaces
+     WHERE id=$1 AND plan='free' AND plan_source<>'comp'`, [workspace]);
+  if (!free) return;
+  const sizes = await relationSizes(db, workspace);
+  const [{ bytes }] = await db.query<{ bytes: number }>(
+    `SELECT coalesce(sum(c.history_bytes +
+       coalesce((SELECT sum(size_bytes) FROM files WHERE circle_id=c.id AND status='ready'),0)),0)::float8 AS bytes
+     FROM circles c WHERE c.workspace_id=$1`, [workspace]);
+  let total = bytes;
+  for (const size of sizes.values()) total += size;
+  if (total > free.limit_bytes)
+    throw new Problem(413, 'Free workspace storage limit exceeded. Delete rows or files, use history revert, ' +
+      'history redact (permanent) or history purge_trash for expired items, or upgrade the plan.',
+      { code: 'storage_limit_exceeded' });
 }
 
 const sums = `coalesce(sum(api_calls),0)::float8 AS api_calls,

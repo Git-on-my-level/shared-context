@@ -426,6 +426,7 @@ export function mcp(app: Hono<Bindings>) {
               onMemberships: c.var.poll && (rows => primeAuth(c, rows, p)),
               headReader: polling ? databaseHead(c, db.query) : undefined,
               irreversibleGuard: c.env.IRREVERSIBLE_COMMIT_GUARD,
+              enforceFreeStorage: c.env.ENFORCE_FREE_STORAGE_LIMIT === '1',
               sessionSecret: c.env.SESSION_SECRET,
               verifiedUpload, outbox, eventDelivery: !!c.var.eventTransport,
               origin: originOf(c.env, c.req.url),

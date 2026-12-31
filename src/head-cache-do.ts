@@ -25,6 +25,9 @@ export class HeadCacheDO extends DurableObject<Env> {
     this.#cache.bumpCircleHead(input);
   }
   invalidateCircleHead() { this.#cache.invalidateCircleHead(); }
+  getRateRoutes() { return this.#cache.getRateRoutes(); }
+  setRateRoutes(routes: Parameters<HeadCacheStorage['setRateRoutes']>[0]) { this.#cache.setRateRoutes(routes); }
+  takeRequest(limit: Parameters<HeadCacheStorage['takeRequest']>[0]) { return this.#cache.takeRequest(limit); }
   getAuth() { return this.#cache.getAuth(); }
   primeAuth(input: Parameters<HeadCacheStorage['primeAuth']>[0]) { return this.#cache.primeAuth(input); }
   invalidateAuth() { this.#cache.invalidateAuth(); }

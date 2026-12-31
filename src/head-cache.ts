@@ -1,3 +1,5 @@
+import { rateRoutes, type RateGrant, type RateRoute } from './rate-limit.ts';
+import type { RateLimit } from './plans.ts';
 import type { Circle, Database, Principal, Query, Token } from './model.ts';
 
 export const AUTH_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -115,6 +117,42 @@ export class HeadCacheStorage {
     });
   }
 
+  // Create rate state only on first use. Auth objects store routing hints,
+  // workspace objects store the bucket. Neither is a source of authorization.
+  #ratesReady = false;
+  #initRates() {
+    if (this.#ratesReady) return;
+    this.#sql.exec('CREATE TABLE IF NOT EXISTS rate_state (id INTEGER PRIMARY KEY, updated INTEGER, credit INTEGER, routes TEXT)');
+    this.#ratesReady = true;
+  }
+
+  getRateRoutes(): RateRoute[] {
+    this.#initRates();
+    const row = this.#sql.exec<{ routes: string }>(
+      'SELECT routes FROM rate_state WHERE id=1 AND updated>?', Date.now() - 300_000).toArray()[0];
+    return row ? JSON.parse(row.routes) : [];
+  }
+
+  setRateRoutes(routes: RateRoute[]) {
+    this.#initRates();
+    this.#sql.exec('INSERT OR REPLACE INTO rate_state(id,updated,routes) VALUES(1,?,?)', Date.now(), JSON.stringify(routes));
+  }
+
+  takeRequest({ rpm, burst }: RateLimit, now = Date.now()) {
+    this.#initRates();
+    // One token is 60,000 units, so fractional refills use integer arithmetic.
+    // No writes on rejection. The next call still measures from the last debit.
+    return this.#atomic(() => {
+      const row = this.#sql.exec<{ updated: number; credit: number }>(
+        'SELECT updated,credit FROM rate_state WHERE id=2').toArray()[0];
+      const capacity = burst * 60_000;
+      const credit = row ? Math.min(capacity, row.credit + Math.max(0, now - row.updated) * rpm) : capacity;
+      if (credit < 60_000) return Math.ceil((60_000 - credit) / (rpm * 1000));
+      this.#sql.exec('INSERT OR REPLACE INTO rate_state(id,updated,credit) VALUES(2,?,?)', now, credit - 60_000);
+      return 0;
+    });
+  }
+
   #head() {
     return this.#sql.exec<Omit<CircleHead, 'table_heads'>>(
       'SELECT known,head,head_commit_id,generation,table_heads_valid_from FROM circle_head').toArray()[0];
@@ -216,6 +254,7 @@ export class HeadCacheStorage {
 }
 
 type Mutations = {
+  issued?: { hash: string; grant: RateGrant; routes?: RateRoute[] }[];
   bumps: { id: string; bump: Bump }[];
   invalidated: Set<string>;
   hashes: Set<string>;
@@ -223,6 +262,10 @@ type Mutations = {
   workspaces: Set<string>;
 };
 const pending = new WeakMap<Query, Mutations>();
+
+export function tokenIssued(q: Query, hash: string, grant: RateGrant) {
+  pending.get(q)?.issued?.push({ hash, grant });
+}
 
 export function recordHead(q: Query, id: string, bump: Bump) {
   pending.get(q)?.bumps.push({ id, bump });
@@ -249,6 +292,7 @@ export async function tokenChanging(q: Query, userId: string, id: string) {
   const [row] = await q<{ token_hash: string }>(
     'SELECT token_hash FROM agent_tokens WHERE user_id=$1 AND id=$2 FOR UPDATE', [userId, id]);
   if (row) changes.hashes.add(row.token_hash);
+  return row?.token_hash;
 }
 
 async function retry(fn: () => Promise<void>) {
@@ -289,13 +333,14 @@ async function publish(ns: HeadCacheNamespace, changes: Mutations) {
     if (result.status === 'rejected') console.warn('Cache invalidation failed');
 }
 
-export function cacheTransactions(db: Database, ns?: HeadCacheNamespace): Database {
+export function cacheTransactions(db: Database, ns?: HeadCacheNamespace, rateEnabled = false): Database {
   if (!ns) return db;
   return {
     async transaction(fn, readOnly) {
       const changes: Mutations = {
         bumps: [], invalidated: new Set(), hashes: new Set(), users: new Set(), workspaces: new Set(),
       };
+      if (rateEnabled) changes.issued = [];
       const result = await db.transaction(async store => {
         const q = store.query;
         pending.set(q, changes);
@@ -316,12 +361,23 @@ export function cacheTransactions(db: Database, ns?: HeadCacheNamespace): Databa
               'SELECT token_hash FROM agent_tokens WHERE allowed_circle_ids && $1::uuid[] AND revoked_at IS NULL', [[id]]);
             for (const row of rows) changes.hashes.add(row.token_hash);
           }
+          if (changes.issued) {
+            for (const entry of changes.issued) entry.routes = await rateRoutes(q, entry.grant);
+          }
           return value;
         } finally {
           pending.delete(q);
         }
       }, readOnly);
       await publish(ns, changes);
+      // New credentials join the same workspace bucket from their first call.
+      if (changes.issued) {
+        for (const { hash, routes } of changes.issued) {
+          if (!routes?.length) continue;
+          try { await authCache(ns, hash).setRateRoutes(routes); }
+          catch { console.warn('Rate limit routing unavailable'); }
+        }
+      }
       return result;
     },
   };
