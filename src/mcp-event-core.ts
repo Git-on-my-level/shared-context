@@ -1,6 +1,6 @@
 // Shared event source and protocol wire fixtures. No network transport is enabled by this module.
 // Consumers receive opaque references only and must re-read through the authorized CTX tools.
-import { z } from 'zod';
+import * as z from 'zod';
 import { hash } from './crypto.ts';
 import { Problem, check, reaches, type Principal, type Store } from './model.ts';
 

@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import * as z from 'zod';
 import { upload, type Upload } from './s3.ts';
 import { assertNoSecrets, findSecret } from './secret-guard.ts';
 
@@ -98,9 +98,8 @@ export type Workspace = {
   // Who shares this workspace with the caller. Null when it is the caller's own.
   owner_name: string | null;
 };
-export const circleKey = z.string().min(1).max(127)
-  .describe('slug|workspace/slug|id');
-const selector = { circle: circleKey.optional() };
+export const circleKey = z.string().min(1).max(127);
+export const circleSelector = { circle: circleKey.describe('slug|workspace/slug|id').optional() };
 export const circleNotFound = 'Circle not found or inaccessible. Use the circle slug, workspace/slug, or id from discover.';
 export function foundCircle<T>(value: T | undefined): T {
   check(value !== undefined, 404, circleNotFound);
@@ -165,14 +164,29 @@ export async function savepoint<T>(q: Query, name: string, fn: () => Promise<T>)
   }
 }
 
-// Bound user-schema probes with a 1500ms statement_timeout and reset on success so it never leaks into later queries.
+// Read-only probes can share one savepoint. A failed probe rolls back SQL state
+// to the start of the group. Earlier results live in JS and remain usable.
+export function readProbes<T>(q: Query, name: string, run: (probe: <R>(fn: () => Promise<R>) => Promise<R>) => Promise<T>) {
+  return savepoint(q, name, () => run(async fn => {
+    try {
+      return await fn();
+    } catch (error) {
+      await q('ROLLBACK TO SAVEPOINT ' + name);
+      throw error;
+    }
+  }));
+}
+
+// Call inside a savepoint so rollback restores the timeout on failure.
+export async function withProbeTimeout<T>(q: Query, fn: () => Promise<T>) {
+  await q("SET LOCAL statement_timeout = '1500ms'");
+  const value = await fn();
+  await q('RESET statement_timeout');
+  return value;
+}
+
 export const timedProbe = <T>(q: Query, name: string, fn: () => Promise<T>): Promise<T | null> =>
-  savepoint(q, name, async () => {
-    await q("SELECT set_config('statement_timeout','1500ms',true)");
-    const value = await fn();
-    await q('RESET statement_timeout');
-    return value;
-  }).catch(() => null);
+  savepoint(q, name, () => withProbeTimeout(q, fn)).catch(() => null);
 
 // Keep leading whitespace so guard diagnostics use the caller's character positions.
 const maxSql = 250_000;
@@ -180,7 +194,7 @@ const sql = z.string().refine((value) => value.trim().length <= maxSql, 'SQL mus
 const sqlParams = z.array(z.unknown()).max(100).optional();
 // format "json" also puts the full JSON in content[0].text, for clients that show only text and ignore structuredContent.
 export const discover = z.strictObject({
-  ...selector,
+  ...circleSelector,
   detail: z.enum(['summary', 'full']).optional(),
   include_archived: z.boolean().optional(),
   tables: z.array(z.string().trim().min(1).max(63)).max(100).optional(),
@@ -190,14 +204,14 @@ export const discover = z.strictObject({
   path: ['tables_offset'], message: 'Supply circle when paging tables',
 });
 export const query = z.strictObject({
-  ...selector,
+  ...circleSelector,
   circles: z.array(circleKey).min(1).max(100).optional(),
   sql,
   params: sqlParams,
   max_cell_bytes: z.int().min(256).max(28672).optional(),
 });
 export const search = z.strictObject({
-  ...selector,
+  ...circleSelector,
   circles: z.array(circleKey).min(1).max(100).optional(),
   query: z.string().trim().min(1).max(200),
   limit: z.int().min(1).max(50).optional(),
@@ -217,14 +231,14 @@ const expectRows = z.union([count, z.strictObject({ min: count.optional(), max: 
   .refine(({ min, max }) => (min !== undefined || max !== undefined) && (min ?? 0) <= (max ?? Infinity),
     'Supply min or max, with min <= max')]);
 export const commit = z.strictObject({
-  ...selector,
+  ...circleSelector,
   message: z.string().trim().min(1).max(500).describe('Required commit message'),
-  sql: sql.optional().describe('Batch or use statements'),
-  params: sqlParams.describe('Single statement only'),
+  sql: sql.optional(),
+  params: sqlParams.describe('One statement only'),
   idempotency_key: z.string().trim().min(1).max(128).optional(),
   statements: z.array(z.strictObject({ sql, params: sqlParams, expect_rows: expectRows.optional() })).min(1).max(250)
     .refine((list) => list.reduce((n, s) => n + s.sql.trim().length, 0) <= maxSql, 'SQL must be at most 250,000 characters in total')
-    .optional().describe('One per entry, replaces sql/params'),
+    .optional(),
   expected_head: expectedHead.optional(),
   agent_label: z.string().max(200).optional(),
   dry_run: z.boolean().optional(),
@@ -232,12 +246,13 @@ export const commit = z.strictObject({
   allow_irreversible: z.boolean().optional(),
 });
 export const history = z.strictObject({
-  ...selector,
+  ...circleSelector,
   action: z.enum(['log', 'diff', 'blame', 'revert', 'trash', 'purge_trash', 'redact']),
   commit_id: id.optional(),
   redact_pk: z.boolean().optional(),
   table: z.string().min(1).max(63).optional(),
-  pk: z.union([z.record(z.string(), z.unknown()), z.string(), z.number(), z.boolean()]).optional(),
+  pk: z.union([z.record(z.string(), z.unknown()), z.string(), z.number(), z.boolean()])
+    .meta({ anyOf: undefined, type: ['object', 'string', 'number', 'boolean'] }).optional(),
   author: z.string().max(254).optional(),
   agent: z.string().optional(),
   token_id: z.string().describe('Author token UUID').optional(),
@@ -284,7 +299,7 @@ export type Register = z.infer<typeof register>;
 export const fileAction = z
   .strictObject({
     action: z.enum(['request_upload', 'finalize_upload', 'get_download_url', 'list', 'delete']),
-    ...selector,
+    ...circleSelector,
     filename: upload.shape.filename.optional(),
     mime_type: upload.shape.mime_type.optional(),
     size_bytes: upload.shape.size_bytes.optional(),
@@ -345,7 +360,7 @@ const projectionRequired = new Set(['source_circle', 'target_circle', 'view_name
 export const projectionAction = z
   .strictObject({
     action: z.enum(['list', 'create', 'revoke']),
-    ...selector,
+    ...circleSelector,
     source_circle: circleKey.optional(),
     target_circle: circleKey.optional(),
     view_name: viewName.optional(),
@@ -378,7 +393,7 @@ export type ProjectionAction =
 // Pull feed of commits after a head (the circle's commit sequence number), oldest first.
 const tableName = z.string().trim().min(1).max(63);
 export const changesInput = z.strictObject({
-  ...selector,
+  ...circleSelector,
   circles: z.array(circleKey).min(1).max(20).optional(),
   since_heads: z.record(circleKey, z.int().min(0)).optional(),
   since_head: z.int().min(0).optional(),
@@ -441,7 +456,7 @@ const webhookFields = {
 export const webhookAction = z
   .strictObject({
     action: z.enum(['list', 'create', 'delete']),
-    ...selector,
+    ...circleSelector,
     ...webhookInput.partial().shape,
     webhook_id: id.optional(),
   })
@@ -510,7 +525,7 @@ export const adminInput = z
     circles: z.array(circleKey).min(1).max(100).optional(),
     expires_at: z.iso.datetime({ offset: true }).nullable().optional(),
     token_id: id.optional(),
-    circle: circleKey.optional(),
+    ...circleSelector,
     allow_agent_ddl: z.boolean().optional(),
     proposal_id: id.optional(),
     decision: z.enum(['approve', 'decline']).optional(),

@@ -3,7 +3,7 @@ import { cachedPrincipal, preparePoll } from './poll.ts';
 import { Hono } from 'hono';
 import { getMimeType } from 'hono/utils/mime';
 import { bodyLimit } from 'hono/body-limit';
-import { z } from 'zod';
+import * as z from 'zod';
 import { billingWebhook, isBillingEnabled, webhookPath } from './billing.ts';
 import { api } from './api.ts';
 import { agentBearer, auth, bearer, hasSessionCookie, type Bindings, type Env } from './auth.ts';
