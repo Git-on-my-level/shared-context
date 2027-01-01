@@ -46,7 +46,7 @@ type Command = {
 export const commands: Record<string, Command> = {
   discover: {
     args: '[circle]', max: 1, flags: ['limit', 'all', 'cursor'],
-    summary: 'List circles, or one circle’s tables, columns and head',
+    summary: 'List circles, or one circle’s schema and head',
     example: 'ctx discover research',
   },
   query: {

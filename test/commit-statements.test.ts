@@ -90,6 +90,25 @@ test('every entry is guarded as exactly one statement before anything runs', () 
   assert.deepEqual([locked.allow_agent_ddl, locked.statement], [false, 1]);
 }));
 
+test('the statements array has the same 50-statement limit as sql and does not count COMMENT ON', () => withItems(async (f) => {
+  const update = { sql: 'UPDATE items SET note=$1 WHERE id=1', params: ['x'] };
+  const comment = { sql: "/* metadata */ COMMENT ON TABLE items IS 'Things'" };
+  const fill = (entry: object, count: number) => Array.from({ length: count }, () => entry);
+  for (const dry_run of [false, true]) {
+    const many = await f.batch([...fill(comment, 199), ...fill(update, 51)], { dry_run }, 400);
+    assert.deepEqual([many.status, many.limit, many.received], [400, 50, 51]);
+  }
+  const full = await f.batch([...fill(comment, 200), ...fill(update, 50)], { dry_run: true });
+  assert.equal(full.would_commit, true);
+  const syntax = await f.batch([update, { sql: "DELETE FROM items WHERE note ~ 'x'" }], {}, 400);
+  assert.deepEqual([syntax.statement, syntax.token, syntax.position], [1, '~', 30]);
+  assert.deepEqual(await f.rows(), seeded);
+
+  const list = await json(await f.rpc(f.token.token, 'tools/list'));
+  const { description } = list.result.tools.find((t: { name: string }) => t.name === 'commit');
+  assert.ok(description.includes('1-50 stmts (COMMENT ON excluded, max 250)'), description);
+}));
+
 test('statements and sql are mutually exclusive, and statements cannot be empty', () => withItems(async (f) => {
   const statements = [{ sql: 'DELETE FROM items' }];
   assert.match((await f.batch(statements, { sql: 'DELETE FROM items' }, 400)).error, /not both/);

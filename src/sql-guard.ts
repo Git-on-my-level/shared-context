@@ -43,10 +43,10 @@ const identity = new Set(["'app.agent_name'", "'app.token_id'", "'app.actor_type
 
 const dollarQuote = /\$(?:[a-zA-Z_\u0080-\uFFFF][\w\u0080-\uFFFF]*)?\$/y;
 const regexOperator = /!?~\*?/y;
-function syntaxError(sql: string, offset: number, token: string, hint = '', statement?: number): never {
+function syntaxError(sql: string, offset: number, token: string, hint = '', statement?: number, label = token): never {
   const position = Array.from(sql.slice(0, offset)).length + 1;
-  throw new Problem(400, `${token.slice(0, 40)} is not supported at character ${position}${hint ? '; ' + hint : ''}`,
-    statement === undefined ? {} : { statement });
+  throw new Problem(400, `${label.slice(0, 40)} is not supported at character ${position}${hint ? '; ' + hint : ''}`,
+    { token: token.slice(0, 40), position, ...(statement === undefined ? {} : { statement }) });
 }
 
 function split(sql: string, indexed = false) {
@@ -57,8 +57,8 @@ function split(sql: string, indexed = false) {
   for (let i = 0; i < sql.length;) {
     token.lastIndex = i;
     const value = token.exec(sql)?.[0];
-    function reject(token: string, hint?: string): never {
-      return syntaxError(sql, i, token, hint, indexed ? statements.length : undefined);
+    function reject(token: string, hint?: string, label?: string): never {
+      return syntaxError(sql, i, token, hint, indexed ? statements.length : undefined, label);
     }
     if (!value) {
       dollarQuote.lastIndex = regexOperator.lastIndex = i;
@@ -69,8 +69,8 @@ function split(sql: string, indexed = false) {
         const match = regex.endsWith('*') ? 'ILIKE' : 'LIKE';
         reject(regex, `use ${regex.startsWith('!') ? 'NOT ' : ''}${match} for wildcard matching`);
       }
-      reject(JSON.stringify(String.fromCodePoint(sql.codePointAt(i)!)),
-        sql[i] === "'" ? "close the string and use doubled quotes for apostrophes" : '');
+      const char = String.fromCodePoint(sql.codePointAt(i)!);
+      reject(char, char === "'" ? "close the string and use doubled quotes for apostrophes" : '', JSON.stringify(char));
     }
     if (/^e$/i.test(value) && sql[token.lastIndex] === "'")
       reject(value + "'", "use '...' with doubled quotes");

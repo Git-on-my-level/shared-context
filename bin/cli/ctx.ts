@@ -265,13 +265,16 @@ function show(list: string, result: Json) {
 }
 
 type Column = { name: string; type: string; pk?: boolean };
-type Table = { name: string; kind: string; approx_rows: number | null; comment?: string | null; columns?: Column[]; columns_total?: number };
+type Table = { name: string; kind: string; approx_rows: number | null; comment?: string | null; columns?: Column[]; columns_total?: number;
+  defaults?: Record<string, string>; constraints?: { name: string; definition: string; validated: boolean }[];
+  indexes?: Json[]; triggers?: Json[]; definition?: string;
+};
 type Circle = {
   workspace_slug: string; slug: string; description: string; head: number; allow_agent_ddl: boolean; permissions: { write: boolean };
   tables?: Table[]; tables_total: number; tables_next_offset?: number;
   freshness?: { last_commit_at: string | null; stale_count: number | null; unregistered_files_count: number | null; files_table_issue?: string };
 };
-type Discovery = { workspace_guidance?: Record<string, string>; circles: Circle[]; caller?: { label: string; scopes: string[]; expires_at: string | null; reach: unknown } };
+type Discovery = { workspace_guidance?: Record<string, string>; circles: Circle[]; hint?: string; caller?: { token_id?: string; label: string; scopes: string[]; write_circle_ids?: string[] | null; expires_at: string | null; reach: unknown } };
 const clip = (text: string | null | undefined, max: number) => text && text.length > max ? text.slice(0, max - 1) + '…' : text;
 
 function describe(c: Circle) {
@@ -294,23 +297,31 @@ async function discover() {
     return show('circles', {
       ...compact({ workspace_guidance }), circles: page, circles_total: circles.length,
       ...(more ? { truncated: true, next_cursor: cursor + page.length } : {}),
-      ...(caller ? { caller: compact({ label: caller.label, scopes: caller.scopes, expires_at: caller.expires_at, reach: caller.reach }) } : {}),
+      ...(caller ? { caller: {
+        ...compact({ token_id: caller.token_id, label: caller.label, scopes: caller.scopes, expires_at: caller.expires_at, reach: caller.reach }),
+        // Keep []: it means the token cannot write to any circle. Null means no restriction.
+        ...(caller.write_circle_ids ? { write_circle_ids: caller.write_circle_ids } : {}),
+      } } : {}),
     });
   }
   let first: Circle | undefined;
   let workspace_guidance: Discovery['workspace_guidance'];
   const tables: Json[] = [];
+  let detailsOmitted = false;
   let next: number | undefined = cursor;
   do {
-    const { circles: [c], workspace_guidance: notes }: Discovery = await hub.call('discover', { circle, ...(next ? { tables_offset: next } : {}) });
+    const { circles: [c], workspace_guidance: notes, hint }: Discovery = await hub.call('discover', { circle, ...(next ? { tables_offset: next } : {}) });
     if (!c) throw new McpError('Circle not found: ' + circle, { status: 404 });
     first ??= c;
     workspace_guidance ??= notes;
+    detailsOmitted ||= !!hint?.includes('Catalog details omitted');
     tables.push(...(c.tables ?? []).map((t) => compact({
       name: t.name, kind: t.kind === 'table' ? undefined : t.kind, rows: t.approx_rows,
       // * marks a primary key column.
       columns: (t.columns ?? []).map((col) => col.name + (col.pk ? '*' : '') + ' ' + col.type),
       columns_total: t.columns_total, comment: clip(t.comment, 160),
+      defaults: Object.keys(t.defaults ?? {}).length ? t.defaults : undefined,
+      constraints: t.constraints, indexes: t.indexes, triggers: t.triggers, definition: t.definition,
     })));
     const prev: number = next ?? 0;
     next = typeof c.tables_next_offset === 'number' && Number.isSafeInteger(c.tables_next_offset) && c.tables_next_offset > prev
@@ -322,6 +333,7 @@ async function discover() {
   show('tables', {
     ...describe(first), ...compact({ workspace_guidance, description: first.description }), tables: page,
     ...(end < first.tables_total && page.length ? { truncated: true, next_cursor: end } : {}),
+    ...(detailsOmitted ? { hint: 'Catalog details omitted. Name tables with ctx call discover --json-body \'{"circle":"<circle>","tables":["<table>"]}\'' } : {}),
   });
 }
 

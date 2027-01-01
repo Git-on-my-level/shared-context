@@ -2120,7 +2120,7 @@ var commands = {
     args: "[circle]",
     max: 1,
     flags: ["limit", "all", "cursor"],
-    summary: "List circles, or one circle\u2019s tables, columns and head",
+    summary: "List circles, or one circle\u2019s schema and head",
     example: "ctx discover research"
   },
   query: {
@@ -2505,18 +2505,24 @@ async function discover() {
       circles: page2,
       circles_total: circles.length,
       ...more ? { truncated: true, next_cursor: cursor + page2.length } : {},
-      ...caller ? { caller: compact({ label: caller.label, scopes: caller.scopes, expires_at: caller.expires_at, reach: caller.reach }) } : {}
+      ...caller ? { caller: {
+        ...compact({ token_id: caller.token_id, label: caller.label, scopes: caller.scopes, expires_at: caller.expires_at, reach: caller.reach }),
+        // Keep []: it means the token cannot write to any circle. Null means no restriction.
+        ...caller.write_circle_ids ? { write_circle_ids: caller.write_circle_ids } : {}
+      } } : {}
     });
   }
   let first;
   let workspace_guidance;
   const tables = [];
+  let detailsOmitted = false;
   let next = cursor;
   do {
-    const { circles: [c], workspace_guidance: notes } = await hub2.call("discover", { circle, ...next ? { tables_offset: next } : {} });
+    const { circles: [c], workspace_guidance: notes, hint } = await hub2.call("discover", { circle, ...next ? { tables_offset: next } : {} });
     if (!c) throw new McpError("Circle not found: " + circle, { status: 404 });
     first ??= c;
     workspace_guidance ??= notes;
+    detailsOmitted ||= !!hint?.includes("Catalog details omitted");
     tables.push(...(c.tables ?? []).map((t) => compact({
       name: t.name,
       kind: t.kind === "table" ? void 0 : t.kind,
@@ -2524,7 +2530,12 @@ async function discover() {
       // * marks a primary key column.
       columns: (t.columns ?? []).map((col) => col.name + (col.pk ? "*" : "") + " " + col.type),
       columns_total: t.columns_total,
-      comment: clip(t.comment, 160)
+      comment: clip(t.comment, 160),
+      defaults: Object.keys(t.defaults ?? {}).length ? t.defaults : void 0,
+      constraints: t.constraints,
+      indexes: t.indexes,
+      triggers: t.triggers,
+      definition: t.definition
     })));
     const prev = next ?? 0;
     next = typeof c.tables_next_offset === "number" && Number.isSafeInteger(c.tables_next_offset) && c.tables_next_offset > prev ? c.tables_next_offset : void 0;
@@ -2535,7 +2546,8 @@ async function discover() {
     ...describe(first),
     ...compact({ workspace_guidance, description: first.description }),
     tables: page,
-    ...end < first.tables_total && page.length ? { truncated: true, next_cursor: end } : {}
+    ...end < first.tables_total && page.length ? { truncated: true, next_cursor: end } : {},
+    ...detailsOmitted ? { hint: `Catalog details omitted. Name tables with ctx call discover --json-body '{"circle":"<circle>","tables":["<table>"]}'` } : {}
   });
 }
 async function queryAll(circle, sql, key) {
