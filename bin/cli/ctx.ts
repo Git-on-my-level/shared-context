@@ -489,6 +489,13 @@ async function history() {
   show('commits', { commits: page, ...(truncated || page.length < commits.length ? { truncated: true, returned: page.length } : {}) });
 }
 
+function rejectedToken(code?: string) {
+  // Only the resolver's fixed source label is safe here. again() would echo flag values.
+  const { source } = hub();
+  const message = 'HTTP 401: token from ' + source.source + ' rejected. Ask your human for a reconnect prompt, then run ctx doctor with the same settings.';
+  return new CliError('auth', message, has('token-file') || has('workspace') || has('url') ? 'ctx help doctor' : 'ctx doctor', { code });
+}
+
 async function doctor() {
   const { url, source } = credentials();
   observedUrl = url;
@@ -502,8 +509,9 @@ async function doctor() {
     ok: boolean; status: number | null; code: string | null; error?: string; token_label?: string; token_scopes?: string[]; accessible_circles?: number;
   };
   if (!me.ok) {
+    if (me.status === 401) throw rejectedToken(me.code || undefined);
     const why = [me.status && 'HTTP ' + me.status, me.error ?? me.code].filter(Boolean).join(': ');
-    if (me.status === 401 || me.status === 403)
+    if (me.status === 403)
       throw new CliError('auth', 'The hub rejected the token from ' + source.source + ' (' + why + '). Ask your human for a reconnect prompt', again('doctor'), { code: me.code || 'auth' });
     if (/abort/i.test(me.error ?? '')) throw new CliError('timeout', 'No answer from ' + url + ' within ' + timeoutMs() / 1000 + 's', again('doctor'), { retryable: true });
     throw new CliError('transport', 'No usable answer from ' + url + ' (' + why + ')', again('doctor'), { retryable: me.status === null || me.status >= 500 });
@@ -655,7 +663,8 @@ function explain(error: unknown): CliError {
       return new CliError('transport', 'Deletion committed. Retry cleanup with the same delete JSON on stdin (same file_id).',
         again('call', 'files') + ' --json-body - --yes', { code, retryable: true });
     if (rpc === -32602) return usage(message + (message === 'Unknown tool' ? ': ' + positionals[0] : ''));
-    if (status === 401 || status === 403) return new CliError('auth', message, again(status === 401 ? 'doctor' : 'discover'), { code });
+    if (status === 401) return rejectedToken(code);
+    if (status === 403) return new CliError('auth', message, again('discover'), { code });
     if (status === 404) return new CliError('not_found', message + (circle && !message.includes(circle) ? ' (' + circle + ')' : ''), again('discover'), { code });
     if (status === 409 || status === 410) return new CliError('conflict', message + (head === undefined ? '' : ' Current head: ' + head), inspect, { code, retryable });
     if (status === 429 || status >= 500 || rpc === -32603) return new CliError('transport', message, wrote ? inspect : again('doctor'), { code, retryable: safe });

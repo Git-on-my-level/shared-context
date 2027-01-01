@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2027-01-01.1',
+    date: '2027-01-01',
+    title: 'Local ctx reconnect guidance',
+    summary: 'On HTTP 401, ctx names the selected credential source without printing flag values. Ask your human for a reconnect prompt, then run ctx doctor with the same settings.',
+  },
+  {
     version: '2026-12-31.8',
     date: '2026-12-31',
     title: 'Request and transaction limits',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-30',
     title: 'Queryable history and owner redaction',
     summary: 'Query _commits and _changes. Compaction retains blame. Log and diff accept offset. Blame and revert follow renames. Circle owners and workspace admins can permanently redact history with write scope.',
-  },
-  {
-    version: '2026-12-30.4',
-    date: '2026-12-30',
-    title: 'Enforced irreversible-commit guard and scheduled compaction',
-    summary: 'Destructive commits or dry runs exceeding 500 audited row changes now return 409 irreversible_commit unless allow_irreversible: true is passed (insert-only loads and reverts remain exempt). Scheduled plan-based history compaction is active every 6 hours.',
   },
 ] as const;
 
