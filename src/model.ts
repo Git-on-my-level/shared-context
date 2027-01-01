@@ -83,6 +83,8 @@ export const inviteInput = z.strictObject({
 export type Workspace = {
   id: string;
   slug: string;
+  // Former slugs, oldest first. They keep resolving to this workspace.
+  aliases: string[];
   name: string;
   guidance: string;
   role: z.infer<typeof workspaceRole>;

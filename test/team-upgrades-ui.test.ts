@@ -296,6 +296,96 @@ test('updateHashParams rewrites only the query-string portion via replaceState',
   assert.equal(loc.hash, '#/acme/circle/family');
 });
 
+/* ---------- former workspace slugs in links ---------- */
+
+function router(hash: string, { pathname = '/', stored = 'beta', joining = null as string | null } = {}) {
+  const location = { hash, pathname };
+  const toasts: string[] = [];
+  const views: { view: string; sub: string | null; t: string | null }[] = [];
+  const storage: Record<string, string | null> = {
+    ws: stored, join: joining && JSON.stringify({ slug: joining, name: 'Joined', at: Date.now() }),
+  };
+  const show = (_seq: number, r: { view: string; sub: string | null; params: URLSearchParams }) => {
+    views.push({ view: r.view, sub: r.sub, t: r.params.get('t') });
+  };
+  const state = {
+    user: {}, ws: null as { id: string; slug: string } | null, wsCircles: [] as string[], wsCirclesFor: null as string | null,
+    // Beta comes first, so a missed alias would open the wrong workspace.
+    workspaces: [{ id: '2', slug: 'beta' }, { id: '1', slug: 'apex', aliases: ['acme', 'first'] }],
+  };
+  const deps = {
+    location, state, enc: encodeURIComponent, STORE_WS: 'ws', STORE_JOIN: 'join',
+    history: { replaceState(_s: unknown, _t: string, url: string) {
+      const at = url.indexOf('#');
+      if (at > 0) location.pathname = url.slice(0, at);
+      location.hash = url.slice(at);
+    } },
+    localStorage: { getItem: (k: string) => storage[k] ?? null, setItem: (k: string, v: string) => { storage[k] = v; }, removeItem: (k: string) => { delete storage[k]; } },
+    toast: (text: string) => toasts.push(text), setTimeout: () => {}, closeMenu() {}, renderChrome() {}, renderSideCircles() {},
+    renderNoWorkspace() {}, fetchWsCircles: async () => {}, view: {}, errorState() {},
+    viewOverview: show, viewCircles: show, viewCircle: show, viewMembers: show, viewUsage: show, viewAgents: show,
+  };
+  const source = 'let renderSeq = 0;\n' + js.match(/^const findWorkspace = .*$/m)![0] + '\n' +
+    ['parseHash', 'linkedWorkspace', 'href', 'pickInitialWorkspace', 'safeGet', 'safeSet', 'setWorkspace'].map(pick).join('\n') +
+    '\nasync ' + pick('route') + '\nreturn { pickInitialWorkspace, route };';
+  const api = new Function(...Object.keys(deps), source)(...Object.values(deps)) as { pickInitialWorkspace(): void; route(): Promise<void> };
+  return { ...api, location, state, storage, toasts, views };
+}
+
+test('opening a bookmark with a former workspace slug keeps the requested view', async () => {
+  for (const [hash, want, view] of [
+    ['#/acme/circle/general', '#/apex/circle/general', { view: 'circle', sub: 'general', t: null }],
+    ['#/first/circle/japan%20trip?t=a%2Fb&panel=ddl', '#/apex/circle/japan%20trip?t=a%2Fb&panel=ddl', { view: 'circle', sub: 'japan trip', t: 'a/b' }],
+    ['#/acme/members', '#/apex/members', { view: 'members', sub: null, t: null }],
+    ['#acme', '#/apex', { view: 'circles', sub: null, t: null }],
+    ['#/apex/circle/general', '#/apex/circle/general', { view: 'circle', sub: 'general', t: null }],
+  ] as const) {
+    const app = router(hash);
+    app.pickInitialWorkspace();
+    await app.route();
+    assert.equal(app.location.hash, want);
+    assert.equal(app.state.ws!.slug, 'apex');
+    assert.equal(app.storage.ws, 'apex');
+    assert.deepEqual(app.views, [view]);
+    assert.deepEqual(app.toasts, []);
+  }
+});
+
+test('stored and invited former slugs select the renamed workspace, and unknown slugs still fall back', async () => {
+  for (const [hash, options, want] of [
+    ['', { stored: 'acme' }, '#/apex/circles'],
+    ['', { joining: 'acme' }, '#/apex/circles'],
+    ['#/nope/circle/general', {}, '#/beta/circles'],
+  ] as const) {
+    const app = router(hash, options);
+    app.pickInitialWorkspace();
+    assert.equal(app.location.hash, want);
+  }
+});
+
+test('navigating to a former workspace slug in an open tab resolves it', async () => {
+  const app = router('#/beta/circles');
+  app.pickInitialWorkspace();
+  app.location.hash = '#/acme/circle/general?t=notes';
+  await app.route();
+  assert.equal(app.location.hash, '#/apex/circle/general?t=notes');
+  assert.equal(app.state.ws!.slug, 'apex');
+
+  // The same workspace under its old slug keeps its loaded circles.
+  Object.assign(app.state, { wsCircles: ['general'], wsCirclesFor: '1' });
+  app.location.hash = '#/first/usage';
+  await app.route();
+  assert.equal(app.location.hash, '#/apex/usage');
+  assert.deepEqual(app.state.wsCircles, ['general']);
+  assert.deepEqual(app.toasts, []);
+
+  app.location.hash = '#/nope/usage';
+  await app.route();
+  assert.equal(app.location.hash, '#/apex/circles');
+  assert.deepEqual(app.toasts, ['Workspace not found or no access']);
+  assert.deepEqual(app.views.map((v) => v.view), ['circle', 'usage', 'circles']);
+});
+
 test('deep-link restore in viewCircle reads t and panel from parsed params', async () => {
   const src = js.slice(js.indexOf('async function viewCircle('), js.indexOf('/* Read-only viewer:'));
   assert.ok(src.includes("r.params?.get('panel') === 'ddl'"), 'panel=ddl drives panelOpen');

@@ -39,8 +39,9 @@ test('only owners rename a workspace, and slugs and aliases cannot collide', asy
     assert.equal((await f.owner('/workspaces/acme', 'PATCH', { slug: 'acme' })).workspace.slug, 'acme');
     assert.deepEqual(await f.aliases(), []);
 
+    assert.deepEqual((await f.owner('/workspaces')).workspaces.find((w: { slug: string }) => w.slug === 'acme').aliases, []);
     const { workspace } = await f.owner('/workspaces/acme', 'PATCH', { name: 'Apex', slug: 'apex' });
-    assert.deepEqual([workspace.slug, workspace.name, workspace.id], ['apex', 'Apex', f.workspace.id]);
+    assert.deepEqual([workspace.slug, workspace.aliases, workspace.name, workspace.id], ['apex', ['acme'], 'Apex', f.workspace.id]);
     await f.owner('/workspaces/beta', 'PATCH', { slug: 'acme' }, 409);
     await f.owner('/workspaces', 'POST', { name: 'Acme', slug: 'acme' }, 409);
     assert.equal((await f.owner('/workspaces', 'POST', { name: 'Acme' }, 201)).workspace.slug, 'acme-2');
@@ -57,10 +58,16 @@ test('renaming back reclaims the alias without leaving a self-alias', async () =
   try {
     await f.owner('/workspaces/acme', 'PATCH', { slug: 'apex' });
     // Address the workspace by its old slug while reclaiming it.
-    assert.equal((await f.owner('/workspaces/acme', 'PATCH', { slug: 'acme' })).workspace.slug, 'acme');
+    const reclaimed = (await f.owner('/workspaces/acme', 'PATCH', { slug: 'acme' })).workspace;
+    assert.deepEqual([reclaimed.slug, reclaimed.aliases], ['acme', ['apex']]);
     assert.deepEqual(await f.aliases(), ['apex']);
-    await f.owner('/workspaces/apex', 'PATCH', { slug: 'summit' });
+    const summit = (await f.owner('/workspaces/apex', 'PATCH', { slug: 'summit' })).workspace;
     assert.deepEqual(await f.aliases(), ['acme', 'apex']);
+    await f.owner('/workspaces', 'POST', { name: 'Beta', slug: 'beta' }, 201);
+    const listed = (await f.owner('/workspaces')).workspaces as { slug: string; aliases: string[] }[];
+    assert.deepEqual(listed.find(w => w.slug === 'summit')!.aliases, summit.aliases);
+    assert.deepEqual(summit.aliases, ['apex', 'acme']);
+    assert.deepEqual(listed.find(w => w.slug === 'beta')!.aliases, []);
     for (const slug of ['acme', 'apex', 'summit'])
       assert.equal((await f.owner('/workspaces/' + slug + '/circles')).circles[0].workspace_slug, 'summit');
     await f.pg.query('DELETE FROM workspace_slug_aliases WHERE workspace_id=$1', [f.workspace.id]);

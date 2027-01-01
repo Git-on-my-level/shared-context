@@ -62,7 +62,9 @@ export async function primaryMembership(db: Store, user: User) {
 export async function workspaces(db: Store, user: User, key?: string): Promise<Workspace[]> {
   // The owner shown to others is the creator while they still own it, else the longest-standing signed-in owner.
   const rows = await db.query<Omit<Workspace, 'owner_name'> & { owner_display: string | null; owner_email: string }>(
-    `SELECT w.id,w.slug,w.name,w.guidance,w.plan,w.plan_source,w.stripe_subscription_status,
+    `SELECT w.id,w.slug,
+      ARRAY(SELECT alias FROM workspace_slug_aliases WHERE workspace_id=w.id ORDER BY created_at,alias) AS aliases,
+      w.name,w.guidance,w.plan,w.plan_source,w.stripe_subscription_status,
       w.stripe_current_period_end,w.stripe_cancel_at_period_end,
       w.stripe_customer_id IS NOT NULL AS has_stripe_customer,
       w.stripe_subscription_id IS NOT NULL AS has_stripe_subscription,
@@ -118,8 +120,10 @@ export async function updateWorkspace(db: Store, p: Principal, key: string, patc
     await db.query('UPDATE workspaces SET name=$1,guidance=$2 WHERE id=$3', [name, guidance, w.id]);
     await audit(db.query, p, w.id, 'workspace.updated', { details: { fields } });
   }
-  if (patch.slug !== undefined && patch.slug !== w.slug) await renameWorkspace(db, p, w, patch.slug);
-  return { ...w, name, guidance, slug: patch.slug ?? w.slug };
+  const updated = { ...w, name, guidance };
+  if (patch.slug === undefined || patch.slug === w.slug) return updated;
+  await renameWorkspace(db, p, w, patch.slug);
+  return { ...updated, slug: patch.slug, aliases: [...w.aliases.filter(alias => alias !== patch.slug), w.slug] };
 }
 
 // The old slug becomes an alias, so existing links, prompts and workspace/slug references keep working.

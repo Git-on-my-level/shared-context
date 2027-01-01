@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2027-01-01.3',
+    date: '2027-01-01',
+    title: 'Workspace slug renames',
+    summary: 'Workspace owners can change the slug with admin rename_workspace (workspace, new_slug) or PATCH /api/workspaces/:slug. Agents need an owner’s workspace admin token. Old slugs stay as permanent aliases in URLs and workspace/slug references. Responses use the current slug, and GET /api/workspaces lists aliases.',
+  },
+  {
     version: '2027-01-01.2',
     date: '2027-01-01',
     title: 'Schema details in ctx discover',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-30',
     title: 'Safe retries, search and head waits',
     summary: 'Use query heads, commit idempotency_key and expect_rows. Inspect defaults, constraints, indexes and triggers with full discover. Search across circles, wait with ctx wait and match unchanged columns in webhook updates.',
-  },
-  {
-    version: '2026-12-30.6',
-    date: '2026-12-30',
-    title: 'OAuth refresh, circle writes, audit and projections',
-    summary: 'Refresh OAuth grants within 30 idle days to keep the same identity. Check write_circle_ids and permissions.write. Publishing requires a source owner or editor. Workspace admins can read the audit log.',
   },
 ] as const;
 
