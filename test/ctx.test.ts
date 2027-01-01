@@ -235,6 +235,39 @@ test('token lookup matches sc-mcp, and a missing or malformed token fails before
   }
 });
 
+test('generic 401s identify only the selected local source and give reconnect steps', async () => {
+  const server = createServer((req, res) => {
+    req.resume();
+    res.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Invalid or expired bearer token' }));
+  });
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  try {
+    const url = 'http://127.0.0.1:' + (server.address() as { port: number }).port;
+    const { home, dir } = newHome({ token: 'private-default', 'private-team.token': 'private-file' });
+    const file = join(dir, 'private-team.token');
+    const cases: [string[], Record<string, string>, string][] = [
+      [['discover'], {}, 'default home token file'],
+      [['discover', '--workspace', 'private-team'], { SHARED_CONTEXT_TOKEN: 'private-env' }, '--workspace'],
+      [['doctor', '--token-file', file, '--url', url], {}, '--token-file'],
+      [['wait', 'private-circle'], { SHARED_CONTEXT_TOKEN_FILE: file }, 'SHARED_CONTEXT_TOKEN_FILE'],
+      [['discover'], { SHARED_CONTEXT_TOKEN: 'private-env' }, 'SHARED_CONTEXT_TOKEN'],
+      [['discover'], { SHARED_CONTEXT_WORKSPACE: 'private-team' }, 'SHARED_CONTEXT_WORKSPACE'],
+    ];
+    for (const [args, env, source] of cases) {
+      const result = await run(args, { home, env: { SHARED_CONTEXT_URL: url, ...env } });
+      const error = failed(result, 5, 'auth');
+      assert.ok(error.message.includes('from ' + source + ' rejected'), error.message);
+      assert.match(error.message, /HTTP 401.*reconnect prompt.*ctx doctor/);
+      assert.doesNotMatch(result.stderr, /private-|127[.]0[.]0[.]1|revoked|rotated|expired/i);
+      assert.equal(error.next, args.some((arg) => arg.startsWith('--')) ? 'ctx help doctor' : 'ctx doctor');
+      assert.equal(error.retryable, false);
+      assert.equal(error.write_sent, false);
+    }
+  } finally {
+    server.close();
+  }
+});
+
 test('a rotated token file is re-read on 401, and a rejected token exits 5 without leaking', { timeout: 30_000 }, async () => {
   let valid = 'team-token';
   const hub = await mockHub(() => value({ rows: [{ ok: 1 }] }), {
