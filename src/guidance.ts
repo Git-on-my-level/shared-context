@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2027-01-01.2',
+    date: '2027-01-01',
+    title: 'Schema details in ctx discover',
+    summary: 'ctx discover <circle> shows defaults, constraints, indexes, triggers and view definitions. ctx discover shows caller token_id and any write_circle_ids. MCP errors for unsupported SQL syntax add token and position. Commits allow 50 statements excluding COMMENT ON, up to 250 in total.',
+  },
+  {
     version: '2027-01-01.1',
     date: '2027-01-01',
     title: 'Local ctx reconnect guidance',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-30',
     title: 'OAuth refresh, circle writes, audit and projections',
     summary: 'Refresh OAuth grants within 30 idle days to keep the same identity. Check write_circle_ids and permissions.write. Publishing requires a source owner or editor. Workspace admins can read the audit log.',
-  },
-  {
-    version: '2026-12-30.5',
-    date: '2026-12-30',
-    title: 'Queryable history and owner redaction',
-    summary: 'Query _commits and _changes. Compaction retains blame. Log and diff accept offset. Blame and revert follow renames. Circle owners and workspace admins can permanently redact history with write scope.',
   },
 ] as const;
 

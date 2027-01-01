@@ -622,6 +622,29 @@ test('ctx works against the real hub: discover, commit, replay, query, history a
     const reverted = ok(await ctx(['revert', 'family', log.commits[0].commit_id, '--agent', 'editor']));
     assert.equal(reverted.reverts_commit_id, log.commits[0].commit_id);
     assert.deepEqual(ok(await ctx(['query', 'family', 'SELECT * FROM notes'])).rows, []);
+    ok(await ctx(['commit', 'family', '-', '--expected-head', '3'], `CREATE TABLE tasks (id int PRIMARY KEY, slug text UNIQUE,
+      status text DEFAULT 'open' CHECK (status IN ('open', 'done')), note_id int REFERENCES notes(id));
+      CREATE INDEX by_status ON tasks (status);
+      CREATE TRIGGER guard BEFORE UPDATE OR DELETE ON tasks FOR EACH ROW EXECUTE FUNCTION sc_tpl_protect('slug');
+      CREATE VIEW open_tasks AS SELECT id FROM tasks WHERE status = 'open'`));
+    const detailed = ok(await ctx(['discover', 'family', '--all'])).tables;
+    const find = (name: string) => detailed.find((t: { name: string }) => t.name === name);
+    const tasks = find('tasks');
+    assert.deepEqual(tasks.defaults, { status: "'open'::text" });
+    const definitions = tasks.constraints.map((c: { definition: string }) => c.definition).join('\n');
+    assert.match(definitions, /CHECK .*'open'.*'done'/);
+    assert.match(definitions, /FOREIGN KEY \(note_id\) REFERENCES .*notes\(id\)/);
+    assert.match(definitions, /UNIQUE \(slug\)/);
+    for (const c of tasks.constraints) assert.deepEqual([Object.keys(c).sort(), c.validated], [['definition', 'name', 'validated'], true]);
+    assert.ok(tasks.indexes.some((i: { name: string }) => i.name === 'by_status'));
+    assert.deepEqual(tasks.triggers, [{ name: 'guard', timing: 'BEFORE', events: ['UPDATE', 'DELETE'], function: 'sc_tpl_protect', args: ['slug'] }]);
+    assert.match(find('open_tasks').definition, /FROM tasks/);
+    assert.ok(!('constraints' in find('open_tasks')));
+    assert.deepEqual(Object.keys(find('notes')), ['name', 'rows', 'columns'], 'empty details are omitted');
+    const detailText = await ctx(['discover', 'family', '--all', '--text']);
+    const [header, ...lines] = detailText.stdout.split('\n').filter((l) => !l.startsWith('#')).map((l) => l.split('\t'));
+    for (const key of ['defaults', 'constraints', 'indexes', 'triggers', 'definition']) assert.ok(header.includes(key), key);
+    assert.ok(lines.find(([name]) => name === 'tasks')![header.indexOf('constraints')].includes('CHECK'));
     failed(await ctx(['call', 'bogus', '--json-body', '{}']), 2);
 
     const vault = join(home, 'vault');
@@ -943,6 +966,31 @@ test('F1: ctx and createClient recursively redact rotated tokens echoed in detai
     assert.ok(err instanceof TransportError);
     return true;
   });
+});
+
+test('ctx discover keeps the caller identity and write limits and says when the hub omitted catalog details', { timeout: 30_000 }, async () => {
+  let write_circle_ids: string[] | null = ['circle-1'];
+  let hint: string | undefined = 'Catalog details omitted. Request fewer tables.';
+  const hub = await mockHub((_, args) => value({
+    circles: args.circle ? [{ workspace_slug: 'w', slug: 'c', head: 1, permissions: { write: true }, tables: [{ name: 't', kind: 'table', approx_rows: 0, defaults: {}, constraints: [] }], tables_total: 1 }] : [],
+    caller: { token_id: 'token-1', label: 'Bot', scopes: ['read'], expires_at: null, reach: { workspace: 'w' }, write_circle_ids }, hint,
+  }));
+  try {
+    const caller = { token_id: 'token-1', label: 'Bot', scopes: ['read'], reach: { workspace: 'w' } };
+    assert.deepEqual(ok(await hub.run(['discover'])).caller, { ...caller, write_circle_ids });
+    assert.match((await hub.run(['discover', '--text'])).stdout, /^# caller: .*"token_id":"token-1".*"write_circle_ids":\["circle-1"\]/m);
+    write_circle_ids = []; // No circle writes at all, so it must not look unrestricted.
+    assert.deepEqual(ok(await hub.run(['discover'])).caller, { ...caller, write_circle_ids });
+    write_circle_ids = null;
+    assert.deepEqual(ok(await hub.run(['discover'])).caller, caller);
+    const omitted = ok(await hub.run(['discover', 'c']));
+    assert.match(omitted.hint, /^Catalog details omitted.*ctx call discover/);
+    assert.deepEqual(omitted.tables, [{ name: 't', rows: 0 }]);
+    hint = undefined;
+    assert.ok(!('hint' in ok(await hub.run(['discover', 'c']))));
+  } finally {
+    await hub.close();
+  }
 });
 
 test('Pass 6 CLI hardening: non-advancing discover pagination terminates, error.next redacts secrets, isWrite scopes read actions, and CRLF SQL strips CR from default message', { timeout: 30_000 }, async () => {

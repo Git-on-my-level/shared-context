@@ -146,6 +146,26 @@ test('lexical errors report the token and its position without echoing literals'
   }
 });
 
+test('unsupported syntax errors carry the raw token and its position in details', async () => {
+  for (const [sql, token, position] of [
+    ["SELECT '🔎' ~* 'x'", '~*', 12],
+    ['SELECT $tag$private$tag$', '$tag$', 8],
+    ['SELECT $' + 'x'.repeat(60) + '$private$' + 'x'.repeat(60) + '$', '$' + 'x'.repeat(39), 8],
+    ["SELECT E'private'", "E'", 8],
+    ['SELECT @', '@', 8],
+    ["SELECT 'private", "'", 8],
+    ['SELECT /* open', '/*', 8],
+  ] as const) assert.throws(() => guardQuery(sql), { status: 400, details: { token, position } }, sql);
+  assert.throws(() => guardCommit("DELETE FROM t; DELETE FROM t WHERE a ~ 'b'", true),
+    { details: { token: '~', position: 38, statement: 1 } });
+  assert.doesNotThrow(() => guardQuery('SELECT id FROM t WHERE tags && $1'));
+  const { run } = await setup();
+  const failed = await run('query', { sql: "SELECT 'a' ~ 'b'" }, 400);
+  assert.deepEqual(failed, {
+    error: '~ is not supported at character 12; use LIKE for wildcard matching', status: 400, token: '~', position: 12,
+  });
+});
+
 test('foreign keys reject referential actions with a precise diagnostic', async () => {
   for (const sql of [
     'CREATE TABLE t(id int PRIMARY KEY, child int REFERENCES parent(id) ON DELETE SET NULL)',
