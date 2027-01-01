@@ -207,6 +207,8 @@ Circle owners and workspace admins can toggle `allow_agent_ddl` from the circle 
 
 Static assets are served with `Cache-Control: no-cache`, so browsers revalidate on every load and a normal reload picks up a new deploy.
 
+Workspace owners can change the workspace slug with `PATCH /api/workspaces/:slug` and `{"slug":"new-slug"}`. Agents with a workspace admin token from an owner can use MCP `admin` with `action: "rename_workspace"`, `workspace` and `new_slug`. Old slugs keep working in URLs and `workspace/slug` references, and no other workspace can claim them.
+
 Circle slugs are unique within a workspace. Use `workspace/slug` or the circle ID when a bare slug matches multiple accessible circles. Circle owners and workspace admins can archive or unarchive through `POST /api/circles/:slug/archive` and `POST /api/circles/:slug/unarchive` with a human session. Archived circles remain readable by explicit reference and return `409 circle_archived` for writes. Pass `include_archived=true` to circle listings or `include_archived: true` to MCP `discover` to see them alongside active circles.
 
 Radar reports `commits_7d` for commits, `rows_written_7d` for audited row changes, and `table_writes_7d` for table write activity alongside `reads_7d`.

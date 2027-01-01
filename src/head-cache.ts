@@ -5,7 +5,7 @@ import type { Circle, Database, Principal, Query, Token } from './model.ts';
 export const AUTH_CACHE_TTL_MS = 30 * 60 * 1000;
 export const USAGE_FLUSH_THRESHOLD = 500;
 
-export type Readable = Pick<Circle, 'id' | 'slug' | 'workspace_id' | 'workspace_slug' | 'archived_at' | 'role'>;
+export type Readable = Pick<Circle, 'id' | 'slug' | 'workspace_id' | 'workspace_slug' | 'workspace_aliases' | 'archived_at' | 'role'>;
 export type AuthData = {
   principal: Principal & { agent: Token };
   // Stateless auth can be primed without fetching memberships. Only poll primes

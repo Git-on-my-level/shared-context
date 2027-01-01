@@ -25,7 +25,7 @@ export const publicTools = Object.entries(toolDescriptions).map(([name, summary]
 export const agentRestRoutes = [
   ['GET', '/api/workspaces/:slug/audit-log', 'Workspace owner or admin session or matching workspace admin token'],
   ['GET', '/api/workspaces', 'Read-scoped token or signed-in person'],
-  ['PATCH', '/api/workspaces/:slug', 'Workspace owner or admin, with workspace-scoped admin token for agents'],
+  ['PATCH', '/api/workspaces/:slug', 'Workspace owner or admin, with workspace-scoped admin token for agents. Only owners change slug.'],
   ['GET', '/api/me', 'Valid agent token or signed-in person'],
   ['GET', '/api/circle-templates', 'Valid agent token or signed-in person'],
   ['GET', '/api/discover', 'Read-scoped token or signed-in person'],
@@ -275,7 +275,7 @@ function agentsMd(origin: string) {
     '',
     'Only humans grant/revoke admin tokens. Opt-in admin scope requires workspace owner/admin or circle owner. Respect reach and live permissions. mint_setup_code (label, read or read/write scopes, workspace slug or circles) issues single-use 10m code. list_tokens shows active tokens. revoke_token takes non-admin token_id.',
     '',
-    'Workspace admin token supports decide_proposal (proposal_id, approve/decline) and set_workspace_guidance (workspace, guidance ≤4096 chars, requires workspace scope and live workspace owner/admin).',
+    'Workspace admin token supports decide_proposal (proposal_id, approve/decline) and set_workspace_guidance (workspace, guidance ≤4096 chars, requires workspace scope and live workspace owner/admin). Owners can rename_workspace (workspace, new_slug). Old slugs keep working.',
     'Use set_circle_ddl with allow_agent_ddl on active circles, or archive_circle / unarchive_circle.',
     '',
     '### Trust markers',

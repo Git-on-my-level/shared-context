@@ -195,6 +195,9 @@ export function local(legacy = false) {
     sql.exec(readFileSync('migrations/030_commit_idempotency.sql', 'utf8')
       .replaceAll('public.', '').replace('DEFAULT now()', 'DEFAULT (now())')
       .replace(/^(REVOKE|GRANT) .*;$/gm, ''));
+    sql.exec(readFileSync('migrations/033_workspace_slug_aliases.sql', 'utf8')
+      .replaceAll('public.', '').replace('DEFAULT now()', 'DEFAULT (now())')
+      .replace(/ AND alias ~ '[^']+'/, '').replace(/^(REVOKE|GRANT) .*;$/gm, ''));
     migrateProjections(sql);
     migrateWebhooks(sql);
     migrateTableActivity(sql);
@@ -213,7 +216,7 @@ export function local(legacy = false) {
   let schema = '',
     cid = '',
     revision = '';
-  const arrays = ['write_circle_ids', 'allowed_circle_ids', 'scopes', 'redirect_uris', 'tables_touched', 'tables_filter'];
+  const arrays = ['workspace_aliases', 'write_circle_ids', 'allowed_circle_ids', 'scopes', 'redirect_uris', 'tables_touched', 'tables_filter'];
   const json = ['details', 'pk', 'before_diff', 'after_diff', 'circle_ids', 'schema_changes', 'row_match', 'response_json'];
   function reviewFlags(columns: Record<string, unknown>[]) {
     return {
@@ -634,6 +637,7 @@ export function local(legacy = false) {
       .replaceAll(/(\w+) && (\$\d+)::(?:text|uuid)\[\]/g, 'EXISTS (SELECT 1 FROM json_each($1) a JOIN json_each($2) b ON a.value=b.value)')
       .replaceAll(/=ANY\((\$\d+)::\w+\[\]\)/g, ' IN (SELECT value FROM json_each($1))')
       .replaceAll("now() - interval '5 minutes'", "strftime('%Y-%m-%dT%H:%M:%fZ',now(),'-5 minutes')")
+      .replaceAll(/\bARRAY\(SELECT (\w+) FROM/g, '(SELECT json_group_array($1) FROM')
       .replaceAll(/ARRAY \[ ([^\]]*) \]/gi, 'json_array($1)')
       .replaceAll(/ARRAY \[ \]/gi, 'json_array()')
       .replaceAll(/text \[ \]/gi, 'text')
