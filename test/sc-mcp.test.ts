@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createBridge, rpcTimeoutMs, MAX_ERROR_BYTES, normalizeUrl, readBoundedText, readEvents, verifyToken } from '../bin/sc-mcp.mjs';
 import { test } from './runner.ts';
+import { buildPrompt } from '../public/app/prompts.js';
 import { setup } from './fixture.ts';
 
 const root = join(import.meta.dirname, '..');
@@ -383,10 +384,6 @@ test('Worker serves /sc-mcp.mjs as JavaScript, identical to bin/sc-mcp.mjs, and 
 });
 
 test('the quick-start prompt offers the sc-mcp stdio bridge next to direct HTTP', async () => {
-  const js = readFileSync(join(root, 'public', 'app.js'), 'utf8');
-  const start = js.indexOf('function setupCredentialSteps(');
-  const promptStart = js.indexOf('function buildPrompt(');
-  const buildPrompt = new Function(js.slice(start, js.indexOf('\n}\n', promptStart) + 2) + '\nreturn buildPrompt;')() as (o: Record<string, unknown>) => string;
   const scoped = buildPrompt({ origin: 'https://hub.test', workspaceName: 'Acme', workspaceSlug: 'acme', bootstrap: { code: 'scb_CODE' } });
   assert.match(scoped, /Connect to Shared Context for Acme at https:\/\/hub\.test\/mcp \(Streamable HTTP MCP\)/);
   assert.match(scoped, /stdio-only client.*https:\/\/hub\.test\/sc-mcp\.mjs.*Node 18\+.*--url https:\/\/hub\.test\/mcp --workspace acme/);

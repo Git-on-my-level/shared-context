@@ -4,6 +4,10 @@ import { test } from './runner.ts';
 import { openPglite } from '../dev/pglite.ts';
 import { seed } from '../dev/seed.ts';
 import { appFixture, origin } from './fixture.ts';
+import { appSource, dom, El, FakeEvent, sourceOf, uiTest } from './fake-dom.ts';
+import { quickStartCard } from '../public/app/agents.js';
+import { cellView } from '../public/app/circle-tools.js';
+import { state } from '../public/app/state.js';
 
 type Page = {
   circle: string; relation: string; kind: string; columns: { name: string; type: string }[];
@@ -207,43 +211,37 @@ test('managers can lock and unlock the schema and the summary follows', { timeou
   }
 });
 
-const js = readFileSync('public/app.js', 'utf8');
 const css = readFileSync('public/app.css', 'utf8');
 const html = readFileSync('public/index.html', 'utf8');
-const pick = (fn: string) => {
-  const start = js.indexOf('function ' + fn + '(');
-  assert.ok(start >= 0, fn + ' exists');
-  return js.slice(start, js.indexOf('\n}\n', start) + 2);
-};
 
 test('the new controls keep strict CSP and offer no SQL or editing', async () => {
   assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/i);
   assert.doesNotMatch(html, /\son\w+=|<style|style=/i);
-  assert.doesNotMatch(js, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function|\.style\b|style:\s*['"{]|setAttribute\(\s*['"](?:style|on)/);
-  const viewer = pick('relationViewer') + pick('cellView');
+  assert.doesNotMatch(appSource, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function|\.style\b|style:\s*['"{]|setAttribute\(\s*['"](?:style|on)/);
+  const viewer = sourceOf('relationViewer') + sourceOf('cellView');
   assert.match(viewer, /'\/relations\/' \+ enc\(name\)/);
   assert.doesNotMatch(viewer, /'(?:POST|PATCH|DELETE)'|'\/query'|'textarea'|'input'|SELECT/);
   for (const cls of ['.row-open', '.viewer-head', '.viewer-foot', '.cell-value', '.cell-null', '.schema-lock', '.copy-fallback']) assert.ok(css.includes(cls), cls);
 });
 
-test('cells render every stored value as text', async () => {
-  type Node = { tag: string; props: Record<string, string>; text: string };
-  const h = (tag: string, props: Record<string, string>, text: string): Node => ({ tag, props, text });
-  const cell = new Function('h', 'pill', 'bytes', pick('cellView') + '\nreturn cellView;')(
-    h, (text: string) => h('pill', {}, text), (n: number) => n + ' B') as (value: unknown) => Node;
+uiTest('cells render every stored value as text', async () => {
+  const cell = (value: unknown) => {
+    const node = cellView(value) as unknown as El;
+    return { pill: node.has('pill'), text: node.text(), title: node.title };
+  };
   assert.equal(cell(null).text, 'null');
-  assert.equal(cell(undefined).tag, 'pill');
+  assert.equal(cell(undefined).pill, true);
   assert.equal(cell(false).text, 'false');
   assert.equal(cell(0).text, '0');
   assert.equal(cell('').text, '');
   assert.equal(cell({ a: [1] }).text, '{"a":[1]}');
-  assert.deepEqual([cell({ $truncated_bytes: 9000 }).tag, cell({ $truncated_bytes: 9000 }).text], ['pill', '9000 B not shown']);
+  assert.deepEqual([cell({ $truncated_bytes: 9000 }).pill, cell({ $truncated_bytes: 9000 }).text], [true, '8.79 KiB not shown']);
   const hostile = '<img src=x onerror=alert(1)>';
-  assert.deepEqual([cell(hostile).text, cell(hostile).props.title], [hostile, hostile]);
+  assert.deepEqual([cell(hostile).text, cell(hostile).title], [hostile, hostile]);
 });
 
 test('the setup code button copies only the code from the shared mint call', async () => {
-  const card = pick('quickStartCard');
+  const card = sourceOf('quickStartCard');
   assert.equal(card.match(/api\('bootstrap-tokens', 'POST'/g)?.length, 1, 'both buttons share one mint path');
   assert.match(card, /label: 'Copy setup code',[\s\S]*?text: \(minted\) => minted\.bootstrap_token,/);
   assert.ok(card.includes('Copied setup code · valid 10 min'));
@@ -260,79 +258,37 @@ test('the setup code button copies only the code from the shared mint call', asy
   }
 });
 
-// Just enough DOM to run the real quickStartCard and buildPrompt.
-class El {
-  children: unknown[] = [];
-  hidden = false;
-  disabled = false;
-  class = '';
-  className = '';
-  textContent = '';
-  value = '';
-  onclick?: () => Promise<void>;
-  onchange?: () => void;
-  classList = { add: () => {}, remove: () => {} };
-  tag: string;
-  constructor(tag: string, props?: object | null, ...children: unknown[]) {
-    this.tag = tag;
-    Object.assign(this, props);
-    this.children = children.flat();
-  }
-  replaceChildren(...children: unknown[]) { this.children = children; }
-  setAttribute() {}
-  removeAttribute() {}
-  focus() {}
-  select() {}
-  all(): El[] { return [this, ...this.children.flatMap((c) => (c instanceof El ? c.all() : []))]; }
-  text(): string { return this.textContent + this.value + this.children.map((c) => (c instanceof El ? c.text() : c ?? '')).join(''); }
-  querySelector(selector: string) {
-    return this.all().find((e) => selector === 'input:checked' ? e.tag === 'input' : ['input', 'textarea'].includes(e.tag));
-  }
-}
-
 function quickStart(copyWorks: boolean) {
   type Mint = { body: { scopes: string[]; allowed_circle_ids: string[]; workspace_id: string | null }; reply: () => void };
   const mints: Mint[] = [];
-  const copied: string[] = [];
-  const h = (tag: string, props?: object | null, ...children: unknown[]) => new El(tag, props, ...children);
-  const scope = h('select');
-  const permission = h('input', { value: 'write' });
-  const access = h('fieldset', null, permission);
-  const deps = {
-    h, state: {
-      ws: { id: 'ws-1', slug: 'acme', name: 'Acme' }, workspaces: [{ slug: 'acme' }],
-      circles: ['alpha', 'beta'].map((slug) => ({ id: 'id-' + slug, slug, name: slug, workspace_slug: 'acme', role: 'owner' })),
-    },
-    selectEl: () => scope, choiceField: () => access, ACCESS: {}, icon: () => null, location: { origin },
-    api: (_path: string, _method: string, body: Mint['body']) => new Promise((resolve) => mints.push({
-      body, reply: () => resolve({ bootstrap_token: 'scb_' + mints.length, expires_at: '2026-12-24T12:00:00Z' }),
-    })),
-    copyPending: async (pending: Promise<string>) => {
-      const text = await pending.catch(() => null);
-      if (text === null || !copyWorks) return false;
-      copied.push(text);
-      return true;
-    },
-    fail: assert.fail, timeFmt: { format: () => 'noon' }, matchMedia: () => ({ matches: false }),
-    cardHead: () => null, field: (_label: string, control: El) => control, copyField: (value: string) => h('input', { value }),
-    setTimeout: () => 0, clearTimeout: () => {},
-  };
-  const source = ['workspaceHandle', 'setupCredentialSteps', 'promptGuidance', 'buildPrompt', 'quickStartCard'].map(pick).join('\n');
-  const card: El = new Function(...Object.keys(deps), source + '\nreturn quickStartCard();')(...Object.values(deps));
-  const [prompt, code] = card.all().filter((e) => e.tag === 'button');
-  const fallback = card.all().find((e) => e.class === 'copy-fallback')!;
-  return { mints, copied, scope, permission, access, prompt, code, fallback, controls: [scope, access, prompt, code] };
+  Object.assign(dom, { clipboardWorks: copyWorks, copied: [], toasts: [] });
+  dom.location.origin = origin;
+  dom.api = (path, method, body) => new Promise((resolve) => {
+    assert.deepEqual([path, method], ['bootstrap-tokens', 'POST']);
+    mints.push({ body, reply: () => resolve({ bootstrap_token: 'scb_' + mints.length, expires_at: '2026-12-24T12:00:00Z' }) });
+  });
+  Object.assign(state, {
+    ws: { id: 'ws-1', slug: 'acme', name: 'Acme' }, workspaces: [{ slug: 'acme' }],
+    circles: ['alpha', 'beta'].map((slug) => ({ id: 'id-' + slug, slug, name: slug, workspace_slug: 'acme', role: 'owner' })),
+  });
+  const card = quickStartCard() as unknown as El;
+  const scope = card.querySelector('select')!;
+  const access = card.querySelector('fieldset')!;
+  const permit = (level: string) => { access.querySelector('input[value="' + level + '"]')!.checked = true; };
+  const [prompt, code] = card.querySelectorAll('button');
+  const fallback = card.querySelector('.copy-fallback')!;
+  return { mints, copied: dom.copied, scope, permit, access, prompt, code, fallback, controls: [scope, access, prompt, code] };
 }
 
-test('a setup prompt always matches the scope and permission its code was minted for', async () => {
+uiTest('a setup prompt always matches the scope and permission its code was minted for', async () => {
   const q = quickStart(true);
   q.scope.value = 'id-alpha';
-  q.permission.value = 'read';
-  const done = q.prompt.onclick!();
+  q.permit('read');
+  const done = q.prompt.click();
   assert.ok(q.controls.every((c) => c.disabled), 'the selection is frozen while minting');
   // Even a selection that moves without a change event cannot leak into the prompt.
   q.scope.value = 'id-beta';
-  q.permission.value = 'write';
+  q.permit('write');
   q.mints[0].reply();
   await done;
   assert.ok(q.controls.every((c) => !c.disabled));
@@ -342,24 +298,24 @@ test('a setup prompt always matches the scope and permission its code was minted
   assert.doesNotMatch(q.copied[0], /beta/);
 });
 
-test('a scope or permission change drops the pending reply and clears a shown code', async () => {
+uiTest('a scope or permission change drops the pending reply and clears a shown code', async () => {
   for (const copyWorks of [true, false]) for (const control of ['scope', 'access'] as const) for (const button of ['prompt', 'code'] as const) {
     const q = quickStart(copyWorks);
-    const stale = q[button].onclick!();
-    q[control].onchange!();
+    const stale = q[button].click();
+    q[control].onchange!(new FakeEvent(q[control]));
     q.mints[0].reply();
     await stale;
     assert.deepEqual([q.copied, q.fallback.hidden, q.fallback.text()], [[], true, ''], 'a late reply is neither copied nor shown');
     assert.ok(q.controls.every((c) => !c.disabled));
 
-    const fresh = q[button].onclick!();
+    const fresh = q[button].click();
     q.mints[1].reply();
     await fresh;
     if (copyWorks) assert.match(q.copied[0], /scb_2/);
     else {
       assert.equal(q.fallback.hidden, false);
       assert.match(q.fallback.text(), /scb_2/);
-      q[control].onchange!();
+      q[control].onchange!(new FakeEvent(q[control]));
       assert.deepEqual([q.fallback.hidden, q.fallback.text()], [true, '']);
     }
   }

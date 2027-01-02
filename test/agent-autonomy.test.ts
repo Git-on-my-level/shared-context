@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { runInNewContext } from 'node:vm';
 import { openFreshPglite, openPglite } from '../dev/pglite.ts';
 import { guardCommit, guardQuery } from '../src/sql-guard.ts';
 import { appFixture, json, origin, setup, setupAgent } from './fixture.ts';
 import { test } from './runner.ts';
+import { appSource, dom, uiTest } from './fake-dom.ts';
+import { loadProposals } from '../public/app/radar.js';
+import { nextRender } from '../public/app/state.js';
 
 test('the guard accepts supported refactors and protects trash and system relations', async () => {
   for (const sql of [
@@ -451,20 +452,18 @@ test('PostgreSQL views survive trash refactors, and older mirror dependencies ar
   }
 });
 
-test('Overview loads successive proposal pages and renders seed SQL as text', async () => {
-  const js = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
-  const helper = js.slice(js.indexOf('async function loadProposals'), js.indexOf('async function viewOverview'));
+uiTest('Overview loads successive proposal pages and renders seed SQL as text', async () => {
   const paths: string[] = [];
-  const api = async (path: string) => {
+  dom.api = async (path) => {
     paths.push(path);
     const offset = Number(path.split('=').at(-1));
     const count = Math.min(50, 105 - offset);
     return { proposals: Array.from({ length: count }, (_, index) => offset + index),
       next_offset: offset + count < 105 ? offset + count : undefined };
   };
-  const result = await runInNewContext(helper + "\nloadProposals('workspaces/family', 1);", { api, current: () => true });
+  const result = await loadProposals('workspaces/family', nextRender());
   assert.deepEqual(paths, [0, 50, 100].map(offset => 'workspaces/family/proposals?offset=' + offset));
   assert.equal(result.proposals.length, 105);
   assert.equal(result.proposals[104], 104);
-  assert.match(js, /h\('pre', \{ class: 'proposal-seed', text: proposal.seed_sql \}\)/);
+  assert.match(appSource, /h\('pre', \{ class: 'proposal-seed', text: proposal.seed_sql \}\)/);
 });

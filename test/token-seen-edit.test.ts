@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from './runner.ts';
+import { appSource as js } from './fake-dom.ts';
 import { json, setup } from './fixture.ts';
 import { migrateTokenSeen } from './local.ts';
 import { local } from './local.ts';
@@ -135,7 +136,6 @@ test('PATCH /api/tokens/:id edits access in place without re-minting the secret'
 });
 
 test('agents tab shows where a token was last seen and offers in-place access edits under the strict CSP', async () => {
-  const js = readFileSync('public/app.js', 'utf8');
   assert.match(js, /t\.last_host/);
   assert.match(js, /t\.last_client/);
   assert.match(js, /btn\('Edit access'/);

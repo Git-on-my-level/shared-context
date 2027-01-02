@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { csp } from '../src/http.ts';
 import { test } from './runner.ts';
+import { appSource as js } from './fake-dom.ts';
 import { fixture } from './fixture.ts';
 
 function pages(landing = true) {
@@ -78,7 +79,6 @@ test('a stale session 401 renders sign-in directly without clearing or revoking 
   assert.equal((await f.api(freshCookie)('/me')).user.email, 'fresh@example.test');
 
   // Client boot shows #signin directly on 401 and never posts to a cookie-clearing endpoint.
-  const js = readFileSync('public/app.js', 'utf8');
   const bootSource = js.match(/async function boot\(\) \{[\s\S]*?\n}\n/)![0];
   assert.match(bootSource, /if \(e\.status === 401\) return showSignin\(\);/);
   assert.doesNotMatch(bootSource, /\/auth\/(logout|clear-stale)/);
