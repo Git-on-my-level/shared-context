@@ -149,6 +149,18 @@ h1 { font-size: clamp(30px, 3.5vw, 44px); line-height: 1.08; font-weight: 620; l
 .how dt { font-size: 17px; font-weight: 600; letter-spacing: -0.012em; }
 .how dd { margin-top: 6px; color: var(--ink-2); text-wrap: pretty; }
 .tech { margin-top: 40px; color: var(--muted); font-size: 14px; }
+.pricing { padding: 0 0 56px; }
+.pricing h2 { font-size: 24px; font-weight: 620; letter-spacing: -0.02em; }
+.pricing h2 + p { margin-top: 6px; color: var(--ink-2); }
+.table-wrap { margin-top: 20px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); overflow-x: auto; }
+.pricing table { width: 100%; min-width: 620px; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
+.pricing :is(th, td) { padding: 12px 16px; text-align: right; white-space: nowrap; }
+.pricing :is(th, td):first-child { text-align: left; }
+.pricing thead th { font-size: 15px; font-weight: 600; }
+.pricing tbody :is(th, td) { border-top: 1px solid var(--line); }
+.pricing tbody th { color: var(--muted); font-weight: 450; }
+.pricing .tech { margin-top: 20px; }
+.pricing .tech a { color: var(--ink); text-underline-offset: 3px; }
 .foot { display: flex; align-items: center; justify-content: space-between; min-height: 72px; border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; }
 .foot nav { display: flex; gap: 20px; }
 .foot a { display: inline-flex; align-items: center; min-height: 44px; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }

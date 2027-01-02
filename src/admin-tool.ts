@@ -1,5 +1,6 @@
 import { audit, auditToken } from './audit.ts';
 import { circleChanged } from './head-cache.ts';
+import { renameCircle } from './circles.ts';
 import { hash, random } from './crypto.ts';
 import { exchangePath } from './bootstrap.ts';
 import {
@@ -57,6 +58,16 @@ function summarizeToken(t: Token) {
     expires_at: t.expires_at,
     created_at: t.created_at,
   };
+}
+
+async function requireCircleAdmin(db: Store, p: Principal, circleId: string) {
+  const [access] = await db.query<{ allowed: boolean }>(
+    `SELECT (m.role='owner' OR w.role IN ('owner','admin')) AS allowed FROM circles c
+     JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
+     LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=w.user_id WHERE c.id=$1`,
+    [circleId, p.user.id],
+  );
+  check(access?.allowed, 403, 'Circle owner or workspace admin required');
 }
 
 export async function runAdmin(
@@ -221,18 +232,26 @@ export async function runAdmin(
     return { ok: true, revoked_token_id: input.token_id, label: target.label };
   }
 
+  if (input.action === 'rename_circle') {
+    assertNoSecrets(input.name);
+    const c = resolveCircle(reachableCircles, input.circle!, { agent, memberships: opts.memberships });
+    check(canWriteCircle(agent, c), 403, 'Write access required');
+    await q('SELECT pg_advisory_xact_lock(hashtext($1))', ['circle_roster:' + c.id]);
+    await lockActiveCircle(q, c.id);
+    await requireCircleAdmin(db, p, c.id);
+    await renameCircle(db, p, c.id, { name: input.name, slug: input.new_slug });
+    usage.workspace_id = c.workspace_id;
+    usage.circle_id = c.id;
+    const { name, slug, aliases } = found((await db.memberships(p)).find(m => m.id === c.id));
+    return { ok: true, circle: c.workspace_slug + '/' + slug, circle_id: c.id, name, slug, aliases };
+  }
+
   if (input.action === 'set_circle_ddl') {
     const c = resolveCircle(reachableCircles, input.circle!, { agent, memberships: opts.memberships });
     check(canWriteCircle(agent, c), 403, 'Write access required');
     await q('SELECT pg_advisory_xact_lock(hashtext($1))', ['circle_roster:' + c.id]);
     await lockActiveCircle(q, c.id);
-    const [access] = await q<{ allowed: boolean }>(
-      `SELECT (m.role='owner' OR w.role IN ('owner','admin')) AS allowed FROM circles c
-       JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
-       LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=w.user_id WHERE c.id=$1`,
-      [c.id, p.user.id],
-    );
-    check(access?.allowed, 403, 'Circle owner or workspace admin required');
+    await requireCircleAdmin(db, p, c.id);
     await q('UPDATE circles SET allow_agent_ddl=$1 WHERE id=$2', [input.allow_agent_ddl, c.id]);
     await audit(q, p, c.workspace_id, 'circle.ddl_changed', { circle: c.id, details: { allow_agent_ddl: input.allow_agent_ddl } });
     usage.workspace_id = c.workspace_id;
@@ -245,13 +264,7 @@ export async function runAdmin(
     check(canWriteCircle(agent, c), 403, 'Write access required');
     await q('SELECT pg_advisory_xact_lock(hashtext($1))', ['circle_roster:' + c.id]);
     await q('SELECT pg_advisory_xact_lock(hashtext($1))', ['circle_archive:' + c.id]);
-    const [access] = await q<{ allowed: boolean }>(
-      `SELECT (m.role='owner' OR w.role IN ('owner','admin')) AS allowed FROM circles c
-       JOIN workspace_members w ON w.workspace_id=c.workspace_id AND w.user_id=$2
-       LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=w.user_id WHERE c.id=$1`,
-      [c.id, p.user.id],
-    );
-    check(access?.allowed, 403, 'Circle owner or workspace admin required');
+    await requireCircleAdmin(db, p, c.id);
     circleChanged(q, c.workspace_id, c.id);
     const archiving = input.action === 'archive_circle';
     await q(

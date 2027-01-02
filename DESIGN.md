@@ -6,6 +6,8 @@ Humans control access. Assistants use SQL for structured data and S3 for bytes. 
 
 Google login verifies a signed state cookie, exchanges a PKCE-bound code, requires a verified email and admits any verified Google account. A purpose-bound HMAC protects a Secure, HttpOnly, SameSite=Lax session cookie. Same-origin checks protect browser mutations. Verified emails are lowercased. Login and invitation take the same transaction-scoped email lock so a concurrent invitation always links to the account.
 
+Email sign-in is the alternative to Google. `POST /auth/magic/start` takes `email` and an optional `return_to`, limited to `/`, an invite or a pending OAuth request. It stores the SHA-256 of a random token for 15 minutes in `magic_links`, seals any return path, since an invite path is a credential, and emails the link. An address gets five links per 15 minutes. Every accepted request gets the same answer, including one over the limit. Without the `EMAIL` binding and `EMAIL_FROM` it returns 503 `email_not_configured`. Mail scanners follow links, so `GET /auth/magic/verify` only renders a confirmation page. Its same-origin POST uses the link once and starts the same session as Google. Accounts match by verified email, and an existing Google name and picture are kept.
+
 The public control tables hold users, circles, memberships, tokens, OAuth clients and codes, file metadata, commits and deltas. Membership is keyed by workspace or circle and normalized email. Sign-in links pending rows in both rosters. Workspace roster changes and direct circle roster changes preserve a linked owner. A workspace admin can appoint a new circle owner after workspace offboarding removes the previous one. The management API uses human sessions.
 
 Workspace membership is required for all circle access. Circles own their data and schemas, and circle roles grant data access within the workspace. Adding someone to a circle establishes workspace membership and preserves any existing workspace role. Workspace owners and admins can create, list and manage every circle in their workspace, grant themselves a circle role and issue invites. Only workspace owners can grant or change workspace ownership. A workspace admin without a circle role gets administrative visibility. Workspace circle counts follow the caller's visibility.
@@ -16,7 +18,7 @@ Removing a workspace member atomically removes their circle grants there, revoke
 
 `GET /invite/:token` serves the same SPA shell for every token without looking up the invite, setting cookies or redeeming it. The UI can fetch the public preview from `GET /api/invites/:token` and check sign-in separately through `GET /api/me`.
 
-`GET /invite/:token/join` redeems an active invite for a signed-in user and redirects to `/`. Signed-out users start Google login with a ten-minute signed HttpOnly invite cookie bound to the login state. For unknown or inactive invites, HTML requests redirect to the landing page. JSON requests receive 404 for unknown tokens or 410 for expired, revoked or exhausted invites.
+`GET /invite/:token/join` redeems an active invite for a signed-in user and redirects to `/`. Signed-out users who follow it start Google login with a ten-minute signed HttpOnly invite cookie bound to the login state. For unknown or inactive invites, HTML requests redirect to the landing page. JSON requests receive 404 for unknown tokens or 410 for expired, revoked or exhausted invites.
 
 The callback checks the email and revalidates under a row lock. Account creation, linking, grants and the use increment commit together. A weaker grant preserves existing permissions. Only the SHA-256 hash persists in `invites`. Creation returns `{invite, url}` once. Omit `email` for a shareable link. Invites default to a seven-day expiry. Email-bound invites and invites granting circle ownership or workspace ownership or admin access default to one use, and other invites default to unlimited uses. Explicit `max_uses` and `expires_in_days` override the defaults. An explicit null removes the corresponding limit.
 
@@ -40,7 +42,9 @@ Two display fields say whose a workspace is. `owner_name` is the creator while t
 | `/api/workspaces/:slug/tokens` | GET the caller's tokens that reach this workspace: workspace grants for it and circle grants that include one of its circles |
 | `/api/me` | GET user and accessible circles |
 | `/api/circles` | GET list, POST create |
-| `/api/circles/:slug` | PATCH name or description, DELETE archived circle (human owner or workspace admin) |
+| `/api/circles/:slug` | PATCH name, slug or description, DELETE archived circle (human owner or workspace admin) |
+| `/api/circles/:slug/history/:commitId/revert` | POST undo one commit as the signed-in person |
+| `/api/circles/:slug/files/:fileId/download` | GET a five-minute download URL for a signed-in reader |
 | `/api/circles/:slug/members` | GET roster, POST email and role |
 | `/api/circles/:slug/members/:email` | PATCH role, DELETE membership |
 | `/api/tokens` | GET metadata, POST mint |
@@ -75,6 +79,8 @@ The optional `write_circle_ids` UUID array narrows writes on both token and setu
 Publishing a projection requires a live owner or editor role on the source plus target write access. Agent publication checks target DDL and write permission. Existing projections survive permission changes. A source owner can list outgoing destinations alongside incoming views and revoke with a token permitted to write the source, even without target access.
 
 Workspace slugs are globally unique. Owners rename one with `PATCH /api/workspaces/:slug` or MCP `admin` `rename_workspace`. The old slug moves to `workspace_slug_aliases` and keeps resolving, including in `workspace/slug` circle references. Responses use the current slug. `GET /api/workspaces` lists former slugs as `aliases`, and the web viewer rewrites old links to the current slug. No other workspace can take an alias, and its own workspace can reclaim it. Renames are audited as `workspace.slug_changed`.
+
+Circle owners and workspace admins rename a circle with `PATCH /api/circles/:slug` or MCP `admin` `rename_circle`. Its ID and schema never change. The old slug moves to `circle_slug_aliases` and keeps resolving everywhere a circle is named, including table names in multi-circle queries. Circle listings and `discover` return former slugs as `aliases`. No other circle in the workspace can take an alias, and its own circle can reclaim it. An alias counts like a live slug when a bare slug is ambiguous across workspaces. Renames are audited as `circle.renamed`.
 
 Circle slugs are unique within a workspace. Use `workspace/slug` or the circle ID when a bare slug matches multiple accessible circles. Circle owners and workspace admins can archive or unarchive through `POST /api/circles/:slug/archive` and `POST /api/circles/:slug/unarchive` with a human session. Archived circles remain readable by explicit reference and return `409 circle_archived` for writes. Pass `include_archived=true` to circle listings or `include_archived: true` to MCP `discover` to see them alongside active circles.
 

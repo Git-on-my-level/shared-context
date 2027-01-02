@@ -8,6 +8,7 @@ type Table = { name: string; kind: string; approx_rows: number | null; comment?:
 type Circ = {
   workspace_slug: string;
   slug: string;
+  aliases?: string[];
   description: string;
   role: string;
   allow_agent_ddl: boolean;
@@ -67,7 +68,8 @@ export function discoverIndex(v: DiscoverValue) {
   for (const c of v.circles) {
     out.push(
       c.workspace_slug + '/' + c.slug + ' role=' + c.role + ' write=' + c.permissions.write +
-        ' allow_agent_ddl=' + c.allow_agent_ddl + ' head=' + c.head,
+        ' allow_agent_ddl=' + c.allow_agent_ddl + ' head=' + c.head +
+        (c.aliases?.length ? ' former_slugs=' + c.aliases.join(',') : ''),
     );
     const description = previewText(c.description, 300);
     if (description) out.push('  description: ' + JSON.stringify(description));

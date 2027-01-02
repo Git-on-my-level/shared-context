@@ -12,7 +12,7 @@ export function makeSlug(name: string, fallback: string) {
   );
 }
 
-const slugTaken = (key: string) =>
+export const slugTaken = (key: string) =>
   new Problem(409, 'The slug "' + key + '" is already taken. Choose a different slug.');
 
 // Slugs and aliases are unique in separate tables. Run this again after writing the slug: its unique
@@ -37,7 +37,8 @@ export async function freeSlug(db: Store, table: 'circles' | 'workspaces', base:
   const pattern = base.length > 55 ? base.slice(0, 55) + '%' : base + '-%';
   const rows = await db.query<{ slug: string }>(
     'SELECT slug FROM ' + table + ' WHERE (slug=$1 OR slug LIKE $2)' + (workspaceId ? ' AND workspace_id=$3' : '') +
-      (table === 'workspaces' ? ' UNION ALL SELECT alias FROM workspace_slug_aliases WHERE alias=$1 OR alias LIKE $2' : ''),
+      (table === 'workspaces' ? ' UNION ALL SELECT alias FROM workspace_slug_aliases WHERE alias=$1 OR alias LIKE $2'
+        : ' UNION ALL SELECT alias FROM circle_slug_aliases WHERE (alias=$1 OR alias LIKE $2) AND workspace_id=$3'),
     workspaceId ? [base, pattern, workspaceId] : [base, pattern]);
   const taken = new Set(rows.map((r) => r.slug));
   if (!taken.has(base)) return base;

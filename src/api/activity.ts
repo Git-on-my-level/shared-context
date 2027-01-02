@@ -9,11 +9,12 @@ import {
   deleteWebhook,
   formatWebhook,
   getWebhook,
+  queueCommitWebhooks,
   listWebhooks,
   WEBHOOK_CAP,
 } from '../webhooks.ts';
 import { lockMembership } from '../offboard.ts';
-import { redact } from '../engine.ts';
+import { redact, write } from '../engine.ts';
 import * as z from 'zod';
 import {
   history,
@@ -22,7 +23,9 @@ import {
   circleKey,
   lockActiveCircle,
   check,
+  found,
   id,
+  Problem,
   webhookInput,
   type Store,
 } from '../model.ts';
@@ -66,6 +69,21 @@ export function activityRoutes(app: Hono<Bindings>) {
       historyDiff(db, await memberCircle(c, db, p), id.parse(c.req.param('commitId')), undefined, diffPage(c)),
     ),
   ));
+  // People only: agents revert with the history tool, which carries their token's attribution.
+  app.post('/api/circles/:id/history/:commitId/revert', route(async (c, db, p, outbox) => {
+    const member = await memberCircle(c, db, p);
+    const done = await write(db.query, member, p, id.parse(c.req.param('commitId'))).catch((error: unknown) => {
+      // Undoing a row that other rows now reference, or that no longer satisfies a constraint.
+      if (/^23/.test(String((error as { code?: unknown })?.code)))
+        throw new Problem(409, 'Later changes depend on this commit. Revert those first.', { code: 'revert_conflict' });
+      throw error;
+    });
+    await queueCommitWebhooks(db.query, outbox, [
+      { circle_id: member.id, commit_id: found(done.commit_id), token_id: null, user_id: p.user.id },
+    ], !!c.var.eventTransport);
+    c.var.usage.commits = 1;
+    return { ok: true, ...done };
+  }));
   const pollRoute = (parse: (c: Ctx) => Promise<z.infer<typeof changesInput>>) => async (c: Ctx) => {
     if (c.var.poll?.auth?.hit && (c.req.method === 'POST' || c.req.query('since_head'))) {
       const input = await parse(c);

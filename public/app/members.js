@@ -1,6 +1,6 @@
 // Workspace members and invites.
 import {
-  CIRCLE_ROLES, INVITE_STATES, WS_ROLES, WS_ROLE_HINT, current, date, enc, isAdmin, isOwner, nf, plural, relFuture,
+  CIRCLE_ROLES, INVITE_STATES, WS_ROLES, WS_ROLE_HINT, current, date, enc, isAdmin, isOwner, nf, plural, relFuture, relTime,
   state,
 } from './state.js';
 import {
@@ -12,7 +12,7 @@ import { go, href, parseHash, route } from './nav.js';
 import { setWorkspace } from './chrome.js';
 
 export async function viewMembers(seq, r) {
-  const tab = r.view === 'invites' ? 'invites' : 'members';
+  const tab = ['invites', 'audit'].includes(r.view) ? r.view : 'members';
   const actions = isAdmin() ? [h('button', { type: 'button', onclick: () => inviteModal() }, icon('plus'), 'Invite people')] : [];
   const head = page('Members', { actions });
   if (!isAdmin()) return viewMembersReadOnly(seq, head);
@@ -37,7 +37,55 @@ export async function viewMembers(seq, r) {
   for (const [key, label, count] of [['members', 'People', members.length], ['invites', 'Invites', activeInvites.length]]) {
     tabs.append(h('a', { href: href(key), class: 'tab', 'aria-current': key === tab ? 'page' : null }, label, h('span', { class: 'count' }, nf.format(count))));
   }
-  panel.replaceChildren(tab === 'members' ? membersPanel(members) : invitesPanel(invites, circles));
+  tabs.append(h('a', { href: href('audit'), class: 'tab', 'aria-current': tab === 'audit' ? 'page' : null }, 'Audit log'));
+  panel.replaceChildren(tab === 'members' ? membersPanel(members) : tab === 'invites' ? invitesPanel(invites, circles) : auditPanel(base, circles, seq));
+}
+
+/* Audit log: who changed access, settings and circles. Read-only, newest first. */
+const AUDIT_PAGE = 50;
+const AUDIT_LABELS = { 'circle.ddl_changed': 'Schema lock changed', 'bootstrap.created': 'Setup code created', 'workspace.slug_changed': 'Workspace URL changed' };
+function auditLabel(action) {
+  const text = AUDIT_LABELS[action] || action.replace(/[._]/g, ' ');
+  return text[0].toUpperCase() + text.slice(1);
+}
+function auditRow(e, names) {
+  const details = Object.entries(e.details || {}).filter(([, v]) => v != null && v !== '')
+    .map(([k, v]) => k.replaceAll('_', ' ') + ' ' + (typeof v === 'object' ? JSON.stringify(v) : v));
+  const about = [e.circle_id && (names.get(e.circle_id) || 'Circle ' + e.circle_id.slice(0, 8)), e.target, ...details].filter(Boolean).join(' · ');
+  return h('li', { class: 'row' },
+    h('div', { class: 'who-text' },
+      h('span', null, auditLabel(e.action)),
+      about ? h('small', { class: 'truncate-2', title: about }, about) : null,
+      h('small', null, 'By ' + e.actor_email + (e.actor_token_id ? ' through an agent' : ''))),
+    h('small', { class: 'pulse-time', title: new Date(e.created_at).toLocaleString() }, relTime(e.created_at)));
+}
+function auditPanel(base, circles, seq) {
+  const names = new Map(circles.map((c) => [c.id, c.name]));
+  const list = h('ul', { class: 'rows' });
+  const more = btn('Load more', null, 'secondary', { hidden: true });
+  const wrap = h('div', null, skeleton(6));
+  let offset = 0;
+  const load = async () => {
+    more.disabled = true;
+    try {
+      const { events } = await api(base + '/audit-log?limit=' + AUDIT_PAGE + '&offset=' + offset);
+      if (!current(seq)) return;
+      offset += events.length;
+      list.append(...events.map((e) => auditRow(e, names)));
+      more.hidden = events.length < AUDIT_PAGE;
+      if (offset) wrap.replaceChildren(h('section', { class: 'card flush' }, list), h('div', { class: 'load-more' }, more));
+      else wrap.replaceChildren(emptyState('clock', 'Nothing logged yet', 'Changes to members, tokens and circles show up here.'));
+    } catch (e) {
+      if (!current(seq)) return;
+      if (offset) fail(e);
+      else wrap.replaceChildren(h('p', { class: 'muted pad-block' }, e.message + ' ', btn('Try again', load, 'link')));
+    } finally {
+      more.disabled = false;
+    }
+  };
+  more.onclick = load;
+  load();
+  return wrap;
 }
 
 function membersPanel(members) {
@@ -106,7 +154,8 @@ function wsMemberRow(m, owners) {
     if (lastOwner) return toast('A workspace needs a signed-in owner. Promote someone first.', 'error');
     confirmModal({
       title: you ? 'Leave ' + state.ws.name + '?' : 'Remove from ' + state.ws.name + '?',
-      text: (you ? 'You lose' : m.email + ' loses') + ' workspace access. Circle memberships stay until removed from each circle.',
+      text: (you ? 'You lose' : m.email + ' loses') + ' access to every circle in ' + state.ws.name + ' right away. ' + (you ? 'Your' : 'Their') +
+        ' agent tokens and pending invites for this workspace are revoked, and ' + (you ? 'your' : 'their') + ' webhooks are deleted.',
       action: you ? 'Leave' : 'Remove',
       work: async () => {
         await api(url, 'DELETE');
@@ -219,7 +268,7 @@ async function inviteModal(preset = {}) {
   const modeEmail = h('input', { type: 'radio', name: 'mode', value: 'email', checked: preset.mode === 'email', id: 'mode-email' });
   const seg = h('fieldset', { class: 'segmented' }, h('legend', { class: 'sr-only' }, 'Invite type'), modeLink, h('label', { for: 'mode-link' }, icon('link'), 'Share link'), modeEmail, h('label', { for: 'mode-email' }, icon('mail'), 'By email'));
   const email = input('email', { type: 'email', maxlength: 254, placeholder: 'name@example.com', autocomplete: 'email' });
-  const emailField = field('Google account email', email, 'Only this account can use the link.');
+  const emailField = field('Email', email, 'Only this address can use the link. They can sign in with Google or an email link.');
   const wsRole = selectEl('workspace_role', isOwner() ? WS_ROLES : { admin: 'Admin', member: 'Member' }, 'member');
   const wsHint = h('small', { class: 'hint' }, WS_ROLE_HINT.member);
   wsRole.onchange = () => (wsHint.textContent = WS_ROLE_HINT[wsRole.value]);

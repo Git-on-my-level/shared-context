@@ -6,18 +6,18 @@ import { discoverCircles, visible } from '../context.ts';
 import { primaryWorkspace, workspace, workspaces } from '../workspaces.ts';
 import { scheduleUsage } from '../usage.ts';
 import { gone } from '../s3.ts';
-import { deleteArchivedCircle, provisionCircle } from '../circles.ts';
+import { deleteArchivedCircle, provisionCircle, renameCircle } from '../circles.ts';
 import { templateList, templateName, templateSeed, templates } from '../templates.ts';
 import * as z from 'zod';
-import { discover, circleInput, resolveCircle, check, found, slug, type Store, type Principal } from '../model.ts';
+import { circleAliases, circlePatch, discover, circleInput, resolveCircle, check, found, slug, type Store, type Principal } from '../model.ts';
 import { route, scoped, viaToken, either, scope } from './routes.ts';
 import { circle } from './access.ts';
 
 // Administrative visibility is deliberately separate from token and data authorization.
 async function listCircles(db: Store, p: Principal, workspaceId?: string, includeArchived = false, fullDescription = false) {
   const direct = (await db.memberships(p, includeArchived)).filter(c => !workspaceId || c.workspace_id === workspaceId);
-  const managed = await db.query<{id: string; slug: string; workspace_slug: string; name: string; archived_at: Date | null; allow_agent_ddl: boolean}>(
-    `SELECT c.id,c.slug,c.name,c.allow_agent_ddl,c.archived_at,w.slug AS workspace_slug FROM circles c
+  const managed = await db.query<{id: string; slug: string; aliases: string[]; workspace_slug: string; name: string; archived_at: Date | null; allow_agent_ddl: boolean}>(
+    `SELECT c.id,c.slug,${circleAliases('c')},c.name,c.allow_agent_ddl,c.archived_at,w.slug AS workspace_slug FROM circles c
       JOIN workspaces w ON w.id=c.workspace_id
       JOIN workspace_members m ON m.workspace_id=w.id AND m.user_id=$1 AND m.role IN ('owner','admin')
       WHERE ($2::uuid IS NULL OR w.id=$2) AND ($3 OR c.archived_at IS NULL)
@@ -125,21 +125,17 @@ export function circleRoutes(app: Hono<Bindings>) {
       return { circle: found((await listCircles(db, p, undefined, true, true)).find((entry) => entry.id === id)) };
     }));
   }
-  const patch = circleInput.omit({ slug: true }).partial().extend({ allow_agent_ddl: z.boolean().optional() });
   app.patch(
     '/api/circles/:slug',
     route(async (c, db, p) => {
       const { id, workspace_id } = await circle(c, db, p);
-      const input = patch.parse(await c.req.json());
-      check(input.name || input.description !== undefined || input.allow_agent_ddl !== undefined,
-        400, 'Supply a name, description or allow_agent_ddl');
+      const input = circlePatch.parse(await c.req.json());
+      await renameCircle(db, p, id, input);
       await db.query(
-        `UPDATE circles SET name=coalesce($1,name),description=coalesce($2,description),
-          allow_agent_ddl=coalesce($4,allow_agent_ddl) WHERE id=$3`,
-        [input.name ?? null, input.description ?? null, id, input.allow_agent_ddl ?? null],
+        'UPDATE circles SET description=coalesce($1,description),allow_agent_ddl=coalesce($3,allow_agent_ddl) WHERE id=$2',
+        [input.description ?? null, id, input.allow_agent_ddl ?? null],
       );
-      const fields = Object.keys(input).filter(key => key !== 'allow_agent_ddl');
-      if (fields.length) await audit(db.query, p, workspace_id, 'circle.updated', { circle: id, details: { fields } });
+      if (input.description !== undefined) await audit(db.query, p, workspace_id, 'circle.updated', { circle: id, details: { fields: ['description'] } });
       if (input.allow_agent_ddl !== undefined)
         await audit(db.query, p, workspace_id, 'circle.ddl_changed', { circle: id, details: { allow_agent_ddl: input.allow_agent_ddl } });
       return { circle: found((await listCircles(db, p, undefined, false, true)).find(x => x.id === id)) };

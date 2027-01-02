@@ -693,7 +693,26 @@ export function hasSelectWildcard(sql: string) {
 type TableRef = { qualifier: string | null; table: string };
 // Collect relation names from SELECTs, including nested queries and parenthesized joins.
 export function readTables(sql: string): TableRef[] {
-  const parts = split(sql)[0] ?? [];
+  return relations(split(sql)[0] ?? []).tables;
+}
+
+// Point table references that use a circle's former SQL name at its current one. Only the schema
+// position of a table reference changes, so a column or table alias spelled the same is left alone.
+// A query without such a reference is returned as written, which keeps its error positions.
+export function renameQualifiers(sql: string, current: Map<string, string>) {
+  if (!current.size) return sql;
+  const statements = split(sql);
+  if (statements.length !== 1) return sql;
+  const [parts] = statements;
+  let changed = false;
+  for (const at of relations(parts).qualifiers) {
+    const name = current.get(parts[at].replaceAll('"', '').toLowerCase());
+    if (name) [parts[at], changed] = [name, true];
+  }
+  return changed ? parts.join(' ') : sql;
+}
+
+function relations(parts: string[]) {
   const keywords = parts.map((part) => part.toLowerCase());
   const name = (i: number) => parts[i]?.startsWith('"') ? parts[i].slice(1, -1) : keywords[i];
   const closing = new Map<number, number>();
@@ -703,6 +722,7 @@ export function readTables(sql: string): TableRef[] {
     if (parts[i] === ')') closing.set(opens.pop()!, i);
   }
   const found = new Map<string, TableRef>();
+  const qualifiers: number[] = [];
 
   function scan(start: number, end: number, inherited: Set<string>, relation = false) {
     let i = start;
@@ -747,6 +767,7 @@ export function readTables(sql: string): TableRef[] {
         if (table && ident.test(table.toLowerCase()) && after !== '(' && (qualified || !ctes.has(table))) {
           const qualifier = qualified ? name(i) : null;
           found.set(JSON.stringify([qualifier, table]), { qualifier, table });
+          if (qualified) qualifiers.push(i);
         }
         if (qualified) i += 2;
         relation = false;
@@ -766,5 +787,5 @@ export function readTables(sql: string): TableRef[] {
   }
 
   scan(0, parts.length, new Set());
-  return [...found.values()];
+  return { tables: [...found.values()], qualifiers };
 }

@@ -20,7 +20,6 @@ async function viewerFixture() {
   const { pg, database } = await openPglite();
   await seed(database, origin);
   const f = appFixture(database);
-  f.env.ALLOWED_EMAILS = 'owner@dev.local, stranger@dev.local';
   const cookie = await f.login('owner@dev.local');
   const owner = f.api(cookie);
   const { circle: family } = await owner('/circles/family');

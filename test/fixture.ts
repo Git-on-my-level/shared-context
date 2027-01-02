@@ -67,8 +67,7 @@ export function appFixture(db: Database) {
       } as const;
     },
   };
-  // Some UI tests still assign ALLOWED_EMAILS. Nothing reads it.
-  const env: Env & { ALLOWED_EMAILS?: string } = {
+  const env: Env = {
     APP_ORIGIN: origin,
     SESSION_SECRET: crypto.randomUUID(),
     GOOGLE_CLIENT_ID: 'test',

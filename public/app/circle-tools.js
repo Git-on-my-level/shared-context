@@ -1,6 +1,8 @@
 // Tools on a circle’s page: JSON export, schema & trash, cross-table search and the read-only viewer.
-import { bytes, date, enc, nf, relFuture, relTime, state } from './state.js';
-import { btn, cardHead, copyLinkButton, h, icon, pill, skeleton, table, toast } from './dom.js';
+import { bytes, date, enc, isAdmin, nf, plural, relFuture, relTime, state } from './state.js';
+import { btn, cardHead, copyLinkButton, fail, h, icon, pill, skeleton, table, toast } from './dom.js';
+import { closeModal, confirmModal, openModal } from './modal.js';
+import { route } from './nav.js';
 import { ApiError, api } from './api.js';
 
 // Strip filename from a Content-Disposition response header. Accepts filename*= (RFC 5987) and
@@ -275,6 +277,135 @@ function renderSearchResults(results, data, { viewer } = {}) {
   results.replaceChildren(h('p', { class: 'muted cross-search-head' }, summary), list);
 }
 
+/* One commit: who, when, what changed, and a single Revert button. */
+const OPS = { INSERT: ['Added', 'accent'], UPDATE: ['Changed', ''], DELETE: ['Deleted', 'warn'] };
+function changeView(change) {
+  const before = change.before_diff || {};
+  const after = change.after_diff || {};
+  const [label, tone] = OPS[change.op] || [change.op, ''];
+  const key = Object.entries(change.pk || {}).map(([k, v]) => k + ' ' + (typeof v === 'object' ? JSON.stringify(v) : v)).join(', ');
+  const columns = [{ label: 'Column', cell: (name) => h('span', { class: 'mono' }, name) }];
+  if (change.op !== 'INSERT') columns.push({ label: 'Before', cell: (name) => cellView(before[name]) });
+  if (change.op !== 'DELETE') columns.push({ label: 'After', cell: (name) => cellView(after[name]) });
+  const names = [...new Set([...Object.keys(before), ...Object.keys(after)])];
+  return h('li', { class: 'commit-change' },
+    h('div', { class: 'who-line' }, pill(label, tone), h('span', { class: 'mono truncate', title: change.table_name + ' ' + key }, change.table_name + (key ? ' · ' + key : ''))),
+    names.length ? table(columns, names, label + ' row in ' + change.table_name) : h('p', { class: 'muted small' }, 'Values are no longer stored.'));
+}
+// The server decides. This only hides the button from people it would refuse: editors can undo
+// commits made by them or their agents, circle owners and workspace admins any commit.
+export function canRevert(circle, commit, changes) {
+  if (!circle.role || circle.archived_at || commit.revertable === false) return false;
+  if (!changes.length && !commit.schema_changes?.length) return false;
+  return circle.role === 'owner' || isAdmin() || (circle.role === 'editor' && commit.author_email === state.user.email);
+}
+export async function commitModal(circle, commitId) {
+  const path = 'circles/' + enc(circle.id) + '/history/' + enc(commitId);
+  const body = h('div', { class: 'commit-view' }, skeleton(3, 'flat'));
+  const revert = btn('Revert commit', null, 'danger', { hidden: true });
+  openModal({ title: 'Commit', size: 'md', body, footer: [btn('Close', () => closeModal(), 'secondary'), revert] });
+  let result;
+  try {
+    result = await api(path);
+  } catch (e) {
+    body.replaceChildren(h('p', { class: 'muted' }, e.message));
+    return;
+  }
+  const { commit, changes } = result;
+  const who = commit.author_agent_label ? commit.author_agent_label + ' for ' + commit.author_email : commit.author_email;
+  const list = h('ul', { class: 'commit-changes' }, changes.map(changeView));
+  const count = h('p', { class: 'muted small', role: 'status' });
+  const more = btn('Show more', null, 'secondary sm');
+  let shown = changes.length;
+  const sync = (received) => {
+    count.textContent = 'Showing ' + nf.format(shown) + ' of ' + plural(commit.row_changes_count, 'row change');
+    count.hidden = shown >= commit.row_changes_count;
+    more.hidden = count.hidden || !received;
+  };
+  more.onclick = async () => {
+    more.disabled = true;
+    try {
+      const page = await api(path + '?offset=' + shown);
+      list.append(...page.changes.map(changeView));
+      shown += page.changes.length;
+      sync(page.changes.length);
+    } catch (e) {
+      fail(e);
+    } finally {
+      more.disabled = false;
+    }
+  };
+  sync(changes.length);
+  const schema = (Array.isArray(commit.schema_changes) ? commit.schema_changes : [])
+    .map((s) => h('li', null, String(s.action).replaceAll('_', ' ') + ' ', h('span', { class: 'mono' }, [s.table, s.column, s.name].filter(Boolean).join(' · '))));
+  const view = h('div', { class: 'commit-view' },
+    h('p', { class: 'commit-message' }, commit.message),
+    h('p', { class: 'muted small' }, who + ' · ' + new Date(commit.created_at).toLocaleString() + (commit.reverts_commit_id ? ' · Revert of ' + commit.reverts_commit_id.slice(0, 8) : '')),
+    commit.warning ? h('p', { class: 'note' }, icon('alert'), commit.warning) : null,
+    schema.length ? h('ul', { class: 'commit-schema', 'aria-label': 'Schema changes' }, schema) : null,
+    changes.length ? list : h('p', { class: 'muted' }, 'No row changes recorded.'),
+    count, more,
+    typeof commit.sql_text === 'string' && commit.sql_text ? h('details', { class: 'disclosure' }, h('summary', null, 'SQL'), h('pre', { class: 'proposal-seed' }, commit.sql_text)) : null);
+  body.replaceChildren(view);
+  revert.hidden = !canRevert(circle, commit, changes);
+  revert.onclick = () => confirmModal({
+    title: 'Revert this commit?',
+    text: 'This undoes “' + commit.message + '” with a new commit. History keeps both. It stops if the same rows changed since.',
+    action: 'Revert commit',
+    work: async () => {
+      const done = await api(path + '/revert', 'POST', {});
+      toast(done.schema_not_reverted ? 'Row changes reverted. Table changes stay in place.' : 'Commit reverted');
+      route();
+    },
+  });
+}
+
+/* Stored files. People can open them; agents manage them. */
+export async function downloadFile(circle, fileId) {
+  // Open the tab inside the click. Browsers block one opened after the request.
+  const tab = window.open('', '_blank');
+  try {
+    const { download_url } = await api('circles/' + enc(circle.id) + '/files/' + enc(fileId) + '/download');
+    if (!tab) return location.assign(download_url);
+    tab.opener = null;
+    tab.location.replace(download_url);
+  } catch (e) {
+    tab?.close();
+    fail(e);
+  }
+}
+function downloadButton(circle, fileId, name) {
+  return btn('Download', () => downloadFile(circle, fileId), 'secondary sm', { 'aria-label': 'Download ' + name });
+}
+export async function filesModal(circle) {
+  const list = h('ul', { class: 'rows' });
+  const more = btn('Load more', null, 'secondary sm', { hidden: true });
+  const body = h('div', { class: 'commit-view' }, skeleton(3, 'flat'));
+  openModal({ title: 'Uploaded files', size: 'md', body, footer: [btn('Close', () => closeModal(), 'secondary')] });
+  let offset = 0;
+  const load = async () => {
+    more.disabled = true;
+    try {
+      const { files, truncated } = await api('circles/' + enc(circle.id) + '/files?limit=50&offset=' + offset);
+      offset += files.length;
+      list.append(...files.map((f) => h('li', { class: 'row' },
+        h('div', { class: 'who-text' }, h('span', { class: 'truncate', title: f.filename }, f.filename),
+          h('small', null, bytes(f.size_bytes) + ' · ' + date(f.created_at))),
+        downloadButton(circle, f.file_id, f.filename))));
+      more.hidden = !truncated || !files.length;
+      if (offset) body.replaceChildren(list, more);
+      else body.replaceChildren(h('p', { class: 'muted' }, 'No files yet.'));
+    } catch (e) {
+      if (offset) fail(e);
+      else body.replaceChildren(h('p', { class: 'muted' }, e.message));
+    } finally {
+      more.disabled = false;
+    }
+  };
+  more.onclick = load;
+  await load();
+}
+
 /* Read-only viewer: one page of one table or view, every value rendered as text. */
 export function cellView(value) {
   if (value === null) return h('span', { class: 'cell-null' }, 'null');
@@ -337,6 +468,8 @@ export function relationViewer(circle, { onOpen, onClose } = {}) {
       if (mine !== run) return;
       kind.replaceChildren(pill(r.kind, r.kind === 'table' ? '' : 'accent'));
       const columns = r.columns.map((c) => ({ label: h('span', { class: 'mono', title: c.type }, c.name), cell: (row) => cellView(row[c.name]) }));
+      if (name === 'files' && r.columns.some((c) => c.name === 'file_id'))
+        columns.push({ label: h('span', { class: 'sr-only' }, 'Download'), cell: (row) => (row.file_id ? downloadButton(circle, row.file_id, row.title || row.filename || 'file') : null) });
       body.replaceChildren(r.rows.length ? table(columns, r.rows, 'Rows in ' + name) : h('p', { class: 'muted pad-block' }, offset ? 'No more rows.' : 'No rows yet.'));
       range.textContent = r.rows.length ? 'Rows ' + nf.format(offset + 1) + '–' + nf.format(offset + r.rows.length) + (r.has_more && r.rows.length < r.limit ? ' · shorter page, rows are large' : '') : '';
       previous.disabled = offsets.length < 2;

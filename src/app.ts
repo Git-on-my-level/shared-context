@@ -109,7 +109,7 @@ export function createApp(
     if (billing && !isBillingEnabled(c.env)) return c.json({ error: 'Billing is not enabled' }, 404);
     const origin = c.req.header('origin');
     // The bootstrap exchange is called by curl and authenticated only by its scb_ code.
-    const form = (path === '/oauth/authorize' || path === '/auth/logout' || path.startsWith('/api/')) &&
+    const form = (path === '/oauth/authorize' || path === '/auth/logout' || path.startsWith('/auth/magic/') || path.startsWith('/api/')) &&
       path !== exchangePath;
     const rateEnabled = c.env.ENFORCE_RATE_LIMITS === '1';
     if (rateEnabled && c.env.HEAD_CACHE && (path === '/mcp' ||

@@ -60,6 +60,8 @@ export const circleInput = z.strictObject({
   name: label,
   description: z.string().max(4000).optional(),
 });
+export const circlePatch = circleInput.partial().extend({ allow_agent_ddl: z.boolean().optional() })
+  .refine(v => Object.values(v).some(value => value !== undefined), 'Supply a name, slug, description or allow_agent_ddl');
 const role = z.enum(['owner', 'editor', 'reader']);
 export const email = z.email().max(254).toLowerCase();
 export const membership = z.strictObject({ email, role });
@@ -111,12 +113,18 @@ export function foundCircle<T>(value: T | undefined): T {
 // Former slugs of the workspace row aliased as `w`, for columns that feed resolveCircle.
 export const workspaceAliases = (w: string) =>
   `ARRAY(SELECT alias FROM workspace_slug_aliases WHERE workspace_id=${w}.id) AS workspace_aliases`;
+// Former slugs of the circle row aliased as `c`, oldest first.
+export const circleAliases = (c: string) =>
+  `ARRAY(SELECT alias FROM circle_slug_aliases WHERE circle_id=${c}.id ORDER BY created_at,alias) AS aliases`;
 type WorkspaceHandles = { workspace_slug: string; workspace_aliases?: string[] };
 export const workspaceSlugs = (w: WorkspaceHandles) => [w.workspace_slug, ...(w.workspace_aliases ?? [])];
-export function matchesCircle(c: WorkspaceHandles & { id?: string; slug?: string }, key: string) {
-  return c.id === key || c.slug === key || workspaceSlugs(c).some(w => w + '/' + c.slug === key);
+// A former slug counts the same as a live one, so a bare slug shared by two workspaces stays ambiguous
+// after one of them is renamed instead of silently pointing at the other.
+export function matchesCircle(c: WorkspaceHandles & { id?: string; slug?: string; aliases?: string[] }, key: string) {
+  return c.id === key || [c.slug, ...(c.aliases ?? [])].some(slug =>
+    slug === key || workspaceSlugs(c).some(w => w + '/' + slug === key));
 }
-export function resolveCircle<T extends Pick<Circle, 'id' | 'slug' | 'workspace_slug' | 'workspace_aliases'>>(
+export function resolveCircle<T extends Pick<Circle, 'id' | 'slug' | 'aliases' | 'workspace_slug' | 'workspace_aliases'>>(
   circles: T[], key: string, scope?: { agent: Token; memberships: Circle[] },
 ): T {
   const byId = circles.find((c) => c.id === key);
@@ -512,6 +520,7 @@ export const scopes = z
 const adminFields = {
   set_workspace_guidance: ['workspace', 'guidance'],
   rename_workspace: ['workspace', 'new_slug'],
+  rename_circle: ['circle', 'name', 'new_slug'],
   mint_setup_code: ['label', 'scopes', 'workspace', 'circles', 'expires_at'],
   list_tokens: ['workspace'],
   revoke_token: ['token_id'],
@@ -525,6 +534,7 @@ export const adminInput = z
     action: z.enum([
       'set_workspace_guidance',
       'rename_workspace',
+      'rename_circle',
       'mint_setup_code',
       'list_tokens',
       'revoke_token',
@@ -538,6 +548,7 @@ export const adminInput = z
     scopes: delegatedScopes.optional(),
     workspace: slug.optional(),
     new_slug: slug.optional(),
+    name: label.optional(),
     circles: z.array(circleKey).min(1).max(100).optional(),
     expires_at: z.iso.datetime({ offset: true }).nullable().optional(),
     token_id: id.optional(),
@@ -558,6 +569,10 @@ export const adminInput = z
     } else if (v.action === 'rename_workspace') {
       if (v.workspace === undefined) ctx.addIssue({ code: 'custom', path: ['workspace'], message: 'Required' });
       if (v.new_slug === undefined) ctx.addIssue({ code: 'custom', path: ['new_slug'], message: 'Required' });
+    } else if (v.action === 'rename_circle') {
+      if (v.circle === undefined) ctx.addIssue({ code: 'custom', path: ['circle'], message: 'Required' });
+      if (v.name === undefined && v.new_slug === undefined)
+        ctx.addIssue({ code: 'custom', path: ['new_slug'], message: 'Supply name or new_slug' });
     } else if (v.action === 'mint_setup_code') {
       if (v.label === undefined) ctx.addIssue({ code: 'custom', path: ['label'], message: 'Required' });
       const hasWs = v.workspace !== undefined;
@@ -603,6 +618,8 @@ export type Circle = {
   workspace_guidance?: string;
   id: string;
   slug: string;
+  // Former slugs, oldest first. They keep resolving to this circle.
+  aliases?: string[];
   name: string;
   description: string;
   role: z.infer<typeof role>;
@@ -665,7 +682,8 @@ export interface Store {
   readonly deadline: number;
   afterCommit(task: (database: Database) => Promise<void>): void;
   query: Query;
-  login(profile: Omit<User, 'id'>): Promise<User & { session_epoch: number }>;
+  // keepProfile leaves an existing user's name and picture alone, for sign-ins that only prove an email address.
+  login(profile: Omit<User, 'id'>, keepProfile?: boolean): Promise<User & { session_epoch: number }>;
   user(id: string): Promise<(User & { session_epoch: number }) | undefined>;
   authenticate(hash: string, seen?: Seen, lockToken?: boolean): Promise<(Token & { user: User; seen_due?: boolean }) | undefined>;
   register(c: ClientInfo): Promise<void>;

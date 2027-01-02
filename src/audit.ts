@@ -5,7 +5,7 @@ type Actor = { user: Pick<User, 'id' | 'email'>; agent?: Pick<Token, 'id'> };
 
 type Action =
   | `${'workspace' | 'circle'}.${'member_added' | 'member_updated' | 'member_removed' | 'updated'}`
-  | 'workspace.slug_changed' | 'circle.created' | 'circle.ddl_changed' | 'circle.archived' | 'circle.unarchived' | 'circle.deleted'
+  | 'workspace.slug_changed' | 'circle.created' | 'circle.renamed' | 'circle.ddl_changed' | 'circle.archived' | 'circle.unarchived' | 'circle.deleted'
   | 'projection.created' | 'projection.revoked' | 'proposal.decided'
   | 'token.created' | 'token.rotated' | 'token.regranted' | 'token.revoked' | 'bootstrap.created';
 

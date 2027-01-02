@@ -92,6 +92,8 @@ export async function startDevServer(options: DevOptions = {}) {
   const objects = devStorage(origin, secret, options.s3Dir);
   const seeded = options.seed === false ? undefined : await seed(database, origin);
   const notes = seeded ? ['Seeded invite for invitee@dev.local: ' + seeded.invite_url] : [];
+  // Invite and sign-in emails go to the terminal instead of an inbox.
+  const emails: { to: string[]; text: string }[] = [];
   const env: Env = {
     APP_ORIGIN: origin,
     SESSION_SECRET: secret,
@@ -103,6 +105,13 @@ export async function startDevServer(options: DevOptions = {}) {
     S3_ACCESS_KEY_ID: '',
     S3_SECRET_ACCESS_KEY: '',
     ASSETS: { fetch: assets },
+    EMAIL_FROM: 'dev@dev.local',
+    EMAIL: {
+      async send({ to, subject, text }) {
+        emails.push({ to: [to].flat(), text });
+        if (!options.quiet) console.log(`Email to ${[to].flat().join(', ')}: ${subject}\n${text}\n`);
+      },
+    },
   };
   const app = createApp(() => database, () => objects.storage, fakeGoogleFetch(), options.deliver ?? nodeWebhookDeliver(), options.mcpEvents ? nodeEventWebhookDeliver() : undefined);
   const ctx = {
@@ -148,6 +157,7 @@ export async function startDevServer(options: DevOptions = {}) {
   }
   return {
     ...info,
+    emails,
     pg,
     database,
     fetch: handle,

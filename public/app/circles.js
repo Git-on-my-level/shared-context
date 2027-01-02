@@ -6,10 +6,10 @@ import {
 } from './dom.js';
 import { closeModal, confirmModal, field, footer, input, openModal, releaseModal, selectEl } from './modal.js';
 import { api, fetchWsCircles, refreshMe } from './api.js';
-import { href, route, updateHashParams } from './nav.js';
+import { go, href, linkedCircle, route, updateHashParams } from './nav.js';
 import { editCircle, moreMenu, renderSideCircles } from './chrome.js';
 import { FRESH, circleChildren, freshDot, pulseList, rwLegend, trendTag } from './radar.js';
-import { crossTableSearch, exportJsonButton, relationViewer, schemaTrashPanel } from './circle-tools.js';
+import { commitModal, crossTableSearch, exportJsonButton, filesModal, relationViewer, schemaTrashPanel } from './circle-tools.js';
 
 /* Circles home */
 let showArchivedCircles = false;
@@ -64,8 +64,8 @@ export async function viewCircle(seq, r) {
   const back = h('a', { href: href('circles'), class: 'back' }, icon('arrow'), 'Circles');
   if (!view.querySelector('.circle-detail')) mount(seq, back, skeleton(4));
   const circles = await fetchWsCircles();
-  const entry = circles.find((x) => x.slug === r.sub)
-    ?? (await api('workspaces/' + enc(state.ws.slug) + '/circles?include_archived=true')).circles.find((x) => x.slug === r.sub);
+  const entry = linkedCircle(circles, r.sub)
+    ?? linkedCircle((await api('workspaces/' + enc(state.ws.slug) + '/circles?include_archived=true')).circles, r.sub);
   if (!entry) return mount(seq, back, emptyState('circles', 'Circle not found', 'It may have moved or you no longer have access.', h('a', { class: 'button secondary', href: href('circles') }, 'All circles')));
   const { circle: c } = await api('circles/' + enc(entry.id));
   const manage = c.role === 'owner' || isAdmin();
@@ -150,6 +150,7 @@ export async function viewCircle(seq, r) {
         route();
       },
     })));
+    if (archived) items.push(menuItem('Delete permanently', 'trash', () => deleteCircleModal(c)));
   }
   const more = moreMenu('More actions', items);
   actions.push(more.root);
@@ -216,6 +217,29 @@ export async function viewCircle(seq, r) {
   const list = h('ul', { class: 'rows' });
   for (const m of members) list.append(circleMemberRow(m, path, manage && !c.archived_at, c));
   membersCard.querySelector('.skeleton').replaceWith(list);
+}
+
+// Only archived circles can be deleted. Typing the slug keeps a stray click from destroying data.
+function deleteCircleModal(circle) {
+  const typed = input('confirm', { required: true, maxlength: 63, class: 'mono', spellcheck: 'false', autocapitalize: 'none', autofocus: true });
+  openModal({
+    title: 'Delete ' + circle.name + '?',
+    size: 'sm',
+    body: [
+      h('p', { class: 'modal-text' }, 'This permanently deletes its tables, files and history, and frees their storage. It can’t be undone.'),
+      field('Type ' + circle.slug + ' to confirm', typed),
+    ],
+    footer: footer('Cancel', 'Delete permanently', { danger: true }),
+    onSubmit: async () => {
+      if (typed.value.trim() !== circle.slug) throw new Error('Type ' + circle.slug + ' to confirm.');
+      await api('circles/' + enc(circle.id), 'DELETE');
+      await refreshMe();
+      releaseModal();
+      closeModal();
+      toast(circle.name + ' deleted');
+      go('circles');
+    },
+  });
 }
 
 // Agents can add tables by default, so the header says something only when the schema is locked.
@@ -387,13 +411,13 @@ function circleMemberRow(m, path, manage, circle) {
 }
 
 function addCircleMember(circle) {
-  const email = input('email', { type: 'email', required: true, maxlength: 254, placeholder: 'name@gmail.com', autocomplete: 'email', autofocus: true });
+  const email = input('email', { type: 'email', required: true, maxlength: 254, placeholder: 'name@example.com', autocomplete: 'email', autofocus: true });
   const role = selectEl('role', CIRCLE_ROLES, 'editor');
   const hint = h('small', { class: 'hint' }, CIRCLE_ROLE_HINT.editor);
   role.onchange = () => (hint.textContent = CIRCLE_ROLE_HINT[role.value]);
   openModal({
     title: 'Add to ' + circle.name,
-    body: [field('Google account email', email, 'They get access the next time they sign in.'), field('Role', role, hint), h('p', { class: 'note' }, 'They also join ' + state.ws.name + ', but see only circles they’re added to.')],
+    body: [field('Email', email, 'They get access the next time they sign in, with Google or an email link.'), field('Role', role, hint), h('p', { class: 'note' }, 'They also join ' + state.ws.name + ', but see only circles they’re added to.')],
     footer: footer('Cancel', 'Add member'),
     onSubmit: async (data) => {
       await api('circles/' + enc(circle.id) + '/members', 'POST', Object.fromEntries(data));
@@ -427,7 +451,7 @@ function circleShapeCard(c, viewer, { openOnLoad } = {}) {
         stat('Commits this week', num(s.commits_7d)),
         stat('Overdue for review', num(overdue), overdue ? 'warn' : ''),
       );
-      card.querySelector('.skeleton').replaceWith(h('div', { class: 'shape-body' }, stats, s.activity ? h('div', { class: 'rw-head' }, rwLegend(s.activity)) : null, circleChildren(s, sharedViewer.toggle), sharedViewer.slot, h('h3', { class: 'section-label' }, 'Recent commits'), pulseList(pulse, false)));
+      card.querySelector('.skeleton').replaceWith(h('div', { class: 'shape-body' }, stats, s.activity ? h('div', { class: 'rw-head' }, rwLegend(s.activity)) : null, circleChildren(s, sharedViewer.toggle, () => filesModal(c)), sharedViewer.slot, h('h3', { class: 'section-label' }, 'Recent commits'), pulseList(pulse, false, (p) => commitModal(c, p.id))));
       if (openOnLoad && sharedViewer.current?.() !== openOnLoad) sharedViewer.open(openOnLoad);
     })
     .catch((e) => card.isConnected && card.querySelector('.skeleton')?.replaceWith(h('p', { class: 'muted pad-block' }, e.message)));

@@ -1,7 +1,7 @@
 // App chrome: sidebar, workspace switcher, menus, and the workspace and circle dialogs they open.
 import { STORE_WS, enc, isAdmin, safeSet, state } from './state.js';
 import { $, avatar, h, hue, icon, initials, toast, wsAvatar, wsLine } from './dom.js';
-import { closeModal, field, footer, input, openModal, releaseModal, slugPair } from './modal.js';
+import { closeModal, field, footer, input, openModal, releaseModal, selectEl, slugField, slugInput, slugPair } from './modal.js';
 import { api, loadWorkspaces, refreshMe } from './api.js';
 import { go, href, parseHash, route } from './nav.js';
 
@@ -22,7 +22,7 @@ export function setWorkspace(ws, navigate = true) {
 const NAV = [
   { view: 'overview', label: 'Overview', icon: 'radar' },
   { view: 'circles', label: 'Circles', icon: 'circles' },
-  { view: 'members', label: 'Members', icon: 'users', match: ['members', 'invites'] },
+  { view: 'members', label: 'Members', icon: 'users', match: ['members', 'invites', 'audit'] },
   { view: 'usage', label: 'Usage', icon: 'chart' },
   { view: 'agents', label: 'Agents', icon: 'plug' },
 ];
@@ -45,11 +45,40 @@ export function renderChrome() {
         { href: ws ? href(n.view) : '#', class: 'nav-link', 'aria-current': active ? 'page' : null },
         icon(n.icon),
         h('span', null, n.label),
+        n.view === 'overview' ? proposalBadge() : null,
       );
     }),
   );
   nav.hidden = !ws;
   renderSideCircles();
+}
+
+// A quiet count beside Overview, where proposals are reviewed.
+function proposalBadge() {
+  const n = isAdmin() && state.pendingProposalsFor === state.ws.id ? state.pendingProposals : 0;
+  if (!n) return null;
+  const shown = n + (state.pendingProposalsMore ? '+' : '');
+  const label = shown + ' pending proposal' + (shown === '1' ? '' : 's');
+  return h('span', { class: 'count nav-count', title: label }, h('span', { 'aria-hidden': 'true' }, shown), h('span', { class: 'sr-only' }, label));
+}
+export function setPendingProposals(workspaceId, count, more = false) {
+  state.pendingProposals = count;
+  state.pendingProposalsMore = more;
+  state.pendingProposalsFor = workspaceId;
+  renderChrome();
+}
+// Once per workspace. Overview loads the list itself and keeps the count current after that.
+export async function loadPendingProposals() {
+  const ws = state.ws;
+  if (!isAdmin() || state.pendingProposalsFor === ws.id || parseHash().view === 'overview') return;
+  state.pendingProposals = 0;
+  state.pendingProposalsFor = ws.id;
+  try {
+    const { proposals, next_offset } = await api('workspaces/' + enc(ws.slug) + '/proposals?limit=100');
+    if (state.ws?.id === ws.id) setPendingProposals(ws.id, proposals.length, next_offset !== undefined);
+  } catch {
+    if (state.pendingProposalsFor === ws.id) state.pendingProposalsFor = null;
+  }
 }
 
 export function renderSideCircles() {
@@ -228,6 +257,7 @@ export function newWorkspace() {
 
 export function renameWorkspace(ws) {
   const name = input('name', { required: true, maxlength: 80, value: ws.name, autofocus: true });
+  const slug = slugInput(ws.slug, true);
   openModal({
     title: 'Workspace settings',
     body: [
@@ -235,6 +265,7 @@ export function renameWorkspace(ws) {
       field('Workspace guidance', h('textarea', {
         name: 'guidance', maxlength: 4096, rows: 5, value: ws.guidance,
       }), 'Agents see this note in discover.'),
+      ws.role === 'owner' ? slugField('ctx/', slug, SLUG_HINT) : null,
     ],
     footer: footer('Cancel', 'Save'),
     size: 'sm',
@@ -244,16 +275,20 @@ export function renameWorkspace(ws) {
       const patch = {};
       if (next !== ws.name) patch.name = next;
       if (guidance !== ws.guidance) patch.guidance = guidance;
+      const handle = data.get('slug');
+      if (handle && handle !== ws.slug) patch.slug = handle;
       const changed = Object.keys(patch).length > 0;
       if (changed) {
         await api('workspaces/' + enc(ws.slug), 'PATCH', patch);
         await loadWorkspaces();
         state.ws = state.workspaces.find((w) => w.id === state.ws.id) || state.ws;
+        // Circles carry their workspace's slug.
+        if (patch.slug) await refreshMe();
       }
       releaseModal();
       closeModal();
       if (!changed) return;
-      toast(patch.name ? 'Renamed to ' + next : 'Workspace guidance saved');
+      toast(patch.name ? 'Renamed to ' + next : patch.slug ? 'URL changed to ' + handle : 'Workspace guidance saved');
       route();
     },
   });
@@ -261,10 +296,13 @@ export function renameWorkspace(ws) {
 
 /* ---------- circle create / edit ---------- */
 
+const SLUG_HINT = 'The old URL keeps working in links and agent prompts.';
+
 export async function editCircle(circle) {
   const body = [];
   if (circle) {
-    body.push(field('Circle name', input('name', { required: true, maxlength: 80, value: circle.name, autofocus: true })));
+    body.push(field('Circle name', input('name', { required: true, maxlength: 80, value: circle.name, autofocus: true })),
+      slugField(state.ws.slug + '/', slugInput(circle.slug, true), SLUG_HINT));
   } else {
     const pair = slugPair('Circle name', 'Japan trip', '/');
     body.push(pair.nameField, pair.slugField);
@@ -272,6 +310,16 @@ export async function editCircle(circle) {
   const desc = h('textarea', { name: 'description', maxlength: 4000, rows: 3, placeholder: 'e.g. Recipes, the weekly meal plan and the shopping list.' });
   desc.value = circle?.description || '';
   body.push(field('Purpose (optional)', desc, 'A sentence or two. Agents read it to decide what belongs here.'));
+  if (!circle) {
+    const { templates } = await api('circle-templates').catch(() => ({ templates: [] }));
+    if (templates?.length) {
+      const hint = h('small', { class: 'hint' });
+      const pick = selectEl('template', Object.fromEntries(templates.map((t) => [t.name, t.label])), 'starter');
+      pick.onchange = () => (hint.textContent = templates.find((t) => t.name === pick.value)?.description || '');
+      pick.onchange();
+      body.push(field('Template (optional)', pick, hint));
+    }
+  }
   if (!circle) body.unshift(h('div', { class: 'context-chip' }, wsAvatar(state.ws, 'xs'), h('span', { class: 'truncate' }, 'In ' + state.ws.name)));
   openModal({
     title: circle ? 'Circle settings' : 'New circle',
@@ -281,8 +329,11 @@ export async function editCircle(circle) {
     onSubmit: async (data) => {
       const payload = { name: data.get('name').trim(), description: data.get('description') };
       if (circle) {
-        await api('circles/' + enc(circle.id), 'PATCH', payload);
+        payload.slug = data.get('slug') || circle.slug;
+        for (const key of Object.keys(payload)) if (payload[key] === (circle[key] ?? '')) delete payload[key];
+        if (Object.keys(payload).length) ({ circle } = await api('circles/' + enc(circle.id), 'PATCH', payload));
       } else {
+        if (data.get('template')) payload.template = data.get('template');
         if (data.get('slug')) payload.slug = data.get('slug');
         const res = await api('workspaces/' + enc(state.ws.slug) + '/circles', 'POST', payload);
         state.ws.circles_count++;

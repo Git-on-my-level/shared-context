@@ -10,9 +10,10 @@ import { bytes } from './crypto.ts';
 import { containsNul, nulInput, isJsonContentType } from './http.ts';
 import { context, fitSummary, prepareUpload, type Hub } from './context.ts';
 import { discoverIndex } from './discover-index.ts';
-import { reaches as reachesForEvent, Problem, check, validationIssues, adminInput, discover, search, query, commit, history, fileAction, projectionAction, changesInput, webhookAction, webhookInput } from './model.ts';
+import { reaches as reachesForEvent, Problem, check, validationIssues, adminInput, discover, search, query, commit, history, fileAction, projectionAction, changesInput, webhookAction, webhookInput, type Circle } from './model.ts';
 import { scheduleWebhooks, type CommitEvent } from './webhooks.ts';
 import { sqlError } from './sql-errors.ts';
+import { renameQualifiers } from './sql-guard.ts';
 import { proposalInput } from './proposals.ts';
 import { eventCatalog, eventCapabilities, eventRpcError, pollEvents, EVENT_EXTENSION, type EventProfile } from './mcp-event-core.ts';
 import { subscribe, unsubscribe, dispatchEvents, CallbackError, EventProtocolError } from './mcp-event-webhook.ts';
@@ -54,6 +55,17 @@ function tool<T extends z.ZodType, R>(
     },
   };
 }
+// Saved multi-circle queries name tables by circle slug. Keep them working after a circle is renamed,
+// unless a former name now belongs to another circle in the same query.
+function currentCircleNames(sql: string, circles: Pick<Circle, 'id' | 'slug' | 'aliases'>[]) {
+  const sqlName = (slug: string) => slug.replaceAll('-', '_');
+  const unique = [...new Map(circles.map(c => [c.id, c])).values()];
+  const names = unique.flatMap(c => [c.slug, ...(c.aliases ?? [])].map(slug => sqlName(slug)));
+  return renameQualifiers(sql, new Map(unique.flatMap(c => (c.aliases ?? []).map(sqlName)
+    .filter(name => names.filter(other => other === name).length === 1)
+    .map(name => [name, sqlName(c.slug)] as const))));
+}
+
 const tools = [
   tool(
     'discover',
@@ -75,7 +87,7 @@ const tools = [
     'query',
     'Query',
     query,
-    (h, s) => h.query(s),
+    (h, s) => h.query(s.circles ? { ...s, sql: currentCircleNames(s.sql, s.circles.map(key => h.head(key))) } : s),
     page,
   ),
   tool('search', 'Search', search, (h, s, id) => h.search(s, value => fits(result(id, value)))),

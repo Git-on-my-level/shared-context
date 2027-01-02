@@ -1,5 +1,5 @@
 import { membershipChanged, tokenChanging, tokenIssued, tokenMetadataChanged } from './head-cache.ts';
-import { Problem, workspaceAliases } from './model.ts';
+import { Problem, circleAliases, workspaceAliases } from './model.ts';
 import type { Database, TransactionOptions, Store, Query, User, Token, Circle, Code, ClientInfo, Seen } from './model.ts';
 export interface SqlConnection {
   connect(): Promise<unknown>;
@@ -122,13 +122,15 @@ function store(query: Query, readOnly: boolean, deadline: number, afterCommit: S
 
   return {
     query, deadline, afterCommit,
-    async login(u) {
+    async login(u, keepProfile = false) {
       await query('SELECT pg_advisory_xact_lock(hashtext($1))', [u.email]);
       const user = (await one<User & { session_epoch: number }>(
         `INSERT INTO users(email,display_name,avatar_url) VALUES($1,$2,$3)
-        ON CONFLICT(email) DO UPDATE SET display_name=excluded.display_name,avatar_url=excluded.avatar_url
+        ON CONFLICT(email) DO UPDATE SET
+          display_name=CASE WHEN $4 THEN users.display_name ELSE excluded.display_name END,
+          avatar_url=CASE WHEN $4 THEN users.avatar_url ELSE excluded.avatar_url END
         RETURNING id,email,display_name,avatar_url,session_epoch`,
-        [u.email, u.display_name, u.avatar_url],
+        [u.email, u.display_name, u.avatar_url, keepProfile],
       ))!;
       await query('UPDATE circle_members SET user_id=$1 WHERE email=$2 AND user_id IS NULL', [
         user.id,
@@ -247,7 +249,7 @@ function store(query: Query, readOnly: boolean, deadline: number, afterCommit: S
     async memberships(p, includeArchived = false) {
       return query<Circle>(
         `SELECT c.workspace_id,w.slug workspace_slug,${workspaceAliases('w')},w.name workspace_name,w.guidance workspace_guidance,
-        c.id,c.name,c.slug,c.description,c.head_commit_id,c.schema_name,c.role_name,c.shared_executor,c.allow_agent_ddl,c.archived_at,m.role,
+        c.id,c.name,c.slug,${circleAliases('c')},c.description,c.head_commit_id,c.schema_name,c.role_name,c.shared_executor,c.allow_agent_ddl,c.archived_at,m.role,
         coalesce(h.seq,0) AS head,h.created_at AS head_created_at,
         (SELECT count(*)::int FROM circle_members WHERE circle_id=c.id) members_count
         FROM circles c JOIN workspaces w ON w.id=c.workspace_id JOIN circle_members m ON m.circle_id=c.id

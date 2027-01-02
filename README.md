@@ -54,7 +54,7 @@ Migration 015 creates the native MCP event subscription store (additive, re-runn
 
 1. Use Node 22.13+ and install dependencies with `npm install`. Copy `.dev.vars.example` to `.dev.vars` for local secrets.
 2. Bind Hyperdrive as above. For `wrangler dev`, export `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE` to a direct Postgres URL in your shell. Set a random `SESSION_SECRET` of at least 32 characters, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Register `${APP_ORIGIN}/auth/google/callback` with Google. Set `APP_ORIGIN` without a trailing slash. The local default is `http://localhost:8787`.
-3. Signups are open: any verified Google account can sign in. A new user gets a workspace named `<name>’s workspace` unless they already belong to one or are following an invite.
+3. Signups are open: anyone can sign in with a verified Google account or, when `EMAIL` and `EMAIL_FROM` are configured, a one-time email link. A new user gets a workspace named `<name>’s workspace` unless they already belong to one or are following an invite.
 4. Configure a private S3-compatible bucket. Set `S3_ENDPOINT` to its HTTPS endpoint before the bucket path, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`. The Worker signs path-style PUT, HEAD and GET requests.
 5. Run `npm run dev`. For production, set `APP_ORIGIN` in the Cloudflare dashboard (it is deliberately absent from `wrangler.toml`, which also sets `keep_vars = true`, so a deploy cannot overwrite it) and store sensitive values with `wrangler secret put`. Deploy with `npm run deploy` (pass `--migrate` to apply pending migrations first, or `--dry-run` to preview). It runs typecheck, tests, dry-run build, migration verification, deploys with the git SHA message, and verifies `/api/health` reports the uploaded Cloudflare version ID. Roll back any release instantly with `npx wrangler rollback`.
 
@@ -110,13 +110,13 @@ Add a pending member by email or create an email-bound or shareable link with `P
 
 `GET /api/workspaces/:slug/invites` and `GET /api/workspaces/:slug/members` each return `total` and accept `limit` (default 200, max 500) and `offset` (default 0).
 
-Opening the link loads the invite landing page without signing in or using the invite. The page can preview the invite through `GET /api/invites/:token`. Following `/invite/:token/join` redirects to the invite page. Sign in with Google if needed, then select **Accept invite** to send `POST /api/invites/:token/accept`. If selected circles were archived after the invite was created, redemption skips them and the accept API reports their IDs and slugs in `skipped_archived_circles`.
+Opening the link loads the invite landing page without signing in or using the invite. The page can preview the invite through `GET /api/invites/:token`. Following `/invite/:token/join` redirects to the invite page. Sign in with Google or an email link if needed, then select **Accept invite** to send `POST /api/invites/:token/accept`. If selected circles were archived after the invite was created, redemption skips them and the accept API reports their IDs and slugs in `skipped_archived_circles`.
 
 `GET /api/workspaces/:slug/usage` reports storage, 30-day activity and monthly operations. It includes `history_bytes`, `history_retention_days` and the current `max_upload_bytes`.
 
 ## Connect an agent
 
-Sign in with Google. Create a circle with a name and an optional one-sentence purpose, and invite members by Google email. Share the site link directly. Adding a member creates a membership record and does not send mail. Email-bound invite links do. The first verified login links all matching invitations. Owners manage membership and settings. Editors can commit and readers can query.
+Sign in with Google or an email link. Create a circle with a name and an optional one-sentence purpose, and invite members by email. Share the site link directly. Adding a member creates a membership record and does not send mail. Email-bound invite links do. The first verified login links all matching invitations. Owners manage membership and settings. Editors can commit and readers can query.
 
 In **Connect an Agent**, copy the MCP URL. OAuth clients register at `/oauth/register` and use authorization code with S256 PKCE. Consent grants access to one circle. The code exchange returns a one-hour access token and a single-use refresh token. Send a form POST to `/oauth/token` with `grant_type=refresh_token`, `client_id` and `refresh_token`. Serialize refreshes and save both replacements together in durable secret storage. Every success invalidates the old pair and starts a new 30-day idle window. Your token ID, actor, agent bindings and webhooks survive. A revoked, expired or reused refresh token returns `400 invalid_grant`. Reconnect after losing the current pair.
 

@@ -51,7 +51,9 @@ function billingAction(u, base) {
       h('dl', { class: 'billing-specs' },
         spec('Monthly operations', num(tier.monthly_ops_limit)),
         spec('Storage', limitBytes(tier.storage_limit_bytes)),
-        spec('Max file size', limitBytes(tier.max_upload_bytes))),
+        spec('Max file size', limitBytes(tier.max_upload_bytes)),
+        spec('History kept', tier.history_retention_days ? plural(tier.history_retention_days, 'day') : 'Unlimited'),
+        spec('Requests per minute', num(tier.requests_per_minute))),
       error, button);
   }));
   return { picker };

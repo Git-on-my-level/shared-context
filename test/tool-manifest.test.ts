@@ -44,7 +44,7 @@ test('the stdio bridge agrees with the manifest on every tool and action', async
       assert.ok(!(contract.readOnly && (contract.destructive || contract.lockToken)), tool + '.' + action);
       pairs++;
     }
-  assert.equal(pairs, 36);
+  assert.equal(pairs, 37);
   assert.equal(isWrite('files', { action: 'list' }), true);
   assert.equal(isWrite('admin', { action: 'list_tokens' }), false);
   // Anything unclassified counts as a write, including names the hub never had.
