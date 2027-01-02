@@ -139,6 +139,8 @@ Migration 030 stores keyed results by circle and authenticated actor. A transact
 
 Head and single-circle changes GETs can wait up to 25 seconds. The Worker releases any cold-start database connection before waiting. The circle Durable Object checks and registers a waiter synchronously, then removes it on a newer head, invalidation or timeout. Authorization is refreshed before serving a response. Without a cache binding the Worker waits out the interval before a fresh read.
 
+A cached head expires five minutes after its last update. Commits publish their head after the database transaction, so a Worker that dies in between leaves the old head in the cache. The expiry bounds how long polls can miss that commit, at the cost of one database read per polled circle every five minutes.
+
 ### Webhook row matching
 
 The delivery task first checks access, `ignore_self` and `tables_filter`. When any surviving registration uses `row_match`, one query per complete commit returns matching webhook IDs and identifies partial updates. PostgreSQL compares JSONB scalars with their original types and numeric precision. Every predicate must match the same row in a selected table. An array supplies alternatives. The candidate combines the primary key with the after diff for inserts and updates or the before diff for deletes. If an update lacks required columns, a bounded read-only probe per table joins live rows by primary key under a savepoint. Audited fields take precedence. A missing row or failed probe leaves the notification eligible. Truncated commits bypass only the row check. The signed POST always contains commit metadata alone.

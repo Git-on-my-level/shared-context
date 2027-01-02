@@ -3,6 +3,9 @@ import type { RateLimit } from './plans.ts';
 import type { Circle, Database, Principal, Query, Token } from './model.ts';
 
 export const AUTH_CACHE_TTL_MS = 30 * 60 * 1000;
+// Bumps are published after commit. If the Worker dies in between, the cached
+// head is stale until the next write, so it also expires.
+export const HEAD_CACHE_TTL_MS = 5 * 60 * 1000;
 export const USAGE_FLUSH_THRESHOLD = 500;
 
 export type Readable = Pick<Circle, 'id' | 'slug' | 'workspace_id' | 'workspace_slug' | 'workspace_aliases' | 'archived_at' | 'role'>;
@@ -168,9 +171,12 @@ export class HeadCacheStorage {
     });
   }
 
+  // An expired head reads as unknown, so the next poll primes it from the
+  // database. The number stays, so a late bump still cannot move it backwards.
   #head() {
     return this.#sql.exec<Omit<CircleHead, 'table_heads'>>(
-      'SELECT known,head,head_commit_id,generation,table_heads_valid_from FROM circle_head').toArray()[0];
+      `SELECT known AND updated_at>? AS known,head,head_commit_id,generation,table_heads_valid_from
+        FROM circle_head`, Date.now() - HEAD_CACHE_TTL_MS).toArray()[0];
   }
 
   getCircleHead(): CircleHead {
