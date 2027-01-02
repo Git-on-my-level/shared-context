@@ -746,3 +746,19 @@ test('failed flushes restore buffered table activity once', async () => {
   cache.requeuePendingUsage({ batchId: 'old', rows: batch.rows });
   assert.deepEqual(cache.drainPendingUsage().tables, []);
 });
+
+test('a multi-circle query buffers each table with its own circle', async () => {
+  const f = await setup();
+  const { circle: work } = await f.a('/circles', 'POST', { name: 'Work', slug: 'work', template: 'starter' }, 201);
+  const both = await f.a('/tokens', 'POST', { label: 'Both', scopes: ['read', 'write'], allowed_circle_ids: [f.circle.id, work.id] }, 201);
+  await f.call(both.token, 'commit', { circle: 'family', message: 'Notes', sql: 'CREATE TABLE notes (id int PRIMARY KEY)' });
+  await f.call(both.token, 'commit', { circle: 'work', message: 'Tasks', sql: 'CREATE TABLE tasks (id int PRIMARY KEY)' });
+  await f.call(both.token, 'query', { circles: ['family', 'work'], sql: 'SELECT n.id FROM family.notes n JOIN work.tasks t ON t.id=n.id' });
+  const reads = async (circle: string, table: string) =>
+    (await f.a('/circles/' + circle + '/summary')).circle.tables.find((t: { name: string }) => t.name === table).activity.reads_7d;
+  // Work has no buffered usage row of its own, and its report must still count the read.
+  assert.equal(await reads('work', 'tasks'), 1);
+  const family = await f.head.drainPendingUsage();
+  assert.deepEqual(family.tables?.map(t => [t.circle_id, t.table_name]), [[f.circle.id, 'notes']]);
+  assert.equal(family.rows.filter(row => row.token_id === both.id).length, 1);
+});

@@ -113,7 +113,7 @@ test('same-slug circles isolate data and archive protects writes while preservin
 
 test('public discovery explains working with other teams', async () => {
   const f = appFixture({ transaction: async () => { throw new Error('Discovery should be public'); } });
-  for (const path of ['/llms.txt', '/agents.md']) {
+  for (const path of ['/llms.txt', '/agents-reference.md']) {
     const response = await f.request(path);
     assert.equal(response.status, 200);
     const text = await response.text();

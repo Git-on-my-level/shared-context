@@ -5,7 +5,7 @@ import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildId, DEFAULT_URL, describePermissions, getUpdateStatus, isTokenWellFormed, maybeScheduleAutoUpdate,
-  normalizeUrl, readBoundedText, readTokenFile, redactExactSecrets, redactForMessage, resolveToken, runBridge, runUpdateNow,
+  normalizeUrl, readBoundedText, readTokenFile, redactExactSecrets, redactSecrets, resolveToken, runBridge, runUpdateNow,
   validUpdatePolicy, verifyToken, VERSION, whyNoToken, writeUpdatePolicy,
 } from '../sc-mcp.mjs';
 import { exportVault, importVault, previewVault } from '../md-sync/migration.ts';
@@ -273,7 +273,8 @@ type Table = { name: string; kind: string; approx_rows: number | null; comment?:
 type Circle = {
   workspace_slug: string; slug: string; description: string; head: number; allow_agent_ddl: boolean; permissions: { write: boolean };
   tables?: Table[]; tables_total: number; tables_next_offset?: number;
-  freshness?: { last_commit_at: string | null; stale_count: number | null; unregistered_files_count: number | null; files_table_issue?: string };
+  freshness?: { last_commit_at: string | null; stale_count: number | null; unregistered_files_count: number | null; files_table_issue?: string;
+    review_due?: { total: number; by_table: Record<string, number> } | null };
 };
 type Discovery = { workspace_guidance?: Record<string, string>; circles: Circle[]; hint?: string; caller?: { token_id?: string; label: string; scopes: string[]; write_circle_ids?: string[] | null; expires_at: string | null; reach: unknown; covers_new_circles?: boolean } };
 const clip = (text: string | null | undefined, max: number) => text && text.length > max ? text.slice(0, max - 1) + '…' : text;
@@ -283,6 +284,7 @@ function describe(c: Circle) {
     circle: c.workspace_slug + '/' + c.slug, head: c.head, write: c.permissions.write, ddl: c.allow_agent_ddl, tables_total: c.tables_total,
     last_commit_at: c.freshness?.last_commit_at, stale: c.freshness?.stale_count || undefined,
     unregistered_files: c.freshness?.unregistered_files_count || undefined, files_table_issue: c.freshness?.files_table_issue,
+    review_due: c.freshness?.review_due?.total ? c.freshness.review_due : undefined,
   });
 }
 
@@ -451,8 +453,10 @@ async function commit() {
   const sources = [values.file, values.sql, positionals[1]].filter((v) => v !== undefined);
   if (sources.length !== 1) throw usage('Pass the SQL once: --file <path>, --sql "<sql>" or - for stdin');
   const head = values['expected-head'];
-  if (head === undefined) throw usage('Missing --expected-head. Read the current head first', again('discover', circle));
-  if (!/^(?:\d+|null|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(head) || (/^\d+$/.test(head) && !Number.isSafeInteger(Number(head))))
+  if (has('no-head-check') ? head !== undefined : head === undefined)
+    throw usage(head === undefined ? 'Missing --expected-head. Read the current head first, or pass --no-head-check for an atomic claim'
+      : 'Use either --expected-head or --no-head-check', again('discover', circle));
+  if (head !== undefined && (!/^(?:\d+|null|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(head) || (/^\d+$/.test(head) && !Number.isSafeInteger(Number(head)))))
     throw usage('--expected-head must be a head number or commit ID, not ' + head);
   const { key } = values;
   if (key !== undefined && !/^[\w.:-]{1,128}$/.test(key)) throw usage('--key takes 1-128 letters, digits, dots, colons, dashes or underscores');
@@ -462,7 +466,8 @@ async function commit() {
   if (title.length > 500) throw usage('--message is too long');
 
   const args = {
-    circle, sql, message: title, idempotency_key: key, expected_head: /^\d+$/.test(head) ? Number(head) : head.toLowerCase() === 'null' ? null : head,
+    circle, sql, message: title, idempotency_key: key,
+    ...(head === undefined ? {} : { expected_head: /^\d+$/.test(head) ? Number(head) : head.toLowerCase() === 'null' ? null : head }),
     ...(has('dry-run') ? { dry_run: true } : {}),
   };
   if (key && !has('dry-run')) preflight('commit', args);
@@ -694,9 +699,9 @@ function explain(error: unknown): CliError {
   return new CliError('failed', message, 'ctx help ' + command);
 }
 
-/** One JSON line of at most 300 bytes. The message gives way first, then a long follow-up. */
+/** One JSON line of at most 1,024 bytes. The message gives way first, then a long follow-up. */
 function report(error: CliError) {
-  const redact = (text: string) => redactForMessage(client ? client.redact(text) : text, secret) as string;
+  const redact = (text: string) => redactSecrets(client ? client.redact(text) : text, secret) as string;
   const redactNext = (text: string) => (client ? client.redactExact(text) : redactExactSecrets(text, secret)) as string;
   const code = redact(error.code).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 40) || 'failed';
   let message = redact(error.message);
@@ -704,11 +709,12 @@ function report(error: CliError) {
   if (Buffer.byteLength(next) > 100) next = 'ctx help ' + (options.command ?? '');
   if (/[\x00-\x1f\x7f]/.test(next)) next = 'ctx help';
   const line = () => JSON.stringify({ code, message, retryable: error.retryable, write_sent: !!client?.wrote, next: next.trim() });
-  while (Buffer.byteLength(line()) > 299 && message) {
+  // The newline is the last byte.
+  while (Buffer.byteLength(line()) > 1023 && message) {
     const body = [...message.replace(/…$/, '')];
     message = body.length > 4 ? body.slice(0, -4).join('') + '…' : '';
   }
-  if (Buffer.byteLength(line()) > 299) next = 'ctx help';
+  if (Buffer.byteLength(line()) > 1023) next = 'ctx help';
   process.stderr.write(line() + '\n');
   process.exitCode = error.exit;
 }

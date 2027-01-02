@@ -7,6 +7,7 @@ import { createApp } from '../src/app.ts';
 const docs = [
   ['/llms.txt', 'text/plain; charset=utf-8'],
   ['/agents.md', 'text/markdown; charset=utf-8'],
+  ['/agents-reference.md', 'text/markdown; charset=utf-8'],
   ['/.well-known/mcp.json', 'application/json; charset=utf-8'],
 ] as const;
 
@@ -29,7 +30,31 @@ test('discovery documents are public with the right type, caching and CORS', asy
   }
 });
 
-test('llms.txt and agents.md cover connecting, tools, concurrency, files and freshness', async () => {
+test('agents.md stays small enough to re-read every session and links to real reference sections', async () => {
+  const f = await setup();
+  const core = await (await f.request('/agents.md')).text();
+  assert.ok(Buffer.byteLength(core) <= 9000, 'agents.md is ' + Buffer.byteLength(core) + ' bytes. Move detail to agentsReferenceMd');
+  const reference = await (await f.request('/agents-reference.md')).text();
+  const anchors = new Set([...reference.matchAll(/^#+ (.+)$/gm)].map(([, title]) =>
+    title.toLowerCase().replace(/[^\w\s-]/g, '').replaceAll(' ', '-')));
+  const links = [...core.matchAll(/\/agents-reference\.md#([\w-]+)/g)].map(([, anchor]) => anchor);
+  assert.ok(links.length >= 8);
+  for (const link of links) assert.ok(anchors.has(link), link);
+  for (const needle of [origin + '/mcp', origin + '/sc-mcp.mjs', origin + '/ctx.mjs', origin + '/sc.py', origin + '/api/tokens/exchange',
+    'expected_head', 'idempotency_key', 'dry_run', 'overwrote', 'queries', 'include_row', 'request_upload', 'finalize_upload',
+    'verified_at', 'expires_at', 'review_by', ...publicTools.map(t => t.name)]) assert.ok(core.includes(needle), needle);
+  for (const needle of ['row_match', 'events/poll', 'sc_tpl_protect', 'purge_trash', 'redact_pk', 'ctx sync', 'SharedContextClient',
+    '/api/circles/:slug/queries']) assert.ok(reference.includes(needle), needle);
+});
+
+test('sc.py is served without auth', async () => {
+  const f = await setup();
+  const response = await f.request('/sc.py');
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /^class SharedContextClient:$/m);
+});
+
+test('llms.txt and the agent docs cover connecting, tools, concurrency, files and freshness', async () => {
   const f = await setup();
   const llms = await (await f.request('/llms.txt')).text();
   assert.ok(llms.startsWith('# Shared Context'));
@@ -37,13 +62,14 @@ test('llms.txt and agents.md cover connecting, tools, concurrency, files and fre
     origin + '/mcp', origin + '/sc-mcp.mjs', origin + '/agents.md', origin + '/.well-known/mcp.json',
     'Bearer', 'single-use', ...publicTools.map((t) => t.name),
   ]) assert.ok(llms.includes(needle), 'llms.txt missing ' + needle);
-  const agents = await (await f.request('/agents.md')).text();
+  const core = await (await f.request('/agents.md')).text();
+  const agents = await (await f.request('/agents-reference.md')).text();
   for (const needle of [
     origin + '/mcp', origin + '/sc-mcp.mjs', origin + '/api/tokens/exchange', 'expected_head',
     'request_upload', 'finalize_upload', 'register', 'sha256', 'v_stale_queue', 'review_by',
     'author_token_id', 'since_heads', 'next_since_heads', '/api/changes', 'current secret works until exchange',
     ...publicTools.map((t) => t.name),
-  ]) assert.ok(agents.includes(needle), 'agents.md missing ' + needle);
+  ]) assert.ok(agents.includes(needle), 'agents-reference.md missing ' + needle);
   assert.match(agents, /\*\*Scheduled polling\.\*\*.*`changes`.*`since_head`.*`next_since_head`.*`events\/poll`.*`cursor`/);
   assert.match(agents, /\*\*Webhook-triggered runs\.\*\*.*`webhooks`.*"auth_header".*`X-Shared-Context-Signature`.*`X-Shared-Context-Delivery`/);
   for (const doc of [agents, llms]) {
@@ -63,13 +89,15 @@ test('llms.txt and agents.md cover connecting, tools, concurrency, files and fre
     assert.match(doc, /MCP OAuth access tokens are short-lived \(1 hour\)/);
     assert.match(doc, /exchange a bootstrap code for a durable agent token/);
   }
+  for (const secure of [/Never reuse a consumed code/, /Detect your runtime[\s\S]+mode 0600[\s\S]+session-only/, /app\.token_id.*canonical durable agent identity/])
+    assert.match(core, secure);
   assert.match(agents, /propose_description takes an accessible circle.*changes only on approval.*decide_proposal/);
   assert.match(agents, /\| POST \| `\/api\/circles\/:slug\/query` \| Circle readers \|/);
   assert.match(agents, /\| GET \| `\/api\/discover` \| Read-scoped token or signed-in person \|/);
   assert.match(agents, /file_id uuid.*title text.*mime_type text.*tags text.*owned_by text.*notes text.*created_at timestamptz.*comma-joined/);
   assert.match(agents, /pk` object containing every primary-key column and its value/);
   assert.match(agents, /first configured source.*`--token-file`.*`--workspace`.*`SHARED_CONTEXT_TOKEN_FILE`.*`SHARED_CONTEXT_TOKEN`.*`SHARED_CONTEXT_WORKSPACE`/);
-  const rules = agents.match(/^## 5\. Working rules\n\n([\s\S]+?)\n\n## 6\. Safety$/m)?.[1];
+  const rules = core.match(/^## 4\. Working rules\n\n([\s\S]+?)\n\n## 5\. Safety$/m)?.[1];
   assert.ok(rules, 'agents.md missing Working rules');
   for (const rule of [
     /Query live for every task.*Local copies go stale.*keep only the `head` and a timestamp.*re-check the head/,
@@ -81,7 +109,7 @@ test('llms.txt and agents.md cover connecting, tools, concurrency, files and fre
     /only the built-in `files` table.*read its purpose in `discover`.*design a few typed tables/,
     /Do not copy these rules into memory or instruction files\. Re-read `\/agents\.md` each session/,
   ]) assert.match(rules, rule);
-  assert.ok(!/<script|javascript:/i.test(agents + llms));
+  assert.ok(!/<script|javascript:/i.test(core + agents + llms));
 });
 
 test('mcp.json is machine readable and lists exactly the tools the MCP server exposes', async () => {
@@ -93,6 +121,7 @@ test('mcp.json is machine readable and lists exactly the tools the MCP server ex
   assert.equal(meta.auth.type, 'bearer');
   assert.equal(meta.docs.llms_txt, origin + '/llms.txt');
   assert.equal(meta.docs.agents_md, origin + '/agents.md');
+  assert.equal(meta.docs.agents_reference_md, origin + '/agents-reference.md');
   assert.equal(meta.stdio_bridge.url, origin + '/sc-mcp.mjs');
   assert.equal(meta.cli.url, origin + '/ctx.mjs');
   const live = await (await f.rpc(f.token.token, 'tools/list')).json();

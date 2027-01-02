@@ -211,18 +211,23 @@ export const discover = z.strictObject({
 }).refine((v) => v.tables_offset === undefined || v.circle !== undefined, {
   path: ['tables_offset'], message: 'Supply circle when paging tables',
 });
-export const query = z.strictObject({
+export const singleQuery = z.strictObject({
   ...circleSelector,
   circles: z.array(circleKey).min(1).max(100).optional(),
   sql,
   params: sqlParams,
   max_cell_bytes: z.int().min(256).max(28672).optional(),
 });
+export const queryBatch = z.array(z.strictObject({ name: z.string().trim().min(1).max(64).optional(), sql, params: sqlParams })).min(1).max(10);
+export const query = singleQuery.extend({ sql: sql.optional(), queries: queryBatch.optional() })
+  .refine(v => (v.sql === undefined) !== (v.queries === undefined), { path: ['sql'], message: 'Supply either sql or queries' })
+  .refine(v => v.queries === undefined || v.params === undefined, { path: ['params'], message: 'Put params inside each entry of queries' });
 export const search = z.strictObject({
   ...circleSelector,
   circles: z.array(circleKey).min(1).max(100).optional(),
   query: z.string().trim().min(1).max(200),
   limit: z.int().min(1).max(50).optional(),
+  include_row: z.boolean().optional(),
 });
 export const waitQuery = z.object({
   since_head: z.coerce.number().int().min(0).optional(),
@@ -697,7 +702,7 @@ export function agentLabel(raw: unknown) {
     .replace(/[()<>"'`]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 40)
+    .slice(0, 80)
     .trim();
 }
 
