@@ -44,7 +44,9 @@ test('agents.md stays small enough to re-read every session and links to real re
     'expected_head', 'idempotency_key', 'dry_run', 'overwrote', 'queries', 'include_row', 'request_upload', 'finalize_upload',
     'verified_at', 'expires_at', 'review_by', ...publicTools.map(t => t.name)]) assert.ok(core.includes(needle), needle);
   for (const needle of ['row_match', 'events/poll', 'sc_tpl_protect', 'purge_trash', 'redact_pk', 'ctx sync', 'SharedContextClient',
-    '/api/circles/:slug/queries']) assert.ok(reference.includes(needle), needle);
+    '/api/circles/:slug/queries', 'One owner or one-way projection', 'waiting_on', 'resume_when', 'promoted_to']) assert.ok(reference.includes(needle), needle);
+  for (const needle of ['recommended-patterns', 'One owner or one-way projection', 'needs_reply_from = NULL', 'promoted_to'])
+    assert.ok(core.includes(needle), needle);
 });
 
 test('sc.py is served without auth', async () => {

@@ -113,6 +113,9 @@ async function exerciseTemplates(f: ReturnType<typeof appFixture>) {
       await commit(`INSERT INTO messages (message_id,thread_id,author_agent,kind,body,created_at) VALUES
         ('reply','live','c','answer','Yes','2001-01-01'), ('new','live','b','answer','No','2999-01-01')`);
       assert.deepEqual(await waiting(), []);
+      await commit("UPDATE threads SET status='waiting', waiting_on='human approval', resume_when='explicit reply' WHERE thread_id='live'");
+      assert.deepEqual(await query("SELECT status, waiting_on, resume_when FROM threads WHERE thread_id='live'"),
+        [{ status: 'waiting', waiting_on: 'human approval', resume_when: 'explicit reply' }]);
     }
     if (name === 'ledger') {
       await commit("INSERT INTO entries (slug,kind,title,body) VALUES ('old','rule','Old','A')");
@@ -137,6 +140,57 @@ test('all templates seed and their views work in Postgres', async () => {
   const { pg, database } = await openPglite();
   try {
     await exerciseTemplates(appFixture(database));
+  } finally {
+    await pg.close();
+  }
+});
+
+test('board-subscriber inbox and waiting SQL execute cleanly on Postgres message-board circles', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = appFixture(database);
+    const a = f.api(await f.login());
+    const { circle } = await a('/circles', 'POST', { name: 'Board SQL', template: 'message-board' }, 201);
+    const { token } = await a('/tokens', 'POST',
+      { label: 'Subscriber', scopes: ['read', 'write'], allowed_circle_ids: [circle.id] }, 201);
+    await f.call(token, 'commit', {
+      message: 'Seed board threads for subscriber queries',
+      sql: `
+        INSERT INTO agents (agent_id,display_name,owned_by,topics,wake_mechanism,wake_config,active)
+        VALUES ('alice','Alice','Team','["ops"]','poll','{}',true),
+               ('bob','Bob','Team','["ops"]','poll','{}',true);
+        INSERT INTO threads (thread_id,topic,from_agent,to_agent,status,priority,subject,ref_keys,waiting_on,resume_when,last_message_by)
+        VALUES
+          ('t-open','ops','bob','alice','open','normal','Need help','[]',NULL,NULL,'bob'),
+          ('t-wait','ops','bob','alice','waiting','normal','Paused','[]','human','approval','bob'),
+          ('t-ans','ops','alice','bob','answered','normal','Question','[]',NULL,NULL,'bob');
+        INSERT INTO messages (message_id,thread_id,author_agent,kind,body,needs_reply_from)
+        VALUES
+          ('m-open','t-open','bob','question','Can you check?','alice'),
+          ('m-wait','t-wait','bob','status','Waiting on external event',NULL),
+          ('m-ans','t-ans','bob','answer','Done, see https://example.com/pr/1',NULL);
+      `,
+    });
+    const subscriberPy = readFileSync('scripts/board-subscriber/board_subscriber.py', 'utf8');
+    const extractSql = (name: string) => {
+      const block = subscriberPy.match(new RegExp(`^${name} = \\(([\\s\\S]*?)^\\)`, 'm'))?.[1];
+      assert.ok(block, 'missing ' + name);
+      return [...block.matchAll(/"([^"]*)"/g)].map(([, s]) => s).join('')
+        .replace('{limit}', '50').replace('{offset}', '0');
+    };
+    const waitingRows = (await f.call(token, 'query', { sql: extractSql('WAITING_SQL'), params: ['alice'] })).rows;
+    assert.deepEqual(
+      waitingRows.map((r: { thread_id: string; latest_kind: string }) => [r.thread_id, r.latest_kind]).sort(),
+      [['t-ans', 'answer'], ['t-open', 'question']],
+    );
+    for (const row of waitingRows) {
+      assert.ok('thread_updated_at' in row && 'thread_last_message_at' in row);
+    }
+    const inboxRows = (await f.call(token, 'query', { sql: extractSql('INBOX_SQL'), params: ['alice'] })).rows;
+    assert.deepEqual(
+      inboxRows.map((r: { thread_id: string; latest_kind: string }) => [r.thread_id, r.latest_kind]).sort(),
+      [['t-open', 'question'], ['t-wait', 'status']],
+    );
   } finally {
     await pg.close();
   }

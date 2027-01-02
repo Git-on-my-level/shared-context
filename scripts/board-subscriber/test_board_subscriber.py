@@ -368,6 +368,203 @@ class SubscriberTests(unittest.TestCase):
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
         self.assertNotIn("fake-token", errors.getvalue())
 
+    def test_new_optional_config_validation_and_example(self):
+        config = Path(self.argv[-1])
+        self.assertIsNone(self.config["resume_command"])
+        self.assertIsNone(self.config["resume_prompt"])
+        self.assertIsNone(self.config["session_map_file"])
+        self.assertEqual(self.config["debounce_seconds"], 0)
+        self.assertEqual(self.config["max_no_progress_wakes"], 0)
+        for bad in ([], [""], ["cmd", 1], "cmd"):
+            config.write_text(json.dumps({**self.config, "resume_command": bad}))
+            with self.assertRaises(ValueError):
+                board.load_config(config)
+        for bad in ("", 123, []):
+            config.write_text(json.dumps({**self.config, "resume_prompt": bad}))
+            with self.assertRaises(ValueError):
+                board.load_config(config)
+        for bad in ("", "   ", 123):
+            config.write_text(json.dumps({**self.config, "session_map_file": bad}))
+            with self.assertRaises(ValueError):
+                board.load_config(config)
+        for field in ("debounce_seconds", "max_no_progress_wakes"):
+            for bad in (True, -1, 1.5, "1"):
+                config.write_text(json.dumps({**self.config, field: bad}))
+                with self.assertRaises(ValueError):
+                    board.load_config(config)
+            config.write_text(json.dumps({**self.config, field: 0}))
+            self.assertEqual(board.load_config(config)[field], 0)
+            config.write_text(json.dumps({**self.config, field: 5}))
+            self.assertEqual(board.load_config(config)[field], 5)
+        example = Path(__file__).resolve().with_name("board-subscriber.example.json")
+        loaded = board.load_config(example)
+        self.assertEqual(loaded["debounce_seconds"], 600)
+        self.assertEqual(loaded["max_no_progress_wakes"], 4)
+        self.assertIn("{session_id}", loaded["resume_command"])
+        self.assertTrue(loaded["session_map_file"])
+
+    def test_session_resume_from_state_and_external_map_file(self):
+        map_file = self.path.with_name("sessions.json")
+        self.config.update(
+            resume_command=["resume", "--session", "{session_id}", "--thread", "{thread_id}"],
+            resume_prompt="resume {session_id} {latest_message_id}",
+            session_map_file=str(map_file),
+        )
+        # Missing session_map_file degrades cleanly; state session_map still applies.
+        self.path.write_text(json.dumps({
+            "since_head": 0, "dispatched": {}, "thread_wakes": {},
+            "session_map": {"t1": "sess-state", "t3": "sess-cleared"},
+        }))
+        self.rows = [item("t1", "m1"), item("t2", "m2")]
+        logs = self.tick(dry_run=True)
+        self.assertEqual(logs, [
+            {"thread_id": "t1", "ok": True, "detail": "would resume", "resumed": True, "session_id": "sess-state"},
+            {"thread_id": "t2", "ok": True, "detail": "would wake"},
+        ])
+        # External map file supports string, object with session_id, and null to clear.
+        map_file.write_text(json.dumps({
+            "t1": "-sess\noverride",
+            "t2": {"session_id": "sess-obj"},
+            "t3": None,
+        }))
+        self.rows = [item("t1", "m1"), item("t2", "m2"), item("t3", "m3")]
+        logs = self.tick()
+        self.assertEqual(logs, [
+            {"thread_id": "t1", "ok": True, "detail": "exit 0", "resumed": True, "session_id": "-sess\noverride"},
+            {"thread_id": "t2", "ok": True, "detail": "exit 0", "resumed": True, "session_id": "sess-obj"},
+            {"thread_id": "t3", "ok": True, "detail": "exit 0"},
+        ])
+        calls = self.run_command.call_args_list
+        self.assertEqual(calls[0].args[0], ["resume", "--session", "_-sess override", "--thread", "t1"])
+        self.assertEqual(calls[0].kwargs["input"], b"resume -sess\noverride m1")
+        self.assertEqual(calls[1].args[0], ["resume", "--session", "sess-obj", "--thread", "t2"])
+        self.assertEqual(calls[1].kwargs["input"], b"resume sess-obj m2")
+        self.assertEqual(calls[2].args[0], ["agent", "local", "t3", "Check {circle}"])
+        self.assertEqual(calls[2].kwargs["input"], b"team/board m3")
+
+    def test_waiting_status_filtering(self):
+        self.rows = [
+            item("wait-null", "m1", status="waiting", needs_reply_from=None, latest_kind="question"),
+            item("wait-req-null", "m2", status="waiting_requester", needs_reply_from=None, latest_kind="followup"),
+            item("wait-stale-ask", "m3", status="waiting", needs_reply_from="local",
+                 last_message_at="2027-01-02T10:00:00Z", thread_updated_at="2027-01-02T11:00:00Z"),
+            item("wait-new-ask", "m4", status="waiting", needs_reply_from="local",
+                 last_message_at="2027-01-02T12:00:00Z", thread_updated_at="2027-01-02T11:00:00Z"),
+            item("wait-same-tx", "m5", status="waiting_requester", needs_reply_from="local",
+                 last_message_at="2027-01-02T11:00:00+00", thread_updated_at="2027-01-02T11:00:00Z"),
+        ]
+        self.assertEqual([r["thread_id"] for r in self.tick()], ["wait-new-ask", "wait-same-tx"])
+
+    def test_turn_kind_filtering_and_answer_resume(self):
+        self.config.update(
+            resume_command=["resume", "{session_id}", "{thread_id}"],
+            max_wakes_per_tick=10,
+        )
+        self.path.write_text(json.dumps({
+            "since_head": 0, "dispatched": {}, "thread_wakes": {},
+            "session_map": {"opened-answer": "orig-sess"},
+        }))
+        self.rows = [
+            item("status-null", "m1", latest_kind="status", needs_reply_from=None),
+            item("closing-null", "m2", latest_kind="closing", needs_reply_from=None),
+            item("note-null", "m3", latest_kind="note", needs_reply_from=None),
+            item("status-explicit", "m4", latest_kind="status", needs_reply_from="local"),
+            item("question-null", "m5", latest_kind="question", needs_reply_from=None),
+            item("followup-null", "m6", latest_kind="followup", needs_reply_from=None),
+            item("handoff-null", "m7", latest_kind="handoff", needs_reply_from=None),
+            item("opened-status", "m8", from_agent="local", to_agent="remote",
+                 latest_kind="status", needs_reply_from=None),
+            item("opened-answer", "m9", from_agent="local", to_agent="remote",
+                 latest_kind="answer", needs_reply_from=None),
+        ]
+        logs = self.tick()
+        self.assertEqual(
+            [r["thread_id"] for r in logs],
+            ["status-explicit", "question-null", "followup-null", "handoff-null", "opened-answer"],
+        )
+        self.assertTrue(logs[-1].get("resumed"))
+        self.assertEqual(logs[-1].get("session_id"), "orig-sess")
+        self.assertEqual(self.run_command.call_args_list[-1].args[0], ["resume", "orig-sess", "opened-answer"])
+        # Answer wakes only once.
+        self.assertEqual(self.tick(), [])
+
+    def test_non_urgent_burst_debounce_and_urgent_bypass(self):
+        now = 1700001000
+        self.config["debounce_seconds"] = 600
+        # Burst of two messages on the same thread (m1 old enough, m2 recent) + an urgent thread.
+        self.rows = [
+            item("burst", "m1", priority="normal", needs_reply_from="local", last_message_at=now - 700),
+            item("burst", "m2", priority="normal", needs_reply_from="local", last_message_at=now - 100),
+            item("hot", "m3", priority="urgent", needs_reply_from="local", last_message_at=now - 10),
+        ]
+        with patch.object(time, "time", return_value=now):
+            logs = self.tick()
+        self.assertEqual(logs[0], {
+            "thread_id": "burst", "message_id": "m2", "deferred": True, "reason": "debounce",
+            "next_eligible_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 500)),
+        })
+        self.assertEqual(logs[1], {"thread_id": "hot", "ok": True, "detail": "exit 0"})
+        self.assertTrue(self.state()["retry"])
+        self.assertEqual(self.state()["since_head"], 0)
+        # Once debounce expires, burst collapses into 1 wake using latest message m2.
+        with patch.object(time, "time", return_value=now + 500):
+            logs = self.tick()
+        self.assertEqual(logs, [{"thread_id": "burst", "ok": True, "detail": "exit 0"}])
+        self.assertEqual(self.run_command.call_args.kwargs["input"], b"team/board m2")
+        self.assertFalse(self.state()["retry"])
+        self.assertEqual(self.state()["since_head"], 7)
+        # Both m1 and m2 are marked dispatched so the next tick stays quiet.
+        self.assertIn(json.dumps(["burst", "m1"]), self.state()["dispatched"])
+        self.assertIn(json.dumps(["burst", "m2"]), self.state()["dispatched"])
+        with patch.object(time, "time", return_value=now + 600):
+            self.assertEqual(self.tick(force=True), [])
+
+    def test_no_progress_breaker_and_reset_on_progress(self):
+        self.config["max_no_progress_wakes"] = 3
+        for idx in range(1, 4):
+            self.rows = [item("loop", f"m{idx}", status="open", latest_kind="followup",
+                              latest_preview="Still checking on this")]
+            logs = self.tick()
+            self.assertEqual(logs, [{"thread_id": "loop", "ok": True, "detail": "exit 0"}])
+        self.assertEqual(self.state()["thread_progress"]["loop"]["streak"], 3)
+        # 4th message with identical progress fingerprint trips the breaker and does not hold cursor.
+        self.rows = [item("loop", "m4", status="open", latest_kind="followup",
+                          latest_preview="Ping again")]
+        self.page = {"commits": [{}], "current_head": 9, "next_since_head": 9}
+        logs = self.tick()
+        self.assertEqual(logs, [{
+            "thread_id": "loop", "message_id": "m4", "skipped": True,
+            "reason": "no_progress_breaker", "consecutive_wakes": 3,
+        }])
+        self.assertFalse(self.state()["retry"])
+        self.assertEqual(self.state()["since_head"], 9)
+        self.assertEqual(self.run_command.call_count, 3)
+        # Quiet re-check does not re-log m4.
+        self.assertEqual(self.tick(force=True), [])
+        # New message with a PR/URL ref changes the progress fingerprint and wakes immediately.
+        self.rows = [item("loop", "m5", status="open", latest_kind="followup",
+                          latest_preview="Opened https://example.com/org/repo/pull/42")]
+        self.page = {"commits": [{}], "current_head": 10, "next_since_head": 10}
+        logs = self.tick()
+        self.assertEqual(logs, [{"thread_id": "loop", "ok": True, "detail": "exit 0"}])
+        self.assertEqual(self.state()["thread_progress"]["loop"]["streak"], 1)
+        self.assertEqual(self.run_command.call_count, 4)
+
+    def test_parse_timestamp_formats(self):
+        expected = 1798891200.0  # 2027-01-02T12:00:00Z
+        for raw in (
+            "2027-01-02T12:00:00Z",
+            "2027-01-02T12:00:00+00:00",
+            "2027-01-02 12:00:00+00",
+            "2027-01-02 12:00:00.000000+00",
+            "2027-01-02T12:00:00",
+            1798891200,
+            1798891200.0,
+        ):
+            self.assertEqual(board.parse_timestamp(raw), expected, raw)
+        for bad in (None, True, False, "", "not-a-date", []):
+            self.assertIsNone(board.parse_timestamp(bad), bad)
+
 
 class HttpTests(unittest.TestCase):
     def test_multiline_sse_skips_notifications_and_other_ids(self):
