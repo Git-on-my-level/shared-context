@@ -48,8 +48,9 @@ test('llms.txt and agents.md cover connecting, tools, concurrency, files and fre
   assert.match(agents, /\*\*Webhook-triggered runs\.\*\*.*`webhooks`.*"auth_header".*`X-Shared-Context-Signature`.*`X-Shared-Context-Delivery`/);
   for (const doc of [agents, llms]) {
     assert.match(doc, /Use proposals to suggest circles or description edits.*Workspace owners or admins approve or decline in the web app/);
-    assert.match(doc, /32 KiB.*whole JSON envelope.*structuredContent.*about half/);
-    assert.match(doc, /expires_at or review_by alongside short-lived numbers/);
+    assert.match(doc, /32 KiB of result JSON, counting one copy/);
+    assert.match(doc, /expires_at or review_by alongside short-lived numbers.*`expires_at TIMESTAMPTZ`.*expired_rows.*review_due.*source_url/);
+    assert.match(doc, /admin set_circle_description/);
     assert.match(doc, /Detect your runtime[\s\S]+MCP OAuth[\s\S]+SHARED_CONTEXT_TOKEN[\s\S]+mode 0600[\s\S]+session-only[\s\S]+fresh turn or container reset/);
     assert.match(doc, /Never reuse a consumed code/);
     assert.match(doc, /Never put permanent credentials in prompts, commits, logs, or circle file storage/);

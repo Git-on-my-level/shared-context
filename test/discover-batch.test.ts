@@ -117,6 +117,40 @@ test('standalone describe and freshness distinguish absent and null head timesta
   }, true);
 });
 
+test('past expires_at values are flagged by query and counted in freshness', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = await setupAgent(appFixture(database));
+    await f.commit(`CREATE TABLE metrics (id int PRIMARY KEY, n int, expires_at timestamptz);
+      CREATE TABLE both_dates (id int PRIMARY KEY, review_by date, expires_at timestamp, status text);
+      INSERT INTO metrics VALUES (1,10,'2999-01-01'), (2,20,'2020-01-01T00:00:00Z'), (3,30,NULL), (4,40,'infinity');
+      INSERT INTO both_dates VALUES (1,'2000-01-01','2000-01-01','active'), (2,'2999-01-01','2000-01-01',NULL),
+        (3,'2000-01-01',NULL,'active'), (4,NULL,'2000-01-01','closed'), (5,NULL,NULL,'active')`);
+    const run = (sql: string) => f.run('query', { sql });
+    const mixed = await run('SELECT * FROM metrics ORDER BY id');
+    assert.deepEqual(mixed.expired_rows, { count: 1, column: 'expires_at', indices: [1] });
+    assert.deepEqual(Object.keys(mixed.rows[1]), ['id', 'n', 'expires_at'], 'rows are unchanged');
+    for (const type of ['text', 'date', 'timestamp'])
+      assert.deepEqual((await run(`SELECT expires_at::${type} AS expires_at FROM metrics WHERE id=2`)).expired_rows?.indices, [0], type);
+    for (const sql of ['SELECT * FROM metrics WHERE id<>2', 'SELECT id FROM metrics', "SELECT 'soon' AS expires_at", 'SELECT 5 AS expires_at'])
+      assert.ok(!('expired_rows' in await run(sql)), sql);
+    // Indices describe the rows actually returned after the byte limit.
+    const cut = await run("SELECT g AS id, repeat('x',4000) AS body, '2020-01-01'::timestamptz AS expires_at FROM generate_series(1,20) g");
+    assert.equal(cut.truncated_by, 'bytes');
+    assert.deepEqual(cut.expired_rows.indices, cut.rows.map((_: unknown, i: number) => i));
+
+    const due = { total: 4, by_table: { both_dates: 3, metrics: 1 } };
+    assert.deepEqual((await f.run('discover')).circles[0].freshness.review_due, due);
+    const full = (await f.run('discover', { circle: 'family' })).circles[0];
+    assert.deepEqual(full.freshness.review_due, due);
+    assert.ok(full.tables.every((t: object) => !('review_columns' in t)));
+    const { review } = (await f.a('/circles/family/summary')).circle;
+    assert.deepEqual([review.tracked, review.stale], [6, 4]);
+  } finally {
+    await pg.close();
+  }
+});
+
 test('review_due spans tables independently of the stale queue and discover filters', async () => {
   const { pg, database } = await openPglite();
   try {

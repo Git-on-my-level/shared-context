@@ -2506,7 +2506,7 @@ async function discover() {
       circles_total: circles.length,
       ...more ? { truncated: true, next_cursor: cursor + page2.length } : {},
       ...caller ? { caller: {
-        ...compact({ token_id: caller.token_id, label: caller.label, scopes: caller.scopes, expires_at: caller.expires_at, reach: caller.reach }),
+        ...compact({ token_id: caller.token_id, label: caller.label, scopes: caller.scopes, expires_at: caller.expires_at, reach: caller.reach, covers_new_circles: caller.covers_new_circles }),
         // Keep []: it means the token cannot write to any circle. Null means no restriction.
         ...caller.write_circle_ids ? { write_circle_ids: caller.write_circle_ids } : {}
       } } : {}
@@ -2600,11 +2600,13 @@ async function query() {
   integer("limit", 1, HUB_ROWS, DEFAULT_ROWS);
   if (has("key")) preflight("query", { circle, sql });
   if (has("key")) return queryAll(circle, sql, options.values.key);
-  const { head, rows: rows2, truncated, truncated_by, matched_at_least } = await connect2().call("query", { circle, sql });
+  const { head, rows: rows2, truncated, truncated_by, matched_at_least, expired_rows } = await connect2().call("query", { circle, sql });
   const page = pageOf(rows2);
   const cut = page.length < rows2.length;
+  const expired = expired_rows?.indices.filter((i) => i < page.length) ?? [];
   show("rows", {
     ...head === void 0 ? {} : { head },
+    ...expired.length ? { expired_rows: { ...expired_rows, count: expired.length, indices: expired } } : {},
     ...cut || truncated ? {
       truncated: true,
       truncated_by: cut ? page.length === integer("limit", 1, HUB_ROWS, DEFAULT_ROWS) ? "limit" : "default 4 KB" : truncated_by,

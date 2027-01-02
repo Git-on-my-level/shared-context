@@ -221,7 +221,8 @@ export async function runAdmin(
     return { ok: true, revoked_token_id: input.token_id, label: target.label };
   }
 
-  if (input.action === 'set_circle_ddl') {
+  if (input.action === 'set_circle_ddl' || input.action === 'set_circle_description') {
+    assertNoSecrets(input.description);
     const c = resolveCircle(reachableCircles, input.circle!, { agent, memberships: opts.memberships });
     check(canWriteCircle(agent, c), 403, 'Write access required');
     await q('SELECT pg_advisory_xact_lock(hashtext($1))', ['circle_roster:' + c.id]);
@@ -233,11 +234,17 @@ export async function runAdmin(
       [c.id, p.user.id],
     );
     check(access?.allowed, 403, 'Circle owner or workspace admin required');
-    await q('UPDATE circles SET allow_agent_ddl=$1 WHERE id=$2', [input.allow_agent_ddl, c.id]);
-    await audit(q, p, c.workspace_id, 'circle.ddl_changed', { circle: c.id, details: { allow_agent_ddl: input.allow_agent_ddl } });
     usage.workspace_id = c.workspace_id;
     usage.circle_id = c.id;
-    return { ok: true, circle: c.workspace_slug + '/' + c.slug, circle_id: c.id, allow_agent_ddl: input.allow_agent_ddl };
+    const done = { ok: true, circle: c.workspace_slug + '/' + c.slug, circle_id: c.id };
+    if (input.action === 'set_circle_description') {
+      await q('UPDATE circles SET description=$1 WHERE id=$2', [input.description, c.id]);
+      await audit(q, p, c.workspace_id, 'circle.updated', { circle: c.id, details: { fields: ['description'] } });
+      return { ...done, description: input.description };
+    }
+    await q('UPDATE circles SET allow_agent_ddl=$1 WHERE id=$2', [input.allow_agent_ddl, c.id]);
+    await audit(q, p, c.workspace_id, 'circle.ddl_changed', { circle: c.id, details: { allow_agent_ddl: input.allow_agent_ddl } });
+    return { ...done, allow_agent_ddl: input.allow_agent_ddl };
   }
 
   if (input.action === 'archive_circle' || input.action === 'unarchive_circle') {

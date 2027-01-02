@@ -48,7 +48,7 @@ export const agentRestRoutes = [
 const description =
   'SQL-native and S3-backed shared context hub for families, teams and AI agent fleets, reachable over Streamable HTTP MCP.';
 const circleManagement =
-  'Use proposals to suggest circles or description edits. Workspace owners or admins approve or decline in the web app. Approved circles start with allow_agent_ddl off even after guarded SQL seeding.';
+  'Use proposals to suggest circles or description edits. Workspace owners or admins approve or decline in the web app. Admin-scoped tokens of circle owners or workspace admins can edit descriptions directly with admin set_circle_description. Approved circles start with allow_agent_ddl off even after guarded SQL seeding.';
 const tokenScopeGuidance =
   '403 token_not_scoped on unambiguous lookup if token owner has access but token lacks grant. Owner can add circle or select Entire workspace in web app → Agents.';
 const trustMarkers =
@@ -61,8 +61,8 @@ export const initializeGuidance = [
   'Request circles via proposals. Ask the owner about token_not_scoped.',
 ];
 const responseBudget =
-  'MCP query/commit limit 32 KiB per whole JSON envelope including structuredContent (about half usable).';
-const shortLivedNumbers = 'Store an expires_at or review_by alongside short-lived numbers.';
+  'MCP query/commit limit 32 KiB of result JSON, counting one copy (the duplicate text content is not charged).';
+const shortLivedNumbers = 'Store an expires_at or review_by alongside short-lived numbers. With `expires_at TIMESTAMPTZ`, query lists past rows in expired_rows (count, column, 0-based indices) and discover counts them in freshness.review_due. For fast-changing numbers link the live source (source or source_url) and read it there.';
 const retention =
   'Usage history_retention_days by plan (Free 30, Pro 90, Scale/Swarm unlimited). Compacted log/blame/diff show compacted, compacted_at and row keys with null diffs. Revert → 409 history_compacted.';
 const webhookRegistration =
@@ -234,7 +234,7 @@ function agentsMd(origin: string) {
     '',
     '### Discover',
     '',
-    'Before writes use `discover` for workspace guidance and circle conventions. Check caller identity, scopes, expiry, reach (circle tokens limited to issued circles). Full text via structuredContent or `format: "json"`.',
+    'Before writes use `discover` for workspace guidance and circle conventions. Check caller identity, scopes, expiry, reach and covers_new_circles (true for workspace tokens, false for circle tokens, which stay limited to issued circles). Full text via structuredContent or `format: "json"`.',
     '',
     'Default per circle — description, permissions, head (empty 0), head_commit_id, allow_agent_ddl, ≤30 tables/views with short comments within shared 32 KiB. Views except _commits have null approx_rows. Passing circle or `detail: "full"` adds columns, defaults, constraints/validation, non-PK indexes, template triggers, view definitions, longer comments and five recent commits.',
     '',
@@ -242,7 +242,7 @@ function agentsMd(origin: string) {
     '',
     'freshness reports last_commit_at, stale_count (null with stale_reason if unavailable), unregistered_files_count (ready uploads missing files rows, or null).',
     '',
-    'freshness.review_due counts past review_by across tables regardless of v_stale_queue (total, positive by_table, null on error/timeout). Radar/discover exclude archived, closed, retired, superseded and revoked text statuses.',
+    'freshness.review_due counts rows past review_by or expires_at across tables regardless of v_stale_queue (total, positive by_table, null on error/timeout). Radar/discover exclude archived, closed, retired, superseded and revoked text statuses.',
     '',
     '### Circle templates',
     '',
@@ -269,14 +269,14 @@ function agentsMd(origin: string) {
     '### Proposals',
     '',
     circleManagement,
-    'Write scope + workspace access required. `action: "propose_circle"` takes name, description, optional template and seed_sql, workspace slug if ambiguous. propose_description takes accessible circle and description. Filter list by workspace/status (pending default), page by limit/offset.',
+    'Write scope + workspace access required. `action: "propose_circle"` takes name, description, optional template and seed_sql, workspace slug if ambiguous. propose_description takes accessible circle and description, and needs only write scope. Filter list by workspace/status (pending default), page by limit/offset.',
     '',
     '### Admin',
     '',
     'Only humans grant/revoke admin tokens. Opt-in admin scope requires workspace owner/admin or circle owner. Respect reach and live permissions. mint_setup_code (label, read or read/write scopes, workspace slug or circles) issues single-use 10m code. list_tokens shows active tokens. revoke_token takes non-admin token_id.',
     '',
     'Workspace admin token supports decide_proposal (proposal_id, approve/decline) and set_workspace_guidance (workspace, guidance ≤4096 chars, requires workspace scope and live workspace owner/admin). Owners can rename_workspace (workspace, new_slug). Old slugs keep working.',
-    'Use set_circle_ddl with allow_agent_ddl on active circles, or archive_circle / unarchive_circle.',
+    'Use set_circle_ddl with allow_agent_ddl or set_circle_description with description (≤4000 chars) on active circles, or archive_circle / unarchive_circle.',
     '',
     '### Trust markers',
     '',
@@ -290,7 +290,7 @@ function agentsMd(origin: string) {
     '',
     '≤500 rows including first match. ' + responseBudget + ' Cells over max_cell_bytes (256–28672, default 8192) become $truncated_bytes markers. Integers beyond 9007199254740991 return exact strings.',
     '',
-    'On truncation check truncated_by (rows/bytes), returned, matched_at_least (lower bound). Page by stable ORDER BY + LIMIT/OFFSET or keyset.',
+    'On truncation check truncated_by (rows/bytes), returned, matched_at_least (lower bound) and hint. Page by stable ORDER BY + LIMIT/OFFSET or keyset.',
     '',
     'Double-quote columns/aliases as PostgreSQL requires (role, comment, public allowed).',
     '',
@@ -313,6 +313,8 @@ function agentsMd(origin: string) {
     '```',
     '',
     'For dependent writes pass expected_head (integer from query/discover/commit, commit UUID or null for empty history). Multi-circle query returns heads by slug. Omit for independent writes under Postgres row locks. 409 head_conflict (catch up via commits_since before retry) and head_ahead (future head, check prior success) include latest head and head_commit_id.',
+    '',
+    'Commits and dry runs list up to 25 rows whose latest earlier change came from another author in `overwrote [{table, pk, op, columns, last_author, last_commit_id}]`, plus overwrote_truncated when there are more. Absent when nothing was overwritten. Check blame and revert if it was unintended.',
     '',
     '`dry_run: true` locks, executes and rolls back (no history/head/usage/webhooks). Returns dry_run, would_commit, current head, `statements [{statement, row_count}]` and DDL `schema_changes [{statement, table}]`. Skips give would_commit: false, skipped: true. Over 32 KiB MCP keeps first statements with truncated: true, statements_total and schema_changes_total. Internal sequences may skip, heads stay gap-free. Existing sequence-backed columns block previews (no sequence rollback).',
     '',

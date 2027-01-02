@@ -25,6 +25,7 @@ export type DiscoverCaller = {
   write_circle_ids?: string[] | null;
   expires_at: string | null;
   reach: { workspace: string } | { circles: string[] };
+  covers_new_circles: boolean;
   other_circles_count?: number;
   hint?: string;
 };
@@ -54,9 +55,9 @@ export function discoverIndex(v: DiscoverValue) {
     ...renderGuidance(undefined, { compact: true }),
   ];
   if (v.caller) {
-    const { token_id, label, scopes, expires_at, reach, other_circles_count, hint } = v.caller;
+    const { token_id, label, scopes, expires_at, reach, covers_new_circles, other_circles_count, hint } = v.caller;
     out.push('caller: token_id=' + token_id + ' label=' + JSON.stringify(label) +
-      ' scopes=' + scopes.join(',') + ' expires_at=' + expires_at + ' reach=' + JSON.stringify(reach) +
+      ' scopes=' + scopes.join(',') + ' expires_at=' + expires_at + ' reach=' + JSON.stringify(reach) + ' covers_new_circles=' + covers_new_circles +
       (v.caller.write_circle_ids ? ' write_circle_ids=' + JSON.stringify(v.caller.write_circle_ids) : '') +
       (other_circles_count === undefined ? '' : ' other circles outside reach=' + other_circles_count) +
       (hint ? ' (' + hint + ')' : ''));

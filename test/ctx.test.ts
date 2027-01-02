@@ -970,19 +970,21 @@ test('F1: ctx and createClient recursively redact rotated tokens echoed in detai
 
 test('ctx discover keeps the caller identity and write limits and says when the hub omitted catalog details', { timeout: 30_000 }, async () => {
   let write_circle_ids: string[] | null = ['circle-1'];
+  let covers_new_circles = false;
   let hint: string | undefined = 'Catalog details omitted. Request fewer tables.';
   const hub = await mockHub((_, args) => value({
     circles: args.circle ? [{ workspace_slug: 'w', slug: 'c', head: 1, permissions: { write: true }, tables: [{ name: 't', kind: 'table', approx_rows: 0, defaults: {}, constraints: [] }], tables_total: 1 }] : [],
-    caller: { token_id: 'token-1', label: 'Bot', scopes: ['read'], expires_at: null, reach: { workspace: 'w' }, write_circle_ids }, hint,
+    caller: { token_id: 'token-1', label: 'Bot', scopes: ['read'], expires_at: null, reach: { workspace: 'w' }, covers_new_circles, write_circle_ids }, hint,
   }));
   try {
-    const caller = { token_id: 'token-1', label: 'Bot', scopes: ['read'], reach: { workspace: 'w' } };
+    const caller = { token_id: 'token-1', label: 'Bot', scopes: ['read'], reach: { workspace: 'w' }, covers_new_circles };
     assert.deepEqual(ok(await hub.run(['discover'])).caller, { ...caller, write_circle_ids });
     assert.match((await hub.run(['discover', '--text'])).stdout, /^# caller: .*"token_id":"token-1".*"write_circle_ids":\["circle-1"\]/m);
     write_circle_ids = []; // No circle writes at all, so it must not look unrestricted.
     assert.deepEqual(ok(await hub.run(['discover'])).caller, { ...caller, write_circle_ids });
     write_circle_ids = null;
-    assert.deepEqual(ok(await hub.run(['discover'])).caller, caller);
+    covers_new_circles = true;
+    assert.deepEqual(ok(await hub.run(['discover'])).caller, { ...caller, covers_new_circles });
     const omitted = ok(await hub.run(['discover', 'c']));
     assert.match(omitted.hint, /^Catalog details omitted.*ctx call discover/);
     assert.deepEqual(omitted.tables, [{ name: 't', rows: 0 }]);

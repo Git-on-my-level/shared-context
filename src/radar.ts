@@ -35,6 +35,7 @@ type CatalogRow = {
   bytes: number;
   approx_rows: number | null;
   has_review_by: boolean;
+  review_columns: string[];
   has_status: boolean;
 };
 type Counts = { n: number; tracked: number | null; stale: number | null; active: number | null };

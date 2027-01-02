@@ -2825,6 +2825,11 @@ function buildPrompt({ origin, workspaceName, workspaceSlug = '', circle = null,
     '',
     'Connect to Shared Context for ' + where + ' at ' + url + ' (Streamable HTTP MCP).',
     '',
+    (circle
+      ? 'This setup code grants access only to the circle ' + one(circle.name) + ' and will not cover new circles.'
+      : 'This setup code grants access to the entire workspace, including new circles.') +
+      ' If records need a separate space, such as work and private, use proposals with action propose_circle to suggest one.',
+    '',
     ...setupCredentialSteps({ origin, file, bootstrap }),
     '',
     'For a stdio-only client, download ' + origin + '/sc-mcp.mjs and run it with Node 18+ using ' + bridgeArgs + '. See ' + origin + '/agents.md for client configuration.',
@@ -2875,8 +2880,8 @@ const levelOf = (s) => (s.includes('admin') ? 'admin' : s.includes('write') ? 'w
 function quickStartCard() {
   const ws = state.ws;
   const circles = state.circles.filter((c) => c.workspace_slug === ws.slug && c.role).sort((a, b) => a.name.localeCompare(b.name));
-  const options = { '': 'Entire workspace' };
-  for (const c of circles) options[c.id] = c.name;
+  const options = { '': 'Entire workspace (includes new circles)' };
+  for (const c of circles) options[c.id] = c.name + ' only';
   const scope = selectEl('prompt-scope', options, '');
   const wsAdmin = typeof isAdmin === 'function' ? isAdmin() : false;
   const accessOptions = wsAdmin || circles.some((c) => c.role === 'owner')
@@ -3044,7 +3049,7 @@ async function viewAgents(seq) {
 }
 // What a token can reach, in this workspace's terms.
 function tokenScope(t) {
-  if (t.workspace_id) return 'Entire workspace';
+  if (t.workspace_id) return 'Entire workspace (includes new circles)';
   const here = [];
   let elsewhere = 0;
   for (const id of t.allowed_circle_ids) {
@@ -3052,9 +3057,9 @@ function tokenScope(t) {
     if (c && (c.workspace_slug || state.ws.slug) === state.ws.slug) here.push(c.name);
     else elsewhere++;
   }
-  if (!here.length) return elsewhere ? plural(elsewhere, 'circle') : 'No circles';
+  if (!here.length) return elsewhere ? 'Only ' + plural(elsewhere, 'circle') + ' (not new circles)' : 'No circles';
   const shown = here.length <= 2 ? here.join(', ') : here[0] + ' and ' + (here.length - 1) + ' more';
-  return shown + (elsewhere ? ' +' + elsewhere + ' elsewhere' : '');
+  return 'Only ' + shown + (elsewhere ? ' +' + elsewhere + ' elsewhere' : '') + ' (not new circles)';
 }
 function tokenRow(t) {
   const expired = t.expires_at && Date.parse(t.expires_at) < Date.now();
@@ -3230,7 +3235,7 @@ function grantFields(preset) {
   const ws = state.ws;
   const circles = state.circles.filter((c) => c.workspace_slug === ws.slug && c.role).sort((a, b) => a.name.localeCompare(b.name));
   const kind = choiceField('Access to', 'kind', { workspace: 'Entire workspace', circles: 'Specific circles' }, preset && !preset.workspace_id ? 'circles' : 'workspace');
-  const hint = h('small', { class: 'hint', id: 'token-workspace-scope-hint' }, 'Entire workspace covers every circle you can access here, including circles created later.');
+  const hint = h('small', { class: 'hint', id: 'token-workspace-scope-hint' }, 'Entire workspace covers every circle you can access here, including circles created later. Specific circles never include new ones.');
   kind.querySelector('input[value="workspace"]').setAttribute('aria-describedby', hint.id);
   kind.append(hint);
   const list = h('div', { class: 'check-list' });

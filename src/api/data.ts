@@ -2,7 +2,7 @@ import type { Hono } from 'hono';
 import type { Bindings } from '../auth.ts';
 import { jsonBytes, LIST_BYTES } from '../bounds.ts';
 import { listFiles } from '../context.ts';
-import { read, RETURNING_ROWS } from '../engine.ts';
+import { read, RETURNING_ROWS, truncationHint } from '../engine.ts';
 import { browse } from '../browse.ts';
 import * as z from 'zod';
 import { commit, search, circleKey, check, fileAction, fileList, query } from '../model.ts';
@@ -43,7 +43,9 @@ export function dataRoutes(app: Hono<Bindings>) {
       // large cells totaling just under 32 KiB cannot push the final JSON over the envelope.
       const maxCount = RETURNING_ROWS + 1;
       const envelopeOverhead = jsonBytes({ untrusted_content: true, head: Number.MAX_SAFE_INTEGER,
-        rows: [], truncated: true, truncated_by: 'bytes', returned: RETURNING_ROWS, matched_at_least: maxCount });
+        rows: [], truncated: true, truncated_by: 'bytes', returned: RETURNING_ROWS, matched_at_least: maxCount,
+        hint: truncationHint('bytes'),
+        expired_rows: { count: RETURNING_ROWS, column: 'expires_at', indices: Array(RETURNING_ROWS).fill(RETURNING_ROWS) } });
       const byteBudget = Math.max(2, LIST_BYTES - envelopeOverhead);
       return { ...await read(db.query, p, [await readableCircle(c, db, p)], false, sql, params, max_cell_bytes,
         { byteBudget }), untrusted_content: true };
