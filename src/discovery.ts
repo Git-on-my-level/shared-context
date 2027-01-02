@@ -48,7 +48,7 @@ export const agentRestRoutes = [
 const description =
   'SQL-native and S3-backed shared context hub for families, teams and AI agent fleets, reachable over Streamable HTTP MCP.';
 const circleManagement =
-  'Use proposals to suggest circles or description edits. Workspace owners or admins approve or decline in the web app. Admin-scoped tokens of circle owners or workspace admins can edit descriptions directly with admin set_circle_description. Approved circles start with allow_agent_ddl off even after guarded SQL seeding.';
+  'Use proposals to suggest circles or description edits. Workspace owners or admins approve or decline in the web app. Approved circles start with allow_agent_ddl off even after guarded SQL seeding.';
 const tokenScopeGuidance =
   '403 token_not_scoped on unambiguous lookup if token owner has access but token lacks grant. Owner can add circle or select Entire workspace in web app → Agents.';
 const trustMarkers =
@@ -269,14 +269,14 @@ function agentsMd(origin: string) {
     '### Proposals',
     '',
     circleManagement,
-    'Write scope + workspace access required. `action: "propose_circle"` takes name, description, optional template and seed_sql, workspace slug if ambiguous. propose_description takes accessible circle and description, and needs only write scope. Filter list by workspace/status (pending default), page by limit/offset.',
+    'Write scope + workspace access required. `action: "propose_circle"` takes name, description, optional template and seed_sql, workspace slug if ambiguous. propose_description takes an accessible circle and its new description (≤4000 chars). The description changes only on approval, from Overview or admin decide_proposal. Filter list by workspace/status (pending default), page by limit/offset.',
     '',
     '### Admin',
     '',
     'Only humans grant/revoke admin tokens. Opt-in admin scope requires workspace owner/admin or circle owner. Respect reach and live permissions. mint_setup_code (label, read or read/write scopes, workspace slug or circles) issues single-use 10m code. list_tokens shows active tokens. revoke_token takes non-admin token_id.',
     '',
     'Workspace admin token supports decide_proposal (proposal_id, approve/decline) and set_workspace_guidance (workspace, guidance ≤4096 chars, requires workspace scope and live workspace owner/admin). Owners can rename_workspace (workspace, new_slug). Old slugs keep working.',
-    'Use set_circle_ddl with allow_agent_ddl or set_circle_description with description (≤4000 chars) on active circles, or archive_circle / unarchive_circle.',
+    'Use set_circle_ddl with allow_agent_ddl on active circles, or archive_circle / unarchive_circle.',
     '',
     '### Trust markers',
     '',

@@ -511,7 +511,6 @@ const adminFields = {
   list_tokens: ['workspace'],
   revoke_token: ['token_id'],
   set_circle_ddl: ['circle', 'allow_agent_ddl'],
-  set_circle_description: ['circle', 'description'],
   archive_circle: ['circle'],
   unarchive_circle: ['circle'],
   decide_proposal: ['proposal_id', 'decision'],
@@ -525,7 +524,6 @@ export const adminInput = z
       'list_tokens',
       'revoke_token',
       'set_circle_ddl',
-      'set_circle_description',
       'archive_circle',
       'unarchive_circle',
       'decide_proposal',
@@ -540,7 +538,6 @@ export const adminInput = z
     token_id: id.optional(),
     ...circleSelector,
     allow_agent_ddl: z.boolean().optional(),
-    description: z.string().max(4000).optional(),
     proposal_id: id.optional(),
     decision: z.enum(['approve', 'decline']).optional(),
   })
@@ -567,9 +564,6 @@ export const adminInput = z
     } else if (v.action === 'set_circle_ddl') {
       if (v.circle === undefined) ctx.addIssue({ code: 'custom', path: ['circle'], message: 'Required' });
       if (v.allow_agent_ddl === undefined) ctx.addIssue({ code: 'custom', path: ['allow_agent_ddl'], message: 'Required' });
-    } else if (v.action === 'set_circle_description') {
-      if (v.circle === undefined) ctx.addIssue({ code: 'custom', path: ['circle'], message: 'Required' });
-      if (v.description === undefined) ctx.addIssue({ code: 'custom', path: ['description'], message: 'Required' });
     } else if (v.action === 'archive_circle' || v.action === 'unarchive_circle') {
       if (v.circle === undefined) ctx.addIssue({ code: 'custom', path: ['circle'], message: 'Required' });
     } else if (v.action === 'decide_proposal') {

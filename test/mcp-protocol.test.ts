@@ -33,7 +33,7 @@ test('MCP startup responses stay within their UTF-8 byte budgets', async () => {
   const meta = { _meta: { 'io.modelcontextprotocol/protocolVersion': version } };
   const headers = { 'MCP-Protocol-Version': version, 'Mcp-Method': 'tools/list' };
   for (const [method, budget, modern] of [
-    ['initialize', 1200, false], ['tools/list', 11680, false], ['tools/list', 11680, true],
+    ['initialize', 1200, false], ['tools/list', 11650, false], ['tools/list', 11650, true],
   ] as const) {
     const response = await f.rpc(f.token.token, method, modern ? meta : {}, 1, modern ? headers : undefined);
     const body = await response.text();

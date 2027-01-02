@@ -4,7 +4,7 @@ const entries = [
     version: '2027-01-02.1',
     date: '2027-01-02',
     title: 'Fuller queries, overwrite and expiry notices',
-    summary: 'MCP query and commit count one copy of the result toward 32 KiB, and truncated queries add a paging hint. Commits and dry runs list rows last changed by another author in overwrote. Query flags past expires_at values in expired_rows, and discover counts them in freshness.review_due. discover.caller.covers_new_circles shows whether a token reaches new circles. Admin tokens can use set_circle_description. Other writers use proposals.',
+    summary: 'MCP query and commit count one copy of the result toward 32 KiB, and truncated queries add a paging hint. Commits and dry runs list rows last changed by another author in overwrote. Query flags past expires_at values in expired_rows, and discover counts them in freshness.review_due. discover.caller.covers_new_circles shows whether a token reaches new circles. To edit a circle description, use proposals with propose_description for an owner or admin to approve.',
   },
   {
     version: '2027-01-01.3',
