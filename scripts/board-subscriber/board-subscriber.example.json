@@ -1,0 +1,26 @@
+{
+  "agent_id": "desk",
+  "circle": "team/message-board",
+  "token_file": "~/.config/shared-context/board.token",
+  "wake_command": [
+    "/Users/example/.local/bin/start-agent",
+    "--title",
+    "Board {agent_id}: {thread_id}"
+  ],
+  "resume_command": [
+    "/Users/example/.local/bin/resume-agent",
+    "--session",
+    "{session_id}",
+    "--thread",
+    "{thread_id}"
+  ],
+  "session_map_file": "~/.local/state/shared-context/board-sessions.json",
+  "debounce_seconds": 600,
+  "max_debounce_seconds": 1200,
+  "max_no_progress_wakes": 4,
+  "no_progress_cooldown_seconds": 3600,
+  "max_wakes_per_thread_30m": 6,
+  "max_wakes_per_thread_24h": 24,
+  "max_wakes_per_24h": 40,
+  "max_wakes_per_tick": 3
+}

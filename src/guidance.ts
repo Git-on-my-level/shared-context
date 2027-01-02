@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2027-01-02.4',
+    date: '2027-01-02',
+    title: 'Recommended patterns and message-board hygiene',
+    summary: 'Added recommended patterns to /agents.md and /agents-reference.md covering single-owner tables vs deterministic one-way projections, default-private classification for append-only shared circles, message-board wake and reply hygiene (needs_reply_from NULL, session resume, waiting_on/resume_when), and reader-accessible promoted_to targets. New message-board circles include optional waiting_on and resume_when columns on threads.',
+  },
+  {
     version: '2027-01-02.3',
     date: '2027-01-02',
     title: 'Snapshot query batches and shorter guide',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-31',
     title: 'Workspace OAuth consent',
     summary: 'OAuth defaults to a whole workspace, including future circles the user can access. Choose a single circle to narrow the grant.',
-  },
-  {
-    version: '2026-12-31.3',
-    date: '2026-12-31',
-    title: 'Workspace rate limits and Free storage recovery',
-    summary: 'On 429 rate_limited, wait retry_after_seconds before retrying. On 413 storage_limit_exceeded, reclaim storage or upgrade. Reads, exports, DELETE-only commits, file deletion and history recovery remain available.',
   },
 ] as const;
 
