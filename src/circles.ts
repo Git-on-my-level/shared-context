@@ -50,7 +50,8 @@ export async function deleteArchivedCircle(db: Store, p: Principal, c: { id: str
   ))[0]);
   if (!row.archived_at) throw new Problem(409, 'Archive this circle before deleting it', { code: 'circle_active' });
 
-  const files = await q<{ s3_key: string }>('SELECT s3_key FROM files WHERE circle_id=$1', [c.id]);
+  const files = await q<{ s3_key: string }>(
+    'SELECT s3_key FROM files WHERE circle_id=$1 UNION SELECT s3_key FROM file_versions WHERE circle_id=$1', [c.id]);
   await pruneCircleTokens(db, p, c.workspace_id, [c.id]);
   await q('DELETE FROM bootstrap_tokens WHERE $1=ANY(allowed_circle_ids)', [c.id]);
   await q('DELETE FROM oauth_codes WHERE circle_id=$1', [c.id]);

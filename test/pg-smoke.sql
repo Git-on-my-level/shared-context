@@ -182,6 +182,9 @@ CREATE TEMP VIEW legacy_history AS SELECT * FROM c_111111111111._commits;
 \ir ../migrations/028_history_skeleton_and_views.sql
 \ir ../migrations/032_protect_revert_requires_admin.sql
 \ir ../migrations/033_workspace_slug_aliases.sql
+INSERT INTO files(circle_id,s3_key,filename,mime_type,size_bytes,status,uploaded_by)
+  SELECT id,'smoke/v1','a.txt','text/plain',1,'ready','agent:smoke' FROM circles WHERE slug='one';
+\ir ../migrations/034_file_versions.sql
 DO $$
 BEGIN
   IF (SELECT count(*) FROM legacy_history)<>1 OR
@@ -217,6 +220,18 @@ BEGIN
   END IF;
 END $$;
 DELETE FROM workspace_slug_aliases WHERE alias='former-slug';
+INSERT INTO file_versions(file_id,circle_id,version,s3_key,filename,mime_type,size_bytes,uploaded_by)
+  SELECT id,circle_id,2,'smoke/v2',filename,mime_type,2,uploaded_by FROM files WHERE s3_key='smoke/v1';
+UPDATE file_versions SET status='ready' WHERE s3_key='smoke/v2';
+DO $$
+BEGIN
+  IF (SELECT array_agg(version||status ORDER BY version) FROM file_versions) <> ARRAY['1ready','2ready']
+     OR has_table_privilege('shared_context_sql_exec','public.file_versions','SELECT') THEN
+    RAISE EXCEPTION 'Incorrect file version backfill or privileges';
+  END IF;
+END $$;
+DELETE FROM file_versions WHERE s3_key='smoke/v2';
+DELETE FROM files WHERE s3_key='smoke/v1';
 SELECT sc_instrument(id) FROM circles;
 INSERT INTO circles(slug,name,schema_name,role_name,workspace_id)
   SELECT 'three','Three','c_333333333333','role_c_333333333333',workspace_id FROM circles WHERE slug='one';

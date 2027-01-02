@@ -203,7 +203,10 @@ async function radar(db: Store, scope: RadarScope) {
     : [];
   const files = ids.length
     ? await db.query<Record<string, unknown>>(
-        `SELECT circle_id,mime_type,count(*)::float8 AS n,coalesce(sum(size_bytes),0)::float8 AS bytes,
+        // Older versions add bytes to their file's kind but are not separate files.
+        `SELECT circle_id,mime_type,count(*)::float8 AS n,
+          (coalesce(sum(size_bytes),0)+coalesce(sum((SELECT sum(v.size_bytes) FROM file_versions v
+            WHERE v.file_id=files.id AND v.status='ready' AND v.version<>files.version)),0))::float8 AS bytes,
           max(finalized_at) AS last_at
          FROM files WHERE circle_id=ANY($1::uuid[]) AND status='ready' GROUP BY circle_id,mime_type`,
         [ids],

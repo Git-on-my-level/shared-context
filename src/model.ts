@@ -279,9 +279,10 @@ export const history = z.strictObject({
 // One flat object (no top-level oneOf) because strict function-calling bridges reject unions; each action's
 // required fields are enforced by the superRefine below.
 const fileFields = {
-  request_upload: ['filename', 'mime_type', 'size_bytes'],
-  finalize_upload: ['file_id', 'sha256', 'register', 'expected_head', 'agent_label'],
-  get_download_url: ['file_id'],
+  request_upload: ['filename', 'mime_type', 'size_bytes', 'file_id'],
+  finalize_upload: ['file_id', 'version', 'sha256', 'register', 'expected_head', 'agent_label'],
+  get_download_url: ['file_id', 'version'],
+  versions: ['file_id', 'limit', 'offset'],
   delete: ['file_id', 'unregister'],
   list: ['status', 'limit', 'offset'],
 } as const;
@@ -306,12 +307,13 @@ const register = z.strictObject({
 export type Register = z.infer<typeof register>;
 export const fileAction = z
   .strictObject({
-    action: z.enum(['request_upload', 'finalize_upload', 'get_download_url', 'list', 'delete']),
+    action: z.enum(['request_upload', 'finalize_upload', 'get_download_url', 'versions', 'list', 'delete']),
     ...circleSelector,
     filename: upload.shape.filename.optional(),
     mime_type: upload.shape.mime_type.optional(),
     size_bytes: upload.shape.size_bytes.optional(),
     file_id: id.optional(),
+    version: z.int().min(1).max(2147483647).optional(),
     sha256: z.string().regex(/^[0-9a-fA-F]{64}$/, 'sha256 must be 64 hex characters').optional(),
     register: register.optional(),
     unregister: z.boolean().optional(),
@@ -324,7 +326,7 @@ export const fileAction = z
   .superRefine((v, ctx) => {
     const used: readonly string[] = fileFields[v.action];
     for (const f of used)
-      if (required.has(f) && v[f as keyof typeof v] === undefined)
+      if (required.has(f) && !(f === 'file_id' && v.action === 'request_upload') && v[f as keyof typeof v] === undefined)
         ctx.addIssue({ code: 'custom', path: [f], message: f + ' is required for ' + v.action });
     for (const f of Object.keys(v))
       if (f !== 'action' && f !== 'circle' && v[f as keyof typeof v] !== undefined && !used.includes(f))
@@ -332,20 +334,23 @@ export const fileAction = z
   })
   .transform((v): FileAction =>
     v.action === 'request_upload'
-      ? { action: v.action, circle: v.circle, filename: v.filename!, mime_type: v.mime_type!, size_bytes: v.size_bytes! }
+      ? { action: v.action, circle: v.circle, filename: v.filename!, mime_type: v.mime_type!, size_bytes: v.size_bytes!, file_id: v.file_id }
       : v.action === 'list'
         ? { action: v.action, circle: v.circle, ...fileList.parse({ status: v.status, limit: v.limit, offset: v.offset }) }
         : v.action === 'finalize_upload'
-          ? { action: v.action, circle: v.circle, file_id: v.file_id!, sha256: v.sha256?.toLowerCase(), register: v.register, expected_head: v.expected_head, agent_label: v.agent_label }
+          ? { action: v.action, circle: v.circle, file_id: v.file_id!, version: v.version, sha256: v.sha256?.toLowerCase(), register: v.register, expected_head: v.expected_head, agent_label: v.agent_label }
           : v.action === 'delete'
             ? { action: v.action, circle: v.circle, file_id: v.file_id!, unregister: v.unregister }
-            : { action: v.action, circle: v.circle, file_id: v.file_id! },
+            : v.action === 'versions'
+              ? { action: v.action, circle: v.circle, file_id: v.file_id!, ...fileList.omit({ status: true }).parse({ limit: v.limit, offset: v.offset }) }
+              : { action: v.action, circle: v.circle, file_id: v.file_id!, version: v.version },
   );
 export type FileAction =
-  | ({ action: 'request_upload'; circle?: string } & Upload)
-  | { action: 'get_download_url'; circle?: string; file_id: string }
+  | ({ action: 'request_upload'; circle?: string; file_id?: string } & Upload)
+  | { action: 'get_download_url'; circle?: string; file_id: string; version?: number }
+  | ({ action: 'versions'; circle?: string; file_id: string } & Omit<z.output<typeof fileList>, 'status'>)
   | { action: 'delete'; circle?: string; file_id: string; unregister?: boolean }
-  | { action: 'finalize_upload'; circle?: string; file_id: string; sha256?: string; register?: Register; expected_head?: ExpectedHead; agent_label?: string }
+  | { action: 'finalize_upload'; circle?: string; file_id: string; version?: number; sha256?: string; register?: Register; expected_head?: ExpectedHead; agent_label?: string }
   | ({ action: 'list'; circle?: string } & z.output<typeof fileList>);
 const viewName = z
   .string()
@@ -646,6 +651,7 @@ export type Code = {
 export type FileRow = Upload & {
   id: string;
   circle_id: string;
+  version: number;
   s3_key: string;
   status: 'pending' | 'ready';
   uploaded_by: string;

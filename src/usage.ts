@@ -210,6 +210,11 @@ export function relationSizes(db: Store, workspace: string) {
   }).catch(() => new Map<string, number>());
 }
 
+// Ready bytes per circle c: each file's head plus its older versions.
+const fileBytes = `(coalesce((SELECT sum(size_bytes) FROM files WHERE circle_id=c.id AND status='ready'),0) +
+       coalesce((SELECT sum(v.size_bytes) FROM file_versions v JOIN files f ON f.id=v.file_id
+         WHERE v.circle_id=c.id AND v.status='ready' AND v.version<>f.version),0))`;
+
 // Same accounting as Usage, including archived and non-visible circles. A
 // current-size gate, not a reservation for pending uploads or concurrent writes.
 export async function checkFreeStorage(db: Store, workspace: string) {
@@ -220,7 +225,7 @@ export async function checkFreeStorage(db: Store, workspace: string) {
   const sizes = await relationSizes(db, workspace);
   const [{ bytes }] = await db.query<{ bytes: number }>(
     `SELECT coalesce(sum(c.history_bytes +
-       coalesce((SELECT sum(size_bytes) FROM files WHERE circle_id=c.id AND status='ready'),0)),0)::float8 AS bytes
+       ${fileBytes}),0)::float8 AS bytes
      FROM circles c WHERE c.workspace_id=$1`, [workspace]);
   let total = bytes;
   for (const size of sizes.values()) total += size;
@@ -248,7 +253,7 @@ export async function usageReport(db: Store, w: Workspace, user: User, billingEn
   const sizes = await relationSizes(db, w.id);
   const rows = await db.query<{circle_id: string; history_bytes: number; s3_bytes: number; linked: string | null}>(
     `SELECT c.id AS circle_id,c.name,c.slug,m.user_id AS linked,c.history_bytes::float8 AS history_bytes,
-       coalesce((SELECT sum(size_bytes) FROM files WHERE circle_id=c.id AND status='ready'),0)::float8 AS s3_bytes,
+       ${fileBytes}::float8 AS s3_bytes,
        ${sums}
      FROM circles c JOIN workspace_members wm ON wm.workspace_id=c.workspace_id AND wm.user_id=$4
      LEFT JOIN circle_members m ON m.circle_id=c.id AND m.user_id=wm.user_id

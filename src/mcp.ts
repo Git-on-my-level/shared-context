@@ -284,7 +284,7 @@ export function mcp(app: Hono<Bindings>) {
           (name === 'admin' && action === 'list_tokens') ||
           (name === 'history' && (action === 'log' || action === 'diff' || action === 'blame' || action === 'trash')) ||
           // files.list sweeps expired pending uploads.
-          (name === 'files' && action === 'get_download_url') ||
+          (name === 'files' && (action === 'get_download_url' || action === 'versions')) ||
           ((name === 'proposals' || name === 'projections' || name === 'webhooks') && action === 'list')
         ));
       const makeWebhook = request?.method === 'tools/call' && request.params?.name === 'webhooks' &&
