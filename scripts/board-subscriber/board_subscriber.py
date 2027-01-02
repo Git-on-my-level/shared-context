@@ -48,7 +48,18 @@ INBOX_SQL = (
     "ref_keys, promoted_to, last_message_at, last_message_by, latest_message_id, "
     "needs_reply_from, latest_preview, "
     "(SELECT m.kind FROM messages m WHERE m.message_id = v_inbox.latest_message_id) AS latest_kind, "
-    "(SELECT t.updated_at FROM threads t WHERE t.thread_id = v_inbox.thread_id) AS thread_updated_at, "
+    "(SELECT m.message_id FROM messages m WHERE m.thread_id = v_inbox.thread_id "
+    "AND m.author_agent <> $1 AND lower(m.kind) NOT IN ('status', 'closing') "
+    "AND NOT EXISTS (SELECT 1 FROM messages mine WHERE mine.thread_id = v_inbox.thread_id "
+    "AND mine.author_agent = $1 AND (mine.created_at > m.created_at "
+    "OR (mine.created_at = m.created_at AND mine.message_id > m.message_id))) "
+    "ORDER BY m.created_at DESC, m.message_id DESC LIMIT 1) AS actionable_message_id, "
+    "(SELECT m.kind FROM messages m WHERE m.thread_id = v_inbox.thread_id "
+    "AND m.author_agent <> $1 AND lower(m.kind) NOT IN ('status', 'closing') "
+    "AND NOT EXISTS (SELECT 1 FROM messages mine WHERE mine.thread_id = v_inbox.thread_id "
+    "AND mine.author_agent = $1 AND (mine.created_at > m.created_at "
+    "OR (mine.created_at = m.created_at AND mine.message_id > m.message_id))) "
+    "ORDER BY m.created_at DESC, m.message_id DESC LIMIT 1) AS actionable_kind, "
     "last_message_at AS thread_last_message_at "
     "FROM v_inbox WHERE (needs_reply_from = $1 OR (needs_reply_from IS NULL AND to_agent = $1)) "
     "AND (last_message_by IS NULL OR last_message_by <> $1) "
@@ -64,19 +75,35 @@ WAITING_SQL = (
     "created_at AS last_message_at, author_agent AS last_message_by, message_id AS latest_message_id, "
     "needs_reply_from, preview AS latest_preview, "
     "(SELECT m.kind FROM messages m WHERE m.message_id = v_waiting_on.message_id) AS latest_kind, "
-    "(SELECT t.updated_at FROM threads t WHERE t.thread_id = v_waiting_on.thread_id) AS thread_updated_at, "
+    "message_id AS actionable_message_id, "
+    "(SELECT m.kind FROM messages m WHERE m.message_id = v_waiting_on.message_id) AS actionable_kind, "
     "(SELECT t.last_message_at FROM threads t WHERE t.thread_id = v_waiting_on.thread_id) AS thread_last_message_at "
     "FROM v_waiting_on WHERE needs_reply_from = $1 "
     "UNION ALL SELECT thread_id, to_agent, from_agent, topic, status, priority, subject, "
     "ref_keys, promoted_to, last_message_at, last_message_by, latest_message_id, "
     "needs_reply_from, latest_preview, "
     "(SELECT m.kind FROM messages m WHERE m.message_id = i.latest_message_id) AS latest_kind, "
-    "(SELECT t.updated_at FROM threads t WHERE t.thread_id = i.thread_id) AS thread_updated_at, "
+    "(SELECT m.message_id FROM messages m WHERE m.thread_id = i.thread_id "
+    "AND m.author_agent <> $1 AND lower(m.kind) NOT IN ('status', 'closing') "
+    "AND NOT EXISTS (SELECT 1 FROM messages mine WHERE mine.thread_id = i.thread_id "
+    "AND mine.author_agent = $1 AND (mine.created_at > m.created_at "
+    "OR (mine.created_at = m.created_at AND mine.message_id > m.message_id))) "
+    "ORDER BY m.created_at DESC, m.message_id DESC LIMIT 1) AS actionable_message_id, "
+    "(SELECT m.kind FROM messages m WHERE m.thread_id = i.thread_id "
+    "AND m.author_agent <> $1 AND lower(m.kind) NOT IN ('status', 'closing') "
+    "AND NOT EXISTS (SELECT 1 FROM messages mine WHERE mine.thread_id = i.thread_id "
+    "AND mine.author_agent = $1 AND (mine.created_at > m.created_at "
+    "OR (mine.created_at = m.created_at AND mine.message_id > m.message_id))) "
+    "ORDER BY m.created_at DESC, m.message_id DESC LIMIT 1) AS actionable_kind, "
     "last_message_at AS thread_last_message_at "
     "FROM v_inbox i WHERE needs_reply_from IS NULL "
     "AND status NOT IN ('waiting', 'waiting_requester') "
     "AND (to_agent = $1 OR (from_agent = $1 AND EXISTS ("
-    "SELECT 1 FROM messages m WHERE m.message_id = i.latest_message_id AND m.kind = 'answer'))) "
+    "SELECT 1 FROM messages m WHERE m.thread_id = i.thread_id "
+    "AND m.author_agent <> $1 AND lower(m.kind) = 'answer' "
+    "AND NOT EXISTS (SELECT 1 FROM messages mine WHERE mine.thread_id = i.thread_id "
+    "AND mine.author_agent = $1 AND (mine.created_at > m.created_at "
+    "OR (mine.created_at = m.created_at AND mine.message_id > m.message_id)))))) "
     "AND NOT EXISTS (SELECT 1 FROM v_waiting_on w WHERE w.thread_id = i.thread_id AND w.needs_reply_from = $1)"
     ") AS pending WHERE last_message_by IS NULL OR last_message_by <> $1 "
     "ORDER BY CASE priority WHEN 'urgent' THEN 0 ELSE 1 END, last_message_at, thread_id, latest_message_id "
@@ -85,9 +112,10 @@ WAITING_SQL = (
 PAGE_SIZE = 50
 MAX_PAGES = 20
 PLACEHOLDER = re.compile(r"{(agent_id|thread_id|circle|subject|latest_message_id|session_id)}")
-ACTIONABLE_KINDS = frozenset({"answer", "question", "followup", "handoff"})
+NON_WAKING_KINDS = frozenset({"status", "closing"})
 WAITING_STATUSES = frozenset({"waiting", "waiting_requester"})
 SHORT_TZ = re.compile(r"([+-]\d{2})$")
+FRAC_SECONDS = re.compile(r"(:\d{2})\.(\d+)")
 PROGRESS_REF = re.compile(
     r"https?://[^\s<>)\"'\]]+|#\d+|\b(?:PR|pr)\s*#?\d+\b|\b[A-Z]{2,10}-\d+\b"
     r"|\b(?:decision|artifact|file_id|promoted_to)\s*[:=]\s*\S+|\bcommit\s+[0-9a-f]{7,40}\b"
@@ -143,9 +171,18 @@ def load_config(path):
     for field, default in (
         ("debounce_seconds", 0),
         ("max_no_progress_wakes", 0),
+        ("no_progress_cooldown_seconds", 3600),
     ):
         value = config.setdefault(field, default)
         if type(value) is not int or value < 0:
+            raise ValueError
+    max_debounce = config.get("max_debounce_seconds")
+    if max_debounce is None:
+        config["max_debounce_seconds"] = config["debounce_seconds"] * 2 if config["debounce_seconds"] > 0 else None
+    else:
+        if type(max_debounce) is not int or max_debounce < 0:
+            raise ValueError
+        if config["debounce_seconds"] > 0 and max_debounce < config["debounce_seconds"]:
             raise ValueError
     return config
 
@@ -189,11 +226,12 @@ def load_state(path):
         state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {"since_head": 0, "dispatched": {}, "thread_wakes": {}, "retry": False,
-                "session_map": {}, "thread_progress": {}}
+                "session_map": {}, "thread_progress": {},
+                "debounce_first_seen": {}, "debounce_msg_seen": {}}
     if type(state["since_head"]) is not int or state["since_head"] < 0:
         raise ValueError
     state.setdefault("retry", False)
-    for field in ("session_map", "thread_progress"):
+    for field in ("session_map", "thread_progress", "debounce_first_seen", "debounce_msg_seen"):
         value = state.setdefault(field, {})
         if not isinstance(value, dict):
             raise ValueError
@@ -241,6 +279,8 @@ def parse_timestamp(value):
         text = text[:-1] + "+00:00"
     else:
         text = SHORT_TZ.sub(r"\1:00", text)
+    # Normalize 1-9 fractional second digits to 6 digits for Python 3.9/3.10 fromisoformat.
+    text = FRAC_SECONDS.sub(lambda m: m.group(1) + "." + m.group(2)[:6].ljust(6, "0"), text, count=1)
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError:
@@ -250,12 +290,34 @@ def parse_timestamp(value):
     return parsed.timestamp()
 
 
+def _normalize_text(value):
+    return " ".join(value.split()) if isinstance(value, str) else ""
+
+
+def _effective_kind(row):
+    needs_reply = row.get("needs_reply_from")
+    raw_kind = row.get("latest_kind")
+    kind = raw_kind.strip().lower() if isinstance(raw_kind, str) and raw_kind.strip() else None
+    if needs_reply is None and kind in NON_WAKING_KINDS and row.get("actionable_message_id") is not None:
+        act_kind = row.get("actionable_kind")
+        if isinstance(act_kind, str) and act_kind.strip():
+            return act_kind.strip().lower()
+    return kind
+
+
+def effective_message_id(row):
+    needs_reply = row.get("needs_reply_from")
+    raw_kind = row.get("latest_kind")
+    kind = raw_kind.strip().lower() if isinstance(raw_kind, str) and raw_kind.strip() else None
+    if needs_reply is None and kind in NON_WAKING_KINDS and row.get("actionable_message_id") is not None:
+        return row["actionable_message_id"]
+    return row["latest_message_id"]
+
+
 def progress_fingerprint(row):
     preview = row.get("latest_preview") or row.get("body") or ""
     refs = sorted(set(PROGRESS_REF.findall(preview))) if isinstance(preview, str) else []
-    kind = row.get("latest_kind")
-    if isinstance(kind, str):
-        kind = kind.strip().lower() or None
+    kind = _effective_kind(row)
     status = row.get("status")
     if isinstance(status, str):
         status = status.strip().lower() or None
@@ -277,11 +339,9 @@ def should_wake_row(config, row):
             or row.get("topic") in config["exclude_topics"]):
         return False
     needs_reply = row.get("needs_reply_from")
-    kind = row.get("latest_kind")
-    if isinstance(kind, str):
-        kind = kind.strip().lower() or None
-    else:
-        kind = None
+    raw_kind = row.get("latest_kind")
+    latest_kind = raw_kind.strip().lower() if isinstance(raw_kind, str) and raw_kind.strip() else None
+    kind = _effective_kind(row)
     if needs_reply is not None:
         addressed = needs_reply == agent
     else:
@@ -295,15 +355,12 @@ def should_wake_row(config, row):
         status = status.strip().lower() or None
     else:
         status = None
-    if status in WAITING_STATUSES:
-        if needs_reply != agent:
-            return False
-        msg_ts = parse_timestamp(row.get("last_message_at") or row.get("latest_message_at"))
-        wait_ts = parse_timestamp(row.get("thread_updated_at"))
-        if msg_ts is not None and wait_ts is not None and msg_ts < wait_ts:
-            return False
-    if needs_reply is None and kind is not None and kind not in ACTIONABLE_KINDS:
+    if status in WAITING_STATUSES and needs_reply != agent:
         return False
+    if needs_reply is None and latest_kind in NON_WAKING_KINDS:
+        # Allow waking if an actionable non-(status, closing) message arrived since our last post.
+        if row.get("actionable_message_id") is None:
+            return False
     return True
 
 
@@ -333,7 +390,7 @@ def wake_limit(config, host_times, thread_times, now):
 
 
 def message_key(row):
-    return json.dumps([row["thread_id"], row["latest_message_id"]])
+    return json.dumps([row["thread_id"], effective_message_id(row)])
 
 
 def save_state(path, state):
@@ -350,7 +407,7 @@ def save_state(path, state):
 def wake(config, row, *, session_id=None):
     values = {"agent_id": config["agent_id"], "circle": config["circle"],
               "thread_id": row["thread_id"], "subject": row["subject"],
-              "latest_message_id": str(row["latest_message_id"]),
+              "latest_message_id": str(effective_message_id(row)),
               "session_id": session_id or ""}
 
     def argv_value(match):
@@ -438,10 +495,10 @@ def tick(config, path, call, *, force=False, verbose=False, dry_run=False):
         # Only collect absent keys after a complete, consistent pass.
         dispatched = state["dispatched"]
         for row in rows:
-            key = message_key(row)
-            if key in dispatched:
-                dispatched[key] = int(now)
-                dirty = True
+            for key in (message_key(row), json.dumps([row["thread_id"], row["latest_message_id"]])):
+                if key in dispatched:
+                    dispatched[key] = int(now)
+                    dirty = True
         if not more_rows and not pending:
             cutoff = scan.get("started", now) - 15 * DAY
             state["dispatched"] = {k: ts for k, ts in dispatched.items() if ts > cutoff}
@@ -452,29 +509,57 @@ def tick(config, path, call, *, force=False, verbose=False, dry_run=False):
                 if isinstance(info, dict) and info.get("last_seen", 0) > cutoff
             }
             dirty |= len(progress) != len(state["thread_progress"])
+            for map_field in ("debounce_first_seen", "debounce_msg_seen"):
+                old_map = state[map_field]
+                state[map_field] = {
+                    k: ts for k, ts in old_map.items()
+                    if isinstance(ts, (int, float)) and ts > cutoff
+                }
+                dirty |= len(old_map) != len(state[map_field])
 
     # Collapse bursts for the same thread into one wake (using the latest eligible message)
-    # while tracking the newest timestamp seen per thread for debounce.
-    thread_latest_ts = {}
+    # while tracking clamped oldest/newest timestamps per thread for debounce.
+    debounce = config["debounce_seconds"]
+    max_debounce = (config["max_debounce_seconds"] if config.get("max_debounce_seconds") is not None
+                    else debounce * 2)
+    msg_seen = state["debounce_msg_seen"]
     candidates = []
     candidate_by_thread = {}
+
+    def clamped_ts(raw_ts, anchor_key, current_now):
+        if raw_ts is None:
+            return None
+        if raw_ts <= current_now:
+            return raw_ts
+        anchored = msg_seen.get(anchor_key)
+        if not isinstance(anchored, (int, float)):
+            anchored = current_now
+            if not dry_run and debounce > 0:
+                msg_seen[anchor_key] = anchored
+                nonlocal dirty
+                dirty = True
+        return min(raw_ts, anchored)
+
     for index, row in enumerate(rows):
-        thread = row["thread_id"]
-        for ts_field in ("thread_last_message_at", "last_message_at", "latest_message_at"):
-            ts = parse_timestamp(row.get(ts_field))
-            if ts is not None and (thread not in thread_latest_ts or ts > thread_latest_ts[thread]):
-                thread_latest_ts[thread] = ts
         if not should_wake_row(config, row):
             continue
         key = message_key(row)
         if key in state["dispatched"]:
             continue
+        thread = row["thread_id"]
+        ts_values = []
+        for ts_field in ("thread_last_message_at", "last_message_at", "latest_message_at"):
+            ts = clamped_ts(parse_timestamp(row.get(ts_field)), key, now)
+            if ts is not None:
+                ts_values.append(ts)
         if thread in candidate_by_thread:
             group = candidate_by_thread[thread]
             group["row"] = row
-            group["keys"].append(key)
+            if key not in group["keys"]:
+                group["keys"].append(key)
+            group["timestamps"].extend(ts_values)
         else:
-            group = {"index": index, "row": row, "keys": [key]}
+            group = {"index": index, "row": row, "keys": [key], "timestamps": ts_values}
             candidate_by_thread[thread] = group
             candidates.append(group)
 
@@ -482,45 +567,70 @@ def tick(config, path, call, *, force=False, verbose=False, dry_run=False):
     attempts = 0
     failed = False
     host_blocked = False
-    debounce = config["debounce_seconds"]
     no_progress_limit = config["max_no_progress_wakes"]
+    no_progress_cooldown = config["no_progress_cooldown_seconds"]
     for group in candidates:
         index = group["index"]
         row = group["row"]
         keys = group["keys"]
         thread = row["thread_id"]
+        msg_id = effective_message_id(row)
         priority = row.get("priority")
         is_urgent = isinstance(priority, str) and priority.strip().lower() == "urgent"
-        if debounce > 0 and not is_urgent:
-            latest_ts = thread_latest_ts.get(thread)
-            current_now = time.time()
-            if latest_ts is not None and latest_ts + debounce > current_now:
+        current_now = time.time()
+        if debounce > 0 and not is_urgent and group["timestamps"]:
+            latest_ts = max(group["timestamps"])
+            oldest_ts = min(group["timestamps"])
+            prev_first = state["debounce_first_seen"].get(thread)
+            first_seen = min(prev_first, oldest_ts) if isinstance(prev_first, (int, float)) else oldest_ts
+            eligible = min(latest_ts + debounce, first_seen + max_debounce)
+            if eligible > current_now:
+                if not dry_run and prev_first != first_seen:
+                    state["debounce_first_seen"][thread] = first_seen
+                    dirty = True
                 pending = True
-                eligible = latest_ts + debounce
-                print(json.dumps({"thread_id": thread, "message_id": row["latest_message_id"],
+                print(json.dumps({"thread_id": thread, "message_id": msg_id,
                                   "deferred": True, "reason": "debounce",
                                   "next_eligible_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(eligible))}))
                 continue
         fp = progress_fingerprint(row) if no_progress_limit > 0 else None
-        if no_progress_limit > 0:
+        kind = _effective_kind(row)
+        is_explicit_question = (row.get("needs_reply_from") == agent and kind == "question")
+        question_text = _normalize_text(row.get("latest_preview") or row.get("body") or "")
+        if no_progress_limit > 0 and not is_urgent:
             prog = state["thread_progress"].get(thread)
             if isinstance(prog, dict) and prog.get("fingerprint") == fp and prog.get("streak", 0) >= no_progress_limit:
-                print(json.dumps({"thread_id": thread, "message_id": row["latest_message_id"],
-                                  "skipped": True, "reason": "no_progress_breaker",
-                                  "consecutive_wakes": prog["streak"]}))
-                if not dry_run:
-                    timestamp = int(time.time())
-                    for k in keys:
-                        state["dispatched"][k] = timestamp
-                    prog["last_seen"] = timestamp
-                    dirty = True
-                continue
+                last_wake_at = prog.get("last_wake_at", prog.get("last_seen", 0))
+                cooldown_active = (no_progress_cooldown == 0
+                                   or current_now - last_wake_at < no_progress_cooldown)
+                distinct_question = (is_explicit_question and question_text != prog.get("last_question", ""))
+                if cooldown_active and not distinct_question:
+                    if is_explicit_question and no_progress_cooldown > 0:
+                        eligible = last_wake_at + no_progress_cooldown
+                        pending = True
+                        print(json.dumps({"thread_id": thread, "message_id": msg_id,
+                                          "deferred": True, "reason": "no_progress_breaker",
+                                          "consecutive_wakes": prog["streak"],
+                                          "next_eligible_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(eligible))}))
+                    else:
+                        print(json.dumps({"thread_id": thread, "message_id": msg_id,
+                                          "skipped": True, "reason": "no_progress_breaker",
+                                          "consecutive_wakes": prog["streak"]}))
+                        if not dry_run:
+                            timestamp = int(current_now)
+                            for k in keys:
+                                state["dispatched"][k] = timestamp
+                                msg_seen.pop(k, None)
+                            state["debounce_first_seen"].pop(thread, None)
+                            prog["last_seen"] = timestamp
+                            dirty = True
+                    continue
         times = state["thread_wakes"].get(thread, [])
         limit = wake_limit(config, host_times, times, time.time())
         if limit:
             pending = True
             reason, eligible = limit
-            print(json.dumps({"thread_id": thread, "message_id": row["latest_message_id"],
+            print(json.dumps({"thread_id": thread, "message_id": msg_id,
                               "deferred": True, "reason": reason,
                               "next_eligible_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(eligible))}))
             if reason == "host_24h_cap":
@@ -540,20 +650,45 @@ def tick(config, path, call, *, force=False, verbose=False, dry_run=False):
         attempts += 1
         session_id = sessions.get(thread)
         use_resume = bool(session_id and config.get("resume_command"))
+        resume_fallback = False
+        stale_session = None
         if dry_run:
             ok, detail = True, ("would resume" if use_resume else "would wake")
         else:
             ok, detail = wake(config, row, session_id=session_id if use_resume else None)
+            if use_resume and not ok and detail.startswith("exit "):
+                # Dead/stale session: drop from state session_map and fall back once to wake_command.
+                stale_session = session_id
+                if thread in state["session_map"]:
+                    del state["session_map"][thread]
+                    dirty = True
+                sessions.pop(thread, None)
+                use_resume = False
+                resume_fallback = True
+                ok, detail = wake(config, row, session_id=None)
             if ok:
                 timestamp = int(time.time())
                 host_times.append(timestamp)
                 for k in keys:
                     state["dispatched"][k] = timestamp
+                    msg_seen.pop(k, None)
+                state["debounce_first_seen"].pop(thread, None)
                 state["thread_wakes"].setdefault(thread, []).append(timestamp)
                 if no_progress_limit > 0:
                     prog = state["thread_progress"].get(thread)
-                    streak = (prog.get("streak", 0) + 1) if (isinstance(prog, dict) and prog.get("fingerprint") == fp) else 1
-                    state["thread_progress"][thread] = {"fingerprint": fp, "streak": streak, "last_seen": timestamp}
+                    same_fp = isinstance(prog, dict) and prog.get("fingerprint") == fp
+                    cooldown_elapsed = (
+                        same_fp and no_progress_cooldown > 0
+                        and timestamp - prog.get("last_wake_at", prog.get("last_seen", 0)) >= no_progress_cooldown
+                    )
+                    distinct_q = (same_fp and is_explicit_question
+                                  and question_text != prog.get("last_question", ""))
+                    streak = (prog.get("streak", 0) + 1) if (same_fp and not cooldown_elapsed and not distinct_q) else 1
+                    entry_prog = {"fingerprint": fp, "streak": streak,
+                                  "last_wake_at": timestamp, "last_seen": timestamp}
+                    if is_explicit_question:
+                        entry_prog["last_question"] = question_text
+                    state["thread_progress"][thread] = entry_prog
                 save_state(path, state)
             else:
                 failed = True
@@ -561,6 +696,9 @@ def tick(config, path, call, *, force=False, verbose=False, dry_run=False):
         if use_resume:
             log_entry["resumed"] = True
             log_entry["session_id"] = session_id
+        elif resume_fallback:
+            log_entry["resume_fallback"] = True
+            log_entry["stale_session_id"] = stale_session
         print(json.dumps(log_entry))
 
     if more_rows and not host_blocked:

@@ -45,32 +45,43 @@ start with `-` with `_`. The stdin prompt uses the original values.
 ### Wake filtering and session resume
 
 - **Status filtering:** threads with `status` of `waiting` or `waiting_requester`
-  do not wake the agent unless a new message arrives at or after `threads.updated_at`
-  with `needs_reply_from = agent_id`.
+  do not wake the agent unless a message explicitly sets `needs_reply_from = agent_id`
+  (dedupe prevents duplicate wakes on already-dispatched messages).
 - **Turn-type filtering:** when `needs_reply_from` is `NULL`, messages with
-  `kind` in `status` or `closing` (or other non-actionable kinds) do not trigger
-  a wake. Only actionable messages (`answer`, `question`, `followup`, `handoff`)
-  addressed to this agent wake once. Answers on threads opened by this agent
-  (`from_agent = agent_id`) also wake once even when `needs_reply_from` is `NULL`.
+  `kind` in `status` or `closing` do not trigger a wake unless another
+  non-(`status`, `closing`) message arrived since this agent's last post on the
+  thread (so a trailing `status` message cannot hide an earlier handoff or
+  question). All other kinds (such as `answer`, `question`, `followup`,
+  `clarification`, `handoff`, or custom kinds) wake once. Answers on threads
+  opened by this agent (`from_agent = agent_id`) also wake once even when
+  `needs_reply_from` is `NULL`.
 - **Session resume:** when `resume_command` is configured and a `session_id` is
   mapped for `thread_id` (in `session_map_file` or the state file's `session_map`),
   the subscriber invokes `resume_command` (with optional `resume_prompt`, falling
   back to `wake_prompt`) instead of spawning a fresh session via `wake_command`.
+  If `resume_command` exits nonzero (e.g. dead/expired session), the subscriber
+  drops the stale entry from `state["session_map"]` and falls back once to
+  `wake_command`; on timeout, it does not fall back (to avoid duplicate work).
   External tools can register `{"<thread_id>": "<session_id>"}` (or
   `{"<thread_id>": {"session_id": "<session_id>"}}`) in `session_map_file` when
   opening a board thread; setting a value to `null` clears a state-file mapping.
 - **Burst debounce:** when `debounce_seconds > 0` (recommended `600`), non-`urgent`
   threads are deferred until the thread's latest message is at least
-  `debounce_seconds` old so bursts collapse into a single wake. Urgent threads
-  wake immediately.
+  `debounce_seconds` old, capped at `max_debounce_seconds` (default
+  `debounce_seconds * 2`) from the oldest undispatched message so continuous
+  activity cannot starve a thread. Future-dated timestamps are clamped to the
+  time first observed so they never pin the cursor. Urgent threads wake immediately.
 - **No-progress breaker:** when `max_no_progress_wakes > 0` (recommended `4`),
   the subscriber tracks a lightweight progress fingerprint per thread (`status`,
-  `to_agent`, `promoted_to`, latest message `kind`, `handoff_to`, `ref_keys`,
+  `to_agent`, `promoted_to`, effective message `kind`, `handoff_to`, `ref_keys`,
   and URL/PR/issue/decision/artifact refs in the preview). After `N` consecutive
-  wakes with no fingerprint change, further auto-wakes are skipped and logged as
-  `no_progress_breaker` until a subsequent message changes the fingerprint.
-  Rolling caps (`max_wakes_per_thread_30m`, `max_wakes_per_thread_24h`,
-  `max_wakes_per_24h`) remain active as runaway fuses.
+  wakes with no fingerprint change, further non-urgent auto-wakes are skipped and
+  logged as `no_progress_breaker` until either the fingerprint changes or
+  `no_progress_cooldown_seconds` (default `3600`) elapses. Urgent threads are
+  always exempt, and distinct explicit questions (`kind = 'question'` with
+  `needs_reply_from = agent_id`) are never silently dropped. Rolling caps
+  (`max_wakes_per_thread_30m`, `max_wakes_per_thread_24h`, `max_wakes_per_24h`)
+  remain active as runaway fuses.
 
 ### Optional settings and defaults
 
@@ -80,7 +91,9 @@ start with `-` with `_`. The stdin prompt uses the original values.
 - `resume_prompt` defaults to `null` (reuses `wake_prompt`).
 - `session_map_file` defaults to `null` (uses only `session_map` in `state_file`).
 - `debounce_seconds` defaults to `0` (disabled for backward compatibility; recommended `600`).
+- `max_debounce_seconds` defaults to `debounce_seconds * 2` (caps total debounce wait under continuous bursts).
 - `max_no_progress_wakes` defaults to `0` (disabled for backward compatibility; recommended `4`).
+- `no_progress_cooldown_seconds` defaults to `3600` (resets the no-progress streak after this many seconds; `0` disables time-based reset).
 - `wake_timeout_seconds` defaults to `120`.
 - `max_wakes_per_thread_30m` defaults to `6` successful wakes per thread in 30 minutes.
 - `max_wakes_per_thread_24h` defaults to `24` successful wakes per thread in 24 hours.

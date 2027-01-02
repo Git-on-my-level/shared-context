@@ -163,12 +163,20 @@ test('board-subscriber inbox and waiting SQL execute cleanly on Postgres message
         VALUES
           ('t-open','ops','bob','alice','open','normal','Need help','[]',NULL,NULL,'bob'),
           ('t-wait','ops','bob','alice','waiting','normal','Paused','[]','human','approval','bob'),
-          ('t-ans','ops','alice','bob','answered','normal','Question','[]',NULL,NULL,'bob');
-        INSERT INTO messages (message_id,thread_id,author_agent,kind,body,needs_reply_from)
+          ('t-ans','ops','alice','bob','answered','normal','Question','[]',NULL,NULL,'bob'),
+          ('t-trail','ops','bob','alice','open','normal','Trailing status','[]',NULL,NULL,'bob'),
+          ('t-status-only','ops','bob','alice','open','normal','Status after reply','[]',NULL,NULL,'bob');
+        INSERT INTO messages (message_id,thread_id,author_agent,kind,body,needs_reply_from,created_at)
         VALUES
-          ('m-open','t-open','bob','question','Can you check?','alice'),
-          ('m-wait','t-wait','bob','status','Waiting on external event',NULL),
-          ('m-ans','t-ans','bob','answer','Done, see https://example.com/pr/1',NULL);
+          ('m-open','t-open','bob','question','Can you check?','alice','2027-01-02T10:00:00Z'),
+          ('m-wait','t-wait','bob','status','Waiting on external event',NULL,'2027-01-02T10:00:00Z'),
+          ('m-ans','t-ans','bob','answer','Done, see https://example.com/pr/1',NULL,'2027-01-02T10:00:00Z'),
+          ('m-ans-close','t-ans','bob','closing','Closing note',NULL,'2027-01-02T10:01:00Z'),
+          ('m-trail-handoff','t-trail','bob','handoff','Please take over',NULL,'2027-01-02T10:00:00Z'),
+          ('m-trail-status','t-trail','bob','status','FYI status update',NULL,'2027-01-02T10:01:00Z'),
+          ('m-so-1','t-status-only','bob','question','Earlier Q',NULL,'2027-01-02T10:00:00Z'),
+          ('m-so-2','t-status-only','alice','answer','Answered',NULL,'2027-01-02T10:01:00Z'),
+          ('m-so-3','t-status-only','bob','status','Thanks',NULL,'2027-01-02T10:02:00Z');
       `,
     });
     const subscriberPy = readFileSync('scripts/board-subscriber/board_subscriber.py', 'utf8');
@@ -179,18 +187,22 @@ test('board-subscriber inbox and waiting SQL execute cleanly on Postgres message
         .replace('{limit}', '50').replace('{offset}', '0');
     };
     const waitingRows = (await f.call(token, 'query', { sql: extractSql('WAITING_SQL'), params: ['alice'] })).rows;
-    assert.deepEqual(
-      waitingRows.map((r: { thread_id: string; latest_kind: string }) => [r.thread_id, r.latest_kind]).sort(),
-      [['t-ans', 'answer'], ['t-open', 'question']],
-    );
+    const byId = Object.fromEntries(waitingRows.map((r: { thread_id: string }) => [r.thread_id, r]));
+    assert.deepEqual(Object.keys(byId).sort(), ['t-ans', 't-open', 't-status-only', 't-trail']);
+    assert.equal(byId['t-ans'].actionable_message_id, 'm-ans');
+    assert.equal(byId['t-ans'].actionable_kind, 'answer');
+    assert.equal(byId['t-trail'].latest_kind, 'status');
+    assert.equal(byId['t-trail'].actionable_message_id, 'm-trail-handoff');
+    assert.equal(byId['t-trail'].actionable_kind, 'handoff');
+    assert.equal(byId['t-status-only'].actionable_message_id, null);
     for (const row of waitingRows) {
-      assert.ok('thread_updated_at' in row && 'thread_last_message_at' in row);
+      assert.ok('thread_last_message_at' in row);
     }
     const inboxRows = (await f.call(token, 'query', { sql: extractSql('INBOX_SQL'), params: ['alice'] })).rows;
-    assert.deepEqual(
-      inboxRows.map((r: { thread_id: string; latest_kind: string }) => [r.thread_id, r.latest_kind]).sort(),
-      [['t-open', 'question'], ['t-wait', 'status']],
-    );
+    const inboxById = Object.fromEntries(inboxRows.map((r: { thread_id: string }) => [r.thread_id, r]));
+    assert.equal(inboxById['t-trail'].actionable_message_id, 'm-trail-handoff');
+    assert.equal(inboxById['t-status-only'].actionable_message_id, null);
+    assert.equal(inboxById['t-wait'].latest_kind, 'status');
   } finally {
     await pg.close();
   }
