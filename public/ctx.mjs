@@ -304,7 +304,7 @@ function modernHeaders(message) {
 }
 var readActions = {
   history: /* @__PURE__ */ new Set(["log", "diff", "blame", "trash"]),
-  files: /* @__PURE__ */ new Set(["list", "get_download_url"]),
+  files: /* @__PURE__ */ new Set(["list", "versions", "get_download_url"]),
   proposals: /* @__PURE__ */ new Set(["list"]),
   projections: /* @__PURE__ */ new Set(["list"]),
   webhooks: /* @__PURE__ */ new Set(["list"])

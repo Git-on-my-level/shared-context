@@ -1029,6 +1029,7 @@ test('Pass 6 CLI hardening: non-advancing discover pagination terminates, error.
   assert.equal(isWrite('commit', { action: 'list', sql: 'SELECT 1' }), true);
   assert.equal(isWrite('commit', { dry_run: true, sql: 'SELECT 1' }), false);
   assert.equal(isWrite('webhooks', { action: 'list' }), false);
+  assert.equal(isWrite('files', { action: 'versions' }), false);
   assert.equal(isWrite('history', { action: 'log' }), false);
   assert.equal(isWrite('files', { action: 'delete' }), true);
 
