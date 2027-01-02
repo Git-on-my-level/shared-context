@@ -11,10 +11,15 @@ test('the repository has no GitHub workflows', async () => {
 });
 
 test('ALLOWED_EMAILS and the Neon driver stay deleted', async () => {
-  for (const file of readdirSync(join(root, 'src'), { recursive: true, encoding: 'utf8' }))
-    if (/\.m?[jt]s$/.test(file)) assert.doesNotMatch(read(join('src', file)), /ALLOWED_EMAILS/, file);
+  // CI swaps in main's package.json and lockfile, so check the code that would load the driver.
+  for (const dir of ['src', 'scripts', 'dev', 'bin'])
+    for (const file of readdirSync(join(root, dir), { recursive: true, encoding: 'utf8' })) {
+      if (!/\.m?[jt]s$/.test(file)) continue;
+      const source = read(join(dir, file));
+      assert.doesNotMatch(source, /@neondatabase\/serverless/, file);
+      if (dir === 'src') assert.doesNotMatch(source, /ALLOWED_EMAILS/, file);
+    }
   assert.doesNotMatch(read('wrangler.toml'), /ALLOWED_EMAILS/);
-  for (const file of ['package.json', 'package-lock.json']) assert.doesNotMatch(read(file), /@neondatabase\/serverless/, file);
 });
 
 test('AGENTS.md states the number of bindings and vars in wrangler.toml', async () => {

@@ -581,7 +581,9 @@ test('REST and MCP report caller SQL errors and late projection cardinality fail
     }
     await checkQuery('family', { sql: 'SELECT ' + Array(5000).fill('1').join('+') + ' AS id' },
       '26000', /unnamed prepared statement does not exist/);
-    await checkQuery('family', { sql: "SELECT repeat('x',1000000000) AS value" }, '53200', /out of memory/);
+    // Just over Postgres' 1 GB value limit, so it fails before allocating. Smaller sizes really allocate
+    // the memory and can push a container with parallel workers past its limit.
+    await checkQuery('family', { sql: "SELECT repeat('x',1100000000) AS value" }, '54000', /requested length too large/);
   } finally {
     await dev.pg.close();
   }
