@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from './runner.ts';
 import { appFixture, fixture, googleEmail, json, setupAgent } from './fixture.ts';
-import { authCache, circleCache, USAGE_FLUSH_THRESHOLD } from '../src/head-cache.ts';
+import { authCache, circleCache, HEAD_CACHE_TTL_MS, USAGE_FLUSH_THRESHOLD } from '../src/head-cache.ts';
 import { hash } from '../src/crypto.ts';
 import type { Token } from '../src/model.ts';
 import { namespace, storage } from './cache-fixture.ts';
@@ -643,6 +643,42 @@ async function at<T>(ms: number, run: () => Promise<T>) {
   finally { Date.now = clock; }
 }
 
+test('a cached head expires, so a commit whose cache update was lost is still seen', async () => {
+  const f = await setup();
+  await json(await f.poll());
+  // The Worker dies after the commit: neither the bump nor its fallback runs.
+  const { bumpCircleHead, invalidateCircleHead } = f.head;
+  f.head.bumpCircleHead = f.head.invalidateCircleHead = async () => { throw Error('Worker died'); };
+  await f.commit('CREATE TABLE todo (id int PRIMARY KEY)');
+  Object.assign(f.head, { bumpCircleHead, invalidateCircleHead });
+  const head = async () => {
+    const response = await f.rest('circles/family/head?since_head=1');
+    const { head, changed } = await json(response);
+    return [response.headers.get('x-head-cache'), head, changed];
+  };
+  assert.deepEqual(await head(), ['hit', 1, false]);
+  await at(HEAD_CACHE_TTL_MS, async () => {
+    assert.deepEqual(await head(), ['miss', 2, true]);
+    assert.deepEqual(await head(), ['hit', 2, true], 'the miss primes the cache again');
+  });
+});
+
+test('an expired head accepts a prime, never moves backwards and releases waiters', async () => {
+  const cache = storage();
+  cache.bumpCircleHead({ head: 4, head_commit_id: 'd', tables_touched: ['notes'] });
+  const { generation } = cache.getCircleHead();
+  await at(HEAD_CACHE_TTL_MS - 1000, async () => assert.equal(cache.getCircleHead().known, true));
+  await at(HEAD_CACHE_TTL_MS, async () => {
+    assert.equal(cache.getCircleHead().known, false);
+    await cache.waitForHead(4, 25);
+    cache.bumpCircleHead({ head: 3, head_commit_id: 'late', tables_touched: [] });
+    assert.equal(cache.getCircleHead().known, false);
+    assert.equal(cache.primeCircleHead({ head: 4, head_commit_id: 'd', expectedGeneration: generation }).primed, false);
+    assert.equal(cache.primeCircleHead({ head: 5, head_commit_id: 'e', expectedGeneration: generation + 1 }).primed, true);
+    assert.deepEqual([cache.getCircleHead().known, cache.getCircleHead().head], [true, 5]);
+  });
+});
+
 test('rate-limited polls read the auth object once and stay warm for the whole auth TTL', async () => {
   const f = await setup();
   f.env.ENFORCE_RATE_LIMITS = '1';
@@ -655,6 +691,8 @@ test('rate-limited polls read the auth object once and stay warm for the whole a
     () => f.rpc(f.token.token, 'ping')];
   // The one cold request stored both entries. Minute 6 is past the old five minute route TTL.
   for (const minutes of [0, 6, 29]) await at(minutes * 60_000, async () => {
+    // The circle's head expires sooner and takes one database read to renew.
+    await json(await f.poll());
     for (const poll of polls) {
       f.calls.length = calls.length = 0;
       const response = await poll();
