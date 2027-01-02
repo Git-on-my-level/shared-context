@@ -247,8 +247,8 @@ test('files input schema is one flat object (no oneOf) and each action requires 
   assert.equal(schema.type, 'object');
   for (const key of ['oneOf', 'anyOf', 'allOf', 'not', 'enum'])
     assert.equal(key in schema, false, 'top-level ' + key);
-  assert.deepEqual(schema.properties.action.enum, ['request_upload', 'finalize_upload', 'get_download_url', 'list', 'delete']);
-  assert.deepEqual(Object.keys(schema.properties).sort(), ['action', 'agent_label', 'circle', 'expected_head', 'file_id', 'filename', 'limit', 'mime_type', 'offset', 'register', 'sha256', 'size_bytes', 'status', 'unregister']);
+  assert.deepEqual(schema.properties.action.enum, ['request_upload', 'finalize_upload', 'get_download_url', 'versions', 'list', 'delete']);
+  assert.deepEqual(Object.keys(schema.properties).sort(), ['action', 'agent_label', 'circle', 'expected_head', 'file_id', 'filename', 'limit', 'mime_type', 'offset', 'register', 'sha256', 'size_bytes', 'status', 'unregister', 'version']);
   assert.equal(schema.properties.offset.type, 'integer');
   assert.equal(schema.properties.offset.minimum, 0);
   assert.deepEqual(schema.required, ['action']);
@@ -263,7 +263,9 @@ test('files input schema is one flat object (no oneOf) and each action requires 
     assert.equal(body.error?.code, -32602, JSON.stringify(args));
   };
   await bad({ action: 'request_upload', filename: 'a.csv', mime_type: 'text/csv' });
-  await bad({ action: 'request_upload', ...file, file_id: crypto.randomUUID() });
+  await bad({ action: 'request_upload', ...file, version: 2 });
+  await bad({ action: 'versions' });
+  await bad({ action: 'get_download_url', file_id: crypto.randomUUID(), version: 0 });
   await bad({ action: 'finalize_upload' });
   await bad({ action: 'get_download_url', file_id: crypto.randomUUID(), filename: 'x.png' });
   await bad({ action: 'finalize_upload', file_id: 'nope' });

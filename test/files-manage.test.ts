@@ -43,7 +43,7 @@ test('files list reports registered true/false, filters by status and limits', a
     { [ready]: false, [registered]: true },
   );
   const first = list.files[0];
-  assert.deepEqual(Object.keys(first).sort(), ['created_at', 'file_id', 'filename', 'finalized_at', 'mime_type', 'registered', 'sha256', 'size_bytes', 'status', 'uploaded_by']);
+  assert.deepEqual(Object.keys(first).sort(), ['created_at', 'file_id', 'filename', 'finalized_at', 'mime_type', 'registered', 'sha256', 'size_bytes', 'status', 'uploaded_by', 'version']);
   assert.equal(first.size_bytes, 12);
   assert.equal(first.status, 'ready');
   assert.match(first.created_at, /^\d{4}-\d\d-\d\dT[\d:.]+Z$/);

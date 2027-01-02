@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2027-01-02.2',
+    date: '2027-01-02',
+    title: 'In-place file versions',
+    summary: 'Pass an existing file_id to files request_upload to add a version. Downloads keep serving the current version until finalize_upload succeeds. finalize_upload and get_download_url accept an optional version, and versions lists ready versions, newest first. Finalizing a version older than the current one returns 409 version_superseded. delete removes every version.',
+  },
+  {
     version: '2027-01-02.1',
     date: '2027-01-02',
     title: 'Fuller queries, overwrite and expiry notices',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-31',
     title: 'Compact MCP tool schemas',
     summary: 'Tool inputs and validation are unchanged. The shorter tools/list uses date-time format for admin expires_at. See /agents.md for examples and limits.',
-  },
-  {
-    version: '2026-12-31.1',
-    date: '2026-12-31',
-    title: 'Webhook metadata and change waits',
-    summary: 'Webhook deliveries replace credential-shaped metadata with [redacted]. Use public HTTPS hostnames with valid label lengths. Changes requests validate page limits and table filters before waiting.',
   },
 ] as const;
 

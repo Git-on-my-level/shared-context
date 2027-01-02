@@ -408,7 +408,7 @@ function modernHeaders(message) {
 
 const readActions = {
   history: new Set(['log', 'diff', 'blame', 'trash']),
-  files: new Set(['list', 'get_download_url']),
+  files: new Set(['list', 'versions', 'get_download_url']),
   proposals: new Set(['list']),
   projections: new Set(['list']),
   webhooks: new Set(['list']),

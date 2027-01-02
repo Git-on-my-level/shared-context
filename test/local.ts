@@ -198,6 +198,9 @@ export function local(legacy = false) {
     sql.exec(readFileSync('migrations/033_workspace_slug_aliases.sql', 'utf8')
       .replaceAll('public.', '').replace('DEFAULT now()', 'DEFAULT (now())')
       .replace(/ AND alias ~ '[^']+'/, '').replace(/^(REVOKE|GRANT) .*;$/gm, ''));
+    sql.exec(readFileSync('migrations/034_file_versions.sql', 'utf8')
+      .replace('ADD COLUMN IF NOT EXISTS', 'ADD COLUMN').replace('DEFAULT now()', 'DEFAULT (now())')
+      .replace(/^(REVOKE|GRANT) .*;$/gm, ''));
     migrateProjections(sql);
     migrateWebhooks(sql);
     migrateTableActivity(sql);

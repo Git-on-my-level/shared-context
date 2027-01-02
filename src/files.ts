@@ -44,37 +44,64 @@ export async function verifyUpload(s3: Storage, f: FileRow, expectedHash?: strin
 export const PENDING_TTL_MS = 2 * 60 * 60 * 1000;
 const SWEEP_LIMIT = 25;
 
-// A hidden row holds the key until S3 confirms deletion. A failed cleanup or
-// lost response is safe to retry because the key includes the immutable file UUID.
-export function deleteAfterCommit(db: Pick<Store, 'afterCommit'>, s3: Storage, files: { id: string; s3_key: string }[], explicit = false) {
-  if (!files.length) return;
+// Hidden rows hold their keys until S3 confirms deletion. A failed cleanup or
+// lost response is safe to retry because every key includes the immutable file UUID.
+// The files row goes last, once no version of it is left to clean up.
+export function deleteAfterCommit(db: Pick<Store, 'afterCommit'>, s3: Storage, objects: { id: string; s3_key: string }[], explicit = false) {
+  if (!objects.length) return;
   db.afterCommit(async database => {
     const removed: string[] = [];
-    await Promise.all(files.map(async file => {
-      const status = await s3.delete(file.s3_key).catch(() => 0);
-      if (gone(status)) removed.push(file.id);
-      else if (explicit) throw new Problem(502,
-        'Storage delete failed' + (status ? ' (HTTP ' + status + ')' : '') + '. Database deletion committed. Retry delete with the same file_id.',
-        { code: 'storage_delete_pending', file_id: file.id, retryable: true });
-    }));
+    let failed: { id: string; status: number } | undefined;
+    for (let i = 0; i < objects.length; i += 6) {
+      await Promise.all(objects.slice(i, i + 6).map(async ({ id, s3_key }) => {
+        const status = await s3.delete(s3_key).catch(() => 0);
+        if (gone(status)) removed.push(s3_key);
+        else failed ??= { id, status };
+      }));
+    }
     if (removed.length) await database.transaction(async store => {
-      await store.query("DELETE FROM files WHERE status='deleted' AND id=ANY($1::uuid[])", [removed]);
+      await store.query("DELETE FROM file_versions WHERE status='deleted' AND s3_key=ANY($1::text[])", [removed]);
+      await store.query(`DELETE FROM files WHERE status='deleted' AND s3_key=ANY($1::text[])
+        AND NOT EXISTS (SELECT 1 FROM file_versions v WHERE v.file_id=files.id)`, [removed]);
     }).catch(() => {}); // A later sweep can confirm the missing objects again.
+    if (failed && explicit) throw new Problem(502,
+      'Storage delete failed' + (failed.status ? ' (HTTP ' + failed.status + ')' : '') + '. Database deletion committed. Retry delete with the same file_id.',
+      { code: 'storage_delete_pending', file_id: failed.id, retryable: true });
   });
 }
+
+// Every object of one file, including pending replacements.
+export const fileObjects = (q: Query, id: string) => q<{ id: string; s3_key: string }>(
+  `SELECT id,s3_key FROM files WHERE id=$1
+   UNION SELECT file_id AS id,s3_key FROM file_versions WHERE file_id=$1`, [id]);
+
+// Copy the files head into its file_versions row. The head is authoritative: a Worker older than
+// migration 034 may have written it without touching file_versions. Caller holds the files row lock.
+export const recordHead = (q: Query, id: string) => q(
+  `INSERT INTO file_versions(file_id,circle_id,version,s3_key,filename,mime_type,size_bytes,sha256,status,uploaded_by,created_at,finalized_at)
+   SELECT id,circle_id,version,s3_key,filename,mime_type,size_bytes,sha256,status,uploaded_by,created_at,finalized_at FROM files WHERE id=$1
+   ON CONFLICT (file_id,version) DO UPDATE SET status=EXCLUDED.status,sha256=EXCLUDED.sha256,finalized_at=EXCLUDED.finalized_at`, [id]);
 
 // Opportunistic cleanup of abandoned uploads in one circle. Never throws: a failure here must not break the request
 // that triggered it. A savepoint keeps a failed statement from aborting the surrounding transaction.
 export async function sweepExpiredPendingFiles(db: Pick<Store, 'query' | 'afterCommit'>, s3: Storage, circleId: string): Promise<number> {
   const q = db.query;
-  const swept = await probe(q, 'sweep_pending', () =>
-    q<{ id: string; s3_key: string }>(
+  const swept = await probe(q, 'sweep_pending', async () => {
+    const args = [circleId, new Date(Date.now() - PENDING_TTL_MS).toISOString()];
+    const heads = await q<{ id: string; s3_key: string }>(
       `UPDATE files SET status='deleted' WHERE id IN (
         SELECT id FROM files WHERE circle_id=$1 AND status IN ('pending','deleted') AND created_at < $2
-        ORDER BY created_at,id LIMIT ${SWEEP_LIMIT} FOR UPDATE SKIP LOCKED) RETURNING id,s3_key`,
-      [circleId, new Date(Date.now() - PENDING_TTL_MS).toISOString()],
-    ),
-  );
+        ORDER BY created_at,id LIMIT ${SWEEP_LIMIT} FOR UPDATE SKIP LOCKED) RETURNING id,s3_key`, args);
+    if (heads.length)
+      await q("UPDATE file_versions SET status='deleted' WHERE s3_key=ANY($1::text[])", [heads.map(head => head.s3_key)]);
+    // Abandoned replacements. Never the head version, whose object the live files row may still serve.
+    const versions = await q<{ id: string; s3_key: string }>(
+      `UPDATE file_versions SET status='deleted' WHERE s3_key IN (
+        SELECT v.s3_key FROM file_versions v WHERE v.circle_id=$1 AND v.status IN ('pending','deleted') AND v.created_at < $2
+          AND NOT EXISTS (SELECT 1 FROM files f WHERE f.id=v.file_id AND f.version=v.version)
+        ORDER BY v.created_at,v.s3_key LIMIT ${SWEEP_LIMIT} FOR UPDATE SKIP LOCKED) RETURNING file_id AS id,s3_key`, args);
+    return [...heads, ...versions];
+  });
   if (!swept) return 0;
   // A client may have PUT bytes without finalizing; remove them too, best effort.
   deleteAfterCommit(db, s3, swept);
