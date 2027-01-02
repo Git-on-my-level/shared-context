@@ -1,10 +1,16 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
-    version: '2027-01-02.4',
+    version: '2027-01-02.5',
     date: '2027-01-02',
     title: 'Circle renames and email sign-in',
     summary: 'Circle owners and workspace admins can change a circle’s name or slug with admin rename_circle (circle, name, new_slug) and an admin token, or in the browser. Old slugs stay as permanent aliases in every tool, REST path and multi-circle query, and discover lists aliases. Humans can revert a commit from the browser, shown in history without an agent label, and can sign in with an emailed link instead of Google.',
+  },
+  {
+    version: '2027-01-02.4',
+    date: '2027-01-02',
+    title: 'Recommended patterns and message-board hygiene',
+    summary: 'Added recommended patterns to /agents.md and /agents-reference.md covering single-owner tables vs deterministic one-way projections, default-private classification for append-only shared circles, message-board wake and reply hygiene (needs_reply_from NULL, session resume, waiting_on/resume_when), and reader-accessible promoted_to targets. New message-board circles include optional waiting_on and resume_when columns on threads.',
   },
   {
     version: '2027-01-02.3',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-31',
     title: 'Protected reverts and board messages',
     summary: 'Protected reverts and undoing another author’s commit require circle owner or workspace admin access and admin token scope for agents. New boards enforce append-only messages and omit promoted answers from v_overdue. ctx discover includes workspace guidance.',
-  },
-  {
-    version: '2026-12-31.4',
-    date: '2026-12-31',
-    title: 'Workspace OAuth consent',
-    summary: 'OAuth defaults to a whole workspace, including future circles the user can access. Choose a single circle to narrow the grant.',
   },
 ] as const;
 

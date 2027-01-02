@@ -113,6 +113,9 @@ async function exerciseTemplates(f: ReturnType<typeof appFixture>) {
       await commit(`INSERT INTO messages (message_id,thread_id,author_agent,kind,body,created_at) VALUES
         ('reply','live','c','answer','Yes','2001-01-01'), ('new','live','b','answer','No','2999-01-01')`);
       assert.deepEqual(await waiting(), []);
+      await commit("UPDATE threads SET status='waiting', waiting_on='human approval', resume_when='explicit reply' WHERE thread_id='live'");
+      assert.deepEqual(await query("SELECT status, waiting_on, resume_when FROM threads WHERE thread_id='live'"),
+        [{ status: 'waiting', waiting_on: 'human approval', resume_when: 'explicit reply' }]);
     }
     if (name === 'ledger') {
       await commit("INSERT INTO entries (slug,kind,title,body) VALUES ('old','rule','Old','A')");
@@ -137,6 +140,75 @@ test('all templates seed and their views work in Postgres', async () => {
   const { pg, database } = await openPglite();
   try {
     await exerciseTemplates(appFixture(database));
+  } finally {
+    await pg.close();
+  }
+});
+
+test('board-subscriber inbox and waiting SQL execute cleanly on Postgres message-board circles', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    const f = appFixture(database);
+    const a = f.api(await f.login());
+    const { circle } = await a('/circles', 'POST', { name: 'Board SQL', template: 'message-board' }, 201);
+    const { token } = await a('/tokens', 'POST',
+      { label: 'Subscriber', scopes: ['read', 'write'], allowed_circle_ids: [circle.id] }, 201);
+    await f.call(token, 'commit', {
+      message: 'Seed board threads for subscriber queries',
+      sql: `
+        INSERT INTO agents (agent_id,display_name,owned_by,topics,wake_mechanism,wake_config,active)
+        VALUES ('alice','Alice','Team','["ops"]','poll','{}',true),
+               ('bob','Bob','Team','["ops"]','poll','{}',true);
+        INSERT INTO threads (thread_id,topic,from_agent,to_agent,status,priority,subject,ref_keys,waiting_on,resume_when,last_message_by)
+        VALUES
+          ('t-open','ops','bob','alice','open','normal','Need help','[]',NULL,NULL,'bob'),
+          ('t-wait','ops','bob','alice','waiting','normal','Paused','[]','human','approval','bob'),
+          ('t-ans','ops','alice','bob','answered','normal','Question','[]',NULL,NULL,'bob'),
+          ('t-ans-fu','ops','alice','bob','answered','normal','Question followup','[]',NULL,NULL,'bob'),
+          ('t-trail','ops','bob','alice','open','normal','Trailing status','[]',NULL,NULL,'bob'),
+          ('t-status-only','ops','bob','alice','open','normal','Status after reply','[]',NULL,NULL,'bob');
+        INSERT INTO messages (message_id,thread_id,author_agent,kind,body,needs_reply_from,created_at)
+        VALUES
+          ('m-open','t-open','bob','question','Can you check?','alice','2027-01-02T10:00:00Z'),
+          ('m-wait','t-wait','bob','status','Waiting on external event',NULL,'2027-01-02T10:00:00Z'),
+          ('m-ans','t-ans','bob','answer','Done, see https://example.com/pr/1',NULL,'2027-01-02T10:00:00Z'),
+          ('m-ans-close','t-ans','bob','closing','Closing note',NULL,'2027-01-02T10:01:00Z'),
+          ('m-ans-fu-1','t-ans-fu','bob','answer','Initial answer',NULL,'2027-01-02T10:00:00Z'),
+          ('m-ans-fu-2','t-ans-fu','bob','followup','Extra note',NULL,'2027-01-02T10:01:00Z'),
+          ('m-trail-handoff','t-trail','bob','handoff','Please take over',NULL,'2027-01-02T10:00:00Z'),
+          ('m-trail-status','t-trail','bob','status','FYI status update',NULL,'2027-01-02T10:01:00Z'),
+          ('m-so-1','t-status-only','bob','question','Earlier Q',NULL,'2027-01-02T10:00:00Z'),
+          ('m-so-2','t-status-only','alice','answer','Answered',NULL,'2027-01-02T10:01:00Z'),
+          ('m-so-3','t-status-only','bob','status','Thanks',NULL,'2027-01-02T10:02:00Z');
+      `,
+    });
+    const subscriberPy = readFileSync('scripts/board-subscriber/board_subscriber.py', 'utf8');
+    const extractSql = (name: string) => {
+      const block = subscriberPy.match(new RegExp(`^${name} = \\(([\\s\\S]*?)^\\)`, 'm'))?.[1];
+      assert.ok(block, 'missing ' + name);
+      return [...block.matchAll(/"([^"]*)"/g)].map(([, s]) => s).join('')
+        .replace('{limit}', '50').replace('{offset}', '0');
+    };
+    const waitingRows = (await f.call(token, 'query', { sql: extractSql('WAITING_SQL'), params: ['alice'] })).rows;
+    const byId = Object.fromEntries(waitingRows.map((r: { thread_id: string }) => [r.thread_id, r]));
+    assert.deepEqual(Object.keys(byId).sort(), ['t-ans', 't-ans-fu', 't-open', 't-status-only', 't-trail']);
+    assert.equal(byId['t-ans'].actionable_message_id, 'm-ans');
+    assert.equal(byId['t-ans'].actionable_kind, 'answer');
+    assert.equal(byId['t-ans'].answer_message_id, 'm-ans');
+    assert.equal(byId['t-ans-fu'].latest_kind, 'followup');
+    assert.equal(byId['t-ans-fu'].answer_message_id, 'm-ans-fu-1');
+    assert.equal(byId['t-trail'].latest_kind, 'status');
+    assert.equal(byId['t-trail'].actionable_message_id, 'm-trail-handoff');
+    assert.equal(byId['t-trail'].actionable_kind, 'handoff');
+    assert.equal(byId['t-status-only'].actionable_message_id, null);
+    for (const row of waitingRows) {
+      assert.ok('thread_last_message_at' in row);
+    }
+    const inboxRows = (await f.call(token, 'query', { sql: extractSql('INBOX_SQL'), params: ['alice'] })).rows;
+    const inboxById = Object.fromEntries(inboxRows.map((r: { thread_id: string }) => [r.thread_id, r]));
+    assert.equal(inboxById['t-trail'].actionable_message_id, 'm-trail-handoff');
+    assert.equal(inboxById['t-status-only'].actionable_message_id, null);
+    assert.equal(inboxById['t-wait'].latest_kind, 'status');
   } finally {
     await pg.close();
   }
