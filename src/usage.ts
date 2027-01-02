@@ -128,7 +128,7 @@ export async function withUsageDrain<T>(
       const batch = await stub.drainPendingUsage().catch(() => {
         console.warn('Cached usage drain failed');
       });
-      if (!batch?.rows.length) continue;
+      if (!batch?.rows.length && !batch?.tables?.length) continue;
       drained.set(stub, batch);
       for (const { day, circle_id, table_name, reads } of batch.tables ?? []) {
         const tables = days.get(day) ?? new Map<string, TableActivity>();
@@ -164,7 +164,12 @@ export async function withUsageDrain<T>(
 async function bufferUsage(c: Ctx, row: PendingUsage, tables?: PendingTable[]) {
   const ns = c.env.HEAD_CACHE!;
   const stub = row.circle_id ? circleCache(ns, row.circle_id) : ns.getByName('workspace:' + row.workspace_id);
-  const { totalPending } = await stub.recordCachedUsage(row, tables);
+  const { totalPending } = await stub.recordCachedUsage(row, tables?.filter(t => t.circle_id === row.circle_id));
+  // Reads of other circles wait in those circles' caches, so each circle's own report finds them.
+  const others = new Set(tables?.map(t => t.circle_id).filter(id => id !== row.circle_id));
+  await Promise.all(Array.from(others, id =>
+    circleCache(ns, id).recordCachedUsage(undefined, tables!.filter(t => t.circle_id === id))
+      .catch(() => console.warn('Table activity buffering failed'))));
   if (totalPending >= USAGE_FLUSH_THRESHOLD) {
     const task = withUsageDrain(c, [stub], async () => {})
       .catch(() => console.warn('Cached usage flush failed'));

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { openPglite } from '../dev/pglite.ts';
 import { appFixture, googleEmail, json, origin } from './fixture.ts';
+import { clientNetwork } from '../src/auth.ts';
 import { test } from './runner.ts';
 
 type Mail = { to: string[]; subject: string; text: string; html: string };
@@ -115,6 +116,45 @@ test('an address gets five links per 15 minutes and the answer never says so', a
   } finally { await f.pg.close(); }
 });
 
+test('one network cannot send links to unlimited addresses', async () => {
+  const f = await setup();
+  try {
+    const from = (ip: string, n: number | string) => f.start({ email: `victim${n}@example.test` }, { 'cf-connecting-ip': ip });
+    const statuses = (await Promise.all(Array.from({ length: 25 }, (_, n) => from('203.0.113.9', n)))).map(r => r.status);
+    assert.deepEqual([statuses.filter(s => s === 200).length, statuses.filter(s => s === 429).length], [20, 5]);
+    assert.equal(f.sent.length, 20);
+    const refused = await from('203.0.113.9', 'x');
+    assert.equal(refused.headers.get('retry-after'), '900');
+    assert.equal((await json(refused, 429)).code, 'rate_limited');
+    assert.ok(!JSON.stringify((await f.pg.query('SELECT * FROM magic_links')).rows).includes('203.0.113.9'));
+    // Other networks are unaffected, and the limit lifts once the window passes.
+    assert.equal((await from('203.0.113.10', 'x')).status, 200);
+    await f.pg.query("UPDATE magic_links SET created_at=created_at-interval '16 minutes'");
+    assert.equal((await from('203.0.113.9', 'x')).status, 200);
+    // Rotating addresses inside one IPv6 /64 does not reset the count.
+    for (let n = 0; n < 20; n++) assert.equal((await from(`2001:db8:0:1::${n + 1}`, 'v6-' + n)).status, 200);
+    assert.equal((await from('2001:0db8:0000:0001:ffff:1:2:3', 'v6-x')).status, 429);
+    assert.equal((await from('2001:db8:0:2::1', 'v6-x')).status, 200);
+  } finally { await f.pg.close(); }
+});
+
+test('IPv6 addresses count by their /64', async () => {
+  for (const [ip, network] of [['203.0.113.9', '203.0.113.9'], ['2001:db8::1', '2001:db8:0:0::/64'], ['2001:0DB8:0:0:1:2:3:4', '2001:db8:0:0::/64'],
+    ['::1', '0:0:0:0::/64'], ['2001:db8:1:2::', '2001:db8:1:2::/64'], [undefined, undefined]] as const)
+    assert.equal(clientNetwork(ip), network);
+});
+
+test('expired links are cleared in bounded batches', async () => {
+  const f = await setup();
+  try {
+    await f.pg.query("INSERT INTO magic_links(token_hash,email,expires_at) SELECT 'old'||n,'old@example.test',now()-interval '2 days' FROM generate_series(1,70) n");
+    await f.start({ email: 'a@example.test' });
+    assert.equal((await f.pg.query('SELECT 1 FROM magic_links')).rows.length, 21);
+    await f.start({ email: 'a@example.test' });
+    assert.equal((await f.pg.query('SELECT 1 FROM magic_links')).rows.length, 2);
+  } finally { await f.pg.close(); }
+});
+
 test('start validates its input and says when email is not configured', async () => {
   const f = await setup();
   try {
@@ -202,6 +242,10 @@ test('a magic link continues a pending OAuth connection', async () => {
     assert.equal(done.headers.get('location'), path);
     const consent = await f.request(path, { headers: { cookie: f.session(done) } });
     assert.equal(consent.status, 200);
-    assert.match(await consent.text(), /new@example\.test/);
+    const html = await consent.text();
+    assert.match(html, /new@example\.test/);
+    // Switching accounts offers both ways in, and the page does not bounce a signed-in person back here.
+    const link = new URL(/href="([^"]+)">Switch account/.exec(html)![1].replaceAll('&amp;', '&'), origin);
+    assert.deepEqual([link.pathname, link.searchParams.get('next'), link.searchParams.get('switch')], ['/signin', path, '1']);
   } finally { await f.pg.close(); }
 });

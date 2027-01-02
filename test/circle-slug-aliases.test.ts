@@ -94,6 +94,8 @@ test('webhooks, projections and saved multi-circle queries survive a rename', as
     assert.deepEqual((await f.call(token, 'query', { circles: ['fresh', 'target'], sql: joined })).rows, [{ name: 'Ada' }]);
     assert.deepEqual((await f.call(token, 'query', { circles, sql: saved.replace('old_name.contacts.name', 'name') })).rows,
       [{ old_name: 'Ada', label: 'old_name.contacts' }]);
+    const batch = await f.call(token, 'query', { circles, queries: [{ name: 'a', sql: joined }, { name: 'b', sql: 'SELECT name FROM fresh.contacts WHERE id=$1', params: [1] }] });
+    assert.deepEqual(batch.results.map((r: { rows: unknown[] }) => r.rows), [[{ name: 'Ada' }], [{ name: 'Ada' }]]);
     assert.equal(target.slug, 'target-circle');
   } finally { await f.pg.close(); }
 });

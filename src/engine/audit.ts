@@ -43,6 +43,12 @@ type CommitMetadata = {
   attribution?: string;
 };
 
+const AUTHOR_LABEL_MAX = 160;
+function authorLabel(label: string, attribution = '') {
+  const caller = attribution.slice(0, Math.max(0, AUTHOR_LABEL_MAX - label.length - 3)).trim();
+  return caller ? label + ' (' + caller + ')' : label;
+}
+
 export async function insertCommit(q: Query, circleId: string, p: Principal, meta: CommitMetadata) {
   assertNoSecrets(p.agent?.label, meta.attribution);
   const id = crypto.randomUUID();
@@ -59,7 +65,7 @@ export async function insertCommit(q: Query, circleId: string, p: Principal, met
       circleId,
       p.user.id,
       p.user.email,
-      p.agent ? p.agent.label + (meta.attribution ? ' (' + meta.attribution + ')' : '') : null,
+      p.agent ? authorLabel(p.agent.label, meta.attribution) : null,
       p.agent?.id ?? null,
       meta.message,
       meta.sqlText,

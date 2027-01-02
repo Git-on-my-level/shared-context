@@ -37,13 +37,16 @@ test('public docs, MCP initialize and MCP and REST discover publish the same cur
   assert.match(indexText, /guidance_changelog.*structuredContent.*format "json"/);
   assert.ok(Buffer.byteLength(JSON.stringify(discover)) <= 32 * 1024);
 
-  const docs = await Promise.all(['/agents.md', '/llms.txt'].map(async (path) => {
+  const docs = await Promise.all(['/agents.md', '/agents-reference.md', '/llms.txt'].map(async (path) => {
     const response = await f.request(path);
     assert.equal(response.status, 200, path);
     return response.text();
   }));
   assert.equal(changelogEntries(init.result.instructions), titles);
-  for (const doc of docs) assert.equal(changelogEntries(doc), changelog.join('\n'));
+  // The guide is re-read every session, so it lists titles only.
+  const [core, ...full] = docs;
+  assert.equal(changelogEntries(core), titles);
+  for (const doc of full) assert.equal(changelogEntries(doc), changelog.join('\n'));
   for (const text of [...docs, init.result.instructions as string]) {
     assert.deepEqual(text.match(/^guidance_version: .+$/gm), ['guidance_version: ' + guidanceVersion]);
     assert.ok(text.split('\n').includes(absoluteReminder));

@@ -7,6 +7,9 @@ export function signinReturn(search = location.search) {
   return next.startsWith('/oauth/authorize?') ? next : '/';
 }
 
+// "Switch account" on the consent page: show the sign-in page even though someone is signed in.
+export const switchingAccount = (search = location.search) => new URLSearchParams(search).get('switch') === '1';
+
 export function emailSignin({ returnTo = '/', onSent, autofocus = false } = {}) {
   const root = h('div', { class: 'email-signin' });
   const draw = () => {
@@ -39,6 +42,7 @@ export function emailSignin({ returnTo = '/', onSent, autofocus = false } = {}) 
         });
         if (!r.ok) {
           return show(r.status === 503 ? 'Email sign-in isn’t available right now. Continue with Google instead.'
+            : r.status === 429 ? 'Too many links requested. Try again in 15 minutes.'
             : r.status === 400 ? 'Check the email address and try again.' : 'Could not send the link. Try again in a moment.');
         }
         onSent?.();

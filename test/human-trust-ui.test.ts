@@ -9,7 +9,8 @@ import { viewCircle } from '../public/app/circles.js';
 import { viewMembers } from '../public/app/members.js';
 import { linkedCircle } from '../public/app/nav.js';
 import { pulseList } from '../public/app/radar.js';
-import { emailSignin, signinReturn } from '../public/app/signin.js';
+import { boot } from '../public/app/router.js';
+import { emailSignin, signinReturn, switchingAccount } from '../public/app/signin.js';
 import { nextRender as seq, state } from '../public/app/state.js';
 import { getPlan, rateLimits, type PlanId } from '../src/plans.ts';
 
@@ -39,7 +40,7 @@ uiTest('email sign-in posts the address and return path, then says to check the 
   await submit();
   assert.deepEqual([calls.length, alert().text()], [0, 'Enter your email address.']);
   field.value = ' a@example.test ';
-  for (const [code, text] of [[503, /isn’t available right now/], [400, /Check the email address/], [500, /Could not send the link/]] as const) {
+  for (const [code, text] of [[503, /isn’t available right now/], [400, /Check the email address/], [429, /Too many links requested/], [500, /Could not send the link/]] as const) {
     status = code;
     await submit();
     assert.match(alert().text(), text);
@@ -54,6 +55,22 @@ uiTest('email sign-in posts the address and return path, then says to check the 
 
   assert.equal(signinReturn('?next=' + encodeURIComponent('/oauth/authorize?a=1')), '/oauth/authorize?a=1');
   for (const next of ['', '?next=https://evil.test', '?next=//evil.test', '?next=/api/me']) assert.equal(signinReturn(next), '/');
+  assert.deepEqual([switchingAccount('?next=%2Foauth%2Fauthorize%3Fswitch%3D1'), switchingAccount('?next=%2F&switch=1')], [false, true]);
+});
+
+uiTest('switching accounts shows the sign-in page to someone already signed in', async () => {
+  const visited: string[] = [];
+  const next = '/oauth/authorize?a=1';
+  const location = Object.assign(dom.location, { pathname: '/signin', search: '', replace: (to: string) => visited.push(to) });
+  dom.cleanup.push(() => { location.search = ''; });
+  dom.fetch = async (url) => ({ ok: true, status: 200, json: async () => url === '/api/me' ? { user: { email: 'me@example.test' }, circles: [] } : { workspaces: [ws] } });
+  location.search = '?next=' + encodeURIComponent(next);
+  await boot();
+  assert.deepEqual(visited, [next]);
+  location.search += '&switch=1';
+  await boot();
+  assert.deepEqual(visited, [next]);
+  assert.equal(dom.body.querySelector('#signin')!.hidden, false);
 });
 
 const commit = {

@@ -25,7 +25,7 @@ export async function renameCircle(db: Store, p: Principal, id: string, patch: {
   if (name === c.name && slug === c.slug) return;
   if (slug !== c.slug) {
     await checkSlug(db, slug, c.workspace_id, id);
-    await db.query('DELETE FROM circle_slug_aliases WHERE workspace_id=$1 AND alias=$2', [c.workspace_id, slug]);
+    await db.query('DELETE FROM circle_slug_aliases WHERE workspace_id=$1 AND alias=$2 AND circle_id=$3', [c.workspace_id, slug, id]);
   }
   await db.query('UPDATE circles SET name=$1,slug=$2 WHERE id=$3', [name, slug, id]);
   if (slug !== c.slug) {

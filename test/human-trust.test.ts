@@ -45,6 +45,9 @@ test('people revert a commit from the browser with their own permissions', async
     const done = await f.owner(path(added), 'POST', {});
     assert.equal(done.ok, true);
     assert.deepEqual(await f.rows('SELECT id FROM notes'), []);
+    // The radar counts a person's revert as a write: one create, one insert, one revert.
+    const { rows: [activity] } = await f.pg.query<{ writes: number }>("SELECT sum(writes)::int AS writes FROM table_activity_daily WHERE table_name='notes'");
+    assert.equal(activity.writes, 3);
     assert.equal(f.deliveries.length, 1);
     const { commit } = await f.owner('/circles/general/history/' + done.commit_id);
     assert.equal(commit.reverts_commit_id, added);

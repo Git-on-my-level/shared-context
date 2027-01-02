@@ -84,7 +84,7 @@ export function consentPage(c: Context, { client, email, redirectUri, scopes, sp
   const write = scopes.includes('write');
   // Sign-in rejects a longer return path (startGoogle in auth.ts).
   const account = html`<p class="page-account"><span>Signed in as <strong>${email}</strong></span>${next.length <= 4600
-    ? html`<a href="/auth/google?next=${encodeURIComponent(next)}">Switch account</a>` : ''}</p>`;
+    ? html`<a href="/signin?next=${encodeURIComponent(next)}&amp;switch=1">Switch account</a>` : ''}</p>`;
   if (!spaces.length)
     return render(c, {
       title: 'No workspace',

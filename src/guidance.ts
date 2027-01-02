@@ -1,6 +1,18 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2027-01-02.4',
+    date: '2027-01-02',
+    title: 'Circle renames and email sign-in',
+    summary: 'Circle owners and workspace admins can change a circle’s name or slug with admin rename_circle (circle, name, new_slug) and an admin token, or in the browser. Old slugs stay as permanent aliases in every tool, REST path and multi-circle query, and discover lists aliases. Humans can revert a commit from the browser, shown in history without an agent label, and can sign in with an emailed link instead of Google.',
+  },
+  {
+    version: '2027-01-02.3',
+    date: '2027-01-02',
+    title: 'Snapshot query batches and shorter guide',
+    summary: '/agents.md is now a short core guide, with recipes, limits and REST routes in /agents-reference.md. query accepts queries (1–10 SELECTs) in place of sql and runs them on one snapshot with one head, also at POST /api/circles/:slug/queries. search matches every word or a quoted phrase, and include_row: false returns pk and snippet only. History keeps 80 characters of agent_label. Python scripts can use /sc.py. ctx commit takes --no-head-check, and ctx discover shows review_due.',
+  },
+  {
     version: '2027-01-02.2',
     date: '2027-01-02',
     title: 'In-place file versions',
@@ -47,18 +59,6 @@ const entries = [
     date: '2026-12-31',
     title: 'Workspace OAuth consent',
     summary: 'OAuth defaults to a whole workspace, including future circles the user can access. Choose a single circle to narrow the grant.',
-  },
-  {
-    version: '2026-12-31.3',
-    date: '2026-12-31',
-    title: 'Workspace rate limits and Free storage recovery',
-    summary: 'On 429 rate_limited, wait retry_after_seconds before retrying. On 413 storage_limit_exceeded, reclaim storage or upgrade. Reads, exports, DELETE-only commits, file deletion and history recovery remain available.',
-  },
-  {
-    version: '2026-12-31.2',
-    date: '2026-12-31',
-    title: 'Compact MCP tool schemas',
-    summary: 'Tool inputs and validation are unchanged. The shorter tools/list uses date-time format for admin expires_at. See /agents.md for examples and limits.',
   },
 ] as const;
 

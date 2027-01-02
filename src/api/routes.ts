@@ -7,7 +7,7 @@ import { scheduleUsage } from '../usage.ts';
 import { withViewRepair } from '../schema-refactor.ts';
 import { CommitPreview } from '../engine.ts';
 import * as z from 'zod';
-import { slug, type Store, type Principal, type Workspace } from '../model.ts';
+import { slug, type Store, type Principal, type TransactionOptions, type Workspace } from '../model.ts';
 
 type Operation = (c: Ctx, db: Store, p: Principal, outbox: CommitEvent[]) => Promise<unknown>;
 export function route(fn: Operation, status: 200 | 201 = 200, readOnly = false, allowBearer = false) {
@@ -43,7 +43,9 @@ export async function uploadInput(c: Ctx) {
 
 // Circle routes that agents may also call with their bearer token (curl pollers, webhook setup).
 // Token requests run through the same hub, and therefore the same checks, as the MCP tools.
-export function viaToken(run: (hub: Hub, c: Ctx, db: Store) => Promise<unknown>, { createPipe = false, upload = false, readOnly = false } = {}) {
+export function viaToken(run: (hub: Hub, c: Ctx, db: Store) => Promise<unknown>, { createPipe = false, upload = false, readOnly = false }: {
+  createPipe?: boolean; upload?: boolean; readOnly?: TransactionOptions;
+} = {}) {
   return async (c: Ctx) => {
     const outbox: CommitEvent[] = [];
     let principal: Principal | undefined;

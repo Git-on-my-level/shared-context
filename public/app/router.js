@@ -11,12 +11,13 @@ import { viewMembers } from './members.js';
 import { viewUsage } from './billing.js';
 import { viewAgents } from './agents.js';
 import { renderInvite } from './invite.js';
-import { setupSignin, signinReturn } from './signin.js';
+import { setupSignin, signinReturn, switchingAccount } from './signin.js';
 
 export async function boot() {
   const invite = location.pathname.match(/^\/invite\/([^/]+)\/?$/);
   if (invite) return renderInvite(decodeURIComponent(invite[1]));
   setupSignin();
+  if (location.pathname === '/signin' && switchingAccount()) return showSignin();
   try {
     const me = await api('me', 'GET', undefined, { quiet401: true });
     state.user = me.user;

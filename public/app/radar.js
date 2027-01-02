@@ -281,7 +281,10 @@ export function pulseList(pulse, showCircle = true, open = null) {
   return list;
 }
 function pulseCard({ pulse, circles }) {
-  const open = (p) => commitModal(circles.find((c) => c.slug === p.circle_slug), p.id);
+  const open = (p) => {
+    const c = circles.find((c) => c.slug === p.circle_slug);
+    if (c) commitModal(c, p.id);
+  };
   return h('section', { class: 'card flush' }, cardHead('Recent commits', { pad: true }), pulseList(pulse, true, open));
 }
 function proposalCard({ proposals, next_offset }, seq) {

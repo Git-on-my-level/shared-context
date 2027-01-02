@@ -7,7 +7,7 @@ import { activeInvite } from './invites.ts';
 import { lockMembership } from './offboard.ts';
 import { primaryWorkspace, workspaces } from './workspaces.ts';
 import * as z from 'zod';
-import { base64, bytes, digest, hash, hmac, hmacKey, random, unbase64 } from './crypto.ts';
+import { base64, bytes, digest, hash, hex, hmac, hmacKey, random, unbase64 } from './crypto.ts';
 import { isJsonContentType } from './http.ts';
 import { consentPage, continuePage, signInPage } from './pages.ts';
 import { openSecret, sealSecret } from './webhooks.ts';
@@ -332,6 +332,20 @@ async function refreshAccess(db: Store, req: z.infer<typeof refreshRequest>) {
 const returnPath = (path: string) => path === '/' || /^\/invite\/[\w-]{43}$/.test(path) ||
   (path.startsWith('/oauth/authorize?') && path.length <= 4600 && !/[\x00-\x1f\x7f]/.test(path));
 const MAGIC_LIMIT = 5;
+const MAGIC_IP_LIMIT = 20;
+// Cloudflare sets this header and callers cannot override it. One IPv6 customer holds at least a /64,
+// so count that as one network. Without Cloudflare in front there is no address to trust or limit.
+export function clientNetwork(ip: string | undefined) {
+  if (!ip?.includes(':')) return ip;
+  const [head, tail] = ip.toLowerCase().split('::');
+  const groups = head ? head.split(':') : [];
+  if (tail !== undefined) {
+    const rest = tail ? tail.split(':') : [];
+    while (groups.length + rest.length < 8) groups.push('0');
+    groups.push(...rest);
+  }
+  return groups.slice(0, 4).map(group => group.replace(/^0+(?=.)/, '')).join(':') + '::/64';
+}
 const magicToken = z.string().regex(/^[\w-]{43}$/);
 const deadLink = 'This sign-in link has expired or was already used';
 
@@ -352,16 +366,32 @@ function magicLinks(app: Hono<Bindings>) {
     const tokenHash = await hash(token);
     // An invite path carries a credential, and invites are otherwise stored only as a hash.
     const redirect = return_to === '/' ? null : await sealSecret(c.env.SESSION_SECRET, tokenHash, return_to);
+    const network = clientNetwork(c.req.header('cf-connecting-ip'));
+    const ipHash = network ? hex(await hmac(bytes(c.env.SESSION_SECRET), 'magic-ip:' + network)) : null;
+    const window = future(-SIGN_IN_MINUTES * 60);
     const issued = await c.var.db.transaction(async ({ query }) => {
+      // Always the network first, then the address, so concurrent starts cannot deadlock.
+      if (ipHash) {
+        await query('SELECT pg_advisory_xact_lock(hashtext($1))', ['magic-ip:' + ipHash]);
+        const [{ sent }] = await query<{ sent: number }>(
+          'SELECT count(*)::int AS sent FROM magic_links WHERE ip_hash=$1 AND created_at>$2', [ipHash, window]);
+        if (sent >= MAGIC_IP_LIMIT) return 'ip_limited';
+      }
       await query('SELECT pg_advisory_xact_lock(hashtext($1))', ['magic:' + email]);
-      await query('DELETE FROM magic_links WHERE expires_at<$1', [future(-86400)]);
+      // An array keeps this a lookup of 50 rows. With IN, Postgres joins against a scan of the whole table.
+      await query(`DELETE FROM magic_links WHERE ctid = ANY(ARRAY(
+        SELECT ctid FROM magic_links WHERE expires_at<$1 ORDER BY expires_at LIMIT 50 FOR UPDATE SKIP LOCKED))`, [future(-86400)]);
       const [{ recent }] = await query<{ recent: number }>(
-        'SELECT count(*)::int AS recent FROM magic_links WHERE email=$1 AND created_at>$2', [email, future(-SIGN_IN_MINUTES * 60)]);
+        'SELECT count(*)::int AS recent FROM magic_links WHERE email=$1 AND created_at>$2', [email, window]);
       if (recent >= MAGIC_LIMIT) return false;
-      await query('INSERT INTO magic_links(token_hash,email,redirect_to,expires_at) VALUES($1,$2,$3,$4)',
-        [tokenHash, email, redirect, future(SIGN_IN_MINUTES * 60)]);
+      await query('INSERT INTO magic_links(token_hash,email,redirect_to,expires_at,ip_hash) VALUES($1,$2,$3,$4,$5)',
+        [tokenHash, email, redirect, future(SIGN_IN_MINUTES * 60), ipHash]);
       return true;
     });
+    if (issued === 'ip_limited') {
+      c.header('Retry-After', String(SIGN_IN_MINUTES * 60));
+      return c.json({ error: 'Too many sign-in links requested. Try again in 15 minutes.', code: 'rate_limited', retry_after_seconds: SIGN_IN_MINUTES * 60 }, 429);
+    }
     if (issued) await sendSignInEmail(c.env, { to: email, url: c.env.APP_ORIGIN + '/auth/magic/verify?token=' + token });
     // The same answer whether or not the address has an account, hit its limit or bounced.
     return c.json({ ok: true, message: 'Check your email for a sign-in link.' });

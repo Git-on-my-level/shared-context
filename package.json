@@ -19,6 +19,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run --no-isolate --maxWorkers=4 --testTimeout=60000",
     "test:node": "SHARED_CONTEXT_NODE_TEST=1 node --experimental-strip-types --test --test-isolation=none test/*.test.ts test/*.test.mjs",
+    "test:py": "python3 test/test_sc_py.py",
     "e2e:local": "node --experimental-strip-types --disable-warning=ExperimentalWarning dev/e2e.ts",
     "build:cli": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/build-cli.mjs",
     "sync:sc-mcp": "npm run build:cli",

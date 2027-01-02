@@ -14,6 +14,7 @@ import {
   WEBHOOK_CAP,
 } from '../webhooks.ts';
 import { lockMembership } from '../offboard.ts';
+import { touchTables } from '../usage.ts';
 import { redact, write } from '../engine.ts';
 import * as z from 'zod';
 import {
@@ -82,6 +83,7 @@ export function activityRoutes(app: Hono<Bindings>) {
       { circle_id: member.id, commit_id: found(done.commit_id), token_id: null, user_id: p.user.id },
     ], !!c.var.eventTransport);
     c.var.usage.commits = 1;
+    if (done.commit_id !== null) touchTables(c.var.usage, member.id, done.tables_touched, 'writes');
     return { ok: true, ...done };
   }));
   const pollRoute = (parse: (c: Ctx) => Promise<z.infer<typeof changesInput>>) => async (c: Ctx) => {
