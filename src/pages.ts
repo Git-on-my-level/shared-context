@@ -84,7 +84,7 @@ export function consentPage(c: Context, { client, email, redirectUri, scopes, sp
   const write = scopes.includes('write');
   // Sign-in rejects a longer return path (startGoogle in auth.ts).
   const account = html`<p class="page-account"><span>Signed in as <strong>${email}</strong></span>${next.length <= 4600
-    ? html`<a href="/auth/google?next=${encodeURIComponent(next)}">Switch account</a>` : ''}</p>`;
+    ? html`<a href="/signin?next=${encodeURIComponent(next)}&amp;switch=1">Switch account</a>` : ''}</p>`;
   if (!spaces.length)
     return render(c, {
       title: 'No workspace',
@@ -119,6 +119,22 @@ ${account}`,
   });
 }
 
+/** The button behind an emailed sign-in link. Only submitting it uses the link. */
+export function signInPage(c: Context, email: string, token: string) {
+  return render(c, {
+    title: 'Sign in',
+    form: true,
+    body: html`<div class="page-hero">
+<h1>Sign in to Shared Context?</h1>
+<p class="lede">You’ll be signed in as <strong>${email}</strong></p></div>
+<form method="post" action="/auth/magic/verify">
+<input type="hidden" name="token" value="${token}">
+<button class="lg">Sign in</button>
+</form>
+<p class="hint small">If you didn’t ask for this link, close this page.</p>`,
+  });
+}
+
 /** public/oauth-continue.js follows #callback; the button covers a blocked script. */
 export function continuePage(c: Context, client: string, to: URL) {
   return render(c, {
@@ -134,7 +150,7 @@ export function continuePage(c: Context, client: string, to: URL) {
 /** A person navigating to a sign-in or OAuth page. API clients, and the token and registration endpoints, keep JSON. */
 export function isPageVisit(c: Context) {
   const { method, path } = c.req;
-  if (!/^\/(auth|oauth)(\/|$)/.test(path) || !(method === 'GET' || (method === 'POST' && path === '/oauth/authorize')))
+  if (!/^\/(auth|oauth)(\/|$)/.test(path) || !(method === 'GET' || (method === 'POST' && ['/oauth/authorize', '/auth/magic/verify'].includes(path))))
     return false;
   const mode = c.req.header('sec-fetch-mode');
   return mode ? mode === 'navigate' : /\btext\/html\b/i.test(c.req.header('accept') ?? '');
@@ -147,10 +163,12 @@ function explain(c: Context, status: number): Failure {
   const { path } = c.req;
   const reason = c.error instanceof Problem ? c.error.message : '';
   const consent = path === '/oauth/authorize';
+  const magic = path === '/auth/magic/verify';
   const signIn = path === '/auth/google' || path === '/auth/google/callback';
   const { pathname, search } = new URL(c.req.url);
   const retry = consent ? { label: 'Try again', href: pathname + search }
-    : signIn ? { label: 'Sign in again', href: '/auth/google' } : undefined;
+    : signIn ? { label: 'Sign in again', href: '/auth/google' }
+    : magic ? { label: 'Get a new link', href: '/signin' } : undefined;
   if (status === 404 && signIn)
     return { title: 'Invite not found', text: 'Check that you copied the whole link, or ask for a new one.' };
   if (status === 404) return { title: 'Page not found', text: 'Check the link, or start again from Shared Context.' };
@@ -165,6 +183,10 @@ function explain(c: Context, status: number): Failure {
     if (reason === 'Unregistered redirect')
       return { title: 'Connection blocked', text: 'The return address doesn’t match the one this app registered. Nothing was shared.' };
     return { title: 'This connection link won’t work', text: 'It’s incomplete or out of date. Go back to your app and connect again.' };
+  }
+  if (magic) {
+    if (status === 403) return { title: 'We couldn’t confirm that', text: 'Open the link from your email again, or ask for a new one.', action: retry };
+    return { title: 'This sign-in link won’t work', text: 'Links work once and expire after 15 minutes.', action: retry };
   }
   if (path === '/auth/google/callback') {
     if (c.req.query('error') === 'access_denied')

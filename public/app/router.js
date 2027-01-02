@@ -4,17 +4,20 @@ import { $, avatar, btn, emptyState, errorState, fail, h, showOnly, toast, view 
 import { dialog, showSignin } from './modal.js';
 import { api, fetchWsCircles, loadWorkspaces } from './api.js';
 import { findWorkspace, href, linkedWorkspace, parseHash, route, setRoute } from './nav.js';
-import { closeMenu, newWorkspace, renderChrome, renderSideCircles, setWorkspace } from './chrome.js';
+import { closeMenu, loadPendingProposals, newWorkspace, renderChrome, renderSideCircles, setWorkspace } from './chrome.js';
 import { viewOverview } from './radar.js';
 import { viewCircle, viewCircles } from './circles.js';
 import { viewMembers } from './members.js';
 import { viewUsage } from './billing.js';
 import { viewAgents } from './agents.js';
 import { renderInvite } from './invite.js';
+import { setupSignin, signinReturn, switchingAccount } from './signin.js';
 
 export async function boot() {
   const invite = location.pathname.match(/^\/invite\/([^/]+)\/?$/);
   if (invite) return renderInvite(decodeURIComponent(invite[1]));
+  setupSignin();
+  if (location.pathname === '/signin' && switchingAccount()) return showSignin();
   try {
     const me = await api('me', 'GET', undefined, { quiet401: true });
     state.user = me.user;
@@ -26,6 +29,8 @@ export async function boot() {
     fail(e);
     return;
   }
+  // Already signed in, and only here on the way to connecting an app.
+  if (location.pathname === '/signin' && signinReturn() !== '/') return location.replace(signinReturn());
   showOnly('app');
   $('#me-email').textContent = state.user.email;
   $('#me-email').title = state.user.email;
@@ -62,7 +67,7 @@ export function pickInitialWorkspace() {
   if (pick && (linked !== pick || location.pathname !== '/')) history.replaceState(null, '', '/' + href('circles'));
 }
 
-export const views = { overview: viewOverview, circles: viewCircles, circle: viewCircle, members: viewMembers, invites: viewMembers, usage: viewUsage, agents: viewAgents };
+export const views = { overview: viewOverview, circles: viewCircles, circle: viewCircle, members: viewMembers, invites: viewMembers, audit: viewMembers, usage: viewUsage, agents: viewAgents };
 export async function renderRoute() {
   if (!state.user) return;
   closeMenu(false);
@@ -85,6 +90,7 @@ export async function renderRoute() {
   renderChrome();
   const seq = nextRender();
   if (!state.ws) return renderNoWorkspace();
+  loadPendingProposals();
   const fn = views[r.view] || viewCircles;
   try {
     await fn(seq, r);

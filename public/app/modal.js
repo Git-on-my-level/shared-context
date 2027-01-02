@@ -124,19 +124,25 @@ export function selectEl(name, options, value, props = {}) {
   node.value = value;
   return node;
 }
+export function slugInput(value = '', required = false) {
+  return input('slug', { maxlength: 63, pattern: SLUG_PATTERN, placeholder: 'auto', spellcheck: 'false', class: 'mono', value, required });
+}
+export function slugField(prefix, slug, hint) {
+  slug.id = 'slug-input';
+  slug.setAttribute('aria-describedby', 'slug-hint');
+  return h('div', { class: 'field' }, h('label', { for: 'slug-input' }, 'URL'),
+    h('div', { class: 'affix' }, h('span', { class: 'affix-pre', 'aria-hidden': 'true' }, prefix), slug),
+    h('small', { class: 'hint', id: 'slug-hint' }, hint));
+}
 export function slugPair(nameLabel, namePlaceholder, slugPrefix, initialName = '') {
   const name = input('name', { required: true, maxlength: 80, placeholder: namePlaceholder, value: initialName, autofocus: true });
-  const slug = input('slug', { maxlength: 63, pattern: SLUG_PATTERN, placeholder: 'auto', spellcheck: 'false', class: 'mono' });
+  const slug = slugInput();
   let touched = false;
   name.oninput = () => {
     if (!touched) slug.value = slugify(name.value);
   };
   slug.oninput = () => (touched = slug.value !== '');
-  const slugField = h('div', { class: 'field' }, h('label', { for: 'slug-input' }, 'URL'), h('div', { class: 'affix' }, h('span', { class: 'affix-pre', 'aria-hidden': 'true' }, slugPrefix), slug));
-  slug.id = 'slug-input';
-  slug.setAttribute('aria-describedby', 'slug-hint');
-  slugField.append(h('small', { class: 'hint', id: 'slug-hint' }, 'Lowercase letters, numbers and dashes.'));
-  return { nameField: field(nameLabel, name), slugField };
+  return { nameField: field(nameLabel, name), slugField: slugField(slugPrefix, slug, 'Lowercase letters, numbers and dashes.') };
 }
 export function showSignin() {
   if (location.pathname.startsWith('/invite/')) return;

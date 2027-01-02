@@ -3531,3 +3531,144 @@ button.row-open:active:not(:disabled) {
     padding: 14px 16px 18px;
   }
 }
+
+/* ---------- email sign-in, on the sign-in and invite pages ---------- */
+.gate-or {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.gate-or::before,
+.gate-or::after {
+  content: '';
+  flex: 1;
+  border-top: 1px solid var(--line);
+}
+.gate-email,
+.email-signin {
+  width: 100%;
+}
+.email-signin form {
+  display: grid;
+  gap: 10px;
+}
+.email-signin input {
+  height: var(--control-lg);
+  font-size: 16px;
+}
+.email-sent p {
+  margin: 4px 0 10px;
+  color: var(--muted);
+}
+.email-sent strong:focus {
+  outline: none;
+}
+.email-address {
+  color: var(--ink);
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- commit and file dialogs ---------- */
+.pulse-row,
+.tree-row.child:has(.files-open) {
+  position: relative;
+}
+button.pulse-open,
+button.files-open {
+  display: inline-flex;
+  justify-content: flex-start;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  white-space: normal;
+}
+/* The whole row is the hit area, as on table rows. */
+.pulse-open::after,
+.files-open::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+button.pulse-open:hover:not(:disabled),
+button.files-open:hover:not(:disabled) {
+  background: none;
+}
+button.pulse-open:active:not(:disabled),
+button.files-open:active:not(:disabled) {
+  filter: none;
+}
+.pulse-open:focus-visible,
+.files-open:focus-visible {
+  outline: none;
+}
+.pulse-open:focus-visible::after,
+.files-open:focus-visible::after {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+.pulse-row:has(.pulse-open:hover),
+.tree-row.child:has(.files-open:hover) {
+  background: var(--hover);
+}
+.commit-view {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.commit-view > * {
+  min-width: 0;
+  margin: 0;
+}
+.commit-message {
+  font-weight: 560;
+  overflow-wrap: anywhere;
+}
+.commit-changes,
+.commit-schema {
+  display: grid;
+  gap: 14px;
+  padding: 0;
+  list-style: none;
+}
+.commit-schema {
+  gap: 4px;
+}
+.commit-change {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.load-more {
+  display: flex;
+  justify-content: center;
+  margin-top: 14px;
+}
+
+.nav-count {
+  margin-left: auto;
+}
+.connect-guide {
+  display: grid;
+  gap: 8px;
+  margin-block-start: 0;
+  list-style: none;
+}
+.connect-guide li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+.connect-guide span {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}

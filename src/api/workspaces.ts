@@ -6,7 +6,7 @@ import { createInvite, listInvites, preview, redeem } from '../invites.ts';
 import { sendInviteEmail } from '../email.ts';
 import { lockMembership, offboard, revokePendingInvites } from '../offboard.ts';
 import { createWorkspace, updateWorkspace, workspace, workspaces } from '../workspaces.ts';
-import { isPaidPlan } from '../plans.ts';
+import { isPaidPlan, rateLimits } from '../plans.ts';
 import { billingAccount, billingSession, isBillingEnabled } from '../billing.ts';
 import { scheduleUsage, usageDaily, usageReport, usageStubs, withUsageDrain } from '../usage.ts';
 import { decideProposal, listProposals, proposalInput, propose } from '../proposals.ts';
@@ -213,7 +213,11 @@ export function workspaceRoutes(app: Hono<Bindings>, send: typeof fetch) {
       return c.json(session);
     });
   }
-  app.get(scope + '/usage', usageRoute((c, db, p, w) => usageReport(db, w, p.user, isBillingEnabled(c.env))));
+  app.get(scope + '/usage', usageRoute(async (c, db, p, w) => {
+    const report = await usageReport(db, w, p.user, isBillingEnabled(c.env));
+    const plans = report.billing.plans.map(plan => ({ ...plan, requests_per_minute: rateLimits[plan.id].rpm }));
+    return { ...report, billing: { ...report.billing, plans } };
+  }));
   app.get(scope + '/usage/daily', usageRoute((_, db, _p, w) => usageDaily(db, w)));
   // The Agents page for one workspace: the caller's tokens that reach it, either a workspace-wide
   // grant for this workspace or a circle grant that includes at least one of its circles.

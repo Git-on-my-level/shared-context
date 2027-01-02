@@ -281,7 +281,7 @@ test('logout increments the session epoch and revokes copied and legacy cookies'
   await f.api(await f.login())('/me');
 });
 
-test('OAuth authorize sends stale sessions back to Google and clears the cookie', async () => {
+test('OAuth authorize sends stale sessions back to sign in and clears the cookie', async () => {
   const f = await setup();
   const redirect_uri = 'https://client.test/back';
   const { client_id } = await json(await f.request('/oauth/register', {
@@ -300,6 +300,7 @@ test('OAuth authorize sends stale sessions back to Google and clears the cookie'
   assert.equal(missing.status, 302);
   assert.equal(signedOut.status, 302);
   assert.equal(signedOut.headers.get('location'), missing.headers.get('location'));
+  assert.equal(new URL(signedOut.headers.get('location')!, origin).pathname, '/signin');
   assert.equal(new URL(signedOut.headers.get('location')!, origin).searchParams.get('next'), path);
   assert.match(signedOut.headers.get('set-cookie')!, /^__Host-sc=;.*Max-Age=0.*Path=\/.*Secure/i);
   const tampered = await f.request(path, { headers: { cookie: '__Host-sc=invalid.signature' } });

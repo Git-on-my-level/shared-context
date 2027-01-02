@@ -185,6 +185,8 @@ CREATE TEMP VIEW legacy_history AS SELECT * FROM c_111111111111._commits;
 INSERT INTO files(circle_id,s3_key,filename,mime_type,size_bytes,status,uploaded_by)
   SELECT id,'smoke/v1','a.txt','text/plain',1,'ready','agent:smoke' FROM circles WHERE slug='one';
 \ir ../migrations/034_file_versions.sql
+\ir ../migrations/035_magic_links.sql
+\ir ../migrations/036_circle_slug_aliases.sql
 DO $$
 BEGIN
   IF (SELECT count(*) FROM legacy_history)<>1 OR

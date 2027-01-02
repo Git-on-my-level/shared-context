@@ -2132,6 +2132,7 @@ var toolManifest = {
       list_tokens: read,
       set_workspace_guidance: { ...write, lockToken: true },
       rename_workspace: { ...write, lockToken: true },
+      rename_circle: { ...write, lockToken: true },
       mint_setup_code: { ...write, lockToken: true },
       revoke_token: { ...destroy, lockToken: true },
       set_circle_ddl: { ...write, lockToken: true },

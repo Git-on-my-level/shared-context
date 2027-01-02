@@ -7,12 +7,14 @@ import { activeInvite } from './invites.ts';
 import { lockMembership } from './offboard.ts';
 import { primaryWorkspace, workspaces } from './workspaces.ts';
 import * as z from 'zod';
-import { base64, bytes, digest, hash, hmac, hmacKey, random, unbase64 } from './crypto.ts';
+import { base64, bytes, digest, hash, hex, hmac, hmacKey, random, unbase64 } from './crypto.ts';
 import { isJsonContentType } from './http.ts';
-import { consentPage, continuePage } from './pages.ts';
+import { consentPage, continuePage, signInPage } from './pages.ts';
+import { openSecret, sealSecret } from './webhooks.ts';
 import {
   check,
   cleanText,
+  email as emailAddress,
   found,
   id,
   Problem,
@@ -30,7 +32,7 @@ import {
   tokenLabel,
 } from './model.ts';
 import type { Storage, StorageConfig } from './s3.ts';
-import type { EmailEnv } from './email.ts';
+import { emailConfigured, sendSignInEmail, SIGN_IN_MINUTES, type EmailEnv } from './email.ts';
 
 export interface Env extends StorageConfig, EmailEnv {
   BILLING_ENABLED?: string;
@@ -326,12 +328,119 @@ async function refreshAccess(db: Store, req: z.infer<typeof refreshRequest>) {
   return { access_token: access, refresh_token: refresh.secret, token_type: 'Bearer', expires_in: 3600, scope: token.scopes.join(' ') };
 }
 
+// The only places a sign-in may return to. Anything else could send a signed-in visitor off site.
+const returnPath = (path: string) => path === '/' || /^\/invite\/[\w-]{43}$/.test(path) ||
+  (path.startsWith('/oauth/authorize?') && path.length <= 4600 && !/[\x00-\x1f\x7f]/.test(path));
+const MAGIC_LIMIT = 5;
+const MAGIC_IP_LIMIT = 20;
+// Cloudflare sets this header and callers cannot override it. One IPv6 customer holds at least a /64,
+// so count that as one network. Without Cloudflare in front there is no address to trust or limit.
+export function clientNetwork(ip: string | undefined) {
+  if (!ip?.includes(':')) return ip;
+  const [head, tail] = ip.toLowerCase().split('::');
+  const groups = head ? head.split(':') : [];
+  if (tail !== undefined) {
+    const rest = tail ? tail.split(':') : [];
+    while (groups.length + rest.length < 8) groups.push('0');
+    groups.push(...rest);
+  }
+  return groups.slice(0, 4).map(group => group.replace(/^0+(?=.)/, '')).join(':') + '::/64';
+}
+const magicToken = z.string().regex(/^[\w-]{43}$/);
+const deadLink = 'This sign-in link has expired or was already used';
+
+async function startSession(c: Ctx, user: { id: string; session_epoch: number }) {
+  const maxAge = 7 * 86400;
+  setCookie(c, cookie, await seal(c.env, cookie, user.id, maxAge, user.session_epoch), { ...options, maxAge });
+}
+
+function magicLinks(app: Hono<Bindings>) {
+  app.post('/auth/magic/start', async c => {
+    check(isJsonContentType(c.req.header('content-type')), 415, 'JSON required');
+    const { email, return_to } = z.strictObject({ email: z.string().trim().pipe(emailAddress), return_to: z.string().max(4600).default('/') })
+      .parse(await c.req.json());
+    check(returnPath(return_to), 400, 'Invalid return path');
+    if (!emailConfigured(c.env))
+      return c.json({ error: 'Email sign-in is not configured on this server', code: 'email_not_configured' }, 503);
+    const token = random();
+    const tokenHash = await hash(token);
+    // An invite path carries a credential, and invites are otherwise stored only as a hash.
+    const redirect = return_to === '/' ? null : await sealSecret(c.env.SESSION_SECRET, tokenHash, return_to);
+    const network = clientNetwork(c.req.header('cf-connecting-ip'));
+    const ipHash = network ? hex(await hmac(bytes(c.env.SESSION_SECRET), 'magic-ip:' + network)) : null;
+    const window = future(-SIGN_IN_MINUTES * 60);
+    const issued = await c.var.db.transaction(async ({ query }) => {
+      // Always the network first, then the address, so concurrent starts cannot deadlock.
+      if (ipHash) {
+        await query('SELECT pg_advisory_xact_lock(hashtext($1))', ['magic-ip:' + ipHash]);
+        const [{ sent }] = await query<{ sent: number }>(
+          'SELECT count(*)::int AS sent FROM magic_links WHERE ip_hash=$1 AND created_at>$2', [ipHash, window]);
+        if (sent >= MAGIC_IP_LIMIT) return 'ip_limited';
+      }
+      await query('SELECT pg_advisory_xact_lock(hashtext($1))', ['magic:' + email]);
+      // An array keeps this a lookup of 50 rows. With IN, Postgres joins against a scan of the whole table.
+      await query(`DELETE FROM magic_links WHERE ctid = ANY(ARRAY(
+        SELECT ctid FROM magic_links WHERE expires_at<$1 ORDER BY expires_at LIMIT 50 FOR UPDATE SKIP LOCKED))`, [future(-86400)]);
+      const [{ recent }] = await query<{ recent: number }>(
+        'SELECT count(*)::int AS recent FROM magic_links WHERE email=$1 AND created_at>$2', [email, window]);
+      if (recent >= MAGIC_LIMIT) return false;
+      await query('INSERT INTO magic_links(token_hash,email,redirect_to,expires_at,ip_hash) VALUES($1,$2,$3,$4,$5)',
+        [tokenHash, email, redirect, future(SIGN_IN_MINUTES * 60), ipHash]);
+      return true;
+    });
+    if (issued === 'ip_limited') {
+      c.header('Retry-After', String(SIGN_IN_MINUTES * 60));
+      return c.json({ error: 'Too many sign-in links requested. Try again in 15 minutes.', code: 'rate_limited', retry_after_seconds: SIGN_IN_MINUTES * 60 }, 429);
+    }
+    if (issued) await sendSignInEmail(c.env, { to: email, url: c.env.APP_ORIGIN + '/auth/magic/verify?token=' + token });
+    // The same answer whether or not the address has an account, hit its limit or bounced.
+    return c.json({ ok: true, message: 'Check your email for a sign-in link.' });
+  });
+  // Mail scanners and link previews follow every link, so opening one must never use it up.
+  app.get('/auth/magic/verify', async c => {
+    const token = magicToken.safeParse(c.req.query('token'));
+    check(token.success, 400, 'Invalid sign-in link');
+    const tokenHash = await hash(token.data);
+    const [link] = await c.var.db.transaction(({ query }) => query<{ email: string }>(
+      'SELECT email FROM magic_links WHERE token_hash=$1 AND used_at IS NULL AND expires_at>now()', [tokenHash]), true);
+    check(link, 410, deadLink);
+    // Preserve Origin on the same-site POST. The link itself never leaves this origin.
+    c.header('Referrer-Policy', 'same-origin');
+    return signInPage(c, link.email, token.data);
+  });
+  app.post('/auth/magic/verify', async c => {
+    const token = magicToken.safeParse((await c.req.parseBody()).token);
+    check(token.success, 400, 'Invalid sign-in link');
+    const tokenHash = await hash(token.data);
+    const { user, next } = await c.var.db.transaction(async db => {
+      const [link] = await db.query<{ email: string; redirect_to: string | null }>(
+        `UPDATE magic_links SET used_at=now() WHERE token_hash=$1 AND used_at IS NULL AND expires_at>now()
+         RETURNING email,redirect_to`, [tokenHash]);
+      check(link, 410, deadLink);
+      const { email } = link;
+      const opened = link.redirect_to && await openSecret(c.env.SESSION_SECRET, tokenHash, link.redirect_to, c.env.PREVIOUS_SESSION_SECRET);
+      const next = opened && returnPath(opened) ? opened : '/';
+      const user = await db.login({ email, display_name: email, avatar_url: null }, true);
+      // Someone about to accept an invite joins that workspace instead of getting a default one.
+      const invite = /^\/invite\/(.+)$/.exec(next)?.[1];
+      const invitation = invite && await activeInvite(db, invite).catch((error: unknown) => {
+        if (!(error instanceof Problem)) throw error;
+      });
+      if (!invitation || (invitation.email && invitation.email !== email)) await primaryWorkspace(db, user);
+      return { user, next };
+    });
+    await startSession(c, user);
+    return c.redirect(next, 303);
+  });
+}
+
 export function auth(app: Hono<Bindings>, send: typeof fetch) {
+  magicLinks(app);
   async function startGoogle(c: Ctx, invite?: string) {
     const state = random();
     const next = invite ? '/invite/' + encodeURIComponent(invite) : c.req.query('next') ?? '/';
     check(
-      invite || next === '/' || (next.startsWith('/oauth/authorize?') && next.length <= 4600 && !/[\x00-\x1f\x7f]/.test(next)),
+      invite || returnPath(next),
       400,
       'Invalid return path',
     );
@@ -414,8 +523,7 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
       if (!invite) await primaryWorkspace(db, account);
       return account;
     });
-    const maxAge = 7 * 86400;
-    setCookie(c, cookie, await seal(c.env, cookie, user.id, maxAge, user.session_epoch), { ...options, maxAge });
+    await startSession(c, user);
     return c.redirect(next);
   });
   app.post('/auth/logout', async (c) => {
@@ -494,7 +602,7 @@ export function auth(app: Hono<Bindings>, send: typeof fetch) {
     const signIn = () => {
       if (signed !== undefined) deleteCookie(c, cookie, options);
       const u = new URL(c.req.url);
-      return c.redirect('/auth/google?next=' + encodeURIComponent(u.pathname + u.search));
+      return c.redirect('/signin?next=' + encodeURIComponent(u.pathname + u.search));
     };
     if (get && !signed) return signIn();
     return c.var.db.transaction(async (db) => {

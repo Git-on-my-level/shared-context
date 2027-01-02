@@ -2,6 +2,7 @@
 import { STORE_JOIN, STORE_WS, WS_ROLES, enc, safeSet } from './state.js';
 import { $, btn, h, icon, showOnly, skeleton, svg, toast, wsAvatar } from './dom.js';
 import { api } from './api.js';
+import { emailSignin } from './signin.js';
 
 // An invite to one circle is about that circle; otherwise it is about the workspace.
 const inviteTarget = (preview) => (preview.circle_names.length === 1 ? preview.circle_names[0] : preview.workspace_name);
@@ -35,12 +36,13 @@ export async function renderInvite(token) {
     inviteHero(preview),
     h('ul', { class: 'invite-facts' }, h('li', null, h('span', null, 'Role'), h('strong', null, WS_ROLES[preview.workspace_role])), preview.circle_names.length > 1 ? h('li', null, h('span', null, 'Circles'), h('span', { class: 'chips' }, preview.circle_names.map((n) => h('span', { class: 'chip', title: n }, n)))) : null),
   ];
-  if (preview.email_bound) parts.push(h('p', { class: 'note center' }, icon('lock'), 'This invite works with one specific Google account.'));
+  if (preview.email_bound) parts.push(h('p', { class: 'note center' }, icon('lock'), 'This invite only works for the email address it was sent to.'));
   const actions = h('div', { class: 'invite-actions' });
   if (!me) {
     const go = h('a', { class: 'button google lg', href: '/auth/google?invite=' + enc(token) }, googleMark(), 'Continue with Google');
     go.onclick = () => rememberJoin(preview);
-    actions.append(go);
+    actions.append(go, h('p', { class: 'gate-or' }, 'or'),
+      emailSignin({ returnTo: '/invite/' + token, onSent: () => rememberJoin(preview) }));
   } else {
     const accept = h('button', { type: 'button', class: 'lg' }, 'Accept invite');
     accept.onclick = () => acceptInvite(token, preview, me, card, accept);
@@ -67,10 +69,11 @@ function rememberJoin(preview) {
   if (preview?.workspace_slug) safeSet(STORE_JOIN, JSON.stringify({ slug: preview.workspace_slug, at: Date.now() }));
 }
 
+// Signing out brings back both ways to sign in on this same invite.
 async function switchAccount(token, preview) {
   rememberJoin(preview);
   await fetch('/auth/logout', { method: 'POST' }).catch(() => null);
-  location.assign('/auth/google?invite=' + enc(token));
+  return renderInvite(token);
 }
 
 async function acceptInvite(token, preview, me, card, button) {
@@ -84,7 +87,7 @@ async function acceptInvite(token, preview, me, card, button) {
     if (joined) safeSet(STORE_WS, joined.slug);
     setTimeout(() => location.assign('/' + (joined ? '#/' + enc(joined.slug) + '/circles' : '')), 700);
   } catch (e) {
-    if (e.status === 401) return location.assign('/auth/google?invite=' + enc(token));
+    if (e.status === 401) return renderInvite(token);
     if (e.status === 403) return inviteState(card, 'mismatch', { preview, me, token });
     if (e.status === 410) return inviteState(card, 'gone', { preview, me });
     if (e.status === 404) return inviteState(card, 'unknown');
@@ -103,12 +106,12 @@ function inviteState(card, kind, { preview, me, message, retry, token } = {}) {
     used_up: ['users', 'This invite is fully used', 'It reached its limit. Ask ' + (ws ? 'an admin of ' + ws : 'the sender') + ' for another.'],
     gone: ['clock', 'This invite is no longer active', 'Ask ' + (ws ? 'an admin of ' + ws : 'the sender') + ' for a new link.'],
     unknown: ['link', 'Invite not found', 'Check that you copied the whole link, or ask for a new one.'],
-    mismatch: ['lock', 'Wrong Google account', 'This invite is for a different account than ' + (me?.user.email || 'yours') + '.'],
+    mismatch: ['lock', 'Wrong account', 'This invite is for a different email address than ' + (me?.user.email || 'yours') + '.'],
     error: ['alert', 'Could not load the invite', message || 'Try again in a moment.'],
   }[kind];
   const [ic, title, text] = copy;
   const actions = h('div', { class: 'invite-actions' });
-  if (kind === 'mismatch') actions.append(btn('Switch Google account', () => switchAccount(token, preview), 'lg'), h('a', { class: 'button secondary lg', href: '/' }, 'Go to my workspaces'));
+  if (kind === 'mismatch') actions.append(btn('Switch account', () => switchAccount(token, preview), 'lg'), h('a', { class: 'button secondary lg', href: '/' }, 'Go to my workspaces'));
   else if (kind === 'error') actions.append(btn('Try again', retry, 'lg'));
   else actions.append(h('a', { class: 'button secondary lg', href: '/' }, me ? 'Go to my workspaces' : 'Go to Shared Context'));
   const hero = h('div', { class: 'invite-hero' }, h('div', { class: 'state-mark ' + kind }, icon(ic)), ws && kind !== 'mismatch' ? h('p', { class: 'eyebrow truncate', title: ws }, ws) : null, h('h1', null, title), h('p', { class: 'lede' }, text));

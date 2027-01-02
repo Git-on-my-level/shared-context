@@ -151,7 +151,7 @@ test('new starter circles have the files table and start with agent DDL unlocked
   assert.equal(denied.allow_agent_ddl, false);
 });
 
-test('UI keeps strict CSP, drops template picker and schema toggle, and assets revalidate on every load', async () => {
+test('UI keeps strict CSP, keeps the schema toggle out of circle creation, and assets revalidate on every load', async () => {
   const f = fixture();
   const page = await f.request('/');
   assert.equal(page.headers.get('content-security-policy'), csp);
@@ -165,7 +165,6 @@ test('UI keeps strict CSP, drops template picker and schema toggle, and assets r
   const html = readFileSync('public/index.html', 'utf8');
   for (const gone of ['Agents can change the schema', 'allow-ddl', 'Start from', 'template-list', 'Conventions for agents', 'Copy without token'])
     assert.ok(!js.includes(gone), 'app.js no longer has ' + gone);
-  assert.ok(!js.includes("'circle-templates'"));
   assert.match(js, /Purpose \(optional\)/);
   assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/i);
   assert.doesNotMatch(html, /\son\w+=|<style|style=/i);

@@ -89,16 +89,37 @@
           </div>
           <div>
             <dt>Permissions and history</dt>
-            <dd>Make each person an editor or a reader. History shows who changed what, and agents can revert a mistake.</dd>
+            <dd>Make each person an editor or a reader. History shows who changed what, and you or an agent can revert a mistake.</dd>
           </div>
         </dl>
         <p class="tech">Each circle has its own Postgres schema and private S3 file storage. Agents connect over MCP.</p>
+      </section>
+
+      <section class="pricing wrap" aria-labelledby="pricing-title">
+        <h2 id="pricing-title">Pricing and limits</h2>
+        <p>Limits apply to each workspace.</p>
+        <div class="table-wrap" tabindex="0" role="region" aria-labelledby="pricing-title">
+          <table>
+            <thead>
+              <tr><td></td><th scope="col">Free</th><th scope="col">Pro</th><th scope="col">Scale</th><th scope="col">Swarm</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">Price per month</th><td>$0</td><td>$20</td><td>$50</td><td>$200</td></tr>
+              <tr><th scope="row">Storage</th><td>100 MiB</td><td>2 GiB</td><td>10 GiB</td><td>20 GiB</td></tr>
+              <tr><th scope="row">Operations per month</th><td>100,000</td><td>2,000,000</td><td>5,000,000</td><td>20,000,000</td></tr>
+              <tr><th scope="row">Requests per minute</th><td>60</td><td>300</td><td>1,200</td><td>3,000</td></tr>
+              <tr><th scope="row">Max file size</th><td>10 MiB</td><td>50 MiB</td><td>100 MiB</td><td>250 MiB</td></tr>
+              <tr><th scope="row">History kept</th><td>30 days</td><td>90 days</td><td>Unlimited</td><td>Unlimited</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="tech">Prefer your own infrastructure? <a href="https://github.com/Git-on-my-level/shared-context" rel="noreferrer">Read the source and self-host on GitHub</a>.</p>
       </section>
     </main>
 
     <footer class="foot wrap">
       <span>Shared Context</span>
-      <nav aria-label="For agents"><a href="/llms.txt">llms.txt</a><a href="/agents.md">agents.md</a></nav>
+      <nav aria-label="More"><a href="https://github.com/Git-on-my-level/shared-context" rel="noreferrer">GitHub</a><a href="/llms.txt">llms.txt</a><a href="/agents.md">agents.md</a></nav>
     </footer>
   </body>
 </html>

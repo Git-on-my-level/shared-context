@@ -5,7 +5,8 @@ import { listFiles } from '../context.ts';
 import { read, readSnapshot, RETURNING_ROWS, truncationHint } from '../engine.ts';
 import { browse } from '../browse.ts';
 import * as z from 'zod';
-import { commit, search, circleKey, check, fileAction, fileList, queryBatch, singleQuery } from '../model.ts';
+import { ttl } from '../s3.ts';
+import { commit, search, circleKey, check, fileAction, fileList, found, id, queryBatch, singleQuery, type FileRow } from '../model.ts';
 import { route, uploadInput, viaToken, either } from './routes.ts';
 import { memberCircle, readableCircle } from './access.ts';
 import { sqlError } from '../sql-errors.ts';
@@ -28,6 +29,16 @@ export function dataRoutes(app: Hono<Bindings>) {
       return listFiles(db, c.var.s3, await readableCircle(c, db, p), input);
     }),
   ));
+  // People open files their agents stored. Agents use the files tool's get_download_url.
+  app.get('/api/circles/:slug/files/:fileId/download', route(async (c, db, p) => {
+    const circle = await readableCircle(c, db, p);
+    const [row] = await db.query<Pick<FileRow, 's3_key' | 'filename' | 'mime_type' | 'size_bytes' | 'status'>>(
+      "SELECT s3_key,filename,mime_type,size_bytes::int,status FROM files WHERE id=$1 AND circle_id=$2 AND status<>'deleted'",
+      [id.parse(c.req.param('fileId')), circle.id]);
+    const { s3_key, status, ...file } = found(row);
+    check(status === 'ready', 409, 'File is not ready');
+    return { file_id: c.req.param('fileId'), ...file, download_url: await c.var.s3.get(s3_key), expires_in: ttl };
+  }, 200, true));
   app.post('/api/circles/:slug/files', viaToken(async (hub, c) => {
     const input = fileAction.parse(await uploadInput(c));
     check(input.action === 'request_upload' || input.action === 'finalize_upload' || input.action === 'get_download_url', 400,

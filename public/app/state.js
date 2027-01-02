@@ -24,6 +24,9 @@ export const state = {
   ws: null,
   wsCircles: [],
   wsCirclesFor: null,
+  pendingProposals: 0, // circle proposals waiting for an owner or admin of the current workspace
+  pendingProposalsMore: false,
+  pendingProposalsFor: null,
 };
 let renderSeq = 0;
 // Each render gets a number, so a slow reply for a page the user already left is dropped.

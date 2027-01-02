@@ -45,8 +45,8 @@ export async function primeAuth(c: Ctx, memberships: Circle[], principal: Princi
   const agent = principal.agent;
   if (!poll?.auth || (poll.auth.hit && poll.auth.data.circles.length) || !agent?.scopes.includes('read')) return;
   const circles = memberships.filter(circle => reaches(agent, circle)).map(
-    ({ id, slug, workspace_id, workspace_slug, workspace_aliases, archived_at, role }) =>
-      ({ id, slug, workspace_id, workspace_slug, workspace_aliases, archived_at, role }));
+    ({ id, slug, aliases, workspace_id, workspace_slug, workspace_aliases, archived_at, role }) =>
+      ({ id, slug, aliases, workspace_id, workspace_slug, workspace_aliases, archived_at, role }));
   await poll.stub.primeAuth({
     expectedGeneration: poll.auth.generation,
     data: { principal: { user: principal.user, agent }, circles, cached_at_ms: Date.now() },

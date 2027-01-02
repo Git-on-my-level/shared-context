@@ -15,7 +15,7 @@ const FRIENDLY = {
   'Workspace owner or admin required': 'Owners and admins only.',
   'Circle owner or workspace admin required': 'Circle owners and workspace admins only.',
   'Already exists': 'That name or URL is taken.',
-  'Invite is for a different account': 'This invite is for a different Google account.',
+  'Invite is for a different account': 'This invite is for a different email address.',
 };
 export async function api(path, method = 'GET', data, { quiet401 = false } = {}) {
   let r;

@@ -164,6 +164,14 @@ export function quickStartCard() {
   );
 }
 
+// Two kinds of agent connect in two different ways. Say which is which before anything else.
+function connectGuide() {
+  const line = (who, ...how) => h('li', null, h('strong', null, who), h('span', null, how));
+  return h('ul', { class: 'card connect-guide', 'aria-label': 'How to connect' },
+    line('Claude.ai or ChatGPT', 'In Settings → Connectors, add ', h('code', null, location.origin + '/mcp'), ' and sign in.'),
+    line('Claude Code, Codex, Cursor or a terminal', 'Copy the setup prompt below and paste it into your agent.'));
+}
+
 export async function viewAgents(seq) {
   const head = page('Agents', { subtitle: 'AI tools that read and write in ' + state.ws.name });
   const newBtn = h('button', { type: 'button', class: 'secondary sm', onclick: () => mintToken() }, icon('plus'), 'New token');
@@ -174,7 +182,7 @@ export async function viewAgents(seq) {
     cardHead('MCP endpoint', { sub: 'Use native MCP OAuth or a host-managed connector for access across sessions' }),
     copyField(location.origin + '/mcp', 'MCP endpoint URL'),
   );
-  mount(seq, head, quickStartCard(), tokensCard, endpoint);
+  mount(seq, head, connectGuide(), quickStartCard(), tokensCard, endpoint);
   const { tokens } = await api('workspaces/' + enc(state.ws.slug) + '/tokens');
   if (!current(seq)) return;
   const live = tokens.filter((t) => !t.revoked_at);

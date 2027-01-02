@@ -198,6 +198,10 @@ export function local(legacy = false) {
     sql.exec(readFileSync('migrations/033_workspace_slug_aliases.sql', 'utf8')
       .replaceAll('public.', '').replace('DEFAULT now()', 'DEFAULT (now())')
       .replace(/ AND alias ~ '[^']+'/, '').replace(/^(REVOKE|GRANT) .*;$/gm, ''));
+    for (const file of ['035_magic_links.sql', '036_circle_slug_aliases.sql'])
+      sql.exec(readFileSync('migrations/' + file, 'utf8')
+        .replaceAll('public.', '').replaceAll('DEFAULT now()', 'DEFAULT (now())')
+        .replace(/ AND alias ~ '[^']+'/, '').replace(/^(REVOKE|GRANT) .*;$/gm, ''));
     sql.exec(readFileSync('migrations/034_file_versions.sql', 'utf8')
       .replace('ADD COLUMN IF NOT EXISTS', 'ADD COLUMN').replace('DEFAULT now()', 'DEFAULT (now())')
       .replace(/^(REVOKE|GRANT) .*;$/gm, ''));
@@ -219,7 +223,7 @@ export function local(legacy = false) {
   let schema = '',
     cid = '',
     revision = '';
-  const arrays = ['workspace_aliases', 'write_circle_ids', 'allowed_circle_ids', 'scopes', 'redirect_uris', 'tables_touched', 'tables_filter'];
+  const arrays = ['aliases', 'workspace_aliases', 'write_circle_ids', 'allowed_circle_ids', 'scopes', 'redirect_uris', 'tables_touched', 'tables_filter'];
   const json = ['details', 'pk', 'before_diff', 'after_diff', 'circle_ids', 'schema_changes', 'row_match', 'response_json'];
   function reviewFlags(columns: Record<string, unknown>[]) {
     const review_columns = columns.filter(c => ['review_by', 'expires_at'].includes(String(c.name)) &&

@@ -62,7 +62,7 @@ test('three-circle discovery batches metadata and isolates failing probes', asyn
       assert.deepEqual(response.circles.map((c: { slug: string }) => c.slug), ['family', 'garden', 'home']);
       for (const [i, c] of response.circles.entries()) {
         assert.deepEqual(Object.keys(c).sort(), [
-          'workspace_slug', 'workspace_name', 'id', 'name', 'slug', 'description', 'head_commit_id',
+          'workspace_slug', 'workspace_name', 'id', 'name', 'slug', 'aliases', 'description', 'head_commit_id',
           'allow_agent_ddl', 'archived_at', 'role', 'members_count', 'permissions', 'head', 'source_actor',
           'untrusted_content', 'tables_total', 'freshness', 'tables', ...(detail === 'full' ? ['commits'] : []),
         ].sort());

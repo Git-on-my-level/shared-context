@@ -4,7 +4,40 @@ import { circleChanged, membershipChanged } from './head-cache.ts';
 import { write } from './engine.ts';
 import { identifier, lockSchema } from './schema-refactor.ts';
 import { Problem, found, type Principal, type Store } from './model.ts';
-import { freeSlug, makeSlug } from './workspaces.ts';
+import { freeSlug, makeSlug, slugTaken } from './workspaces.ts';
+
+// A slug is free when no other circle in the workspace uses it now or used it before. Like workspace
+// slugs, run this again after writing the slug to see a rival's alias that was committed first.
+async function checkSlug(db: Store, key: string, workspaceId: string, circleId: string) {
+  const taken = await db.query(
+    `SELECT id FROM circles WHERE workspace_id=$1 AND slug=$2 AND id<>$3
+     UNION ALL SELECT circle_id FROM circle_slug_aliases WHERE workspace_id=$1 AND alias=$2 AND circle_id<>$3`,
+    [workspaceId, key, circleId]);
+  if (taken.length) throw slugTaken(key);
+}
+
+// The caller holds the circle's roster lock and has rechecked owner or workspace admin access.
+// The id and schema never change, and the old slug becomes an alias, so existing references keep working.
+export async function renameCircle(db: Store, p: Principal, id: string, patch: { name?: string; slug?: string }) {
+  const c = found((await db.query<{ name: string; slug: string; workspace_id: string }>(
+    'SELECT name,slug,workspace_id FROM circles WHERE id=$1 FOR NO KEY UPDATE', [id]))[0]);
+  const { name = c.name, slug = c.slug } = patch;
+  if (name === c.name && slug === c.slug) return;
+  if (slug !== c.slug) {
+    await checkSlug(db, slug, c.workspace_id, id);
+    await db.query('DELETE FROM circle_slug_aliases WHERE workspace_id=$1 AND alias=$2 AND circle_id=$3', [c.workspace_id, slug, id]);
+  }
+  await db.query('UPDATE circles SET name=$1,slug=$2 WHERE id=$3', [name, slug, id]);
+  if (slug !== c.slug) {
+    await db.query('INSERT INTO circle_slug_aliases(workspace_id,alias,circle_id) VALUES($1,$2,$3)', [c.workspace_id, c.slug, id]);
+    await checkSlug(db, slug, c.workspace_id, id);
+  }
+  // Cached polls carry circle slugs.
+  circleChanged(db.query, c.workspace_id, id);
+  await audit(db.query, p, c.workspace_id, 'circle.renamed', {
+    circle: id, details: { old_name: c.name, new_name: name, old_slug: c.slug, new_slug: slug },
+  });
+}
 
 export async function provisionCircle(
   db: Store,
@@ -23,6 +56,7 @@ export async function provisionCircle(
      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
     [id, slug, input.name, input.description, schema, role, p.user.id, workspaceId, input.allow_agent_ddl],
   );
+  await checkSlug(db, slug, workspaceId, id);
   await db.query(
     "INSERT INTO circle_members(circle_id,email,user_id,role,invited_by) VALUES($1,$2,$3,'owner',$3)",
     [id, p.user.email, p.user.id],

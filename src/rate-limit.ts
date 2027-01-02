@@ -1,13 +1,13 @@
 import type { Ctx } from './auth.ts';
 import { hash } from './crypto.ts';
 import type { HeadCacheNamespace } from './head-cache.ts';
-import { matchesCircle, savepoint, workspaceAliases, workspaceSlugs, type Query, type Token } from './model.ts';
+import { circleAliases, matchesCircle, savepoint, workspaceAliases, workspaceSlugs, type Query, type Token } from './model.ts';
 import { rateLimits, type PlanId, type RateLimit } from './plans.ts';
 
 export type RateGrant = Pick<Token, 'workspace_id' | 'allowed_circle_ids'>;
 export type RateRoute = {
   workspace_id: string; workspace_slug: string; workspace_aliases?: string[]; plan: PlanId;
-  id?: string; slug?: string;
+  id?: string; slug?: string; aliases?: string[];
 };
 
 // Routing hints only. Never use these to authenticate or grant access.
@@ -16,12 +16,12 @@ export async function rateRoutes(q: Query, grant: RateGrant | string) {
     const fields = `w.id AS workspace_id,w.slug AS workspace_slug,${workspaceAliases('w')},
       CASE WHEN w.plan_source='comp' AND w.plan IN ('free','pro') THEN 'scale' ELSE w.plan END AS plan`;
     if (typeof grant === 'string')
-      return q<RateRoute>(`SELECT ${fields},c.id,c.slug FROM workspace_members m
+      return q<RateRoute>(`SELECT ${fields},c.id,c.slug,${circleAliases('c')} FROM workspace_members m
         JOIN workspaces w ON w.id=m.workspace_id LEFT JOIN circles c ON c.workspace_id=w.id
         WHERE m.user_id=$1 ORDER BY m.created_at,w.id,c.slug`, [grant]);
     if (grant.workspace_id)
       return q<RateRoute>(`SELECT ${fields} FROM workspaces w WHERE w.id=$1`, [grant.workspace_id]);
-    return q<RateRoute>(`SELECT ${fields},c.id,c.slug FROM circles c JOIN workspaces w ON w.id=c.workspace_id
+    return q<RateRoute>(`SELECT ${fields},c.id,c.slug,${circleAliases('c')} FROM circles c JOIN workspaces w ON w.id=c.workspace_id
       WHERE c.id=ANY($1::uuid[]) ORDER BY c.slug,w.slug`, [grant.allowed_circle_ids]);
   }).catch(() => []);
 }

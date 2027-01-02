@@ -166,7 +166,7 @@ await step('circle creation, then editing name and purpose', async () => {
   await owner.waitForURL(/#\/dev\/circle\/recipes$/);
   await owner.getByRole('heading', { level: 1, name: 'Recipes' }).waitFor();
   await owner.getByText('One row per dish.').waitFor();
-  await owner.getByRole('button', { name: 'Edit' }).click();
+  await owner.getByRole('button', { name: 'Settings' }).click();
   await owner.getByLabel('Circle name').fill('Family recipes');
   await owner.getByLabel('Purpose (optional)').fill('One row per dish. Metric units.');
   await owner.getByRole('button', { name: 'Save changes' }).click();
@@ -174,15 +174,99 @@ await step('circle creation, then editing name and purpose', async () => {
   await owner.getByText('Metric units.').waitFor();
   assert.ok(await owner.locator('#side-circles').getByText('Family recipes').isVisible());
 });
-await step('duplicate circle URL shows an inline form error', async () => {
+await step('a taken circle URL shows an inline form error', async () => {
   await owner.goto(origin + '/#/dev/circles');
   await app(owner);
   await owner.getByRole('button', { name: 'New circle' }).first().click();
   await owner.getByLabel('Circle name').fill('Family');
+  await owner.getByLabel('URL').fill('family');
   await owner.getByRole('button', { name: 'Create circle' }).click();
-  await owner.locator('dialog .form-error', { hasText: 'That name or URL is taken.' }).waitFor();
+  await owner.locator('dialog .form-error', { hasText: 'taken' }).waitFor();
   await owner.keyboard.press('Escape');
   await owner.waitForFunction(() => !(document.getElementById('modal') as HTMLDialogElement).open);
+});
+
+// ---------- rename, commits, files and deletion ----------
+await step('circle rename keeps old links working', async () => {
+  await owner.goto(origin + '/#/dev/circle/family');
+  await owner.getByRole('button', { name: 'Settings' }).click();
+  await owner.getByLabel('URL').fill('kin');
+  await shot(owner, 'circle-settings');
+  await owner.getByRole('button', { name: 'Save' }).click();
+  await owner.waitForFunction(() => !(document.getElementById('modal') as HTMLDialogElement).open);
+  await owner.goto(origin + '/#/dev/circle/family?t=notes');
+  await owner.waitForURL(/#\/dev\/circle\/kin/);
+  await owner.getByRole('heading', { name: 'Family', level: 1 }).waitFor();
+});
+await step('a commit opens as a diff and reverts', async () => {
+  const { token, id } = await owner.evaluate(async () => {
+    const post = async (path: string, body: object) => (await fetch('/api' + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).json();
+    const me = await (await fetch('/api/circles/kin')).json();
+    const made = await post('/tokens', { label: 'E2E writer', scopes: ['read', 'write'], allowed_circle_ids: [me.circle.id] });
+    return { token: made.token, id: me.circle.id };
+  });
+  const commit = (message: string, sql: string) => rpc(token, 'tools/call', { name: 'commit', arguments: { circle: id, message, sql } });
+  await commit('Add a packing table', 'CREATE TABLE packing (id int PRIMARY KEY, item text, packed boolean)');
+  await commit('Pack the tent', "INSERT INTO packing VALUES (1,'Tent, four person',true),(2,'Stove',false)");
+  await commit('Swap the stove', "UPDATE packing SET item='Gas stove with a much longer description than fits in one narrow column', packed=true WHERE id=2");
+  for (const config of configs) {
+    const ctx = await context(config);
+    const page = await ctx.newPage();
+    await signIn(page, 'owner@dev.local');
+    await app(page);
+    await page.goto(origin + '/#/dev/circle/kin');
+    await page.getByRole('button', { name: 'Swap the stove' }).waitFor();
+    await shot(page, config.name + '-circle');
+    await page.getByRole('button', { name: 'Swap the stove' }).click();
+    await page.locator('dialog .commit-change').first().waitFor();
+    await shot(page, config.name + '-commit');
+    assert.deepEqual(await unlabeled(page), []);
+    await ctx.close();
+  }
+  await owner.goto(origin + '/#/dev/overview');
+  await owner.getByRole('button', { name: 'Swap the stove' }).click();
+  await owner.getByRole('button', { name: 'Revert commit' }).click();
+  await owner.getByRole('dialog').getByText('Revert this commit?').waitFor();
+  await owner.getByRole('button', { name: 'Revert commit' }).click();
+  await toast(owner, /Commit reverted/);
+  const rows = await rpc(token, 'tools/call', { name: 'query', arguments: { circle: id, sql: 'SELECT item FROM packing WHERE id=2' } });
+  assert.match(JSON.stringify(rows.body), /Stove/);
+});
+await step('an archived circle is deleted only after typing its slug', async () => {
+  await owner.evaluate(async () => {
+    const post = (path: string, body: object) => fetch('/api' + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    await post('/workspaces/dev/circles', { name: 'Scratch' });
+    await post('/circles/scratch/archive', {});
+  });
+  await owner.goto(origin + '/#/dev/circle/scratch');
+  await owner.getByRole('button', { name: 'More' }).click();
+  await owner.getByRole('menuitem', { name: 'Delete permanently' }).click();
+  await shot(owner, 'delete-circle');
+  await owner.getByLabel('Type scratch to confirm').fill('scratch');
+  await owner.getByRole('button', { name: 'Delete permanently' }).click();
+  await toast(owner, /Scratch deleted/);
+  await owner.waitForURL(/#\/dev\/circles$/);
+});
+await step('email sign-in: link arrives, opens a confirmation page and signs in once', async () => {
+  for (const config of configs) {
+    const ctx = await context(config);
+    const page = await ctx.newPage();
+    await page.goto(origin + '/signin');
+    await page.getByLabel('Email address').fill('mail-' + config.name + '@dev.local');
+    await shot(page, config.name + '-signin');
+    await page.getByRole('button', { name: 'Continue with email' }).click();
+    await page.getByText('Check your email').waitFor();
+    await shot(page, config.name + '-signin-sent');
+    const link = /http\S+\/auth\/magic\/verify\S+/.exec(dev.emails.at(-1)!.text)![0];
+    await page.goto(link);
+    await page.getByRole('button', { name: /Sign in/ }).waitFor();
+    await shot(page, config.name + '-signin-confirm');
+    await page.getByRole('button', { name: /Sign in/ }).click();
+    await app(page);
+    assert.equal((await page.goto(link)).status(), 410);
+    await shot(page, config.name + '-signin-used');
+    await ctx.close();
+  }
 });
 
 // ---------- members and invites ----------
@@ -191,7 +275,7 @@ await step('email invite: one-time link reveal, copy, listed under invites', asy
   await owner.goto(origin + '/#/dev/members');
   await owner.getByRole('button', { name: 'Invite people' }).click();
   await owner.getByText('By email').click();
-  await owner.getByLabel('Google account email').fill('guest@dev.local');
+  await owner.getByLabel('Email', { exact: true }).fill('guest@dev.local');
   await owner.getByLabel('Family', { exact: true }).check();
   await owner.getByRole('button', { name: 'Create invite' }).click();
   const link = owner.getByRole('textbox', { name: 'Invite link' });
@@ -270,7 +354,7 @@ await step('invite landing: signed-out preview, join via sign-in lands on the ri
   const page = await ctx.newPage();
   await page.goto(dev.seeded!.invite_url);
   await page.getByRole('heading', { name: 'Dev Workspace' }).waitFor();
-  await page.getByText('This invite works with one specific Google account.').waitFor();
+  await page.getByText('This invite only works for the email address it was sent to.').waitFor();
   await page.getByRole('link', { name: 'Continue with Google to join' }).click();
   await page.waitForURL(/\/__dev\/google/);
   await page.getByRole('button', { name: /invitee@dev\.local/ }).click();
@@ -313,8 +397,8 @@ await step('invite landing: email mismatch shows the wrong-account state', async
   const bound = await invite(owner, { email: 'someone-else@dev.local' });
   await member.goto(bound.url);
   await member.getByRole('button', { name: 'Accept invite' }).click();
-  await member.getByRole('heading', { name: 'Wrong Google account' }).waitFor();
-  assert.ok(await member.getByRole('button', { name: 'Switch Google account' }).isVisible());
+  await member.getByRole('heading', { name: 'Wrong account' }).waitFor();
+  assert.ok(await member.getByRole('button', { name: 'Switch account' }).isVisible());
 });
 
 // ---------- agents ----------
@@ -373,7 +457,7 @@ await step('screens render at 1280/390 in light/dark with no overflow', async ()
     await shot(page, config.name + '-invite');
     await signIn(page, 'owner@dev.local');
     await app(page);
-    for (const view of ['circles', 'members', 'invites', 'usage', 'agents']) {
+    for (const view of ['overview', 'circles', 'members', 'invites', 'audit', 'usage', 'agents']) {
       await page.goto(origin + '/#/dev/' + view);
       await page.locator('#view .skeleton').first().waitFor({ state: 'detached' }).catch(() => {});
       await page.waitForTimeout(250);

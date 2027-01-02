@@ -6,7 +6,8 @@ import {
 } from './dom.js';
 import { api, refreshMe } from './api.js';
 import { href, route } from './nav.js';
-import { editCircle } from './chrome.js';
+import { editCircle, setPendingProposals } from './chrome.js';
+import { commitModal } from './circle-tools.js';
 
 export const FRESH = {
   active: { label: 'Active', hint: 'Written in the last 7 days' },
@@ -201,13 +202,15 @@ function tableRow(t, max, circle, open) {
     h('small', { class: 'tree-meta' }, meta + rwMeta(t.activity)),
   );
 }
-function filesRow(c, max) {
+function filesRow(c, max, openFiles) {
   const kinds = (c.files.kinds || []).map((k) => k.kind + ' ' + k.count).join(', ');
   return h(
     'li',
     { class: 'tree-row child' },
     freshDot(c.freshness),
-    h('span', { class: 'tree-name' }, h('span', null, 'Uploaded files')),
+    h('span', { class: 'tree-name' }, openFiles
+      ? h('button', { type: 'button', class: 'files-open', 'aria-haspopup': 'dialog', onclick: openFiles }, 'Uploaded files', icon('arrow', 'ic flip'))
+      : h('span', null, 'Uploaded files')),
     sizeBar(c.files.bytes, max, c.freshness, 'Uploaded files · ' + bytes(c.files.bytes)),
     h('span', { class: 'tree-size' }, bytes(c.files.bytes)),
     h('small', { class: 'tree-meta' }, plural(c.files.count, 'file') + (kinds ? ' · ' + kinds : '')),
@@ -216,12 +219,12 @@ function filesRow(c, max) {
 function viewRow(name, meta, open) {
   return h('li', { class: 'tree-row child view-row' }, h('span', { class: 'tree-name' }, relationName(name, open)), h('small', { class: 'tree-meta' }, meta));
 }
-export function circleChildren(c, open) {
+export function circleChildren(c, open, openFiles) {
   const list = h('ul', { class: 'tree-children' });
   const tables = (c.tables || []).filter((t) => t.kind === 'table');
   const max = Math.max(c.bytes, 1);
   for (const t of tables) list.append(tableRow(t, max, c.name, open));
-  if (c.files.count) list.append(filesRow(c, max));
+  if (c.files.count) list.append(filesRow(c, max, openFiles));
   const views = (c.tables || []).filter((t) => t.kind === 'view');
   if (open) list.append(...views.map((v) => viewRow(v.name, 'view', open)), viewRow('_commits', 'view · every commit in this circle', open));
   else if (views.length) list.append(h('li', { class: 'tree-note' }, h('small', null, 'Views: ', views.map((v) => v.name).join(', '))));
@@ -254,7 +257,8 @@ function treeCard(r) {
   }
   return h('section', { class: 'card flush tree-card' }, cardHead('Storage', { pad: true, actions: [h('span', { class: 'card-hint' }, 'Largest first')] }), r.totals.activity ? h('div', { class: 'rw-head' }, rwLegend(r.totals.activity)) : null, list);
 }
-export function pulseList(pulse, showCircle = true) {
+// open(commit) makes each message a button for the commit's changes.
+export function pulseList(pulse, showCircle = true, open = null) {
   if (!pulse.length) return emptyState('clock', 'No commits yet', 'Writes from people and agents show up here.');
   const list = h('ul', { class: 'rows pulse' });
   for (const p of pulse) {
@@ -267,15 +271,21 @@ export function pulseList(pulse, showCircle = true) {
       h(
         'li',
         { class: 'row pulse-row' },
-        h('div', { class: 'who' }, avatar(who, 'sm'), h('div', { class: 'who-text' }, h('span', { class: 'truncate-2 pulse-msg' }, p.message), h('small', { class: 'truncate' }, meta.join(' · ')))),
+        h('div', { class: 'who' }, avatar(who, 'sm'), h('div', { class: 'who-text' }, open
+          ? h('button', { type: 'button', class: 'pulse-open', 'aria-haspopup': 'dialog', onclick: () => open(p) }, h('span', { class: 'truncate-2 pulse-msg' }, p.message))
+          : h('span', { class: 'truncate-2 pulse-msg' }, p.message), h('small', { class: 'truncate' }, meta.join(' · ')))),
         h('small', { class: 'pulse-time', title: p.created_at ? new Date(p.created_at).toLocaleString() : '' }, relTime(p.created_at)),
       ),
     );
   }
   return list;
 }
-function pulseCard(pulse) {
-  return h('section', { class: 'card flush' }, cardHead('Recent commits', { pad: true }), pulseList(pulse));
+function pulseCard({ pulse, circles }) {
+  const open = (p) => {
+    const c = circles.find((c) => c.slug === p.circle_slug);
+    if (c) commitModal(c, p.id);
+  };
+  return h('section', { class: 'card flush' }, cardHead('Recent commits', { pad: true }), pulseList(pulse, true, open));
 }
 function proposalCard({ proposals, next_offset }, seq) {
   const card = $('#circle-proposals').content.firstElementChild.cloneNode(true);
@@ -333,6 +343,7 @@ export async function viewOverview(seq) {
     isAdmin() ? loadProposals(base, seq) : null,
   ]);
   if (!current(seq)) return;
+  if (review) setPendingProposals(state.ws.id, review.proposals.length, review.next_offset !== undefined);
   const pending = review?.proposals.length ? [proposalCard(review, seq)] : [];
   if (!r.circles.length) {
     return mount(
@@ -355,5 +366,5 @@ export async function viewOverview(seq) {
     tile('Commits this week', num(t.commits_7d), num(t.commits_30d) + ' in the last 30 days'),
     overdue,
   );
-  mount(seq, head, ...pending, tiles, mapCard(r), h('div', { class: 'overview-grid' }, treeCard(r), pulseCard(r.pulse)));
+  mount(seq, head, ...pending, tiles, mapCard(r), h('div', { class: 'overview-grid' }, treeCard(r), pulseCard(r)));
 }

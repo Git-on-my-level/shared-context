@@ -16,6 +16,13 @@ export function linkedWorkspace(slug) {
   if (ws && ws.slug !== slug) history.replaceState(null, '', location.hash.replace(/^#\/*[^/?]+/, '#/' + enc(ws.slug)));
   return ws;
 }
+// The circle a link names. Like workspaces, a former slug in the hash becomes the current one.
+export function linkedCircle(circles, slug) {
+  const circle = circles.find((c) => c.slug === slug) || circles.find((c) => (c.aliases || []).includes(slug));
+  if (circle && circle.slug !== slug)
+    history.replaceState(null, '', location.hash.replace(/^(#\/*[^/]+\/+circle\/+)[^/?]+/, '$1' + enc(circle.slug)));
+  return circle;
+}
 // Rewrite the query-string portion of the hash in place without triggering hashchange or
 // re-routing. Keys set to null, undefined or '' are removed; every other value is URL-encoded.
 export function updateHashParams(patch) {
