@@ -322,6 +322,34 @@ test('query --all --key binds cursors, reports head movement and rejects unsafe 
   }
 });
 
+test('query keeps expiry notices on ordinary and keyed pages', async () => {
+  const past = '2020-01-01T00:00:00+00:00';
+  let expires = true;
+  const notice = (...indices: number[]) => expires ? { expired_rows: { count: indices.length, column: 'expires_at', indices } } : {};
+  const pages = [
+    [{ id: 1, expires_at: null }, { id: 2, expires_at: past }, { id: 3, expires_at: null }],
+    [{ id: 4, expires_at: past }, { id: 5, expires_at: past }],
+  ];
+  const hub = await mockHub((name, args) => {
+    if (name === 'discover') return value({ circles: [{ head: 1 }] });
+    return value(args.params ? { ...notice(0, 1), rows: pages[1], truncated: false }
+      : { ...notice(1), rows: pages[0], truncated: true, truncated_by: 'bytes' });
+  });
+  try {
+    const keyed = ['query', 'c', 'SELECT * FROM t', '--all', '--key', 'id'];
+    assert.deepEqual(ok(await hub.run(keyed)), {
+      expired_rows: { count: 3, column: 'expires_at', indices: [1, 3, 4] }, rows: pages.flat(),
+    });
+    const plain = ['query', 'c', 'SELECT * FROM t'];
+    assert.deepEqual(ok(await hub.run(plain)).expired_rows, { count: 1, column: 'expires_at', indices: [1] });
+    assert.ok(!('expired_rows' in ok(await hub.run([...plain, '--limit', '1']))), 'the expired row was cut');
+    expires = false;
+    assert.deepEqual(ok(await hub.run(keyed)), { rows: pages.flat() });
+  } finally {
+    await hub.close();
+  }
+});
+
 test('query accepts flags anywhere, bounds rows and keeps null cells', { timeout: 30_000 }, async () => {
   const rows = Array.from({ length: 30 }, (_, id) => ({ id, note: null }));
   const hub = await mockHub((_name, args) => value({

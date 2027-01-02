@@ -2559,6 +2559,7 @@ async function queryAll(circle, sql, key) {
   const head = async () => (await hub2.call("discover", { circle, detail: "summary", tables: [] })).circles[0]?.head;
   const start = await head();
   const rows2 = [];
+  const expired = [];
   const seen = /* @__PURE__ */ new Set();
   let cursor;
   const fail = (message) => new CliError("failed", message, "ctx help query", { code: "pagination_failed" });
@@ -2572,6 +2573,7 @@ ${source}
       ...cursor === void 0 ? {} : { params: [cursor] }
     });
     if (!result.rows.length && result.truncated) throw fail("Truncated page returned no cursor");
+    for (const i of result.expired_rows?.indices ?? []) expired.push(rows2.length + i);
     for (const row of result.rows) {
       const value = row[key];
       if (typeof value !== "string" && typeof value !== "number")
@@ -2587,7 +2589,11 @@ ${source}
     if (!result.truncated) {
       const end = await head();
       const warning = start === void 0 || end === void 0 ? "Could not verify circle head during pagination" : start !== end ? `Circle head moved from ${start} to ${end} during pagination. Rows may be inconsistent` : void 0;
-      return show("rows", { ...warning ? { warning } : {}, rows: rows2 });
+      return show("rows", {
+        ...warning ? { warning } : {},
+        ...expired.length ? { expired_rows: { count: expired.length, column: "expires_at", indices: expired } } : {},
+        rows: rows2
+      });
     }
   }
   throw fail("Pagination exceeded 10000 pages. Narrow the query");
