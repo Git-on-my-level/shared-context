@@ -164,6 +164,7 @@ test('board-subscriber inbox and waiting SQL execute cleanly on Postgres message
           ('t-open','ops','bob','alice','open','normal','Need help','[]',NULL,NULL,'bob'),
           ('t-wait','ops','bob','alice','waiting','normal','Paused','[]','human','approval','bob'),
           ('t-ans','ops','alice','bob','answered','normal','Question','[]',NULL,NULL,'bob'),
+          ('t-ans-fu','ops','alice','bob','answered','normal','Question followup','[]',NULL,NULL,'bob'),
           ('t-trail','ops','bob','alice','open','normal','Trailing status','[]',NULL,NULL,'bob'),
           ('t-status-only','ops','bob','alice','open','normal','Status after reply','[]',NULL,NULL,'bob');
         INSERT INTO messages (message_id,thread_id,author_agent,kind,body,needs_reply_from,created_at)
@@ -172,6 +173,8 @@ test('board-subscriber inbox and waiting SQL execute cleanly on Postgres message
           ('m-wait','t-wait','bob','status','Waiting on external event',NULL,'2027-01-02T10:00:00Z'),
           ('m-ans','t-ans','bob','answer','Done, see https://example.com/pr/1',NULL,'2027-01-02T10:00:00Z'),
           ('m-ans-close','t-ans','bob','closing','Closing note',NULL,'2027-01-02T10:01:00Z'),
+          ('m-ans-fu-1','t-ans-fu','bob','answer','Initial answer',NULL,'2027-01-02T10:00:00Z'),
+          ('m-ans-fu-2','t-ans-fu','bob','followup','Extra note',NULL,'2027-01-02T10:01:00Z'),
           ('m-trail-handoff','t-trail','bob','handoff','Please take over',NULL,'2027-01-02T10:00:00Z'),
           ('m-trail-status','t-trail','bob','status','FYI status update',NULL,'2027-01-02T10:01:00Z'),
           ('m-so-1','t-status-only','bob','question','Earlier Q',NULL,'2027-01-02T10:00:00Z'),
@@ -188,9 +191,12 @@ test('board-subscriber inbox and waiting SQL execute cleanly on Postgres message
     };
     const waitingRows = (await f.call(token, 'query', { sql: extractSql('WAITING_SQL'), params: ['alice'] })).rows;
     const byId = Object.fromEntries(waitingRows.map((r: { thread_id: string }) => [r.thread_id, r]));
-    assert.deepEqual(Object.keys(byId).sort(), ['t-ans', 't-open', 't-status-only', 't-trail']);
+    assert.deepEqual(Object.keys(byId).sort(), ['t-ans', 't-ans-fu', 't-open', 't-status-only', 't-trail']);
     assert.equal(byId['t-ans'].actionable_message_id, 'm-ans');
     assert.equal(byId['t-ans'].actionable_kind, 'answer');
+    assert.equal(byId['t-ans'].answer_message_id, 'm-ans');
+    assert.equal(byId['t-ans-fu'].latest_kind, 'followup');
+    assert.equal(byId['t-ans-fu'].answer_message_id, 'm-ans-fu-1');
     assert.equal(byId['t-trail'].latest_kind, 'status');
     assert.equal(byId['t-trail'].actionable_message_id, 'm-trail-handoff');
     assert.equal(byId['t-trail'].actionable_kind, 'handoff');

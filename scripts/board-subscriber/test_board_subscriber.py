@@ -526,16 +526,20 @@ class SubscriberTests(unittest.TestCase):
                  latest_kind="status", needs_reply_from=None),
             item("opened-answer", "m10", from_agent="local", to_agent="remote",
                  latest_kind="answer", needs_reply_from=None),
+            # Opened thread where an answer was followed by a followup/clarification (needs_reply_from IS NULL).
+            item("opened-answer-followup", "m11", from_agent="local", to_agent="remote",
+                 latest_kind="followup", needs_reply_from=None, answer_message_id="m11-ans"),
         ]
         logs = self.tick()
         self.assertEqual(
             [r["thread_id"] for r in logs],
             ["clarification-null", "custom-null", "status-explicit", "question-null",
-             "followup-null", "handoff-null", "trailing-status", "opened-answer"],
+             "followup-null", "handoff-null", "trailing-status", "opened-answer",
+             "opened-answer-followup"],
         )
-        self.assertTrue(logs[-1].get("resumed"))
-        self.assertEqual(logs[-1].get("session_id"), "orig-sess")
-        self.assertEqual(self.run_command.call_args_list[-1].args[0], ["resume", "orig-sess", "opened-answer"])
+        self.assertTrue(logs[-2].get("resumed"))
+        self.assertEqual(logs[-2].get("session_id"), "orig-sess")
+        self.assertEqual(self.run_command.call_args_list[-2].args[0], ["resume", "orig-sess", "opened-answer"])
         # Another trailing status on trailing-status still points to m-handoff (already dispatched) -> no re-wake.
         self.rows = [
             item("trailing-status", "m-status-2", latest_kind="status", needs_reply_from=None,
@@ -598,6 +602,18 @@ class SubscriberTests(unittest.TestCase):
             logs = self.tick()
         self.assertEqual(logs, [{"thread_id": "future", "ok": True, "detail": "exit 0"}])
         self.assertEqual(self.state()["since_head"], 9)
+        # Clearing debounce_first_seen when a thread has no pending rows (e.g. agent replied early).
+        self.rows = [item("early", "me1", priority="normal", last_message_at=now + 2000)]
+        self.page = {"commits": [{}], "current_head": 10, "next_since_head": 10}
+        with patch.object(time, "time", return_value=now + 2100):
+            self.assertEqual(self.tick()[0]["reason"], "debounce")
+        self.assertIn("early", self.state()["debounce_first_seen"])
+        # Agent replies before debounce fires -> empty inbox scan clears debounce_first_seen.
+        self.rows = []
+        self.page = {"commits": [{}], "current_head": 11, "next_since_head": 11}
+        with patch.object(time, "time", return_value=now + 2200):
+            self.assertEqual(self.tick(), [])
+        self.assertNotIn("early", self.state()["debounce_first_seen"])
 
     def test_no_progress_breaker_urgent_exempt_distinct_question_and_cooldown(self):
         now = 1700000000
@@ -658,6 +674,38 @@ class SubscriberTests(unittest.TestCase):
                               needs_reply_from="local", latest_preview="Different concrete question?")]
             logs = self.tick(force=True)
             self.assertEqual(logs, [{"thread_id": "qthread", "ok": True, "detail": "exit 0"}])
+        # Grouped burst: distinct question Q followed by followup F in the same group (both
+        # needs_reply_from == local) must wake and NEVER swallow Q.
+        with patch.object(time, "time", return_value=now + 4050):
+            for idx in range(1, 4):
+                self.rows = [item("gburst", f"gf{idx}", status="open", latest_kind="followup",
+                                  needs_reply_from="local", latest_preview="Followup ping")]
+                self.assertEqual(self.tick(force=True)[0]["ok"], True)
+            self.rows = [
+                item("gburst", "gq-new", status="open", latest_kind="question",
+                     needs_reply_from="local", latest_preview="Brand new question inside burst?"),
+                item("gburst", "gf-tail", status="open", latest_kind="followup",
+                     needs_reply_from="local", latest_preview="Followup ping"),
+            ]
+            logs = self.tick(force=True)
+            self.assertEqual(logs, [{"thread_id": "gburst", "ok": True, "detail": "exit 0"}])
+        # Explicit followup with needs_reply_from == local at breaker limit defers until cooldown
+        # (never silently marked dispatched), then wakes once cooldown elapses.
+        with patch.object(time, "time", return_value=now + 5000):
+            for idx in range(1, 4):
+                self.rows = [item("fask", f"fa{idx}", status="open", latest_kind="followup",
+                                  needs_reply_from="local", latest_preview="Checking again")]
+                self.assertEqual(self.tick(force=True)[0]["ok"], True)
+            self.rows = [item("fask", "fa4", status="open", latest_kind="followup",
+                              needs_reply_from="local", latest_preview="Checking again")]
+            logs = self.tick(force=True)
+            self.assertEqual(logs[0]["deferred"], True)
+            self.assertEqual(logs[0]["reason"], "no_progress_breaker")
+            self.assertNotIn(json.dumps(["fask", "fa4"]), self.state()["dispatched"])
+            self.assertTrue(self.state()["retry"])
+        with patch.object(time, "time", return_value=now + 5000 + 3600):
+            logs = self.tick()
+            self.assertEqual(logs, [{"thread_id": "fask", "ok": True, "detail": "exit 0"}])
         # Progress ref (PR/URL) also resets a tripped breaker immediately.
         self.rows = [item("loop", "m-pr", status="open", latest_kind="followup",
                           latest_preview="Opened https://example.com/org/repo/pull/42")]

@@ -75,13 +75,16 @@ start with `-` with `_`. The stdin prompt uses the original values.
   the subscriber tracks a lightweight progress fingerprint per thread (`status`,
   `to_agent`, `promoted_to`, effective message `kind`, `handoff_to`, `ref_keys`,
   and URL/PR/issue/decision/artifact refs in the preview). After `N` consecutive
-  wakes with no fingerprint change, further non-urgent auto-wakes are skipped and
-  logged as `no_progress_breaker` until either the fingerprint changes or
-  `no_progress_cooldown_seconds` (default `3600`) elapses. Urgent threads are
-  always exempt, and distinct explicit questions (`kind = 'question'` with
-  `needs_reply_from = agent_id`) are never silently dropped. Rolling caps
-  (`max_wakes_per_thread_30m`, `max_wakes_per_thread_24h`, `max_wakes_per_24h`)
-  remain active as runaway fuses.
+  wakes with no fingerprint change, further non-urgent unaddressed auto-wakes are
+  skipped and logged as `no_progress_breaker` until either the fingerprint
+  changes or `no_progress_cooldown_seconds` (default `3600`) elapses. Urgent
+  threads are always exempt; distinct explicit questions (`kind = 'question'`
+  with `needs_reply_from = agent_id` anywhere in a burst) wake immediately; and
+  other explicit `needs_reply_from = agent_id` messages defer until cooldown
+  (when `no_progress_cooldown_seconds > 0`) rather than being silently dropped
+  (setting `no_progress_cooldown_seconds: 0` disables cooldown deferral and skips
+  non-distinct repeats). Rolling caps (`max_wakes_per_thread_30m`,
+  `max_wakes_per_thread_24h`, `max_wakes_per_24h`) remain active as runaway fuses.
 
 ### Optional settings and defaults
 
