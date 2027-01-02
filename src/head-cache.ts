@@ -36,7 +36,9 @@ export type PendingUsage = {
   mcp_calls: number;
 };
 
-export type UsageBatch = { batchId: string; rows: PendingUsage[] };
+export type PendingTable = { day: string; circle_id: string; table_name: string; reads: number };
+// tables is absent from batches drained by an older Worker version during a rollout.
+export type UsageBatch = { batchId: string; rows: PendingUsage[]; tables?: PendingTable[] };
 
 export function unchanged(state: CircleHead, since: number, tables?: string[]) {
   if (!state.known || state.head === null || since > state.head) return false;
@@ -98,6 +100,9 @@ export class HeadCacheStorage {
       day TEXT NOT NULL, workspace_id TEXT NOT NULL, circle_id TEXT NOT NULL, user_id TEXT NOT NULL,
       token_id TEXT NOT NULL, agent_label TEXT NOT NULL, api_calls INTEGER NOT NULL, mcp_calls INTEGER NOT NULL,
       PRIMARY KEY(day, workspace_id, circle_id, user_id, token_id, agent_label))`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS pending_tables (
+      day TEXT NOT NULL, circle_id TEXT NOT NULL, table_name TEXT NOT NULL, reads INTEGER NOT NULL,
+      PRIMARY KEY(day, circle_id, table_name))`);
     sql.exec(`CREATE TABLE IF NOT EXISTS requeued_batches (
       batch_id TEXT PRIMARY KEY, created_at INTEGER NOT NULL)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS auth_cache (
@@ -126,11 +131,21 @@ export class HeadCacheStorage {
     this.#ratesReady = true;
   }
 
-  getRateRoutes(): RateRoute[] {
+  #routes(since: number): RateRoute[] {
     this.#initRates();
     const row = this.#sql.exec<{ routes: string }>(
-      'SELECT routes FROM rate_state WHERE id=1 AND updated>?', Date.now() - 300_000).toArray()[0];
+      'SELECT routes FROM rate_state WHERE id=1 AND updated>?', since).toArray()[0];
     return row ? JSON.parse(row.routes) : [];
+  }
+
+  // Sessions have no invalidation hook, so their hints stay short-lived.
+  getRateRoutes() { return this.#routes(Date.now() - 300_000); }
+
+  // One RPC serves rate admission and cached authentication. Routes share the auth
+  // TTL and never expire before the auth entry they were learned with.
+  getAuthAndRateRoutes() {
+    const auth = this.getAuth();
+    return { auth, routes: this.#routes(auth.hit ? 0 : Date.now() - AUTH_CACHE_TTL_MS) };
   }
 
   setRateRoutes(routes: RateRoute[]) {
@@ -220,6 +235,8 @@ export class HeadCacheStorage {
 
   invalidateAuth() {
     this.#sql.exec('UPDATE auth_cache SET generation=generation+1,payload_json=NULL,expires_at_ms=NULL');
+    this.#initRates();
+    this.#sql.exec('DELETE FROM rate_state WHERE id=1');
   }
 
   #add(row: PendingUsage) {
@@ -228,9 +245,15 @@ export class HeadCacheStorage {
       row.day, row.workspace_id, row.circle_id, row.user_id, row.token_id, row.agent_label, row.api_calls, row.mcp_calls);
   }
 
-  recordCachedUsage(row: PendingUsage) {
+  #addTable(row: PendingTable) {
+    this.#sql.exec(`INSERT INTO pending_tables VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET reads=reads+excluded.reads`,
+      row.day, row.circle_id, row.table_name, row.reads);
+  }
+
+  recordCachedUsage(row: PendingUsage, tables: PendingTable[] = []) {
     return this.#atomic(() => {
       this.#add(row);
+      for (const table of tables) this.#addTable(table);
       return this.#sql.exec<{ totalPending: number }>(
         'SELECT sum(api_calls+mcp_calls) AS totalPending FROM pending_usage').toArray()[0];
     });
@@ -238,17 +261,22 @@ export class HeadCacheStorage {
 
   drainPendingUsage(): UsageBatch {
     const batchId = crypto.randomUUID();
-    const rows = this.#sql.exec<PendingUsage>('DELETE FROM pending_usage RETURNING *').toArray();
-    return { batchId, rows };
+    return this.#atomic(() => ({
+      batchId,
+      rows: this.#sql.exec<PendingUsage>('DELETE FROM pending_usage RETURNING *').toArray(),
+      tables: this.#sql.exec<PendingTable>('DELETE FROM pending_tables RETURNING *').toArray(),
+    }));
   }
 
-  requeuePendingUsage({ batchId, rows }: UsageBatch) {
+  requeuePendingUsage({ batchId, rows, tables = [] }: UsageBatch) {
     this.#atomic(() => {
       const now = Date.now();
       this.#sql.exec('DELETE FROM requeued_batches WHERE created_at < ?', now - 86400000);
       const inserted = this.#sql.exec(
         'INSERT OR IGNORE INTO requeued_batches VALUES(?,?) RETURNING batch_id', batchId, now);
-      if (inserted.toArray().length) rows.forEach(row => this.#add(row));
+      if (!inserted.toArray().length) return;
+      for (const row of rows) this.#add(row);
+      for (const table of tables) this.#addTable(table);
     });
   }
 }

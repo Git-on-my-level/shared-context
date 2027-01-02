@@ -18,15 +18,20 @@ import { eventCatalog, eventCapabilities, eventRpcError, pollEvents, EVENT_EXTEN
 import { subscribe, unsubscribe, dispatchEvents, CallbackError, EventProtocolError } from './mcp-event-webhook.ts';
 import { initializeGuidance, originOf, toolDescriptions } from './discovery.ts';
 import { renderGuidance } from './guidance.ts';
+import { callContract, toolManifest, type ToolContract, type ToolName } from './tool-manifest.ts';
 
-const readOnly = { readOnlyHint: true, idempotentHint: true, openWorldHint: false };
-const mutation = { readOnlyHint: false, openWorldHint: false };
-const destructive = { ...mutation, destructiveHint: true };
+function annotations(name: ToolName) {
+  const { readOnly, destructiveHint }: ToolContract = toolManifest[name];
+  return {
+    readOnlyHint: readOnly, openWorldHint: false,
+    ...(readOnly ? { idempotentHint: true } : {}),
+    ...(destructiveHint === undefined ? {} : { destructiveHint }),
+  };
+}
 
 function tool<T extends z.ZodType, R>(
-  name: keyof typeof toolDescriptions,
+  name: ToolName,
   title: string,
-  annotations: { readOnlyHint: boolean; openWorldHint: boolean; destructiveHint?: boolean; idempotentHint?: boolean },
   schema: T,
   run: (h: Hub, args: z.output<T>, id: RpcId) => Promise<R>,
   render: (id: RpcId, value: R, args: z.output<T>) => ReturnType<typeof result> = (id, value) =>
@@ -42,7 +47,7 @@ function tool<T extends z.ZodType, R>(
   // Embedded tool schemas use only keywords shared by draft-7 and 2020-12.
   delete inputSchema.$schema;
   return {
-    definition: { name, title, description: toolDescriptions[name], inputSchema: { ...inputSchema, type: 'object' }, annotations },
+    definition: { name, title, description: toolDescriptions[name], inputSchema: { ...inputSchema, type: 'object' }, annotations: annotations(name) },
     async call(id: RpcId, hub: Hub, input: unknown) {
       const args = schema.parse(input);
       return render(id, await run(hub, args, id), args);
@@ -52,7 +57,7 @@ function tool<T extends z.ZodType, R>(
 const tools = [
   tool(
     'discover',
-    'Discover', readOnly,
+    'Discover',
     discover,
     (h, s) => h.discover(s.circle, s.detail, s.include_archived, s.tables, s.tables_offset),
     (id, value, args) => {
@@ -68,22 +73,22 @@ const tools = [
   ),
   tool(
     'query',
-    'Query', readOnly,
+    'Query',
     query,
     (h, s) => h.query(s),
     page,
   ),
-  tool('search', 'Search', readOnly, search, (h, s, id) => h.search(s, value => fits(result(id, value)))),
+  tool('search', 'Search', search, (h, s, id) => h.search(s, value => fits(result(id, value)))),
   tool(
     'commit',
-    'Commit', { ...mutation, destructiveHint: false },
+    'Commit',
     commit,
     (h, s) => h.commit(s),
     fitCommit,
   ),
   tool(
     'history',
-    'History', destructive,
+    'History',
     history,
     (h, s, id) => {
       const envelope = diffReply(id, null);
@@ -100,37 +105,37 @@ const tools = [
   ),
   tool(
     'proposals',
-    'Proposals', mutation,
+    'Proposals',
     proposalInput,
     (h, s) => h.proposals(s),
   ),
   tool(
     'files',
-    'Files', destructive,
+    'Files',
     fileAction,
     (h, s) => h.files(s),
   ),
   tool(
     'projections',
-    'Projections', mutation,
+    'Projections',
     projectionAction,
     (h, s) => h.projections(s),
   ),
   tool(
     'changes',
-    'Changes', readOnly,
+    'Changes',
     changesInput,
     (h, s) => h.changes(s),
   ),
   tool(
     'webhooks',
-    'Webhooks', destructive,
+    'Webhooks',
     webhookAction,
     (h, s) => h.webhooks(s),
   ),
   tool(
     'admin',
-    'Admin', destructive,
+    'Admin',
     adminInput,
     (h, s) => h.admin(s),
   ),
@@ -280,19 +285,11 @@ export function mcp(app: Hono<Bindings>) {
         request?.method === 'ping' || request?.method === 'tools/list';
       if (polling || stateless) await preparePoll(c);
       const action = typeof args === 'object' && args !== null && 'action' in args ? args.action : undefined;
-      const readOnly = stateless || request?.method === 'events/poll' || request?.method === 'events/list' ||
-        (request?.method === 'tools/call' && (
-          name === 'query' || name === 'search' || name === 'changes' || name === 'discover' ||
-          (name === 'admin' && action === 'list_tokens') ||
-          (name === 'history' && (action === 'log' || action === 'diff' || action === 'blame' || action === 'trash')) ||
-          // files.list sweeps expired pending uploads.
-          (name === 'files' && (action === 'get_download_url' || action === 'versions')) ||
-          ((name === 'proposals' || name === 'projections' || name === 'webhooks') && action === 'list')
-        ));
+      const contract = request?.method === 'tools/call' ? callContract(name, action) : undefined;
+      const readOnly = stateless || request?.method === 'events/poll' || request?.method === 'events/list' || !!contract?.readOnly;
       const makeWebhook = request?.method === 'tools/call' && request.params?.name === 'webhooks' &&
         typeof args === 'object' && args !== null && 'action' in args && args.action === 'create';
-      const lockToken = makeWebhook || request?.method === 'events/subscribe' ||
-        (request?.method === 'tools/call' && name === 'admin' && !readOnly);
+      const lockToken = request?.method === 'events/subscribe' || !!contract?.lockToken;
       const refreshCircles: string[]=[];
       // The draft and final webhook profiles have different delivery IDs and error codes.
       // For native callbacks, an explicit final extension capability selects final. A modern
@@ -398,7 +395,7 @@ export function mcp(app: Hono<Bindings>) {
             if (!c.var.eventTransport) return failure(id,-32601,'Method not found');
             if (containsNul(params)) return failure(id, -32602, nulInput);
             try {
-              const result=await subscribe(db,p,c.var.eventTransport,c.env.SESSION_SECRET,profile,params);
+              const result=await subscribe(db,p,c.var.eventTransport,c.env.SESSION_SECRET,profile,params,c.env.PREVIOUS_SESSION_SECRET);
               if(typeof params.arguments==='object'&&params.arguments!==null&&'circle_id' in params.arguments&&typeof params.arguments.circle_id==='string')
                 refreshCircles.push(params.arguments.circle_id);
               return reply(id,result);
@@ -443,7 +440,7 @@ export function mcp(app: Hono<Bindings>) {
       // Only after the transaction committed, and never on the response path.
       scheduleWebhooks(c, outbox);
       if(c.var.eventTransport&&refreshCircles.length){
-        const task=dispatchEvents(c.var.db,c.var.eventTransport,c.env.SESSION_SECRET,refreshCircles).catch(()=>console.warn('MCP event dispatch failed'));
+        const task=dispatchEvents(c.var.db,c.var.eventTransport,c.env.SESSION_SECRET,refreshCircles,c.env.PREVIOUS_SESSION_SECRET).catch(()=>console.warn('MCP event dispatch failed'));
         try{c.executionCtx.waitUntil(task);}catch{}
       }
       if (!response) return c.body(null, 202);

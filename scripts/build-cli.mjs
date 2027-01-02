@@ -1,11 +1,12 @@
 // Builds the files the hub serves for download (public/ctx.mjs, public/sc-mcp.mjs)
 // and stamps their SHA-256 digests into src/cli-manifest.ts.
-// Run `npm run build:cli` after changing bin/ or the package version. test/ctx.test.ts fails when stale.
+// Run `npm run build:cli` after changing bin/, src/tool-manifest.ts or the package version. test/ctx.test.ts fails when stale.
 import { createHash } from 'node:crypto';
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { renderReadOnlyTable } from '../src/tool-manifest.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const path = (name) => join(root, name);
@@ -29,7 +30,12 @@ export async function bundleCtx() {
 
 export function stampScMcp() {
   const { version } = JSON.parse(readFileSync(path('package.json'), 'utf8'));
-  return readFileSync(path('bin/sc-mcp.mjs'), 'utf8').replace(/^export const VERSION = .*$/m, "export const VERSION = '" + version + "';");
+  const table = /^(\/\/ BEGIN TOOL TABLE.*\n)[\s\S]*?^(\/\/ END TOOL TABLE)$/m;
+  const source = readFileSync(path('bin/sc-mcp.mjs'), 'utf8');
+  if (!table.test(source)) throw new Error('bin/sc-mcp.mjs has no tool table markers');
+  return source
+    .replace(/^export const VERSION = .*$/m, "export const VERSION = '" + version + "';")
+    .replace(table, (_, begin, end) => begin + renderReadOnlyTable() + '\n' + end);
 }
 
 export function renderCliManifest({ version, ctxSource, scMcpSource }) {

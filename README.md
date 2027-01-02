@@ -2,31 +2,31 @@
 
 > **Source-available under the Business Source License 1.1.** This repository is public for transparency. You may read, audit, modify and self-host the code, and the Additional Use Grant in [LICENSE](LICENSE) allows production use, including personal use and internal use within an organization. You may not offer Shared Context, or substantially similar functionality, to third parties as a paid hosted or embedded competitive offering. Each version converts to the Apache License 2.0 four years after it is published. BUSL 1.1 is source-available, not an OSI-approved open source license.
 >
-> **Hosted service and self-hosting.** [ctx.scalingforever.com](https://ctx.scalingforever.com) is the primary hosted service. Personal and internal self-hosting is welcome: the stack is a Cloudflare Worker plus Neon Postgres and Neon S3, and an agent can stand it up from this repository. Self-hosted deployments come with no backwards-compatibility guarantees and no support commitment.
+> **Hosted service and self-hosting.** [ctx.scalingforever.com](https://ctx.scalingforever.com) is the primary hosted service. Personal and internal self-hosting is welcome: the stack is a Cloudflare Worker plus Postgres 18 through Hyperdrive and an S3-compatible bucket, and an agent can stand it up from this repository. Self-hosted deployments come with no backwards-compatibility guarantees and no support commitment.
 
-A private MCP hub for people who work through AI assistants. Each circle has a Postgres schema, a linear commit history and a private file namespace in Neon S3. Agents define tables, query shared data and make reversible row changes. Humans sign in, manage circles and connect agents.
+A private MCP hub for people who work through AI assistants. Each circle has a Postgres schema, a linear commit history and a private file namespace in S3. Agents define tables, query shared data and make reversible row changes. Humans sign in, manage circles and connect agents.
 
-The Cloudflare Worker serves a small control plane and a Streamable HTTP JSON-RPC endpoint at `/mcp`. It uses Hono, Zod, Web Crypto and either the Neon serverless driver or node-postgres through Hyperdrive.
+The Cloudflare Worker serves a small control plane and a Streamable HTTP JSON-RPC endpoint at `/mcp`. It uses Hono, Zod, Web Crypto and node-postgres through Hyperdrive.
 
 ## Set up Postgres 18
 
 Use a **fresh dedicated database** for a new installation (migration `001_init.sql` tightens `public` schema privileges). Use separate migration and runtime logins and keep both credentials out of agent configuration.
 
-Migrations are tracked in `public.schema_migrations` and applied via `npm run migrate`. For Neon (the default), when `DATABASE_URL_UNPOOLED` is unset, `npm run migrate` automatically resolves the direct connection string for Neon project `shared-context` / database `shared_context` via `neonctl`. Before mutating a Neon database, `npm run migrate -- apply` auto-prunes old backup branches if needed, creates an expiring zero-compute backup branch via `neonctl` (`--no-compute --no-secrets --expires-at`), wraps each migration in a transaction with `lock_timeout = '5s'`, and holds deferred migrations (`015_mcp_events.sql` while native MCP push is deferred). On an existing pre-tracker database it probes real schema markers once to seed `schema_migrations` idempotently.
+Migrations are tracked in `public.schema_migrations` and applied via `npm run migrate`. `npm run migrate -- apply` takes a PlanetScale backup before mutating the database, wraps each migration in a transaction with `lock_timeout = '5s'`, and holds deferred migrations (`015_mcp_events.sql` while native MCP push is deferred). On an existing pre-tracker database it probes real schema markers once to seed `schema_migrations` idempotently.
 
 ```sh
 # Inspect migration state (read-only):
 npm run migrate -- status
 
-# Create a Neon backup branch via neonctl and apply all pending non-deferred migrations:
+# Back up the database and apply all pending non-deferred migrations:
 npm run migrate -- apply
 ```
 
-Sign in once with `neonctl auth` (or set `NEON_API_KEY` + `NEON_PROJECT_ID`, or `DATABASE_URL_UNPOOLED`). Pass `--no-backup` only for local tests or an already backed-up database. Pass `--include-deferred` only in local/test environments exercising migration `015_mcp_events.sql`.
+Other Postgres hosts need a direct URL in `DATABASE_URL_UNPOOLED` or `--url`, and get no automatic backup. Pass `--no-backup` only for local tests or an already backed-up database. Pass `--include-deferred` only in local/test environments exercising migration `015_mcp_events.sql`.
 
 Migration 022 requires a role that can create PostgreSQL event triggers. Check this privilege before rollout. The migration installs a database hook that upgrades legacy stamps and installs directory guards in the same transaction. During Worker overlap, an older isolate can record the original insert-only definition, which the new Worker accepts for history replay. Older isolates can reject subsequent trigger or dependency DDL when they read the upgraded catalog, including later statements in a template batch. They can also reject admin changes to directory bindings, directory row deletes and reverts of legacy authorship edits. Retry those transactions after the rollout.
 
-### Runtime role and PlanetScale cutover
+### Runtime role and PlanetScale
 
 Run migrations as a database owner with role creation and event trigger privileges. Migration 024 grants the runtime group access to existing circles. Its restricted definer creates dedicated circle roles. A definer without `CREATEROLE` falls back to the shared executor for new circles. Keep the executor free of other memberships and grants. Give a dedicated unprivileged login only the runtime group, never migration ownership or event trigger privileges.
 
@@ -34,7 +34,7 @@ Run migrations as a database owner with role creation and event trigger privileg
 GRANT shared_context_app TO worker_runtime WITH INHERIT TRUE, SET TRUE;
 ```
 
-Set `DB_PROVIDER=planetscale` locally for `npm run migrate`. The deploy migration check takes its provider from `wrangler.toml`. Both use the direct URL from `--url` (migrate only), then `DATABASE_URL_UNPOOLED`, then the `database_url` field in `~/.config/shared-context/pscale-migrate-admin.json` (override with `PLANETSCALE_ADMIN_CREDS_FILE`). Keep this admin file private (mode 0600). Only file URLs ending in the default database path `/postgres` switch to `shared_context` or `PLANETSCALE_DATABASE_NAME`. Connection parameters are preserved.
+`npm run migrate` and the deploy migration check use PlanetScale, as set in `wrangler.toml`. Both use the direct URL from `--url` (migrate only), then `DATABASE_URL_UNPOOLED`, then the `database_url` field in `~/.config/shared-context/pscale-migrate-admin.json` (override with `PLANETSCALE_ADMIN_CREDS_FILE`). Keep this admin file private (mode 0600). Only file URLs ending in the default database path `/postgres` switch to `shared_context` or `PLANETSCALE_DATABASE_NAME`. Connection parameters are preserved.
 
 Confirm `PLANETSCALE_ORG`, `PLANETSCALE_DB` and `PLANETSCALE_BRANCH` match that URL (defaults `david-scalingforever`, `shared-context`, `main`). `npm run migrate -- apply --provider=planetscale` checks for pending work and waits for a completed `pscale` backup before writing. The default two-day retention stays in effect. Use `status` or `apply --dry-run` for read-only planning.
 
@@ -46,18 +46,16 @@ binding = "HYPERDRIVE"
 id = "<actual Hyperdrive ID>"
 ```
 
-1. Before freezing, migrate both sides through 024, preserve circle object ownership and grants during copy, sync the data and rehearse the switch and rollback. Stage the Worker with `npm run deploy` and the appropriate `--expect-provider=neon|planetscale` and `--expect-db=<name>`. Keep Neon credentials available for rollback. Worker variables are managed separately from the migration shell.
-2. Target a freeze of at most 30 seconds. Set Worker `MAINTENANCE_FREEZE=1`, confirm `frozen: true` on `/api/health`, drain in-flight writes and finish replication. Run `node scripts/cutover-verify.mjs --source "$SOURCE_URL" --target "$TARGET_URL"` with direct read access. Require JSON `ok: true`. The verifier times out after 20 seconds and compares metadata and counts, not row contents.
-3. While frozen, switch Worker `DB_PROVIDER` to `planetscale` and change `CACHE_EPOCH` from its default `0` to a fresh value. Confirm the version, provider, database and freeze on `/api/health` before clearing the freeze. On failure or insufficient time, restore `neon` with another fresh epoch, verify and unfreeze there. Once target writes resume, reconcile those writes before switching back.
+Set the Worker variable `MAINTENANCE_FREEZE=1` to pause every database route and confirm `frozen: true` on `/api/health`. Change `CACHE_EPOCH` to a fresh value whenever the database behind the Worker changes.
 
 Migration 015 creates the native MCP event subscription store (additive, re-runnable). Hosted callback delivery remains disabled until approved, verified egress is supplied; see [MCP Events compatibility](docs/mcp-events.md).
 
 ## Run the Worker
 
 1. Use Node 22.13+ and install dependencies with `npm install`. Copy `.dev.vars.example` to `.dev.vars` for local secrets.
-2. Set `DATABASE_URL` for Neon (or bind Hyperdrive as above), a random `SESSION_SECRET` of at least 32 characters, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Register `${APP_ORIGIN}/auth/google/callback` with Google. Set `APP_ORIGIN` without a trailing slash. The local default is `http://localhost:8787`.
-3. Signups are open: any verified Google account can sign in. A new user gets a workspace named `<name>’s workspace` unless they already belong to one or are following an invite. `ALLOWED_EMAILS` no longer has any effect and can be left unset.
-4. Configure a private Neon S3 bucket. Set `S3_ENDPOINT` to its HTTPS endpoint before the bucket path, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`. The Worker signs path-style PUT, HEAD and GET requests.
+2. Bind Hyperdrive as above. For `wrangler dev`, export `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE` to a direct Postgres URL in your shell. Set a random `SESSION_SECRET` of at least 32 characters, `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Register `${APP_ORIGIN}/auth/google/callback` with Google. Set `APP_ORIGIN` without a trailing slash. The local default is `http://localhost:8787`.
+3. Signups are open: any verified Google account can sign in. A new user gets a workspace named `<name>’s workspace` unless they already belong to one or are following an invite.
+4. Configure a private S3-compatible bucket. Set `S3_ENDPOINT` to its HTTPS endpoint before the bucket path, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY`. The Worker signs path-style PUT, HEAD and GET requests.
 5. Run `npm run dev`. For production, set `APP_ORIGIN` in the Cloudflare dashboard (it is deliberately absent from `wrangler.toml`, which also sets `keep_vars = true`, so a deploy cannot overwrite it) and store sensitive values with `wrangler secret put`. Deploy with `npm run deploy` (pass `--migrate` to apply pending migrations first, or `--dry-run` to preview). It runs typecheck, tests, dry-run build, migration verification, deploys with the git SHA message, and verifies `/api/health` reports the uploaded Cloudflare version ID. Roll back any release instantly with `npx wrangler rollback`.
 
 The Worker adds a strict Content-Security-Policy to every HTML response, including ones served from static assets, and exposes `GET /api/health` (`{ ok, db, db_provider, db_name, frozen, version }`, 503 when the database is unreachable) for uptime checks and post-deploy verification. `GET /api/live` skips the database. `GET /` serves `public/landing.html` to visitors without a session cookie and the app to everyone else. `public/robots.txt` lets crawlers index the landing page and agent docs, and keeps them out of `/api/`, `/auth/`, `/invite/`, `/oauth/` and `/mcp`.
@@ -98,7 +96,7 @@ On an active circle, a circle owner or workspace admin can permanently erase his
 
 For permanent circle deletion, a signed-in circle owner or workspace admin first archives the circle, then sends `DELETE /api/circles/:slug` with a human session. An active circle returns 409. After database deletion the server attempts to remove all tracked objects and reports `object_deletes_failed`. Outstanding signed PUT URLs can still write until expiry.
 
-After migration 028, run `node scripts/compact-history.mjs --dry-run` with `DATABASE_URL_UNPOOLED` or `--url` to preview one batch and its estimated savings. The default is 100 commits. Set `--max-commits N` (1–1000) to change it. Only `--apply` writes changes. Scheduled compaction runs every 6 hours (`17 */6 * * *`, up to 250 commits per run) when `AUTO_COMPACT_HISTORY="1"` and outside maintenance freeze.
+After migration 028, run `node scripts/compact-history.mjs --dry-run` with `DATABASE_URL_UNPOOLED` or `--url` to preview one batch and its estimated savings. The default is 100 commits. Set `--max-commits N` (1–1000) to change it. Only `--apply` writes changes. Scheduled compaction runs every 6 hours (`17 */6 * * *`, in batches of 250 commits until the backlog drains or 20 seconds pass) when `AUTO_COMPACT_HISTORY="1"` and outside maintenance freeze.
 
 ## Workspaces and invites
 
@@ -108,7 +106,7 @@ Removing someone from a workspace removes their circle memberships there, revoke
 
 Use `POST /api/workspaces/:slug/circles` to create a circle in a specific workspace. With more than one workspace, `POST /api/circles` requires `workspace_slug`.
 
-Add a pending member by email or create an email-bound or shareable link with `POST /api/workspaces/:slug/invites`. Copy the returned `url` immediately and send it yourself. The Worker stores a hash and sends no email. Invites expire in seven days by default. Email-bound invites, circle owner invites, and workspace owner or admin invites default to one use. Other invites default to unlimited uses. Explicit `expires_in_days` and `max_uses` override those defaults, and null removes the corresponding limit.
+Add a pending member by email or create an email-bound or shareable link with `POST /api/workspaces/:slug/invites`. Copy the returned `url` immediately, because the Worker stores only a hash. With the `EMAIL` binding and `EMAIL_FROM` configured, the Worker also emails an email-bound invite to its recipient and reports `email_sent`. Send shareable links yourself. Invites expire in seven days by default. Email-bound invites, circle owner invites, and workspace owner or admin invites default to one use. Other invites default to unlimited uses. Explicit `expires_in_days` and `max_uses` override those defaults, and null removes the corresponding limit.
 
 `GET /api/workspaces/:slug/invites` and `GET /api/workspaces/:slug/members` each return `total` and accept `limit` (default 200, max 500) and `offset` (default 0).
 
@@ -118,7 +116,7 @@ Opening the link loads the invite landing page without signing in or using the i
 
 ## Connect an agent
 
-Sign in with Google. Create a circle with a name and an optional one-sentence purpose, and invite members by Google email. Share the site link directly. An invitation creates a membership record and does not send mail. The first verified login links all matching invitations. Owners manage membership and settings. Editors can commit and readers can query.
+Sign in with Google. Create a circle with a name and an optional one-sentence purpose, and invite members by Google email. Share the site link directly. Adding a member creates a membership record and does not send mail. Email-bound invite links do. The first verified login links all matching invitations. Owners manage membership and settings. Editors can commit and readers can query.
 
 In **Connect an Agent**, copy the MCP URL. OAuth clients register at `/oauth/register` and use authorization code with S256 PKCE. Consent grants access to one circle. The code exchange returns a one-hour access token and a single-use refresh token. Send a form POST to `/oauth/token` with `grant_type=refresh_token`, `client_id` and `refresh_token`. Serialize refreshes and save both replacements together in durable secret storage. Every success invalidates the old pair and starts a new 30-day idle window. Your token ID, actor, agent bindings and webhooks survive. A revoked, expired or reused refresh token returns `400 invalid_grant`. Reconnect after losing the current pair.
 
@@ -422,7 +420,7 @@ Pass `auth_header: {"name":"Authorization","value":"Bearer <receiver key>"}` on 
 
 Webhook URLs must be public `https://` without credentials. They can use port 443 or ports 1024 and above, excluding 6379, 5432, 3306, 27017, 11211, 2375, 2379 and 9200. Registration rejects local names and private or reserved IP literals. Node delivery checks every address returned by DNS and pins one public address for the HTTPS connection.
 
-Signing secrets and auth header values are sealed separately with a key derived from `SESSION_SECRET`. After a server key rotation, re-register to receive a fresh signing secret. If a stored auth header is unreadable, explicitly pass a new `auth_header` object or `null` when re-registering. Deliveries stop when the creator token expires or is revoked, or its owner leaves the circle. Lists report `paused: "creator token expired"` for natural token expiry. Re-register with a live token to resume. A webhook disables itself after 50 consecutive failed deliveries, counting each delivery once after retries. The creator sees the full URL and other readers see the origin. The creating token, a circle owner or a workspace admin can delete a webhook. A human can revoke one from the circle page.
+Signing secrets and auth header values are sealed separately with a key derived from `SESSION_SECRET`. To rotate `SESSION_SECRET`, set `PREVIOUS_SESSION_SECRET` to the old value at the same time. Existing webhooks keep signing and sending their auth headers under it, and new registrations use the new key. Once `PREVIOUS_SESSION_SECRET` is removed or a second rotation replaces it, re-register any older webhook to receive a fresh signing secret. If a stored auth header is unreadable, explicitly pass a new `auth_header` object or `null` when re-registering. Deliveries stop when the creator token expires or is revoked, or its owner leaves the circle. Lists report `paused: "creator token expired"` for natural token expiry. Re-register with a live token to resume. A webhook disables itself after 50 consecutive failed deliveries, counting each delivery once after retries. The creator sees the full URL and other readers see the origin. The creating token, a circle owner or a workspace admin can delete a webhook. A human can revoke one from the circle page.
 
 ## Verify locally
 
@@ -442,7 +440,7 @@ Each result is the median of five requests after one warm-up. Counts include tra
 
 ## Local dev environment (`npm run dev:local`)
 
-`npm run dev:local` boots the real Worker app, the UI, `/mcp`, Postgres and file storage in one Node process in a few seconds. It needs only `npm install`: no Docker, root, Neon, S3 or Google credentials.
+`npm run dev:local` boots the real Worker app, the UI, `/mcp`, Postgres and file storage in one Node process in a few seconds. It needs only `npm install`: no Docker, root, hosted Postgres, S3 or Google credentials.
 
 - **Postgres** is [PGlite](https://pglite.dev) (Postgres compiled to WASM). It applies the SQL migrations unmodified. Data is in memory by default. Set `DEV_PG_DIR=.dev-pg` to persist it.
 - **Files** go to a local S3 stand-in that serves the presigned PUT, GET and HEAD calls the Worker makes under `/__dev/s3/`. Files are in memory, or in `DEV_S3_DIR` (default `.dev-s3` when `DEV_PG_DIR` is set).

@@ -34,7 +34,7 @@ export function parseArgs(argv, toml = readFileSync(new URL('../wrangler.toml', 
     else if (arg === '--migrate') args.migrate = true;
     else if (arg.startsWith('--expect-provider=')) {
       args.expectProvider = arg.slice('--expect-provider='.length);
-      if (!['neon', 'planetscale'].includes(args.expectProvider)) throw new Error('Expected --expect-provider=neon|planetscale');
+      if (args.expectProvider !== 'planetscale') throw new Error('Expected --expect-provider=planetscale');
     } else if (arg.startsWith('--expect-db=')) {
       args.expectDb = arg.slice('--expect-db='.length);
       if (!args.expectDb) throw new Error('Missing --expect-db name');
@@ -79,7 +79,7 @@ function usage() {
     '',
     'Options:',
     '  --dry-run                Run checks and migration verification without deploying',
-    '  --expect-provider=<name>  Require neon or planetscale (default: wrangler.toml [vars] DB_PROVIDER)',
+    '  --expect-provider=<name>  Require planetscale (default: wrangler.toml [vars] DB_PROVIDER)',
     '  --expect-db=<name>       Require this database on the deployed version',
     '  --migrate                Apply pending migrations (with provider backup) before deploying',
     '  --message <text>         Custom Cloudflare deployment message (defaults to "<sha>: <subject>")',

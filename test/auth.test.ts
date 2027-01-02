@@ -5,9 +5,8 @@ import { fixture, setup, origin, json } from './fixture.ts';
 
 test('any verified Google account signs up and owns one workspace named after them', async () => {
   const f = fixture();
-  for (const allowed of ['someone@example.test', '', undefined]) {
-    f.env.ALLOWED_EMAILS = allowed;
-    const email = 'stranger-' + (allowed ?? 'unset').length + '@example.test';
+  for (const name of ['one', 'two']) {
+    const email = 'stranger-' + name + '@example.test';
     for (let visit = 0; visit < 2; visit++) {
       const stranger = f.api(await f.login(email));
       const { workspaces } = await stranger('/workspaces');
@@ -270,8 +269,7 @@ test('logout increments the session epoch and revokes copied and legacy cookies'
   const payload = Buffer.from(JSON.stringify({ value: 'bootstrap:' + f.user.id, exp: Date.now() + 60000 })).toString('base64url');
   const signature = createHmac('sha256', f.env.SESSION_SECRET).update('__Host-sc.' + payload).digest('base64url');
   const legacy = '__Host-sc=' + payload + '.' + signature;
-  // A bootstrap: session from before open signups works whatever ALLOWED_EMAILS says.
-  f.env.ALLOWED_EMAILS = 'someone@example.test';
+  // Sessions from before open signups carry a bootstrap: prefix and still work.
   assert.equal((await f.api(legacy)('/me')).user.id, f.user.id);
   const logout = await f.request('/auth/logout', { method: 'POST', headers: { origin, cookie: f.cookie } });
   assert.deepEqual(await json(logout), { ok: true });

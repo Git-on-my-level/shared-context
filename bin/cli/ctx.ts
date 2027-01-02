@@ -11,6 +11,7 @@ import {
 import { exportVault, importVault, previewVault } from '../md-sync/migration.ts';
 import { VaultRootError } from '../md-sync/vault.ts';
 import { createClient, preflight, isWrite, McpError, TransportError, type Client, type TokenSource } from './client.ts';
+import { destructiveActions } from '../../src/tool-manifest.ts';
 import { catalog, commandHelp, commands, flags, globalFlags, rootHelp } from './help.ts';
 
 type Json = Record<string, unknown>;
@@ -589,7 +590,6 @@ async function sync() {
   print(has('all') ? report : summarize(report));
 }
 
-const destructive = new Set(['delete', 'revoke', 'revert', 'redact', 'purge_trash', 'revoke_token', 'archive_circle', 'decide_proposal']);
 async function call() {
   const tool = required(0, '<tool>');
   let text = options.values['json-body'];
@@ -601,7 +601,7 @@ async function call() {
   } catch {}
   if (body === null || typeof body !== 'object' || Array.isArray(body)) throw usage('--json-body must be a JSON object');
   const args = body as Json;
-  if (destructive.has(String(args.action)) && isWrite(tool, args) && !has('yes'))
+  if (destructiveActions.has(String(args.action)) && isWrite(tool, args) && !has('yes'))
     throw new CliError('conflict', tool + ' ' + args.action + ' removes or reverses data. Repeat the command with --yes to confirm', 'ctx help call', { code: 'confirmation_required' });
   print(await connect().call(tool, args));
 }

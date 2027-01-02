@@ -1,7 +1,7 @@
 import { reviewCounts, reviewFlags } from './review.ts';
 import type { Hono } from 'hono';
 import { human, type Bindings, type Ctx } from './auth.ts';
-import { relationSizes, scheduleUsage } from './usage.ts';
+import { relationSizes, scheduleUsage, usageStubs, withUsageDrain } from './usage.ts';
 import { workspace } from './workspaces.ts';
 import { circleKey, found, resolveCircle, savepoint, slug, type Principal, type Store } from './model.ts';
 
@@ -388,13 +388,19 @@ async function radar(db: Store, scope: RadarScope) {
   };
 }
 
-type Handler = (c: Ctx, db: Store, p: Principal) => Promise<unknown>;
-function read(fn: Handler) {
+type Handler<T> = (c: Ctx, db: Store, p: Principal) => Promise<T>;
+function read(scope: Handler<{ workspace: string; circles: string[] }>, fn: Handler<unknown>) {
   return async (c: Ctx) => {
-    const { result, p } = await c.var.db.transaction(async (db) => {
+    const run = async (db: Store) => {
       const p = await human(c, db);
       return { result: await fn(c, db, p), p };
-    }, true);
+    };
+    // Recent table reads wait in the cache objects. Count them before reporting activity.
+    const target = c.env.HEAD_CACHE &&
+      await c.var.db.transaction(async db => scope(c, db, await human(c, db)), true);
+    const { result, p } = target
+      ? await withUsageDrain(c, usageStubs(c, target.circles, target.workspace), run)
+      : await c.var.db.transaction(run, true);
     scheduleUsage(c, p);
     return c.json(result);
   };
@@ -404,6 +410,10 @@ export function radarRoutes(app: Hono<Bindings>) {
   app.get(
     '/api/workspaces/:slug/radar',
     read(async (c, db, p) => {
+      const w = await workspace(db, p.user, slug.parse(c.req.param('slug')), false);
+      const circles = await db.query<{ id: string }>('SELECT id FROM circles WHERE workspace_id=$1', [w.id]);
+      return { workspace: w.id, circles: circles.map(circle => circle.id) };
+    }, async (c, db, p) => {
       const w = await workspace(db, p.user, slug.parse(c.req.param('slug')), false);
       c.var.usage.workspace_id = w.id;
       return {
@@ -417,6 +427,9 @@ export function radarRoutes(app: Hono<Bindings>) {
   app.get(
     '/api/circles/:slug/summary',
     read(async (c, db, p) => {
+      const { id, workspace_id } = resolveCircle(await db.memberships(p, true), circleKey.parse(c.req.param('slug')));
+      return { workspace: workspace_id, circles: [id] };
+    }, async (c, db, p) => {
       const key = circleKey.parse(c.req.param('slug'));
       const meta = resolveCircle(await db.memberships(p, true), key);
       c.var.usage.workspace_id = meta.workspace_id;

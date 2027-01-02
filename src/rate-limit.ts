@@ -53,7 +53,14 @@ async function target(c: Ctx, routes: RateRoute[]) {
 export async function rateAdmission(c: Ctx, ns: HeadCacheNamespace, credential: string, session: boolean) {
   try {
     const stub = ns.getByName((session ? 'session:' : 'auth:') + await hash(credential));
-    const routes = await stub.getRateRoutes();
+    let routes: RateRoute[];
+    if (session) routes = await stub.getRateRoutes();
+    else {
+      const cached = await stub.getAuthAndRateRoutes();
+      routes = cached.routes;
+      // preparePoll reuses this read instead of calling the same object again.
+      c.set('cachedAuth', { stub, auth: cached.auth });
+    }
     const charge = async (rows: RateRoute[]) => {
       const route = await target(c, rows);
       if (!route) return 0;

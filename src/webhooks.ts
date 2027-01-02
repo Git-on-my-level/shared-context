@@ -145,7 +145,8 @@ export async function sealSecret(sessionSecret: string, webhookId: string, secre
   );
   return 'v1.' + base64(iv) + '.' + base64(new Uint8Array(sealed));
 }
-export async function openSecret(sessionSecret: string, webhookId: string, sealed: string) {
+// Values sealed before a SESSION_SECRET rotation still open under the previous key.
+export async function openSecret(sessionSecret: string, webhookId: string, sealed: string, previousSecret?: string): Promise<string | null> {
   try {
     const [version, iv, data, ...rest] = sealed.split('.');
     if (version !== 'v1' || rest.length) return null;
@@ -156,7 +157,7 @@ export async function openSecret(sessionSecret: string, webhookId: string, seale
     );
     return new TextDecoder().decode(plain);
   } catch {
-    return null;
+    return previousSecret ? openSecret(previousSecret, webhookId, sealed) : null;
   }
 }
 /** sha256=<hex HMAC-SHA256 of the raw request body, keyed with the secret's UTF-8 bytes>. */
@@ -502,8 +503,8 @@ function failedAttempt(w: Target, error: string): Attempt {
 
 export function scheduleWebhooks(c: Ctx, events: CommitEvent[]) {
   if (!events.length) return;
-  const native = c.var.eventTransport ? dispatchEvents(c.var.db,c.var.eventTransport,c.env.SESSION_SECRET,[...new Set(events.map(e=>e.circle_id))]) : Promise.resolve();
-  const task = Promise.allSettled([deliverWebhooks(c.var.db, c.env.SESSION_SECRET, c.var.deliver, events), native]).then((settled) => {
+  const native = c.var.eventTransport ? dispatchEvents(c.var.db,c.var.eventTransport,c.env.SESSION_SECRET,[...new Set(events.map(e=>e.circle_id))],c.env.PREVIOUS_SESSION_SECRET) : Promise.resolve();
+  const task = Promise.allSettled([deliverWebhooks(c.var.db, c.env.SESSION_SECRET, c.var.deliver, events, undefined, c.env.PREVIOUS_SESSION_SECRET), native]).then((settled) => {
     if (settled.some((r) => r.status === 'rejected')) console.warn('Webhook delivery failed');
   });
   try {
@@ -641,7 +642,7 @@ async function matchRows(q: Query, row: CommitRow, hooks: Target[]) {
   return matched;
 }
 
-export async function deliverWebhooks(db: Database, sessionSecret: string, send: Deliver, events: CommitEvent[], now = Date.now) {
+export async function deliverWebhooks(db: Database, sessionSecret: string, send: Deliver, events: CommitEvent[], now = Date.now, previousSecret?: string) {
   if (!events.length) return [];
   const deadline = now() + DELIVERY_BUDGET_MS;
   const hasTime = (delay = 0) => now() + delay + TIMEOUT_MS <= deadline;
@@ -711,13 +712,13 @@ export async function deliverWebhooks(db: Database, sessionSecret: string, send:
             break;
           }
           if (secret === undefined) {
-            secret = await openSecret(sessionSecret, w.id, w.signing_secret);
+            secret = await openSecret(sessionSecret, w.id, w.signing_secret, previousSecret);
             if (!secret) {
               error = 'Signing secret unreadable (server key changed). Re-register this webhook';
               if (w.has_auth_header) error += ' with a new auth_header or null';
             } else if (w.has_auth_header) {
               if (w.auth_header_name && w.auth_header_sealed)
-                authHeader = await openSecret(sessionSecret, authHeaderBinding(w.id), w.auth_header_sealed);
+                authHeader = await openSecret(sessionSecret, authHeaderBinding(w.id), w.auth_header_sealed, previousSecret);
               if (authHeader === null) error = 'Auth header unreadable. Re-register this webhook with a new auth_header or null';
             }
           }

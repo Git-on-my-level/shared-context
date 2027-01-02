@@ -20,14 +20,13 @@
     "test": "vitest run --no-isolate --maxWorkers=4 --testTimeout=60000",
     "test:node": "SHARED_CONTEXT_NODE_TEST=1 node --experimental-strip-types --test --test-isolation=none test/*.test.ts test/*.test.mjs",
     "e2e:local": "node --experimental-strip-types --disable-warning=ExperimentalWarning dev/e2e.ts",
-    "build:cli": "node scripts/build-cli.mjs",
+    "build:cli": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/build-cli.mjs",
     "sync:sc-mcp": "npm run build:cli",
     "migrate": "node scripts/migrate.mjs",
     "deploy": "node scripts/deploy.mjs",
     "bench": "node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/bench.mjs"
   },
   "dependencies": {
-    "@neondatabase/serverless": "^1.0.2",
     "hono": "4.13.27",
     "pg": "^8.16.3",
     "zod": "4.6.7"

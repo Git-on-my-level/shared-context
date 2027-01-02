@@ -302,14 +302,15 @@ function modernHeaders(message) {
   if (isHeaderValue(message.params?.name)) headers["Mcp-Name"] = message.params.name;
   return headers;
 }
+var readTools = /* @__PURE__ */ new Set(["discover", "query", "search", "changes"]);
 var readActions = {
   history: /* @__PURE__ */ new Set(["log", "diff", "blame", "trash"]),
-  files: /* @__PURE__ */ new Set(["list", "versions", "get_download_url"]),
   proposals: /* @__PURE__ */ new Set(["list"]),
+  files: /* @__PURE__ */ new Set(["versions", "get_download_url"]),
   projections: /* @__PURE__ */ new Set(["list"]),
-  webhooks: /* @__PURE__ */ new Set(["list"])
+  webhooks: /* @__PURE__ */ new Set(["list"]),
+  admin: /* @__PURE__ */ new Set(["list_tokens"])
 };
-var readTools = /* @__PURE__ */ new Set(["discover", "query", "search", "changes", "wait", "export"]);
 var isWrite = (tool, args) => !readTools.has(tool) && !(tool === "commit" && args.dry_run === true) && !(Object.hasOwn(readActions, tool) && readActions[tool].has(String(args.action)));
 var defaultRpcTimeoutMs = 6e4;
 function rpcTimeoutMs(message, budget = defaultRpcTimeoutMs) {
@@ -321,24 +322,24 @@ function rpcTimeoutMs(message, budget = defaultRpcTimeoutMs) {
   }
   return budget;
 }
-function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }) {
+function createBridge({ url, sender, write: write3, log, timeoutMs: timeoutMs2 }) {
   let gate = Promise.resolve();
   const inflight = /* @__PURE__ */ new Set();
   const idsOf = (message) => (Array.isArray(message) ? message : [message]).filter((m) => m && typeof m === "object" && m.method && m.id !== void 0 && m.id !== null).map((m) => m.id);
   const fail = (ids, code, message) => {
-    for (const id of ids) write2({ jsonrpc: "2.0", id, error: { code, message } });
+    for (const id of ids) write3({ jsonrpc: "2.0", id, error: { code, message } });
   };
   const emit = (payload, answered) => {
     for (const m of Array.isArray(payload) ? payload : [payload]) {
       if (m && typeof m === "object" && m.id !== void 0 && !m.method) answered.add(m.id);
-      write2(m);
+      write3(m);
     }
   };
   function interrupted(message, answered, reason, code = -32e3) {
     for (const rpc of Array.isArray(message) ? message : [message]) {
       if (!rpc?.method || rpc.id == null || answered.has(rpc.id)) continue;
-      const write3 = rpc.method === "tools/call" && isWrite(rpc.params?.name, rpc.params?.arguments ?? {});
-      const hint = write3 ? " Write outcome unknown. Check history or file status before retrying." : "";
+      const write4 = rpc.method === "tools/call" && isWrite(rpc.params?.name, rpc.params?.arguments ?? {});
+      const hint = write4 ? " Write outcome unknown. Check history or file status before retrying." : "";
       fail([rpc.id], code, reason + hint);
     }
   }
@@ -396,11 +397,11 @@ function createBridge({ url, sender, write: write2, log, timeoutMs: timeoutMs2 }
       message = JSON.parse(line);
     } catch {
       log("ignored malformed JSON on stdin");
-      write2({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+      write3({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
       return Promise.resolve();
     }
     if (message === null || typeof message !== "object") {
-      write2({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+      write3({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
       return Promise.resolve();
     }
     const ids = idsOf(message);
@@ -1275,13 +1276,13 @@ function createClient({ url, source, fetchImpl = fetch, timeoutMs: timeoutMs2 = 
         initialized = void 0;
         throw error;
       }));
-      const write2 = isWrite(name, args);
+      const write3 = isWrite(name, args);
       let reply;
       try {
         reply = await rpc("tools/call", { name, arguments: args });
       } catch (error) {
         const unknown = error instanceof TransportError ? !error.unsent : error.details.status >= 500 || error.details.rpc === -32603;
-        wrote ||= write2 && unknown;
+        wrote ||= write3 && unknown;
         throw error;
       }
       const text = reply?.content?.[0]?.text;
@@ -1292,7 +1293,7 @@ function createClient({ url, source, fetchImpl = fetch, timeoutMs: timeoutMs2 = 
         if (details.code === "storage_delete_pending") wrote = true;
         throw new McpError(sender.redactPayload(message), details);
       }
-      wrote ||= write2;
+      wrote ||= write3;
       if (value === void 0) throw Error("Missing result from MCP tool " + name);
       return value;
     }
@@ -1484,7 +1485,7 @@ async function scanVault(input2) {
           if (name.startsWith(".") || name === "node_modules") reject(path, "out_of_scope", "tool_directory");
           else await withEntry(access, name, path, true, (dir) => walk(dir, path));
         } else {
-          const bytes = await withEntry(access, name, path, false, (_, read2) => read2());
+          const bytes = await withEntry(access, name, path, false, (_, read3) => read3());
           const kind = extname(path).toLowerCase() === ".md" ? "note" : "attachment";
           files.push({
             source_path: path,
@@ -1570,7 +1571,7 @@ async function scanVault(input2) {
       return { ...link, occurrence, state, candidates, target_path: state === "resolved" ? candidates[0] : null, target_note_id: null };
     });
   }
-  async function read(file) {
+  async function read2(file) {
     if (byPath.get(file.source_path) !== file) throw Error("Path is outside the scanned allowlist");
     const parts = file.source_path.split("/");
     function descend(dir, i) {
@@ -1587,7 +1588,7 @@ async function scanVault(input2) {
     if (sha256(bytes) !== file.sha256) throw Error("Source changed after scan: " + file.source_path);
     return bytes;
   }
-  return { files, excluded, duplicate_basenames, resolveLinks, read };
+  return { files, excluded, duplicate_basenames, resolveLinks, read: read2 };
 }
 
 // bin/md-sync/store.ts
@@ -2083,6 +2084,66 @@ async function exportVault(options2) {
   return { output, files: files.map(({ source_path, sha256: sha2562, size_bytes }) => ({ source_path, sha256: sha2562, size_bytes })) };
 }
 
+// src/tool-manifest.ts
+var read = { readOnly: true };
+var write = { readOnly: false };
+var destroy = { readOnly: false, destructive: true };
+var toolManifest = {
+  discover: read,
+  query: read,
+  search: read,
+  commit: { ...write, destructiveHint: false },
+  history: {
+    ...write,
+    destructiveHint: true,
+    actions: { log: read, diff: read, blame: read, trash: read, revert: destroy, purge_trash: destroy, redact: destroy }
+  },
+  proposals: {
+    ...write,
+    actions: { list: read, propose_circle: write, propose_description: write }
+  },
+  files: {
+    ...write,
+    destructiveHint: true,
+    actions: {
+      // Listing sweeps expired pending uploads.
+      list: write,
+      versions: read,
+      get_download_url: read,
+      request_upload: write,
+      finalize_upload: write,
+      delete: destroy
+    }
+  },
+  projections: {
+    ...write,
+    actions: { list: read, create: write, revoke: destroy }
+  },
+  changes: read,
+  webhooks: {
+    ...write,
+    destructiveHint: true,
+    actions: { list: read, create: { ...write, lockToken: true }, delete: destroy }
+  },
+  admin: {
+    ...write,
+    destructiveHint: true,
+    actions: {
+      list_tokens: read,
+      set_workspace_guidance: { ...write, lockToken: true },
+      rename_workspace: { ...write, lockToken: true },
+      mint_setup_code: { ...write, lockToken: true },
+      revoke_token: { ...destroy, lockToken: true },
+      set_circle_ddl: { ...write, lockToken: true },
+      archive_circle: { ...destroy, lockToken: true },
+      unarchive_circle: { ...write, lockToken: true },
+      decide_proposal: { ...destroy, lockToken: true }
+    }
+  }
+};
+var tools = toolManifest;
+var destructiveActions = new Set(Object.values(tools).flatMap(({ actions = {} }) => Object.keys(actions).filter((name) => actions[name].destructive)));
+
 // bin/cli/help.ts
 var flags = {
   workspace: { value: "handle", help: "use ~/.config/shared-context/<handle>.token" },
@@ -2194,7 +2255,7 @@ var commands = {
     max: 1,
     bareHelp: true,
     flags: ["json-body", "yes"],
-    summary: "Call any hub tool: files, webhooks, projections, proposals, changes",
+    summary: "Call any hub tool: search, files, webhooks, projections, proposals, changes, admin",
     example: `ctx call webhooks --json-body '{"action":"list","circle":"research"}'`,
     notes: "Prints the tool\u2019s raw result."
   },
@@ -2275,11 +2336,11 @@ var client;
 var secret = null;
 var observedBuilds;
 var observedUrl;
-var write = (text) => process.stdout.write(text + "\n");
+var write2 = (text) => process.stdout.write(text + "\n");
 function print(value) {
-  if (typeof value === "string") return write(value);
+  if (typeof value === "string") return write2(value);
   const fields = has("text") && value !== null && typeof value === "object" && !Array.isArray(value);
-  write(fields ? Object.entries(value).map(([key, v]) => key + ": " + cell(v)).join("\n") : JSON.stringify(value));
+  write2(fields ? Object.entries(value).map(([key, v]) => key + ": " + cell(v)).join("\n") : JSON.stringify(value));
 }
 var has = (name) => options.values[name] !== void 0;
 function again(command, circle = "") {
@@ -2803,7 +2864,6 @@ async function sync() {
   const report2 = action === "preview" ? await previewVault({ root, scope }) : await importVault({ root, ...scope });
   print(has("all") ? report2 : summarize(report2));
 }
-var destructive = /* @__PURE__ */ new Set(["delete", "revoke", "revert", "redact", "purge_trash", "revoke_token", "archive_circle", "decide_proposal"]);
 async function call() {
   const tool = required(0, "<tool>");
   let text = options.values["json-body"];
@@ -2816,7 +2876,7 @@ async function call() {
   }
   if (body === null || typeof body !== "object" || Array.isArray(body)) throw usage("--json-body must be a JSON object");
   const args = body;
-  if (destructive.has(String(args.action)) && isWrite(tool, args) && !has("yes"))
+  if (destructiveActions.has(String(args.action)) && isWrite(tool, args) && !has("yes"))
     throw new CliError("conflict", tool + " " + args.action + " removes or reverses data. Repeat the command with --yes to confirm", "ctx help call", { code: "confirmation_required" });
   print(await connect2().call(tool, args));
 }

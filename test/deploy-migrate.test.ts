@@ -7,16 +7,14 @@ import { join } from 'node:path';
 import {
   applyMigrationsWithClient,
   DEFERRED_MIGRATIONS,
-  findNeonProjectId,
   migrationProvider,
-  isNeonUrl,
-  isPooledNeonUrl,
+  isPooledUrl,
   lintMigration,
   listMigrations,
   planMigrations,
   wrapMigrationSql,
 } from '../scripts/lib/migrations.mjs';
-import { createPlanetScaleBackup, selectBackupBranchesToPrune, validateDirectUrl } from '../scripts/migrate.mjs';
+import { createPlanetScaleBackup, validateDirectUrl } from '../scripts/migrate.mjs';
 import { parseArgs, checkDeployGitState, parseWranglerDeployOutput, verifyLiveHealth } from '../scripts/deploy.mjs';
 import { sanitizePgConnectionString } from '../src/pg-url.mjs';
 import { postgres } from '../src/postgres.ts';
@@ -250,17 +248,12 @@ test('planMigrations detects checksum mismatches and wrapMigrationSql enforces l
   assert.match(concurrent, /^SET lock_timeout = '5s';/m);
 });
 
-test('URL validation refuses pooled Neon URLs and detects Neon hosts', async () => {
-  assert.equal(isNeonUrl('postgres://u:p@ep-cool-123.us-east-2.aws.neon.tech/neondb'), true);
-  assert.equal(isNeonUrl('postgres://u:p@localhost:5432/db'), false);
-  assert.equal(isPooledNeonUrl('postgres://u:p@ep-cool-123-pooler.us-east-2.aws.neon.tech/neondb'), true);
-  assert.equal(isPooledNeonUrl('postgres://u:p@ep-cool-123.us-east-2.aws.neon.tech/neondb'), false);
-  assert.throws(
-    () => validateDirectUrl('postgres://u:p@ep-cool-123-pooler.us-east-2.aws.neon.tech/neondb'),
-    /pooled Neon URL/i,
-  );
+test('URL validation refuses missing and pooled Postgres URLs', async () => {
+  assert.equal(isPooledUrl('postgres://u:p@db-pooler.example.com/db'), true);
+  assert.equal(isPooledUrl('postgres://u:p@db.example.com/db'), false);
+  assert.throws(() => validateDirectUrl('postgres://u:p@db-pooler.example.com/db'), /pooled Postgres URL/i);
   assert.throws(() => validateDirectUrl(''), /DATABASE_URL_UNPOOLED/);
-  assert.doesNotThrow(() => validateDirectUrl('postgres://u:p@ep-cool-123.us-east-2.aws.neon.tech/neondb'));
+  assert.doesNotThrow(() => validateDirectUrl('postgres://u:p@db.example.com/db'));
 });
 
 test('deploy helpers parse wrangler version ID and verify live /api/health version', async () => {
@@ -313,7 +306,7 @@ test('GET /api/health includes Cloudflare version metadata when bound and preser
   assert.equal(ok.status, 200);
   assert.deepEqual(await ok.json(), {
     ok: true,
-    db: 'ok', db_name: 'test', db_provider: 'neon', frozen: false,
+    db: 'ok', db_name: 'test', db_provider: null, frozen: false,
     version: '270f715b-e60f-41c2-b0e1-8ce4fa62f32c',
     version_tag: 'v1.1.0',
     version_timestamp: '2026-12-28T19:00:00Z',
@@ -332,67 +325,14 @@ test('GET /api/health includes Cloudflare version metadata when bound and preser
   assert.equal(down.status, 503);
   assert.deepEqual(await down.json(), {
     ok: false,
-    db: 'error', db_name: null, db_provider: 'neon', frozen: false,
+    db: 'error', db_name: null, db_provider: null, frozen: false,
     version: '270f715b-e60f-41c2-b0e1-8ce4fa62f32c',
     version_tag: 'v1.1.0',
     version_timestamp: '2026-12-28T19:00:00Z',
   });
 });
 
-test('selectBackupBranchesToPrune prunes oldest pre-migrate-* and legacy backup-* when near branch cap', async () => {
-  const branches = [
-    { id: '1', name: 'production', default: true, protected: true, created_at: '2026-12-16T00:00:00Z' },
-    { id: '2', name: 'backup-pre-018-2026-12-26', default: false, protected: false, created_at: '2026-12-27T02:00:00Z' },
-    { id: '3', name: 'pre-migrate-20261228T010000Z', default: false, protected: false, created_at: '2026-12-28T01:00:00Z' },
-    { id: '4', name: 'pre-migrate-20261228T020000Z', default: false, protected: false, created_at: '2026-12-28T02:00:00Z' },
-    { id: '5', name: 'pre-migrate-20261228T030000Z', default: false, protected: false, created_at: '2026-12-28T03:00:00Z' },
-    { id: '6', name: 'pre-migrate-20261228T040000Z', default: false, protected: true, created_at: '2026-12-28T04:00:00Z' },
-  ];
-  // keepBackups=3 leaves room for 1 new branch => retain at most 2 existing unprotected pre-migrate-* branches.
-  assert.deepEqual(
-    selectBackupBranchesToPrune(branches, 3).map((b: { name: string }) => b.name),
-    ['pre-migrate-20261228T010000Z'],
-  );
-  assert.deepEqual(selectBackupBranchesToPrune(branches, 5), []);
-
-  // When total branches hit maxTotalBranches=10 because of legacy manual `backup-*` branches,
-  // oldest unprotected `backup-*` branches are pruned to keep headroom while leaving default/protected intact.
-  const atQuota = [
-    { id: 'p', name: 'production', default: true, protected: false, created_at: '2026-12-16T00:00:00Z' },
-    { id: 'b1', name: 'backup-old-1', default: false, protected: false, created_at: '2026-12-22T01:00:00Z' },
-    { id: 'b2', name: 'backup-old-2', default: false, protected: false, created_at: '2026-12-23T01:00:00Z' },
-    { id: 'b3', name: 'backup-old-3', default: false, protected: false, created_at: '2026-12-24T01:00:00Z' },
-    { id: 'b4', name: 'backup-old-4', default: false, protected: false, created_at: '2026-12-25T01:00:00Z' },
-    { id: 'b5', name: 'backup-old-5', default: false, protected: false, created_at: '2026-12-26T01:00:00Z' },
-    { id: 'b6', name: 'backup-old-6', default: false, protected: false, created_at: '2026-12-27T01:00:00Z' },
-    { id: 'b7', name: 'backup-old-7', default: false, protected: false, created_at: '2026-12-27T02:00:00Z' },
-    { id: 'm1', name: 'pre-migrate-20261228T010000Z', default: false, protected: false, created_at: '2026-12-28T01:00:00Z' },
-    { id: 'm2', name: 'pre-migrate-20261228T020000Z', default: false, protected: false, created_at: '2026-12-28T02:00:00Z' },
-  ];
-  assert.deepEqual(
-    selectBackupBranchesToPrune(atQuota, { keepBackups: 3, maxTotalBranches: 10 }).map((b: { name: string }) => b.name),
-    ['backup-old-1'],
-  );
-});
-
-test('findNeonProjectId resolves unique shared-context project and checkDeployGitState enforces main sync', async () => {
-  assert.equal(
-    findNeonProjectId([
-      { id: 'dry-boat-98872106', name: 'other-project' },
-      { id: 'dry-lab-00000000', name: 'shared-context' },
-    ]),
-    'dry-lab-00000000',
-  );
-  assert.throws(() => findNeonProjectId([{ id: 'x', name: 'other' }]), /No Neon project named "shared-context"/);
-  assert.throws(
-    () =>
-      findNeonProjectId([
-        { id: 'a', name: 'shared-context' },
-        { id: 'b', name: 'shared-context' },
-      ]),
-    /Multiple Neon projects/,
-  );
-
+test('checkDeployGitState enforces main sync', async () => {
   assert.doesNotThrow(() =>
     checkDeployGitState({ branch: 'main', headSha: 'abc1234', originMainSha: 'abc1234', dirty: false }),
   );
@@ -419,11 +359,9 @@ test('wrangler.toml configures version_metadata binding alongside keep_vars and 
 test('migration targets and pg connection strings preserve provider and TLS intent', async () => {
   const url = 'postgresql://a:b@host.psdb.cloud:5432/db?sslmode=verify-full&sslrootcert=system&x=a%3Db';
   assert.equal(migrationProvider(url), 'planetscale');
-  assert.equal(migrationProvider('postgres://host.neon.tech/db'), 'neon');
-  assert.equal(migrationProvider('postgres://localhost/db'), 'neon');
+  assert.equal(migrationProvider('postgres://localhost/db'), undefined);
   assert.equal(migrationProvider('postgres://localhost/db', 'planetscale'), 'planetscale');
   assert.throws(() => migrationProvider('', 'planetscale'), /DATABASE_URL_UNPOOLED/);
-  assert.throws(() => migrationProvider(url, 'neon'), /does not match/);
   assert.throws(() => migrationProvider(url, 'typo'), /provider/);
   assert.equal(sanitizePgConnectionString(url), url.replace('&sslrootcert=system', ''));
   const file = url.replace('system', '%2Ftmp%2Fca.pem');
@@ -472,7 +410,7 @@ test('PlanetScale migration status uses local credentials only after CLI and env
     status(base + 'postgres', env);
     status(base + 'cli', env, ['--url', base + 'cli']);
     writeFileSync(file, JSON.stringify({ database_url: 'postgres://db-pooler.psdb.cloud/postgres' }));
-    status('', {}, [], 'Refusing pooled Neon URL (-pooler.): migrations require the direct unpooled connection string');
+    status('', {}, [], 'Refusing pooled Postgres URL (-pooler.): migrations require the direct unpooled connection string');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -518,10 +456,10 @@ test('PlanetScale apply probes before backup and waits for completion before wri
 
 test('deploy defaults to the top-level Wrangler vars provider and respects overrides', async () => {
   assert.equal(parseArgs([]).expectProvider, 'planetscale');
-  const toml = "[vars] # production\nDB_PROVIDER = 'neon' # direct\n[env.dev.vars]\nDB_PROVIDER = 'planetscale'";
-  assert.equal(parseArgs([], toml).expectProvider, 'neon');
+  const toml = "[vars] # production\nDB_PROVIDER = 'planetscale' # direct\n[env.dev.vars]\nDB_PROVIDER = 'other'";
+  assert.equal(parseArgs([], toml).expectProvider, 'planetscale');
   assert.equal(parseArgs(['--expect-provider=planetscale'], toml).expectProvider, 'planetscale');
-  assert.equal(parseArgs([], toml.replace('neon', 'other')).expectProvider, undefined);
+  assert.equal(parseArgs([], toml.replace('planetscale', 'other')).expectProvider, undefined);
 });
 
 test('PlanetScale backup waits for the created ID and fails closed', async () => {
@@ -549,7 +487,7 @@ test('PlanetScale backup waits for the created ID and fails closed', async () =>
 test('deploy rejects database mismatches immediately on the expected version', async () => {
   const flags = parseArgs(['--expect-provider=planetscale', '--expect-db=ctx']);
   assert.throws(() => parseArgs(['--expect-provider=typo']));
-  for (const mismatch of [{ db_provider: 'neon' }, { db_name: 'wrong' }]) {
+  for (const mismatch of [{ db_provider: null }, { db_name: 'wrong' }]) {
     let attempts = 0;
     await assert.rejects(verifyLiveHealth(origin, 'new', {
       ...flags, intervalMs: 0,

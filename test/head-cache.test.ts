@@ -4,6 +4,7 @@ import { test } from './runner.ts';
 import { appFixture, fixture, googleEmail, json, setupAgent } from './fixture.ts';
 import { authCache, circleCache, USAGE_FLUSH_THRESHOLD } from '../src/head-cache.ts';
 import { hash } from '../src/crypto.ts';
+import type { Token } from '../src/model.ts';
 import { namespace, storage } from './cache-fixture.ts';
 
 async function setup(enabled = true) {
@@ -173,7 +174,7 @@ test('report drains and retries outside transactions and upserts all usage keys 
   f.calls.length = 0;
   assert.equal((await f.a(path)).totals_30d.mcp_calls, 7);
   assert.deepEqual(rpc, [false, false, false]);
-  const inserts = f.calls.slice(0, f.calls.lastIndexOf('BEGIN')).filter(s => s.startsWith('INSERT INTO usage_daily'));
+  const inserts = f.calls.filter(s => s.startsWith('INSERT INTO usage_daily'));
   assert.equal(inserts.length, 1);
   assert.match(inserts[0], /FROM unnest\(/);
   assert.equal(f.sql.prepare('SELECT mcp_calls FROM usage_daily WHERE token_id=?').get(f.token.id)!.mcp_calls, 3);
@@ -377,7 +378,9 @@ test('usage flushes on DB access and at threshold, with failed writes requeued',
   const total = () => f.sql.prepare('SELECT sum(mcp_calls) AS calls FROM usage_daily').get()!.calls;
   const before = Number(total());
   await f.run('query', { sql: 'SELECT 1' });
-  assert.equal(total(), before + 2);
+  assert.equal(total(), before, 'reads only add to the buffer');
+  await f.run('commit', { sql: 'CREATE TABLE other(id int PRIMARY KEY)', message: 'Flush' });
+  assert.equal(total(), before + 3);
   const row = { day: new Date().toISOString().slice(0, 10), workspace_id: String(f.sql.prepare('SELECT workspace_id FROM circles WHERE id=?').get(f.circle.id)!.workspace_id),
     circle_id: f.circle.id, token_id: f.token.id, user_id: f.user.id, agent_label: 'Agent',
     mcp_calls: USAGE_FLUSH_THRESHOLD - 1, api_calls: 0 };
@@ -393,7 +396,7 @@ test('usage flushes on DB access and at threshold, with failed writes requeued',
   assert.equal(attempts, 2);
   f.sql.exec('DROP TRIGGER fail_usage');
   await json(await f.poll());
-  assert.equal(total(), before + 2 + USAGE_FLUSH_THRESHOLD + 1);
+  assert.equal(total(), before + 3 + USAGE_FLUSH_THRESHOLD + 1);
   assert.deepEqual((await f.head.drainPendingUsage()).rows, []);
 })
 
@@ -418,14 +421,17 @@ test('Workerd runs the actual SQLite Durable Object RPCs', async () => {
           await stub.recordCachedUsage({
             day: '2026-01-01', workspace_id: 'w', circle_id: 'c', user_id: 'u',
             token_id: 't', agent_label: 'Agent', api_calls: 0, mcp_calls: 1,
-          });
+          }, [{ day: '2026-01-01', circle_id: 'c', table_name: 'notes', reads: 1 }]);
           const batch = await stub.drainPendingUsage();
+          if (batch.tables[0].reads !== 1) throw Error('tables');
           await stub.requeuePendingUsage(batch);
           await stub.requeuePendingUsage(batch);
           if ((await stub.drainPendingUsage()).rows[0].mcp_calls !== 1) throw Error('duplicate usage');
           const auth = env.HEAD_CACHE.getByName('auth:test');
           await auth.invalidateAuth();
-          if ((await auth.getAuth()).generation !== 1) throw Error('auth');
+          await auth.setRateRoutes([{ workspace_id: 'w', workspace_slug: 'w', plan: 'free' }]);
+          const cached = await auth.getAuthAndRateRoutes();
+          if (cached.auth.generation !== 1 || cached.routes[0].plan !== 'free') throw Error('auth');
         }}` },
       bundle: true, external: ['cloudflare:workers'], format: 'esm', outfile: join(dir, 'worker.mjs'),
     });
@@ -617,4 +623,126 @@ test('long polls release the DB, wake on new heads and recheck authorization', a
     await f.head.bumpCircleHead({ head: 5, head_commit_id: 'next', tables_touched: [] });
   });
   assert.equal(revoked.status, 401);
+});
+
+// Counts calls on the credential's cache object, by method.
+async function trackAuth(f: Awaited<ReturnType<typeof setup>>) {
+  const calls: string[] = [];
+  const methods = f.auth as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+  for (const key of Object.getOwnPropertyNames(f.auth)) {
+    const original = methods[key];
+    methods[key] = (...args) => { calls.push(key); return original(...args); };
+  }
+  return calls;
+}
+
+async function at<T>(ms: number, run: () => Promise<T>) {
+  const clock = Date.now;
+  Date.now = () => clock() + ms;
+  try { return await run(); }
+  finally { Date.now = clock; }
+}
+
+test('rate-limited polls read the auth object once and stay warm for the whole auth TTL', async () => {
+  const f = await setup();
+  f.env.ENFORCE_RATE_LIMITS = '1';
+  const cold = await f.poll();
+  assert.equal(cold.headers.get('x-head-cache'), 'miss');
+  await json(cold);
+  const calls = await trackAuth(f);
+  const polls = [() => f.poll(), () => f.rest('circles/family/changes?since_head=1'),
+    () => f.rest('changes', { circles: ['family'], since_heads: { [f.circle.id]: 1 } }), () => f.rest('circles/family/head'),
+    () => f.rpc(f.token.token, 'ping')];
+  // The one cold request stored both entries. Minute 6 is past the old five minute route TTL.
+  for (const minutes of [0, 6, 29]) await at(minutes * 60_000, async () => {
+    for (const poll of polls) {
+      f.calls.length = calls.length = 0;
+      const response = await poll();
+      assert.equal(response.headers.get('x-head-cache'), 'hit');
+      await json(response);
+      assert.deepEqual(calls, ['getAuthAndRateRoutes']);
+      assert.deepEqual(f.calls, []);
+    }
+  });
+  await at(31 * 60_000, async () => {
+    const response = await f.poll();
+    assert.equal(response.headers.get('x-head-cache'), 'miss');
+    await json(response);
+    f.calls.length = 0;
+    assert.equal((await f.poll()).headers.get('x-head-cache'), 'hit');
+    assert.deepEqual(f.calls, []);
+  });
+});
+
+test('rate routes live as long as their auth entry and are dropped with it', async () => {
+  const cache = storage();
+  const route = { workspace_id: 'w', workspace_slug: 'team', plan: 'free' as const };
+  const agent = { revoked_at: null, expires_at: null } as unknown as Token;
+  const data = { principal: { user: { id: 'u', email: 'a@b.test', display_name: 'A', avatar_url: null }, agent }, circles: [], cached_at_ms: 0 };
+  assert.deepEqual(cache.getAuthAndRateRoutes(), { auth: { hit: false, generation: 0 }, routes: [] });
+  cache.setRateRoutes([route]);
+  await at(20 * 60_000, async () => {
+    assert.deepEqual(cache.getAuthAndRateRoutes().routes, [route]);
+    assert.deepEqual(cache.getRateRoutes(), [], 'session hints keep their five minute TTL');
+    cache.primeAuth({ data, expectedGeneration: 0 });
+  });
+  await at(45 * 60_000, async () => {
+    const { auth, routes } = cache.getAuthAndRateRoutes();
+    assert.equal(auth.hit, true);
+    assert.deepEqual(routes, [route]);
+  });
+  await at(51 * 60_000, async () => assert.deepEqual(cache.getAuthAndRateRoutes().routes, []));
+  cache.invalidateAuth();
+  assert.deepEqual(cache.getAuthAndRateRoutes(), { auth: { hit: false, generation: 2 }, routes: [] });
+});
+
+test('pure reads buffer usage and table activity instead of opening a second transaction', async () => {
+  const f = await setup();
+  await f.commit('CREATE TABLE notes(id int PRIMARY KEY); INSERT INTO notes VALUES (1)');
+  const transactions = () => f.calls.filter(s => s.startsWith('BEGIN'));
+  const calls = () => f.sql.prepare('SELECT coalesce(sum(mcp_calls),0) AS n FROM usage_daily WHERE token_id=?').get(f.token.id)!.n;
+  const reads = () => f.sql.prepare("SELECT coalesce(sum(reads),0) AS n FROM table_activity_daily WHERE table_name='notes'").get()!.n;
+  const before = Number(calls());
+  const query = () => f.run('query', { sql: 'SELECT id FROM notes' });
+  for (const read of [query, query, () => f.run('discover', { circle: 'family' }), () => f.run('changes', { since_head: 1 })]) {
+    f.calls.length = 0;
+    await read();
+    assert.deepEqual(transactions(), ['BEGIN TRANSACTION READ ONLY']);
+  }
+  assert.deepEqual([calls(), reads()], [before, 0]);
+  // A write records its own usage at once and carries the buffered reads with it.
+  await f.commit('INSERT INTO notes VALUES (2)');
+  assert.deepEqual([calls(), reads()], [before + 5, 2]);
+  assert.deepEqual(await f.head.drainPendingUsage().then(({ rows, tables }) => [rows, tables]), [[], []]);
+
+  // The radar counts reads that are still buffered.
+  await query();
+  for (const path of ['/circles/family/summary', '/workspaces/' + f.circle.workspace_slug + '/radar']) {
+    const report = await f.a(path);
+    const { tables } = report.circle ?? report.circles[0];
+    assert.equal(tables.find((t: { name: string }) => t.name === 'notes').activity.reads_7d, 3, path);
+  }
+
+  // An unavailable cache object falls back to the direct write.
+  const recorded = Number(calls());
+  f.head.recordCachedUsage = async () => { throw Error('unavailable'); };
+  await query();
+  assert.deepEqual([calls(), reads()], [recorded + 1, 4]);
+});
+
+test('failed flushes restore buffered table activity once', async () => {
+  const cache = storage();
+  const day = '2026-12-30';
+  const row = { day, workspace_id: 'w', circle_id: 'c', user_id: 'u', token_id: 't', agent_label: 'Agent', api_calls: 0, mcp_calls: 1 };
+  const table = { day, circle_id: 'c', table_name: 'notes', reads: 1 };
+  cache.recordCachedUsage(row, [table]);
+  cache.recordCachedUsage(row, [table]);
+  const batch = cache.drainPendingUsage();
+  assert.deepEqual(batch.tables?.map(t => ({ ...t })), [{ ...table, reads: 2 }]);
+  cache.requeuePendingUsage(batch);
+  cache.requeuePendingUsage(batch);
+  assert.deepEqual(cache.drainPendingUsage().tables?.map(t => t.reads), [2]);
+  // Batches from an older Worker version carry no tables.
+  cache.requeuePendingUsage({ batchId: 'old', rows: batch.rows });
+  assert.deepEqual(cache.drainPendingUsage().tables, []);
 });

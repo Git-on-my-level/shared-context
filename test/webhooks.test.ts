@@ -120,6 +120,38 @@ test('signing secrets are sealed per webhook and unreadable under another key or
   assert.equal(await openSecret(key, 'a', sealed), 'whsec_x');
   assert.equal(await openSecret(key, 'b', sealed), null);
   assert.equal(await openSecret('z'.repeat(40), 'a', sealed), null);
+  assert.equal(await openSecret('z'.repeat(40), 'a', sealed, key), 'whsec_x');
+  assert.equal(await openSecret('z'.repeat(40), 'b', sealed, key), null);
+});
+
+test('webhooks sealed before a SESSION_SECRET rotation still sign and send their auth header', async () => {
+  const f = await setup();
+  const created = await f.run('webhooks', {
+    action: 'create', url: 'https://receiver.example.com/hook', ignore_self: false,
+    auth_header: { name: 'Authorization', value: 'Bearer receiver-key' },
+  });
+  const verify = () => {
+    const { headers, body } = f.deliveries.at(-1)!;
+    assert.equal(headers.authorization, 'Bearer receiver-key');
+    assert.equal(headers['x-shared-context-signature'],
+      'sha256=' + createHmac('sha256', created.secret).update(body).digest('hex'));
+  };
+  await f.commit('CREATE TABLE rotation(id int PRIMARY KEY)');
+  verify();
+  const previous = f.env.SESSION_SECRET;
+  f.env.SESSION_SECRET = crypto.randomUUID();
+  f.env.PREVIOUS_SESSION_SECRET = previous;
+  await f.commit('INSERT INTO rotation VALUES (1)');
+  assert.equal(f.deliveries.length, 2);
+  verify();
+  // New registrations seal under the current key.
+  const next = await f.run('webhooks', { action: 'create', url: 'https://receiver.example.com/next', ignore_self: false });
+  const row = f.sql.prepare('SELECT signing_secret FROM circle_webhooks WHERE id=?').get(next.webhook.id)!;
+  assert.equal(await openSecret(f.env.SESSION_SECRET, next.webhook.id, String(row.signing_secret)), next.secret);
+  // Without the previous key the old registration fails closed.
+  delete f.env.PREVIOUS_SESSION_SECRET;
+  await f.commit('INSERT INTO rotation VALUES (2)');
+  assert.deepEqual(f.deliveries.slice(2).map(d => d.url), ['https://receiver.example.com/next']);
 });
 
 test('webhook auth header validation returns safe 400 errors for reserved names and invalid input', async () => {

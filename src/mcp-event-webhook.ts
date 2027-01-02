@@ -70,7 +70,7 @@ function readWatermark(value:string,id:string){
   check(v==='v1'&&scope===id&&!rest.length&&/^\d+$/.test(n)&&Number.isSafeInteger(Number(n)),400,'Invalid event cursor');
   return Number(n);
 }
-export async function subscribe(db:Store,p:Principal,send:VerifiedEventTransport,sessionSecret:string,profile:EventProfile,input:unknown) {
+export async function subscribe(db:Store,p:Principal,send:VerifiedEventTransport,sessionSecret:string,profile:EventProfile,input:unknown,previousSecret?:string) {
   if(profile==='sep-3415'&&typeof input==='object'&&input!==null&&'delivery' in input&&typeof input.delivery==='object'&&input.delivery!==null&&'mode' in input.delivery&&input.delivery.mode!=='webhook')
     throw new EventProtocolError(-32026,'Unsupported delivery mode');
   const s=subscribeSchema.parse(input);
@@ -94,7 +94,7 @@ export async function subscribe(db:Store,p:Principal,send:VerifiedEventTransport
   const start=s.cursor===null?head:readWatermark(s.cursor,id);
   check(start<=head,400,'Event cursor is ahead of history');
   // Dot and final share the same authenticated challenge; only same-secret live refresh reuses verification.
-  const existingSecret=live?await openSecret(sessionSecret,id,existing.signing_secret):null;
+  const existingSecret=live?await openSecret(sessionSecret,id,existing.signing_secret,previousSecret):null;
   // Do not replace a live key until dual-sign grace semantics are supported. Unsubscribe
   // and subscribe anew explicitly, or renew with the same secret.
   if(live&&existingSecret!==s.delivery.secret)throw new Problem(400,'Live secret rotation is unsupported; unsubscribe then subscribe with the new key');
@@ -134,7 +134,7 @@ const liveQuery=`SELECT s.* FROM mcp_event_subscriptions s JOIN agent_tokens t O
   AND (t.expires_at IS NULL OR t.expires_at>now()) AND 'read'=ANY(t.scopes)
   AND (s.circle_id=ANY(t.allowed_circle_ids) OR (cardinality(t.allowed_circle_ids)=0 AND c.workspace_id=t.workspace_id))`;
 type Row={id:string;circle_id:string;head:number|string;created_at:Date|string;reverts_commit_id:string|null};
-async function dispatchOne(db:Database,send:VerifiedEventTransport,sessionSecret:string,id:string){
+async function dispatchOne(db:Database,send:VerifiedEventTransport,sessionSecret:string,id:string,previousSecret?:string){
   const lease=crypto.randomUUID();
   const claim=await db.transaction(async s=>{
     const [sub]=await s.query<SubRow>(liveQuery+' AND s.id=$1 AND (s.lease_until IS NULL OR s.lease_until<=now()) FOR UPDATE OF s SKIP LOCKED',[id]);
@@ -153,7 +153,7 @@ async function dispatchOne(db:Database,send:VerifiedEventTransport,sessionSecret
   for(let attempt=0;attempt<3&&!ok;attempt++){
     const [valid]=await db.transaction(s=>s.query<SubRow>(liveQuery+' AND s.id=$1 AND s.lease_id=$2',[id,lease]),true);
     if(!valid)break;
-    const secret=await openSecret(sessionSecret,id,valid.signing_secret);
+    const secret=await openSecret(sessionSecret,id,valid.signing_secret,previousSecret);
     if(!secret)break;
     const {body,messageId}=await encodeEvent(sub.profile,id,eventOccurrence(row),watermark(id,Number(sub.delivered_head)));
     try {
@@ -170,9 +170,9 @@ async function dispatchOne(db:Database,send:VerifiedEventTransport,sessionSecret
     [id,lease,ok?null:'delivery_failed',ok,row.head]));
   return ok;
 }
-export async function dispatchEvents(db:Database,send:VerifiedEventTransport,secret:string,circleIds:string[]){
+export async function dispatchEvents(db:Database,send:VerifiedEventTransport,secret:string,circleIds:string[],previousSecret?:string){
   if(!circleIds.length)return;
   const subs=await db.transaction(s=>s.query<{id:string}>(liveQuery+' AND s.circle_id=ANY($1::uuid[]) ORDER BY s.id',[circleIds]),true);
   // Bound work: each subscription progresses serially; a later commit or refresh catches up.
-  for(const sub of subs)for(let n=0;n<10;n++)if(!(await dispatchOne(db,send,secret,sub.id)))break;
+  for(const sub of subs)for(let n=0;n<10;n++)if(!(await dispatchOne(db,send,secret,sub.id,previousSecret)))break;
 }

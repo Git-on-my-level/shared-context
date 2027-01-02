@@ -8,7 +8,7 @@ import type { Database } from '../src/model.ts';
 
 export const migrations = listMigrations().map((m) => m.filename);
 
-// Keep the same int8 parser as Neon/pg on both fresh and restored connections.
+// Keep the same int8 parser as pg on both fresh and restored connections.
 const parsers = { [types.INT8]: (value: string) => value };
 
 type Inventory = ReturnType<typeof listMigrations>;

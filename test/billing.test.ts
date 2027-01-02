@@ -6,6 +6,9 @@ import { json, origin, setup } from './fixture.ts';
 import { PGlite } from '@electric-sql/pglite';
 import { readFileSync } from 'node:fs';
 import { test } from './runner.ts';
+import { namespace } from './cache-fixture.ts';
+import { hash } from '../src/crypto.ts';
+import { authCache } from '../src/head-cache.ts';
 
 const secret = 'test-webhook-secret';
 const enabled = { BILLING_ENABLED: 'true', STRIPE_SECRET_KEY: 'test-key', STRIPE_WEBHOOK_SECRET: secret };
@@ -422,4 +425,21 @@ test('subscription prices override metadata and unknown prices preserve paid lim
   assert.equal(f.account().stripe_subscription_status, 'active');
   assert.equal(f.account().plan, 'pro');
   assert.equal(f.calls.at(-1)!.path, '/v1/subscriptions/' + f.sub.id);
+});
+
+test('a plan change drops cached rate routes for workspace and circle tokens', async () => {
+  const f = await billing();
+  const ns = namespace();
+  Object.assign(f.env, { HEAD_CACHE: ns, ENFORCE_RATE_LIMITS: '1' });
+  const workspace = await f.a('/tokens', 'POST', { label: 'Workspace', scopes: ['read'], workspace_id: f.ws.id }, 201);
+  const circle = await f.a('/tokens', 'POST', { label: 'Circle', scopes: ['read'], allowed_circle_ids: [f.circle.id] }, 201);
+  const plans = async () => Promise.all([workspace, circle].map(async ({ token }) =>
+    (await authCache(ns, await hash(token)).getAuthAndRateRoutes()).routes.map(route => route.plan)));
+  assert.deepEqual(await plans(), [['free'], ['free']]);
+  await f.event('customer.subscription.updated', f.sub);
+  assert.deepEqual(await plans(), [[], []]);
+  for (const { token } of [workspace, circle]) await f.call(token, 'query', { circle: 'family', sql: 'SELECT 1' });
+  assert.deepEqual(await plans(), [['pro'], ['pro']]);
+  await f.event('customer.subscription.updated', f.sub);
+  assert.deepEqual(await plans(), [['pro'], ['pro']]);
 });

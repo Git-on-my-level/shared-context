@@ -172,7 +172,6 @@ test('Markdown migration retries, preserves link identities on rename, and resto
       SESSION_SECRET: secret,
       GOOGLE_CLIENT_ID: 'test',
       GOOGLE_CLIENT_SECRET: 'test',
-      DATABASE_URL: '',
       S3_ENDPOINT: '',
       S3_REGION: 'local',
       S3_BUCKET: 'local',

@@ -1,6 +1,7 @@
 import type { Ctx, Env } from './auth.ts';
 import { bytes, hmac } from './crypto.ts';
 import { check, id, Problem, type Store, type User, type Workspace } from './model.ts';
+import { tokenMetadataChanged } from './head-cache.ts';
 import { getPlan, isPaidPlan, planByLookupKey, type PaidPlanId } from './plans.ts';
 
 export const webhookPath = '/api/billing/webhook';
@@ -68,7 +69,7 @@ function checkCheckout(w: Account) {
 }
 
 export async function billingAccount(db: Store, w: Workspace, checkout: boolean) {
-  const [row] = await db.query<Account>(`SELECT id,stripe_customer_id,plan_source,stripe_subscription_id,
+  const [row] = await db.query<Account>(`SELECT id,plan,stripe_customer_id,plan_source,stripe_subscription_id,
     stripe_subscription_status FROM workspaces WHERE id=$1 FOR UPDATE`, [w.id]);
   if (checkout) checkCheckout(row);
   else check(row.plan_source !== 'comp', 409, complimentary);
@@ -104,7 +105,7 @@ export async function billingSession(
     customer = await c.var.db.transaction(async db => {
       await db.query(`UPDATE workspaces SET stripe_customer_id=$2
         WHERE id=$1 AND stripe_customer_id IS NULL AND plan_source<>'comp'`, [w.id, created.id]);
-      const [linked] = await db.query<Account>(`SELECT id,stripe_customer_id,plan_source,stripe_subscription_id,stripe_subscription_status
+      const [linked] = await db.query<Account>(`SELECT id,plan,stripe_customer_id,plan_source,stripe_subscription_id,stripe_subscription_status
         FROM workspaces WHERE id=$1`, [w.id]);
       check(linked, 409, 'Workspace billing account changed');
       checkCheckout(linked);
@@ -140,7 +141,7 @@ type StripeObject = {
   subscription_details?: { metadata?: Metadata };
   lines?: { data?: { metadata?: Metadata }[] };
 };
-type Account = Pick<Workspace, 'id' | 'plan_source' | 'stripe_subscription_status'> & {
+type Account = Pick<Workspace, 'id' | 'plan' | 'plan_source' | 'stripe_subscription_status'> & {
   stripe_customer_id: string | null;
   stripe_subscription_id: string | null;
 };
@@ -192,6 +193,13 @@ async function applyEvent(db: Store, ws: Account, type: string, obj: StripeObjec
     !downgrade && Boolean(obj.cancel_at_period_end ?? subscription.cancel_at_period_end),
     plan?.id ?? null, plan ? (downgrade ? 'default' : 'stripe') : null,
     plan?.monthly_ops_limit ?? null, plan?.storage_limit_bytes ?? null]);
+  if (!plan || plan.id === ws.plan) return;
+  // Cached rate routes carry the plan, so drop them for every token that reaches this workspace.
+  const circles = await db.query<{ id: string }>('SELECT id FROM circles WHERE workspace_id=$1', [ws.id]);
+  const tokens = await db.query<{ token_hash: string }>(
+    'SELECT token_hash FROM agent_tokens WHERE revoked_at IS NULL AND (workspace_id=$1 OR allowed_circle_ids && $2::uuid[])',
+    [ws.id, circles.map(circle => circle.id)]);
+  for (const { token_hash } of tokens) tokenMetadataChanged(db.query, token_hash);
 }
 
 export async function billingWebhook(c: Ctx, send: typeof fetch) {
@@ -218,7 +226,7 @@ export async function billingWebhook(c: Ctx, send: typeof fetch) {
   if (!sub) return c.json(ignored);
 
   const account = async (db: Store, lock: boolean) => {
-    const [ws] = await db.query<Account>(`SELECT id,plan_source,stripe_customer_id,
+    const [ws] = await db.query<Account>(`SELECT id,plan,plan_source,stripe_customer_id,
       stripe_subscription_id,stripe_subscription_status FROM workspaces
       WHERE ${workspaceId ? 'id' : 'stripe_subscription_id'}=$1${lock ? ' FOR UPDATE' : ''}`, [workspaceId ?? sub]);
     if (ws?.stripe_customer_id && (workspaceId || customer) && ws.stripe_customer_id !== customer) return;

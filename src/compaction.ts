@@ -77,3 +77,16 @@ export async function compactExpiredHistory(db: Database, { now, maxCommits = 10
     return { dryRun, eligible: batch.length, compacted: dryRun ? 0 : batch.length, estimatedBytesFreed };
   }, dryRun);
 }
+
+/** Compact in batches until the backlog drains or the budget is spent. A started batch always finishes. */
+export async function compactBacklog(db: Database, { budgetMs = 20_000, maxCommits = 250, now }:
+  { budgetMs?: number; maxCommits?: number; now?: Date } = {}) {
+  const deadline = Date.now() + budgetMs;
+  let compacted = 0;
+  for (;;) {
+    const batch = await compactExpiredHistory(db, { now, maxCommits });
+    compacted += batch.compacted;
+    if (batch.compacted < maxCommits) return { compacted, backlog: false };
+    if (Date.now() >= deadline) return { compacted, backlog: true };
+  }
+}

@@ -26,13 +26,14 @@ export class HeadCacheDO extends DurableObject<Env> {
   }
   invalidateCircleHead() { this.#cache.invalidateCircleHead(); }
   getRateRoutes() { return this.#cache.getRateRoutes(); }
+  getAuthAndRateRoutes() { return this.#cache.getAuthAndRateRoutes(); }
   setRateRoutes(routes: Parameters<HeadCacheStorage['setRateRoutes']>[0]) { this.#cache.setRateRoutes(routes); }
   takeRequest(limit: Parameters<HeadCacheStorage['takeRequest']>[0]) { return this.#cache.takeRequest(limit); }
   getAuth() { return this.#cache.getAuth(); }
   primeAuth(input: Parameters<HeadCacheStorage['primeAuth']>[0]) { return this.#cache.primeAuth(input); }
   invalidateAuth() { this.#cache.invalidateAuth(); }
-  recordCachedUsage(input: Parameters<HeadCacheStorage['recordCachedUsage']>[0]) {
-    return this.#cache.recordCachedUsage(input);
+  recordCachedUsage(...args: Parameters<HeadCacheStorage['recordCachedUsage']>) {
+    return this.#cache.recordCachedUsage(...args);
   }
   drainPendingUsage() { return this.#cache.drainPendingUsage(); }
   requeuePendingUsage(batch: Parameters<HeadCacheStorage['requeuePendingUsage']>[0]) {
