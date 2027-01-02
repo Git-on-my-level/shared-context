@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from './runner.ts';
+import { appSource as js } from './fake-dom.ts';
+import { buildPrompt } from '../public/app/prompts.js';
 import { json, setup } from './fixture.ts';
 import { selfLabel } from '../src/bootstrap.ts';
 import { cleanText } from '../src/model.ts';
@@ -142,19 +144,7 @@ test('token grant and exchange errors identify invalid label fields', async () =
   assert.deepEqual(extra.fields, ['unexpected']);
 });
 
-// Evaluate the prompt builder and its credential helper without loading the browser UI.
-function loadBuildPrompt() {
-  const js = readFileSync('public/app.js', 'utf8');
-  const source = ['setupCredentialSteps', 'promptGuidance', 'buildPrompt'].map((name) => {
-    const start = js.indexOf('function ' + name + '(');
-    assert.ok(start >= 0, name + ' exists');
-    return js.slice(start, js.indexOf('\n}\n', start) + 2);
-  });
-  return new Function(source.join('\n') + '\nreturn buildPrompt;')() as (o: Record<string, unknown>) => string;
-}
-
 test('quick-start prompt saves to a workspace-scoped token path and self-names via the exchange body', async () => {
-  const buildPrompt = loadBuildPrompt();
   const base = { origin: 'https://hub.test', workspaceName: 'Acme Research', workspaceSlug: 'acme-research' };
   const prompt = buildPrompt({ ...base, bootstrap: { code: 'scb_CODE', expires_at: null } });
   const file = '~/.config/shared-context/acme-research.token';
@@ -170,7 +160,6 @@ test('quick-start prompt saves to a workspace-scoped token path and self-names v
 });
 
 test('agents tab renames in a modal that respects the strict CSP and iOS Safari quirks', async () => {
-  const js = readFileSync('public/app.js', 'utf8');
   const css = readFileSync('public/app.css', 'utf8');
   assert.match(js, /'tokens\/' \+ enc\(t\.id\), 'PATCH'/);
   assert.match(js, /btn\('Rename', \(\) => renameToken\(t\)/);

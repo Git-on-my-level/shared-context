@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from './runner.ts';
 import { setup } from './fixture.ts';
+import { appSource as js, El, uiTest } from './fake-dom.ts';
+import { tokenScope } from '../public/app/agents.js';
+import { append } from '../public/app/dom.js';
+import { buildPrompt, buildReconnectPrompt, workspaceHandle as handle } from '../public/app/prompts.js';
+import { state } from '../public/app/state.js';
 
 type Token = { id: string; label: string; workspace_id: string | null; allowed_circle_ids: string[] };
 const labels = (tokens: Token[]) => tokens.map((t) => t.label).sort();
@@ -47,24 +51,11 @@ test('the Agents page lists only tokens that reach the active workspace', async 
 });
 
 test('the Agents page reads tokens through the workspace route', async () => {
-  const js = readFileSync('public/app.js', 'utf8');
   assert.match(js, /api\('workspaces\/' \+ enc\(state\.ws\.slug\) \+ '\/tokens'\)/);
   assert.doesNotMatch(js, /await api\('tokens'\)/);
 });
 
-function load<T>(name: string): T {
-  const js = readFileSync('public/app.js', 'utf8');
-  const pick = (fn: string) => {
-    const start = js.indexOf('function ' + fn + '(');
-    assert.ok(start >= 0, fn + ' exists');
-    return js.slice(start, js.indexOf('\n}\n', start) + 2);
-  };
-  const source = ['workspaceHandle', 'setupCredentialSteps', 'promptGuidance', 'buildPrompt', 'buildReconnectPrompt'].map(pick).join('\n');
-  return new Function(source + '\nreturn ' + name + ';')() as T;
-}
-
 test('workspace handles drop random slug suffixes and only disambiguate on a clash', async () => {
-  const handle = load<(slug: string, siblings?: string[]) => string>('workspaceHandle');
   const uuid = 'personal-3f9a2c1e-6f6e-400a-9324-96481d086a19';
   assert.equal(handle(uuid), 'personal');
   assert.equal(handle(uuid, [uuid, 'acme-research']), 'personal', 'its own slug is not a clash');
@@ -86,8 +77,6 @@ test('workspace handles drop random slug suffixes and only disambiguate on a cla
 });
 
 test('the quick-start prompt for a personal-<uuid> workspace uses the short handle everywhere', async () => {
-  const handle = load<(slug: string, siblings?: string[]) => string>('workspaceHandle');
-  const buildPrompt = load<(o: Record<string, unknown>) => string>('buildPrompt');
   const slug = 'personal-3f9a2c1e-6f6e-400a-9324-96481d086a19';
   const prompt = buildPrompt({ origin: 'https://hub.test', workspaceName: 'Personal', workspaceSlug: handle(slug), bootstrap: { code: 'scb_CODE', expires_at: null } });
   assert.match(prompt, /~\/.config\/shared-context\/personal\.token with mode 0600/);
@@ -100,8 +89,8 @@ test('setup and rotation prompts select authentication based on the agent runtim
     origin: 'https://hub.test', workspaceName: 'Personal', workspaceSlug: 'personal',
     bootstrap: { code: 'scb_CODE', expires_at: '2026-12-21T20:00:00Z' }, token: 'sc_NEVER_PASTE',
   };
-  for (const name of ['buildPrompt', 'buildReconnectPrompt']) {
-    const prompt = load<(options: typeof base) => string>(name)(base);
+  for (const build of [buildPrompt, buildReconnectPrompt]) {
+    const prompt = build(base);
     assert.match(prompt, /https:\/\/hub\.test\/mcp \(Streamable HTTP MCP\)/);
     assert.match(prompt, /Detect your runtime.*MCP OAuth.*host-managed connector.*SHARED_CONTEXT_TOKEN/);
     assert.match(prompt, /home persists.*~\/\.config\/shared-context\/personal\.token with mode 0600/);
@@ -111,18 +100,18 @@ test('setup and rotation prompts select authentication based on the agent runtim
     assert.match(prompt, /Never put a permanent credential in prompts, commits, logs, or circle file storage/);
     assert.doesNotMatch(prompt, /sc_NEVER_PASTE/);
   }
-  const reconnect = load<(options: typeof base) => string>('buildReconnectPrompt')(base);
+  const reconnect = buildReconnectPrompt(base);
   assert.match(reconnect, /The current secret works until you exchange the reconnect code/);
   assert.match(reconnect, /replace the old secret there/);
   assert.match(reconnect, /Replace the existing dedicated token file atomically/);
   assert.match(reconnect, /Clear a stale SHARED_CONTEXT_TOKEN override/);
-  assert.doesNotMatch(readFileSync('public/app.js', 'utf8'), /Copy as agent prompt/);
+  assert.doesNotMatch(js, /Copy as agent prompt/);
 });
 
 test('setup and reconnect prompts point to live guidance and allow only a saved pointer', async () => {
   const options = { origin: 'https://hub.test', workspaceName: 'Personal', bootstrap: { code: 'scb_CODE' } };
-  for (const name of ['buildPrompt', 'buildReconnectPrompt']) {
-    const prompt = load<(input: typeof options) => string>(name)(options);
+  for (const build of [buildPrompt, buildReconnectPrompt]) {
+    const prompt = build(options);
     assert.match(prompt, /Follow the server’s MCP initialize instructions/);
     assert.match(prompt, /Re-read https:\/\/hub\.test\/agents\.md at the start of each session.*older guidance_version/);
     assert.match(prompt, /Do not copy rules, tool lists, or guidance into memory or instruction files/);
@@ -133,20 +122,15 @@ test('setup and reconnect prompts point to live guidance and allow only a saved 
 });
 
 test('the page and setup prompt say whether access covers new circles', async () => {
-  const buildPrompt = load<(o: Record<string, unknown>) => string>('buildPrompt');
   const options = { origin: 'https://hub.test', workspaceName: 'Personal', bootstrap: { code: 'scb_CODE' } };
   const whole = buildPrompt(options);
   assert.match(whole, /grants access to the entire workspace, including new circles\./);
-  const scoped = buildPrompt({ ...options, circle: { id: 'c1', slug: 'family', name: 'Family' } });
+  const scoped = buildPrompt({ ...options, circle: { id: 'c1', slug: 'family', name: 'Family' } as any });
   assert.match(scoped, /grants access only to the circle Family and will not cover new circles\./);
   assert.doesNotMatch(scoped, /entire workspace/);
   for (const prompt of [whole, scoped]) assert.match(prompt, /separate space.*proposals.*propose_circle/);
 
-  const js = readFileSync('public/app.js', 'utf8');
-  const start = js.indexOf('function tokenScope(');
-  const state = { ws: { slug: 'w' }, wsCircles: [], circles: ['Family', 'Work', 'Notes'].map(name => ({ id: name, name, workspace_slug: 'w' })) };
-  const tokenScope = new Function('state', 'plural', js.slice(start, js.indexOf('\n}\n', start) + 2) + '\nreturn tokenScope;')(
-    state, (n: number, word: string) => n + ' ' + word + (n === 1 ? '' : 's')) as (t: object) => string;
+  Object.assign(state, { ws: { slug: 'w' }, wsCircles: [], circles: ['Family', 'Work', 'Notes'].map(name => ({ id: name, name, workspace_slug: 'w' })) });
   assert.equal(tokenScope({ workspace_id: 'w1', allowed_circle_ids: [] }), 'Entire workspace (includes new circles)');
   assert.equal(tokenScope({ workspace_id: null, allowed_circle_ids: ['Family', 'Work'] }), 'Only Family, Work (not new circles)');
   assert.equal(tokenScope({ workspace_id: null, allowed_circle_ids: ['Family', 'Work', 'Notes', 'x'] }), 'Only Family and 2 more +1 elsewhere (not new circles)');
@@ -156,31 +140,15 @@ test('the page and setup prompt say whether access covers new circles', async ()
 
 // Native replaceChildren/append stringify null as the text "null"; the h()/append() helpers skip it.
 // trendTag() returns null for quiet trends, so the circle status must go through the helper.
-test('circle status never renders a literal "null" when the trend is quiet', async () => {
-  const js = readFileSync('public/app.js', 'utf8');
+uiTest('circle status never renders a literal "null" when the trend is quiet', async () => {
   assert.doesNotMatch(js, /\.replaceChildren\([^;]*trendTag\(/, 'trendTag() result must not reach native replaceChildren');
   assert.match(js, /append\(status, \[freshDot\(s\.freshness\), h\('span', null, FRESH\[s\.freshness\]\.label\), trendTag\(s\.trend\)\]\)/);
 
-  // Evaluate the real helper against a tiny fake DOM to prove null children are dropped.
-  const pick = (fn: string) => {
-    const start = js.indexOf('function ' + fn + '(');
-    assert.ok(start >= 0, fn + ' exists');
-    return js.slice(start, js.indexOf('\n}\n', start) + 2);
-  };
-  class FakeNode {
-    children: unknown[] = [];
-    append(...kids: unknown[]) {
-      this.children.push(...kids);
-    }
-  }
-  const doc = { createTextNode: (t: string) => ({ text: t }) };
-  const append = new Function('Node', 'document', pick('append') + '\nreturn append;')(FakeNode, doc) as (n: FakeNode, c: unknown[]) => void;
-  const status = new FakeNode();
-  const dot = new FakeNode();
-  const label = new FakeNode();
+  // Run the real helper to prove null children are dropped.
+  const [status, dot, label] = ['span', 'span', 'span'].map((tag) => new El(tag));
   append(status, [dot, label, null]);
   assert.deepEqual(status.children, [dot, label]);
-  assert.ok(!status.children.some((c) => !(c instanceof FakeNode) && String((c as { text?: string }).text) === 'null'));
+  assert.equal(status.text(), '');
 
   // No other native replaceChildren call passes a conditional that can be null.
   for (const m of js.matchAll(/\.replaceChildren\(([^;]*?)\);/gs)) {
@@ -189,9 +157,8 @@ test('circle status never renders a literal "null" when the trend is quiet', asy
 });
 
 test('the setup prompt calls discover with the selected circle ID when supplied', async () => {
-  const buildPrompt = load<(o: Record<string, unknown>) => string>('buildPrompt');
   const options = { origin: 'https://hub.test', workspaceName: 'Personal', bootstrap: { code: 'scb_CODE' } };
-  const prompt = buildPrompt({ ...options, circle: { id: 'a7f45f89-4a75-4e8f-91fb-5ff15643b627', slug: 'family', name: 'Family' } });
+  const prompt = buildPrompt({ ...options, circle: { id: 'a7f45f89-4a75-4e8f-91fb-5ff15643b627', slug: 'family', name: 'Family' } as any });
   assert.match(prompt, /Personal \/ circle Family \(family\)/);
   assert.match(prompt, /^Call discover \{"circle":"a7f45f89-4a75-4e8f-91fb-5ff15643b627"\} and follow its output\./m);
 });

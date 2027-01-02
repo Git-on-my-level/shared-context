@@ -2,241 +2,48 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from './runner.ts';
 
-// Shared source + picker (matches the human-viewer-and-controls style).
-const js = readFileSync('public/app.js', 'utf8');
+import { appModules, appSource, dom, El, FakeEvent, settle, sourceOf, uiTest } from './fake-dom.ts';
+import { crossTableSearch, exportJsonButton, parseAttachmentFilename, schemaTrashPanel } from '../public/app/circle-tools.js';
+import { copyLinkButton, h } from '../public/app/dom.js';
+import { parseHash, updateHashParams } from '../public/app/nav.js';
+import { pickInitialWorkspace, renderRoute, views } from '../public/app/router.js';
+import { state } from '../public/app/state.js';
+
 const css = readFileSync('public/app.css', 'utf8');
 const html = readFileSync('public/index.html', 'utf8');
-const pick = (fn: string) => {
-  const start = js.indexOf('function ' + fn + '(');
-  assert.ok(start >= 0, fn + ' exists');
-  return js.slice(start, js.indexOf('\n}\n', start) + 2);
-};
+// The app's own h() builds fake elements here, so read them as such.
+const el = (node: unknown) => node as El;
+const slot = (cls: string) => el(h('div', { class: cls, hidden: true }));
 
 /* ---------- strict CSP: re-run the project rule on the updated file ---------- */
 
 test('strict CSP: no inline scripts, onclick attrs, innerHTML or inline styles', async () => {
   assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/i);
   assert.doesNotMatch(html, /\son\w+=|<style|style=/i);
-  assert.doesNotMatch(js, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function|\.style\b|style:\s*['"{]|setAttribute\(\s*['"](?:style|on)/);
+  assert.doesNotMatch(appSource, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function|\.style\b|style:\s*['"{]|setAttribute\(\s*['"](?:style|on)/);
   for (const cls of ['.row-open', '.viewer-head', '.viewer-foot', '.cell-value', '.cell-null', '.schema-lock', '.copy-fallback', '.schema-trash', '.cross-search', '.copy-link-btn', '.export-json-btn']) {
     assert.ok(css.includes(cls), 'CSS has ' + cls);
   }
 });
 
-/* ---------- fake DOM used by behavioural tests ---------- */
-
-class FakeEvent {
-  defaultPrevented = false;
-  currentTarget: El;
-  key?: string;
-  constructor(el: El, key?: string) {
-    this.currentTarget = el;
-    this.key = key;
-  }
-  preventDefault() { this.defaultPrevented = true; }
-}
-
-class El {
-  tag: string;
-  children: (El | string)[] = [];
-  className = '';
-  textContent = '';
-  value = '';
-  hidden = false;
-  disabled = false;
-  checked = false;
-  readOnly = false;
-  tabindex = '';
-  parentNode: El | null = null;
-  isRoot = false;
-  dataset: Record<string, string> = {};
-  attrs: Record<string, string> = {};
-  listeners: Record<string, Function[]> = {};
-  onclick?: (e?: FakeEvent) => unknown;
-  onchange?: (e?: FakeEvent) => void;
-  oninput?: (e?: FakeEvent) => void;
-  onkeydown?: (e: FakeEvent) => void;
-  onsubmit?: (e: FakeEvent) => void;
-  onfocus?: () => void;
-  ariaBusy = '';
-  classList: { toggle: (c: string, force?: boolean) => void; add: (c: string) => void; remove: (c: string) => void; contains: (c: string) => boolean };
-  constructor(tag: string, props?: Record<string, unknown> | null, ...children: unknown[]) {
-    this.tag = tag;
-    const self = this;
-    this.classList = {
-      contains: (c) => self.className.split(/\s+/).includes(c),
-      add: (c) => { if (!self.classList.contains(c)) self.className = (self.className + ' ' + c).trim(); },
-      remove: (c) => { self.className = self.className.split(/\s+/).filter((x) => x !== c).join(' '); },
-      toggle: (c, force) => {
-        const has = self.classList.contains(c);
-        const want = force !== undefined ? force : !has;
-        if (want && !has) self.classList.add(c);
-        if (!want && has) self.classList.remove(c);
-      },
-    };
-    if (props) {
-      for (const [k, v] of Object.entries(props)) {
-        if (v == null || v === false) continue;
-        if (k === 'class') this.className = String(v);
-        else if (k === 'text') this.textContent = String(v);
-        else if (k === 'dataset') Object.assign(this.dataset, v as Record<string, string>);
-        else if (k.startsWith('on')) (this as any)[k] = v;
-        else if (['value', 'checked', 'disabled', 'hidden', 'readOnly', 'required', 'selected', 'open'].includes(k)) (this as any)[k] = v;
-        else this.attrs[k] = String(v);
-      }
-    }
-    this.append(...children);
-  }
-  append(...more: unknown[]) {
-    for (const c of (more as unknown[]).flat(Infinity)) {
-      if (c == null || c === false) continue;
-      if (c instanceof El) {
-        c.parentNode = this;
-        this.children.push(c);
-      } else {
-        this.children.push(String(c));
-      }
-    }
-  }
-  prepend(...more: unknown[]) {
-    const list: (El | string)[] = [];
-    for (const c of (more as unknown[]).flat(Infinity)) {
-      if (c == null || c === false) continue;
-      if (c instanceof El) {
-        c.parentNode = this;
-        list.push(c);
-      } else {
-        list.push(String(c));
-      }
-    }
-    this.children.unshift(...list);
-  }
-  replaceChildren(...more: unknown[]) {
-    for (const c of this.children) if (c instanceof El) c.parentNode = null;
-    this.children = [];
-    this.append(...more);
-  }
-  remove() {
-    if (this.parentNode) {
-      this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
-      this.parentNode = null;
-    }
-  }
-  setAttribute(k: string, v: string) {
-    this.attrs[k] = String(v);
-    if (k === 'aria-busy') this.ariaBusy = String(v);
-  }
-  removeAttribute(k: string) {
-    delete this.attrs[k];
-    if (k === 'aria-busy') this.ariaBusy = '';
-  }
-  focus() {}
-  select() {}
-  click() { return this.onclick?.(new FakeEvent(this)); }
-  addEventListener(name: string, fn: Function) {
-    (this.listeners[name] ||= []).push(fn);
-  }
-  removeEventListener(name: string, fn: Function) {
-    this.listeners[name] = (this.listeners[name] || []).filter((x) => x !== fn);
-  }
-  dispatch(name: string, event?: unknown) {
-    for (const fn of this.listeners[name] || []) fn(event || new FakeEvent(this));
-  }
-  scrollIntoView() {}
-  get isConnected(): boolean {
-    let n: El | null = this;
-    while (n) {
-      if (n.isRoot) return true;
-      n = n.parentNode;
-    }
-    return false;
-  }
-  all(): El[] {
-    return [this, ...this.children.flatMap((c) => (c instanceof El ? c.all() : []))];
-  }
-  text(): string {
-    let out = this.textContent + this.value;
-    for (const c of this.children) out += c instanceof El ? c.text() : String(c ?? '');
-    return out;
-  }
-  matches(selector: string): boolean {
-    const s = selector.trim();
-    if (s.startsWith('.')) return this.className.split(/\s+/).includes(s.slice(1));
-    if (s === 'input:checked') return this.tag === 'input' && !!this.checked;
-    return this.tag === s;
-  }
-  querySelector(selector: string): El | null {
-    for (const e of this.all()) if (e !== this && e.matches(selector)) return e;
-    return null;
-  }
-  querySelectorAll(selector: string): El[] {
-    return this.all().filter((e) => e !== this && e.matches(selector));
-  }
-}
-
-function makeH() {
-  return (tag: string, props?: Record<string, unknown> | null, ...children: unknown[]) => new El(tag, props, ...children);
-}
-
-// A set of lightweight stand-ins for the helpers picked functions call. Unused keys are harmless.
-function commonDeps(overrides: Record<string, unknown> = {}) {
-  const h = makeH();
-  const icon = (_name?: string, cls?: string) => h('svg', { class: cls || 'ic' });
-  const pill = (text: string, tone = '') => h('span', { class: ('pill ' + tone).trim() }, text);
-  const btn = (text: unknown, onclick: unknown, cls = '') => {
-    const b = h('button', { type: 'button', class: cls, onclick }, text as any);
-    return b;
+test('app modules import each other by explicit relative path, with no cycles', async () => {
+  const graph = new Map([...appModules].map(([file, source]) => [file, [...source.matchAll(/^(?:import|\}) .*?'([^']+)';$/gm)].map(([, spec]) => {
+    assert.match(spec, /^\.\/(app\/)?[\w-]+\.js$/, file + ' imports ' + spec);
+    const target = (file.startsWith('app/') ? 'app/' : '') + spec.slice(2);
+    assert.ok(appModules.has(target), file + ' imports a missing module ' + spec);
+    return target;
+  })]));
+  const visit = (file: string, path: string[]) => {
+    assert.ok(!path.includes(file), 'import cycle: ' + [...path, file].join(' > '));
+    for (const next of graph.get(file)!) visit(next, [...path, file]);
   };
-  const skeleton = (_rows = 3, cls = '') => h('div', { class: ('skeleton ' + cls).trim() });
-  const cardHead = (title: string) => h('div', { class: 'card-head' }, h('h2', null, title));
-  const nf = { format: (n: number) => String(n) };
-  const compact = nf;
-  const plural = (n: number, one: string, many = one + 's') => String(n) + ' ' + (n === 1 ? one : many);
-  const date = (v: string | null) => (v ? v : '');
-  const relFuture = (v: string | null) => (v ? 'in ' + v : 'expired');
-  const relTime = (v: string | null) => (v ? v : 'never');
-  const copyField = (value: string, label: string) => h('div', { class: 'copy-field' }, h('input', { value, class: 'mono', readOnly: true, 'aria-label': label }));
-  const matchMedia = () => ({ matches: false });
-  class ApiError extends Error { status: number; constructor(status: number, m: string) { super(m); this.status = status; } }
-  const toast = () => {};
-  const defaults: Record<string, unknown> = {
-    h,
-    icon,
-    pill,
-    btn,
-    skeleton,
-    cardHead,
-    nf,
-    compact,
-    plural,
-    date,
-    relFuture,
-    relTime,
-    copyField,
-    matchMedia,
-    ApiError,
-    toast,
-    enc: encodeURIComponent,
-    state: { ws: { slug: 'acme', name: 'Acme' }, user: { email: 'me@acme' } },
-    setTimeout: (_fn: () => void) => 0,
-    clearTimeout: () => {},
-    api: async () => ({}),
-    fetch: async () => new Response(),
-    copyText: async () => true,
-  };
-  for (const [k, v] of Object.entries(overrides)) defaults[k] = v;
-  return defaults;
-}
-
-function evalFns<T extends Record<string, unknown>>(names: string[], extras: Record<string, unknown> = {}) {
-  const deps = commonDeps(extras);
-  const source = names.map(pick).join('\n');
-  return new Function(...Object.keys(deps), source + '\nreturn { ' + names.join(', ') + ' };')(...Object.values(deps)) as T;
-}
+  visit('app.js', []);
+  assert.ok(graph.get('app.js')!.length > 0);
+});
 
 /* ---------- deep-link helpers: parseHash + updateHashParams ---------- */
 
-test('parseHash extracts workspace, view, sub and query params from the hash', async () => {
+uiTest('parseHash extracts workspace, view, sub and query params from the hash', async () => {
   for (const [input, want] of [
     ['', { ws: null, view: 'circles', sub: null, t: null, panel: null, commit: null }],
     ['#/acme', { ws: 'acme', view: 'circles', sub: null, t: null, panel: null, commit: null }],
@@ -246,8 +53,7 @@ test('parseHash extracts workspace, view, sub and query params from the hash', a
     ['#/acme/circle/family?commit=c123', { ws: 'acme', view: 'circle', sub: 'family', t: null, panel: null, commit: 'c123' }],
     ['#/acme/circle/japan%20trip?t=itinerary', { ws: 'acme', view: 'circle', sub: 'japan trip', t: 'itinerary', panel: null, commit: null }],
   ] as [string, Record<string, string | null>][]) {
-    const loc = { hash: input };
-    const parseHash = new Function('location', pick('parseHash') + '\nreturn parseHash;')(loc);
+    dom.location.hash = input;
     const r = parseHash();
     assert.deepEqual(
       { ws: r.ws, view: r.view, sub: r.sub, t: r.params.get('t'), panel: r.params.get('panel'), commit: r.params.get('commit') },
@@ -257,82 +63,63 @@ test('parseHash extracts workspace, view, sub and query params from the hash', a
   }
 });
 
-test('updateHashParams rewrites only the query-string portion via replaceState', async () => {
-  const loc = { hash: '#/acme/circle/family?keep=1' };
-  const calls: { url: string }[] = [];
-  const hist = { replaceState: (_s: unknown, _t: string, url: string) => {
-    calls.push({ url });
-    const hashIndex = url.indexOf('#');
-    loc.hash = hashIndex >= 0 ? url.slice(hashIndex) : url;
-  } };
-  const make = new Function(
-    'location', 'history', 'enc',
-    pick('parseHash') + '\n' + pick('updateHashParams') + '\nreturn { updateHashParams, parseHash };',
-  );
-  const api = make(loc, hist, encodeURIComponent);
+uiTest('updateHashParams rewrites only the query-string portion via replaceState', async () => {
+  const loc = dom.location;
+  loc.hash = '#/acme/circle/family?keep=1';
+  const calls = dom.replaced;
 
-  api.updateHashParams({ t: 'people' });
+  updateHashParams({ t: 'people' });
   assert.ok(loc.hash.includes('t=people'), 'sets t');
   assert.ok(loc.hash.includes('keep=1'), 'keeps existing params');
 
-  api.updateHashParams({ panel: 'ddl' });
+  updateHashParams({ panel: 'ddl' });
   assert.ok(loc.hash.includes('panel=ddl') && loc.hash.includes('t=people'));
 
-  api.updateHashParams({ t: null });
+  updateHashParams({ t: null });
   assert.ok(!loc.hash.includes('t=people'), 'null removes the key');
   assert.ok(loc.hash.includes('panel=ddl'));
 
   // No change when target equals current.
   const before = calls.length;
-  api.updateHashParams({ panel: 'ddl' });
+  updateHashParams({ panel: 'ddl' });
   assert.equal(calls.length, before, 'no-op does not call replaceState');
 
   // Empty removes.
-  api.updateHashParams({ panel: '' });
+  updateHashParams({ panel: '' });
   assert.ok(!loc.hash.includes('panel'), 'empty removes the key');
 
   // No query string when every param is cleared.
-  api.updateHashParams({ keep: null });
+  updateHashParams({ keep: null });
   assert.equal(loc.hash, '#/acme/circle/family');
 });
 
 /* ---------- former workspace slugs in links ---------- */
 
 function router(hash: string, { pathname = '/', stored = 'beta', joining = null as string | null } = {}) {
-  const location = { hash, pathname };
-  const toasts: string[] = [];
-  const views: { view: string; sub: string | null; t: string | null }[] = [];
-  const storage: Record<string, string | null> = {
-    ws: stored, join: joining && JSON.stringify({ slug: joining, name: 'Joined', at: Date.now() }),
+  Object.assign(dom.location, { hash, pathname });
+  dom.toasts = [];
+  dom.storage = { 'ctx.workspace': stored };
+  if (joining) dom.storage['ctx.joining'] = JSON.stringify({ slug: joining, name: 'Joined', at: Date.now() });
+  const seen: { view: string; sub: string | null; t: string | null }[] = [];
+  const show = async (_seq: number, r: { view: string; sub: string | null; params: URLSearchParams }) => {
+    seen.push({ view: r.view, sub: r.sub, t: r.params.get('t') });
   };
-  const show = (_seq: number, r: { view: string; sub: string | null; params: URLSearchParams }) => {
-    views.push({ view: r.view, sub: r.sub, t: r.params.get('t') });
-  };
-  const state = {
-    user: {}, ws: null as { id: string; slug: string } | null, wsCircles: [] as string[], wsCirclesFor: null as string | null,
+  const original = { ...views };
+  dom.cleanup.push(() => Object.assign(views, original));
+  for (const name of Object.keys(views)) Object.assign(views, { [name]: show });
+  dom.api = async () => ({ circles: [] });
+  Object.assign(state, {
+    user: { email: 'me@acme' }, ws: null, circles: [], wsCircles: [], wsCirclesFor: null,
     // Beta comes first, so a missed alias would open the wrong workspace.
-    workspaces: [{ id: '2', slug: 'beta' }, { id: '1', slug: 'apex', aliases: ['acme', 'first'] }],
+    workspaces: [{ id: '2', slug: 'beta', name: 'Beta' }, { id: '1', slug: 'apex', name: 'Apex', aliases: ['acme', 'first'] }],
+  });
+  return {
+    pickInitialWorkspace, route: renderRoute, location: dom.location, storage: dom.storage, toasts: dom.toasts, views: seen,
+    state: state as unknown as { ws: { id: string; slug: string } | null; wsCircles: unknown[]; wsCirclesFor: string | null },
   };
-  const deps = {
-    location, state, enc: encodeURIComponent, STORE_WS: 'ws', STORE_JOIN: 'join',
-    history: { replaceState(_s: unknown, _t: string, url: string) {
-      const at = url.indexOf('#');
-      if (at > 0) location.pathname = url.slice(0, at);
-      location.hash = url.slice(at);
-    } },
-    localStorage: { getItem: (k: string) => storage[k] ?? null, setItem: (k: string, v: string) => { storage[k] = v; }, removeItem: (k: string) => { delete storage[k]; } },
-    toast: (text: string) => toasts.push(text), setTimeout: () => {}, closeMenu() {}, renderChrome() {}, renderSideCircles() {},
-    renderNoWorkspace() {}, fetchWsCircles: async () => {}, view: {}, errorState() {},
-    viewOverview: show, viewCircles: show, viewCircle: show, viewMembers: show, viewUsage: show, viewAgents: show,
-  };
-  const source = 'let renderSeq = 0;\n' + js.match(/^const findWorkspace = .*$/m)![0] + '\n' +
-    ['parseHash', 'linkedWorkspace', 'href', 'pickInitialWorkspace', 'safeGet', 'safeSet', 'setWorkspace'].map(pick).join('\n') +
-    '\nasync ' + pick('route') + '\nreturn { pickInitialWorkspace, route };';
-  const api = new Function(...Object.keys(deps), source)(...Object.values(deps)) as { pickInitialWorkspace(): void; route(): Promise<void> };
-  return { ...api, location, state, storage, toasts, views };
 }
 
-test('opening a bookmark with a former workspace slug keeps the requested view', async () => {
+uiTest('opening a bookmark with a former workspace slug keeps the requested view', async () => {
   for (const [hash, want, view] of [
     ['#/acme/circle/general', '#/apex/circle/general', { view: 'circle', sub: 'general', t: null }],
     ['#/first/circle/japan%20trip?t=a%2Fb&panel=ddl', '#/apex/circle/japan%20trip?t=a%2Fb&panel=ddl', { view: 'circle', sub: 'japan trip', t: 'a/b' }],
@@ -345,13 +132,13 @@ test('opening a bookmark with a former workspace slug keeps the requested view',
     await app.route();
     assert.equal(app.location.hash, want);
     assert.equal(app.state.ws!.slug, 'apex');
-    assert.equal(app.storage.ws, 'apex');
+    assert.equal(app.storage['ctx.workspace'], 'apex');
     assert.deepEqual(app.views, [view]);
     assert.deepEqual(app.toasts, []);
   }
 });
 
-test('stored and invited former slugs select the renamed workspace, and unknown slugs still fall back', async () => {
+uiTest('stored and invited former slugs select the renamed workspace, and unknown slugs still fall back', async () => {
   for (const [hash, options, want] of [
     ['', { stored: 'acme' }, '#/apex/circles'],
     ['', { joining: 'acme' }, '#/apex/circles'],
@@ -363,7 +150,7 @@ test('stored and invited former slugs select the renamed workspace, and unknown 
   }
 });
 
-test('navigating to a former workspace slug in an open tab resolves it', async () => {
+uiTest('navigating to a former workspace slug in an open tab resolves it', async () => {
   const app = router('#/beta/circles');
   app.pickInitialWorkspace();
   app.location.hash = '#/acme/circle/general?t=notes';
@@ -372,11 +159,12 @@ test('navigating to a former workspace slug in an open tab resolves it', async (
   assert.equal(app.state.ws!.slug, 'apex');
 
   // The same workspace under its old slug keeps its loaded circles.
-  Object.assign(app.state, { wsCircles: ['general'], wsCirclesFor: '1' });
+  const loaded = [{ slug: 'general', name: 'General' }];
+  Object.assign(app.state, { wsCircles: loaded, wsCirclesFor: '1' });
   app.location.hash = '#/first/usage';
   await app.route();
   assert.equal(app.location.hash, '#/apex/usage');
-  assert.deepEqual(app.state.wsCircles, ['general']);
+  assert.equal(app.state.wsCircles, loaded);
   assert.deepEqual(app.toasts, []);
 
   app.location.hash = '#/nope/usage';
@@ -387,7 +175,7 @@ test('navigating to a former workspace slug in an open tab resolves it', async (
 });
 
 test('deep-link restore in viewCircle reads t and panel from parsed params', async () => {
-  const src = js.slice(js.indexOf('async function viewCircle('), js.indexOf('/* Read-only viewer:'));
+  const src = sourceOf('viewCircle');
   assert.ok(src.includes("r.params?.get('panel') === 'ddl'"), 'panel=ddl drives panelOpen');
   assert.ok(src.includes("r.params?.get('t') || null"), 'relation name restored from ?t=');
   assert.ok(src.includes("updateHashParams({ t: name })"), 'viewer open writes t');
@@ -397,23 +185,13 @@ test('deep-link restore in viewCircle reads t and panel from parsed params', asy
 
 /* ---------- Copy link button ---------- */
 
-test('copyLinkButton copies location.href; falls back on clipboard failure', async () => {
+uiTest('copyLinkButton copies location.href; falls back on clipboard failure', async () => {
   for (const copyWorks of [true, false]) {
-    const copied: string[] = [];
-    const loc = { hash: '#/acme/circle/family?t=people', href: 'https://host/#/acme/circle/family?t=people' };
-    const copyText = async (text: string) => { if (!copyWorks) return false; copied.push(text); return true; };
-    const timers: (() => void)[] = [];
-    const deps = commonDeps({
-      location: loc,
-      copyText,
-      setTimeout: (fn: () => void) => { timers.push(fn); return 0; },
-      matchMedia: () => ({ matches: true }),
-    });
-    const source = pick('copyLinkButton');
-    const build = new Function(...Object.keys(deps), source + '\nreturn copyLinkButton;')(...Object.values(deps));
-    const h = deps.h as (tag: string, props?: Record<string, unknown> | null, ...children: unknown[]) => El;
-    const fallback: El = h('div', { class: 'copy-fallback', hidden: true });
-    const b: El = build({ fallbackSlot: fallback });
+    Object.assign(dom, { clipboardWorks: copyWorks, copied: [], timers: [], finePointer: true });
+    const { copied, timers, location: loc } = dom;
+    loc.hash = '#/acme/circle/family?t=people';
+    const fallback = slot('copy-fallback');
+    const b = el(copyLinkButton({ fallbackSlot: fallback } as object));
     assert.ok(b.text().includes('Copy link'), 'idle label is Copy link');
     await b.click();
     if (copyWorks) {
@@ -436,37 +214,25 @@ test('copyLinkButton copies location.href; falls back on clipboard failure', asy
 
 /* ---------- Export JSON ---------- */
 
-test('exportJsonButton downloads the authenticated JSON and uses Content-Disposition filename', async () => {
-  const anchors: El[] = [];
-  const deps = commonDeps({
-    state: { ws: { slug: 'acme' } },
-    fetch: async (url: string) => {
-      assert.equal(url, '/api/circles/family/export');
-      return {
-        ok: true,
-        status: 200,
-        headers: { get: (name: string) => (name.toLowerCase() === 'content-disposition' ? 'attachment; filename="acme-family-head-7.json"' : null) },
-        blob: async () => ({ size: 12 }),
-      };
-    },
-    document: {
-      body: {
-        append: (node: El) => { anchors.push(node); if (node instanceof El) node.isRoot = true; },
-      },
-      createElement: () => new El('a'),
-    },
-    URL: {
-      createObjectURL: () => 'blob:1',
-      revokeObjectURL: () => {},
-    },
-    setTimeout: (fn: () => void) => { fn(); return 0; },
-  });
-  const source = pick('parseAttachmentFilename') + '\n' + pick('exportJsonButton');
-  const build = new Function(...Object.keys(deps), source + '\nreturn exportJsonButton;')(...Object.values(deps));
-  const h = deps.h as (tag: string, props?: Record<string, unknown> | null, ...children: unknown[]) => El;
-  const errSlot: El = h('div', { class: 'export-error', hidden: true });
-  const b: El = build({ slug: 'family', name: 'Family' } as any, { errorSlot: errSlot });
+function setWorkspaceState() {
+  Object.assign(state, { ws: { slug: 'acme', name: 'Acme' }, user: { email: 'me@acme' } });
+}
+
+uiTest('exportJsonButton downloads the authenticated JSON and uses Content-Disposition filename', async () => {
+  setWorkspaceState();
+  dom.fetch = async (url) => {
+    assert.equal(url, '/api/circles/family/export');
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: (name: string) => (name.toLowerCase() === 'content-disposition' ? 'attachment; filename="acme-family-head-7.json"' : null) },
+      blob: async () => ({ size: 12 }),
+    };
+  };
+  const errSlot = slot('export-error');
+  const b = el(exportJsonButton({ slug: 'family', name: 'Family' }, { errorSlot: errSlot } as object));
   await b.click();
+  const anchors = dom.appended.filter((e) => e.tag === 'a');
   assert.equal(anchors.length, 1, 'anchor appended to document.body');
   const a = anchors[0];
   assert.equal(a.attrs.download, 'acme-family-head-7.json', 'filename taken from Content-Disposition');
@@ -475,37 +241,25 @@ test('exportJsonButton downloads the authenticated JSON and uses Content-Disposi
   assert.equal(b.disabled, false, 'button re-enabled after download');
 });
 
-test('exportJsonButton shows an inline error on a failed export; never navigates away', async () => {
-  const navigations: string[] = [];
-  const deps = commonDeps({
-    state: { ws: { slug: 'acme' } },
-    fetch: async () => ({
-      ok: false,
-      status: 500,
-      headers: { get: () => null },
-      blob: async () => { throw new Error('should not reach blob'); },
-    }),
-    document: {
-      body: { append: (node: El) => navigations.push('append:' + (node as El).tag) },
-      createElement: () => new El('a'),
-    },
-    URL: { createObjectURL: () => 'blob:never', revokeObjectURL: () => {} },
-    setTimeout: (fn: () => void) => { fn(); return 0; },
+uiTest('exportJsonButton shows an inline error on a failed export; never navigates away', async () => {
+  setWorkspaceState();
+  dom.fetch = async () => ({
+    ok: false,
+    status: 500,
+    headers: { get: () => null },
+    blob: async () => { throw new Error('should not reach blob'); },
   });
-  const source = pick('parseAttachmentFilename') + '\n' + pick('exportJsonButton');
-  const build = new Function(...Object.keys(deps), source + '\nreturn exportJsonButton;')(...Object.values(deps));
-  const h = deps.h as (tag: string, props?: Record<string, unknown> | null, ...children: unknown[]) => El;
-  const errSlot: El = h('div', { class: 'export-error', hidden: true });
-  const b: El = build({ slug: 'family', name: 'Family' } as any, { errorSlot: errSlot });
+  const errSlot = slot('export-error');
+  const b = el(exportJsonButton({ slug: 'family', name: 'Family' }, { errorSlot: errSlot } as object));
   await b.click();
   assert.equal(errSlot.hidden, false, 'inline error shown');
   assert.ok(errSlot.text().includes('Export failed'), 'error names the status');
-  assert.equal(navigations.length, 0, 'never touched document.body');
+  assert.equal(dom.appended.length, 0, 'never touched document.body');
   assert.equal(b.disabled, false, 'button re-enabled on failure');
 });
 
 test('parseAttachmentFilename handles quoted, bare and RFC 5987 (filename*) forms', async () => {
-  const parse = new Function(pick('parseAttachmentFilename') + '\nreturn parseAttachmentFilename;')();
+  const parse = parseAttachmentFilename;
   assert.equal(parse('attachment; filename="acme-family.json"'), 'acme-family.json');
   assert.equal(parse('attachment; filename=acme-family.json'), 'acme-family.json');
   assert.equal(parse("attachment; filename*=UTF-8''acme%20family.json"), 'acme family.json');
@@ -515,14 +269,15 @@ test('parseAttachmentFilename handles quoted, bare and RFC 5987 (filename*) form
 
 /* ---------- Schema & Trash panel + 1-click Restore ---------- */
 
-function buildSchemaTrash(extra: Record<string, unknown>) {
-  const names = ['schemaTrashPanel', 'renderSchemaTrash', 'trashRow', 'ddlCommitRow'];
-  return evalFns<{
-    schemaTrashPanel: (circle: any, opts: any) => { panel: El; reload: () => Promise<void> };
-    renderSchemaTrash: Function;
-    trashRow: Function;
-    ddlCommitRow: Function;
-  }>(names, extra);
+type Api = typeof dom.api;
+function trashPanel(api: Api, circle: object, options: { canWrite: boolean; archived?: boolean; onReloaded?: () => void }) {
+  dom.api = api;
+  return el(schemaTrashPanel(circle, options as Parameters<typeof schemaTrashPanel>[1]).panel);
+}
+function searchBox(api: Api, circle: object, open: (name: string) => void = () => {}) {
+  dom.api = api;
+  const { node, inputEl, submit, cancel, run } = crossTableSearch(circle, { viewer: { open } } as Parameters<typeof crossTableSearch>[1]);
+  return { node: el(node), inputEl: el(inputEl), submit: el(submit), cancel, run };
 }
 
 const sampleDdl = {
@@ -539,13 +294,12 @@ const sampleDdl = {
   ],
 };
 
-test('schemaTrashPanel renders both restorable trash and recent DDL commits', async () => {
+uiTest('schemaTrashPanel renders both restorable trash and recent DDL commits', async () => {
   let fetched = 0;
   const api = async (path: string) => { fetched++; assert.equal(path, 'circles/family/ddl'); return sampleDdl; };
-  const built = buildSchemaTrash({ api });
-  const { panel } = built.schemaTrashPanel({ slug: 'family', name: 'Family' }, { canWrite: true });
+  const panel = trashPanel(api, { slug: 'family', name: 'Family' }, { canWrite: true });
   // Wait for the microtask-driven load() to settle.
-  await new Promise((r) => setTimeout(r, 0));
+  await settle();
   assert.equal(fetched, 1);
   const text = panel.text();
   assert.ok(text.includes('notes_v1'), 'lists dropped table');
@@ -555,7 +309,7 @@ test('schemaTrashPanel renders both restorable trash and recent DDL commits', as
   assert.ok(panel.querySelector('.restore-btn'), 'restore button rendered for editors');
 });
 
-test('1-click Restore disables during flight, refreshes on success, inline error on 409', async () => {
+uiTest('1-click Restore disables during flight, refreshes on success, inline error on 409', async () => {
   const posts: { path: string }[] = [];
   let reloadCount = 0;
   let onReloadedCount = 0;
@@ -568,12 +322,12 @@ test('1-click Restore disables during flight, refreshes on success, inline error
     reloadCount++;
     return sampleDdl;
   };
-  const built = buildSchemaTrash({ api });
-  const { panel } = built.schemaTrashPanel(
+  const panel = trashPanel(
+    api,
     { slug: 'family', name: 'Family' },
     { canWrite: true, archived: false, onReloaded: () => { onReloadedCount++; } },
   );
-  await new Promise((r) => setTimeout(r, 0));
+  await settle();
   assert.equal(reloadCount, 1, 'initial load counted');
   const restores = panel.querySelectorAll('.restore-btn');
   assert.equal(restores.length, 2, 'one Restore button per trash item');
@@ -596,9 +350,8 @@ test('1-click Restore disables during flight, refreshes on success, inline error
     return sampleDdl;
   };
   // Replace api via a new panel build to test the error path from fresh.
-  const built2 = buildSchemaTrash({ api: api2 });
-  const { panel: p2 } = built2.schemaTrashPanel({ slug: 'family' }, { canWrite: true });
-  await new Promise((r) => setTimeout(r, 0));
+  const p2 = trashPanel(api2, { slug: 'family' }, { canWrite: true });
+  await settle();
   const restore = p2.querySelector('.restore-btn')!;
   await restore.click();
   const errEl = p2.querySelector('.trash-error')!;
@@ -607,16 +360,14 @@ test('1-click Restore disables during flight, refreshes on success, inline error
   assert.equal(restore.disabled, false, 're-enabled so the user can try again');
 });
 
-test('Restore is hidden for readers and archived circles, even with trash present', async () => {
+uiTest('Restore is hidden for readers and archived circles, even with trash present', async () => {
   const api = async () => sampleDdl;
-  const builtReader = buildSchemaTrash({ api });
-  const { panel: readerPanel } = builtReader.schemaTrashPanel({ slug: 'family' }, { canWrite: false });
-  await new Promise((r) => setTimeout(r, 0));
+  const readerPanel = trashPanel(api, { slug: 'family' }, { canWrite: false });
+  await settle();
   assert.equal(readerPanel.querySelectorAll('.restore-btn').length, 0, 'readers get no Restore buttons');
 
-  const builtArchived = buildSchemaTrash({ api });
-  const { panel: archivedPanel } = builtArchived.schemaTrashPanel({ slug: 'family' }, { canWrite: true, archived: true });
-  await new Promise((r) => setTimeout(r, 0));
+  const archivedPanel = trashPanel(api, { slug: 'family' }, { canWrite: true, archived: true });
+  await settle();
   assert.equal(archivedPanel.querySelectorAll('.restore-btn').length, 0, 'archived circle hides Restore');
 });
 
@@ -628,15 +379,11 @@ type DeferredSearch = {
   path: string;
 };
 
-test('Cross-table search submits on Enter, cancels stale replies, and opens the viewer on click', async () => {
+uiTest('Cross-table search submits on Enter, cancels stale replies, and opens the viewer on click', async () => {
   const deferred: DeferredSearch[] = [];
   const api = (path: string) => new Promise((resolve, reject) => { deferred.push({ resolve, reject, path }); });
   const opened: string[] = [];
-  const viewer = { open: (name: string) => opened.push(name) };
-  const names = ['crossTableSearch', 'renderSearchResults'];
-  const built = evalFns<{ crossTableSearch: Function; renderSearchResults: Function }>(names, { api });
-
-  const search = built.crossTableSearch({ slug: 'family', name: 'Family' }, { viewer });
+  const search = searchBox(api, { slug: 'family', name: 'Family' }, (name) => opened.push(name));
   const input: El = search.inputEl;
   const node: El = search.node;
 
@@ -653,14 +400,14 @@ test('Cross-table search submits on Enter, cancels stale replies, and opens the 
   // then must not populate results.
   search.cancel();
   deferred[0].resolve({ circle: 'family', query: 'alice', matches: [{ table: 'people', matched_column: 'name', snippet: 'alice', row: {} }], truncated: false });
-  await new Promise((r) => setTimeout(r, 0));
+  await settle();
   assert.equal(node.querySelector('.cross-search-list'), null, 'cancelled reply did not render');
 
   // Fresh search renders results; clicking a match opens the viewer.
   input.value = 'alice';
   const fresh = search.run();
   // The run call records a new deferred.
-  await new Promise((r) => setTimeout(r, 0));
+  await settle();
   assert.equal(deferred.length, 2, 'new request kicked off');
   deferred[1].resolve({ circle: 'family', query: 'alice', matches: [{ table: 'people', matched_column: 'name', snippet: 'alice lives here', row: {} }], truncated: false });
   await fresh;
@@ -671,62 +418,48 @@ test('Cross-table search submits on Enter, cancels stale replies, and opens the 
   assert.deepEqual(opened, ['people']);
 });
 
-test('Cross-table search shows a friendly empty state and the truncated banner', async () => {
+uiTest('Cross-table search shows a friendly empty state and the truncated banner', async () => {
   const replies: unknown[] = [];
   const api = async (_p: string) => replies.shift();
-  const names = ['crossTableSearch', 'renderSearchResults'];
-  const built = evalFns<{ crossTableSearch: Function }>(names, { api });
-  const search = built.crossTableSearch({ slug: 'family', name: 'Family' }, { viewer: { open: () => {} } });
+  const search = searchBox(api, { slug: 'family', name: 'Family' });
 
   // No matches.
   replies.push({ circle: 'family', query: 'zz', matches: [], truncated: false });
   search.inputEl.value = 'zz';
   await search.run();
-  await new Promise((r) => setTimeout(r, 0));
+  await settle();
   assert.ok(search.node.text().includes('No matches'));
 
   // Truncated banner on the overflow case.
   replies.push({ circle: 'family', query: 'alice', matches: Array.from({ length: 25 }, (_, i) => ({ table: 't' + i, matched_column: 'name', snippet: 's', row: {} })), truncated: true });
   search.inputEl.value = 'alice';
   await search.run();
-  await new Promise((r) => setTimeout(r, 0));
+  await settle();
   assert.ok(search.node.text().includes('More are available'), 'truncated hint shown');
 });
 
 /* ---------- Ambiguous-slug regression: all 4 circle-scoped endpoints use circle.id ---------- */
 
-test('circle.id disambiguates export/ddl/restore/search when two workspaces share a slug', async () => {
+uiTest('circle.id disambiguates export/ddl/restore/search when two workspaces share a slug', async () => {
   const uuid = '11111111-2222-3333-4444-555555555555';
   const slug = 'family';
   const circle = { id: uuid, slug, name: 'Family' };
 
   // 1) Export uses /api/circles/<id>/export, not the slug.
   const fetchCalls: string[] = [];
-  const exportDeps = commonDeps({
-    state: { ws: { slug: 'acme' } },
-    fetch: async (url: string) => {
-      fetchCalls.push(url);
-      return {
-        ok: true,
-        status: 200,
-        headers: { get: (name: string) => (name.toLowerCase() === 'content-disposition' ? 'attachment; filename="acme-family.json"' : null) },
-        blob: async () => ({ size: 1 }),
-      };
-    },
-    document: {
-      body: {
-        append: (node: El) => { if (node instanceof El) node.isRoot = true; },
-      },
-      createElement: () => new El('a'),
-    },
-    URL: { createObjectURL: () => 'blob:1', revokeObjectURL: () => {} },
-    setTimeout: (fn: () => void) => { fn(); return 0; },
-  });
-  const exportSrc = pick('parseAttachmentFilename') + '\n' + pick('exportJsonButton');
-  const buildExport = new Function(...Object.keys(exportDeps), exportSrc + '\nreturn exportJsonButton;')(...Object.values(exportDeps));
-  const exportErr: El = (exportDeps.h as any)('div', { class: 'export-error', hidden: true });
-  const exportBtn: El = buildExport(circle as any, { errorSlot: exportErr });
+  setWorkspaceState();
+  dom.fetch = async (url) => {
+    fetchCalls.push(url);
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: (name: string) => (name.toLowerCase() === 'content-disposition' ? 'attachment; filename="acme-family.json"' : null) },
+      blob: async () => ({ size: 1 }),
+    };
+  };
+  const exportBtn = el(exportJsonButton(circle, { errorSlot: slot('export-error') } as object));
   await exportBtn.click();
+  dom.fetch = null;
   assert.equal(fetchCalls.length, 1);
   assert.equal(fetchCalls[0], '/api/circles/' + uuid + '/export', 'export uses circle.id, not slug');
   assert.ok(!fetchCalls[0].includes('/circles/' + slug + '/'), 'export path never contains the bare slug');
@@ -740,9 +473,8 @@ test('circle.id disambiguates export/ddl/restore/search when two workspaces shar
     if (method === 'POST') return new Promise((r) => { resolveRestore = r; });
     return sampleDdl;
   };
-  const built = buildSchemaTrash({ api });
-  const { panel } = built.schemaTrashPanel(circle, { canWrite: true });
-  await new Promise((r) => setTimeout(r, 0));
+  const panel = trashPanel(api, circle, { canWrite: true });
+  await settle();
   assert.deepEqual(apiCalls[0], { path: 'circles/' + uuid + '/ddl', method: 'GET' }, 'ddl load uses circle.id');
   const restores = panel.querySelectorAll('.restore-btn');
   assert.ok(restores.length > 0);
@@ -755,9 +487,7 @@ test('circle.id disambiguates export/ddl/restore/search when two workspaces shar
   // 4) Cross-table search uses circles/<id>/search?q=...
   const searchPaths: string[] = [];
   const searchApi = async (path: string) => { searchPaths.push(path); return { circle: slug, query: 'a', matches: [], truncated: false }; };
-  const names = ['crossTableSearch', 'renderSearchResults'];
-  const sb = evalFns<{ crossTableSearch: Function }>(names, { api: searchApi });
-  const search = sb.crossTableSearch(circle, { viewer: { open: () => {} } });
+  const search = searchBox(searchApi, circle);
   search.inputEl.value = 'alice';
   await search.run();
   assert.equal(searchPaths.length, 1);
@@ -768,30 +498,27 @@ test('circle.id disambiguates export/ddl/restore/search when two workspaces shar
   for (const call of apiCalls) assert.ok(!call.path.startsWith('circles/' + slug + '/'), call.path);
 });
 
-test('circle-scoped endpoints fall back to circle.slug when circle.id is absent', async () => {
+uiTest('circle-scoped endpoints fall back to circle.slug when circle.id is absent', async () => {
   // Legacy circle objects that only expose slug still work.
   const circle = { slug: 'family', name: 'Family' };
   const apiCalls: string[] = [];
   const api = async (path: string) => { apiCalls.push(path); return sampleDdl; };
-  const built = buildSchemaTrash({ api });
-  built.schemaTrashPanel(circle, { canWrite: false });
-  await new Promise((r) => setTimeout(r, 0));
+  trashPanel(api, circle, { canWrite: false });
+  await settle();
   assert.equal(apiCalls[0], 'circles/family/ddl', 'falls back to slug when id missing');
 });
 
 /* ---------- Clear/cancel while a search is in flight re-enables Submit ---------- */
 
-test('Clear while a search is in flight immediately re-enables Submit and stays enabled', async () => {
+uiTest('Clear while a search is in flight immediately re-enables Submit and stays enabled', async () => {
   const deferred: DeferredSearch[] = [];
   const api = (path: string) => new Promise((resolve, reject) => { deferred.push({ resolve, reject, path }); });
-  const names = ['crossTableSearch', 'renderSearchResults'];
-  const built = evalFns<{ crossTableSearch: Function }>(names, { api });
-  const search = built.crossTableSearch({ id: 'uuid-1', slug: 'family', name: 'Family' }, { viewer: { open: () => {} } });
+  const search = searchBox(api, { id: 'uuid-1', slug: 'family', name: 'Family' });
 
   // Start a search — Submit goes busy.
   search.inputEl.value = 'alice';
   const first = search.run();
-  await new Promise((r) => setTimeout(r, 0));
+  await settle();
   assert.equal(deferred.length, 1, 'one request in flight');
   assert.equal(search.submit.disabled, true, 'Submit disabled during flight');
   assert.equal(search.submit.ariaBusy, 'true', 'aria-busy set during flight');
@@ -813,7 +540,7 @@ test('Clear while a search is in flight immediately re-enables Submit and stays 
   // A fresh search submits cleanly.
   search.inputEl.value = 'bob';
   const second = search.run();
-  await new Promise((r) => setTimeout(r, 0));
+  await settle();
   assert.equal(deferred.length, 2, 'fresh search kicked off');
   assert.equal(search.submit.disabled, true, 'fresh search disables Submit again');
   deferred[1].resolve({ circle: 'family', query: 'bob', matches: [{ table: 'people', matched_column: 'name', snippet: 'bob', row: {} }], truncated: false });
@@ -822,16 +549,14 @@ test('Clear while a search is in flight immediately re-enables Submit and stays 
   assert.ok(search.node.querySelector('.cross-search-list'), 'fresh search rendered results');
 });
 
-test('cancel() while a search is in flight also re-enables Submit', async () => {
+uiTest('cancel() while a search is in flight also re-enables Submit', async () => {
   const deferred: DeferredSearch[] = [];
   const api = (path: string) => new Promise((resolve, reject) => { deferred.push({ resolve, reject, path }); });
-  const names = ['crossTableSearch', 'renderSearchResults'];
-  const built = evalFns<{ crossTableSearch: Function }>(names, { api });
-  const search = built.crossTableSearch({ id: 'uuid-1', slug: 'family', name: 'Family' }, { viewer: { open: () => {} } });
+  const search = searchBox(api, { id: 'uuid-1', slug: 'family', name: 'Family' });
 
   search.inputEl.value = 'alice';
   const run = search.run();
-  await new Promise((r) => setTimeout(r, 0));
+  await settle();
   assert.equal(search.submit.disabled, true, 'disabled while in flight');
 
   search.cancel();

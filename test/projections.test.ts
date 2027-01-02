@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from './runner.ts';
+import { appSource as js } from './fake-dom.ts';
 import { openPglite } from '../dev/pglite.ts';
 import { seed } from '../dev/seed.ts';
 import { appFixture, json, origin } from './fixture.ts';
@@ -523,7 +523,6 @@ test('projection permissions: allow_agent_ddl, unauthorized users, revoke from t
 });
 
 test('Shared views UI in public/app.js keeps strict CSP and uses confirmModal for revoke', async () => {
-  const js = readFileSync('public/app.js', 'utf8');
   assert.ok(js.includes("loadCircleProjections"), 'viewCircle loads projections');
   assert.ok(js.includes("'Shared views'"), 'renders Shared views card');
   assert.ok(js.includes("confirmModal"), 'uses modal confirmation for revoke');

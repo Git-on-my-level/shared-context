@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from './runner.ts';
+import { appSource as js } from './fake-dom.ts';
 import { fixture, json, setup } from './fixture.ts';
 import { csp } from '../src/http.ts';
 
@@ -161,7 +162,6 @@ test('UI keeps strict CSP, drops template picker and schema toggle, and assets r
   assert.equal((await f.request('/app.css')).headers.get('cache-control'), 'no-cache');
   assert.equal((await f.request('/api/health')).headers.get('cache-control'), 'no-store');
 
-  const js = readFileSync('public/app.js', 'utf8');
   const html = readFileSync('public/index.html', 'utf8');
   for (const gone of ['Agents can change the schema', 'allow-ddl', 'Start from', 'template-list', 'Conventions for agents', 'Copy without token'])
     assert.ok(!js.includes(gone), 'app.js no longer has ' + gone);

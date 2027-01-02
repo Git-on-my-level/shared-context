@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from './runner.ts';
+import { appSource as js } from './fake-dom.ts';
 import { fixture, setup } from './fixture.ts';
 import { readTables } from '../src/sql-guard.ts';
 import { lean } from '../src/radar.ts';
@@ -288,7 +289,6 @@ test('reads vs. writes UI keeps the strict CSP and stays an abstract radar', asy
   const csp = page.headers.get('content-security-policy') ?? '';
   assert.match(csp, /script-src 'self'; style-src 'self'/);
   assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval/);
-  const js = readFileSync('public/app.js', 'utf8');
   const css = readFileSync('public/app.css', 'utf8');
   const html = readFileSync('public/index.html', 'utf8');
   assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/i);
