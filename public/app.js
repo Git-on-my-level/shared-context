@@ -755,6 +755,13 @@ function parseHash() {
   const parts = path.split('/').filter(Boolean).map(decodeURIComponent);
   return { ws: parts[0] || null, view: parts[1] || 'circles', sub: parts[2] || null, params: new URLSearchParams(query) };
 }
+const findWorkspace = (slug) => state.workspaces.find((w) => w.slug === slug || (w.aliases || []).includes(slug));
+// The workspace a link names. A former slug in the hash becomes the current one, keeping the rest of the link.
+function linkedWorkspace(slug) {
+  const ws = findWorkspace(slug);
+  if (ws && ws.slug !== slug) history.replaceState(null, '', location.hash.replace(/^#\/*[^/?]+/, '#/' + enc(ws.slug)));
+  return ws;
+}
 // Rewrite the query-string portion of the hash in place without triggering hashchange or
 // re-routing. Keys set to null, undefined or '' are removed; every other value is URL-encoded.
 function updateHashParams(patch) {
@@ -828,7 +835,7 @@ async function loadWorkspaces() {
 }
 
 function pickInitialWorkspace() {
-  const fromHash = parseHash().ws;
+  const linked = linkedWorkspace(parseHash().ws);
   let joining = null;
   try {
     joining = JSON.parse(localStorage.getItem(STORE_JOIN) || 'null');
@@ -837,17 +844,17 @@ function pickInitialWorkspace() {
     // Storage may be unavailable in private browsing.
   }
   const fresh = joining && Date.now() - joining.at < 30 * 60000;
-  const joined = fresh && joining.slug && state.workspaces.find((w) => w.slug === joining.slug);
+  const joined = fresh && joining.slug && findWorkspace(joining.slug);
   const stored = safeGet(STORE_WS);
   const pick =
-    state.workspaces.find((w) => w.slug === fromHash) ||
+    linked ||
     joined ||
-    state.workspaces.find((w) => w.slug === stored) ||
+    findWorkspace(stored) ||
     state.workspaces[0] ||
     null;
   setWorkspace(pick, false);
   if (joined) setTimeout(() => toast('Welcome to ' + joined.name), 300);
-  if (pick && (fromHash !== pick.slug || location.pathname !== '/')) history.replaceState(null, '', '/' + href('circles'));
+  if (pick && (linked !== pick || location.pathname !== '/')) history.replaceState(null, '', '/' + href('circles'));
 }
 function safeGet(key) {
   try {
@@ -1141,11 +1148,13 @@ async function route() {
   closeMenu(false);
   const r = parseHash();
   if (r.ws && r.ws !== state.ws?.slug) {
-    const w = state.workspaces.find((x) => x.slug === r.ws);
+    const w = linkedWorkspace(r.ws);
     if (w) {
+      if (w.id !== state.ws?.id) {
+        state.wsCircles = [];
+        state.wsCirclesFor = null;
+      }
       state.ws = w;
-      state.wsCircles = [];
-      state.wsCirclesFor = null;
       safeSet(STORE_WS, w.slug);
     } else if (state.ws) {
       toast('Workspace not found or no access', 'error');

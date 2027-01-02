@@ -67,7 +67,8 @@ export const workspaceGuidance = z.string().trim().max(4096);
 export const workspacePatch = z.strictObject({
   name: label.optional(),
   guidance: workspaceGuidance.optional(),
-}).refine(v => v.name !== undefined || v.guidance !== undefined, 'Supply name or guidance');
+  slug: slug.optional(),
+}).refine(v => Object.values(v).some(value => value !== undefined), 'Supply name, guidance or slug');
 export const workspaceInput = z.strictObject({ name: label, slug: slug.optional() });
 const workspaceRole = z.enum(['owner', 'admin', 'member']);
 export const workspaceMember = z.strictObject({ email, role: workspaceRole });
@@ -82,6 +83,8 @@ export const inviteInput = z.strictObject({
 export type Workspace = {
   id: string;
   slug: string;
+  // Former slugs, oldest first. They keep resolving to this workspace.
+  aliases: string[];
   name: string;
   guidance: string;
   role: z.infer<typeof workspaceRole>;
@@ -105,10 +108,15 @@ export function foundCircle<T>(value: T | undefined): T {
   check(value !== undefined, 404, circleNotFound);
   return value;
 }
-function matchesCircle(c: Pick<Circle, 'id' | 'slug' | 'workspace_slug'>, key: string) {
-  return c.id === key || c.slug === key || c.workspace_slug + '/' + c.slug === key;
+// Former slugs of the workspace row aliased as `w`, for columns that feed resolveCircle.
+export const workspaceAliases = (w: string) =>
+  `ARRAY(SELECT alias FROM workspace_slug_aliases WHERE workspace_id=${w}.id) AS workspace_aliases`;
+type WorkspaceHandles = { workspace_slug: string; workspace_aliases?: string[] };
+export const workspaceSlugs = (w: WorkspaceHandles) => [w.workspace_slug, ...(w.workspace_aliases ?? [])];
+export function matchesCircle(c: WorkspaceHandles & { id?: string; slug?: string }, key: string) {
+  return c.id === key || c.slug === key || workspaceSlugs(c).some(w => w + '/' + c.slug === key);
 }
-export function resolveCircle<T extends Pick<Circle, 'id' | 'slug' | 'workspace_slug'>>(
+export function resolveCircle<T extends Pick<Circle, 'id' | 'slug' | 'workspace_slug' | 'workspace_aliases'>>(
   circles: T[], key: string, scope?: { agent: Token; memberships: Circle[] },
 ): T {
   const byId = circles.find((c) => c.id === key);
@@ -498,6 +506,7 @@ export const scopes = z
   );
 const adminFields = {
   set_workspace_guidance: ['workspace', 'guidance'],
+  rename_workspace: ['workspace', 'new_slug'],
   mint_setup_code: ['label', 'scopes', 'workspace', 'circles', 'expires_at'],
   list_tokens: ['workspace'],
   revoke_token: ['token_id'],
@@ -510,6 +519,7 @@ export const adminInput = z
   .strictObject({
     action: z.enum([
       'set_workspace_guidance',
+      'rename_workspace',
       'mint_setup_code',
       'list_tokens',
       'revoke_token',
@@ -522,6 +532,7 @@ export const adminInput = z
     guidance: z.string().describe('Max 4096 characters').optional(),
     scopes: delegatedScopes.optional(),
     workspace: slug.optional(),
+    new_slug: slug.optional(),
     circles: z.array(circleKey).min(1).max(100).optional(),
     expires_at: z.iso.datetime({ offset: true }).nullable().optional(),
     token_id: id.optional(),
@@ -539,6 +550,9 @@ export const adminInput = z
     if (v.action === 'set_workspace_guidance') {
       if (v.workspace === undefined) ctx.addIssue({ code: 'custom', path: ['workspace'], message: 'Required' });
       if (v.guidance === undefined) ctx.addIssue({ code: 'custom', path: ['guidance'], message: 'Required' });
+    } else if (v.action === 'rename_workspace') {
+      if (v.workspace === undefined) ctx.addIssue({ code: 'custom', path: ['workspace'], message: 'Required' });
+      if (v.new_slug === undefined) ctx.addIssue({ code: 'custom', path: ['new_slug'], message: 'Required' });
     } else if (v.action === 'mint_setup_code') {
       if (v.label === undefined) ctx.addIssue({ code: 'custom', path: ['label'], message: 'Required' });
       const hasWs = v.workspace !== undefined;
@@ -578,6 +592,8 @@ export type User = { id: string; email: string; display_name: string; avatar_url
 export type Circle = {
   workspace_id: string;
   workspace_slug: string;
+  // Former workspace slugs. Used to resolve references, never returned.
+  workspace_aliases?: string[];
   workspace_name: string;
   workspace_guidance?: string;
   id: string;

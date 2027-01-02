@@ -95,22 +95,21 @@ export async function propose(db: Store, p: Principal, input: z.output<typeof pr
   const circle = input.circle === undefined ? null : resolveCircle(circles, input.circle,
     agent ? { agent, memberships: humanCircles } : undefined);
   if (circle && agent) check(canWriteCircle(agent, circle), 403, 'Write scope required');
-  const reachable = (await workspaces(db, p.user)).filter(w => !agent || (agent.workspace_id
+  const reachable = (await workspaces(db, p.user, input.workspace)).filter(w => !agent || (agent.workspace_id
     ? w.id === agent.workspace_id : circles.some(c => c.workspace_id === w.id)));
-  const chosen = input.workspace === undefined ? reachable : reachable.filter(w => w.slug === input.workspace);
-  check(input.workspace === undefined || chosen.length, 403, 'Workspace access required');
+  check(input.workspace === undefined || reachable.length, 403, 'Workspace access required');
   if (input.action === 'list') {
     const admins = (!agent || (agent.scopes.includes('admin') && agent.workspace_id !== null))
-      ? chosen.filter(w => w.role !== 'member').map(w => w.id) : [];
-    if (chosen.length === 1) usage.workspace_id = chosen[0].id;
-    return listProposals(db, p.user.id, chosen.map(w => w.id), admins, circles.map(c => c.id),
+      ? reachable.filter(w => w.role !== 'member').map(w => w.id) : [];
+    if (reachable.length === 1) usage.workspace_id = reachable[0].id;
+    return listProposals(db, p.user.id, reachable.map(w => w.id), admins, circles.map(c => c.id),
       input.status, input.limit, input.offset);
   }
 
   assertNoSecrets(input.name, input.description, input.seed_sql, agent?.label);
   if (circle) await lockActiveCircle(db.query, circle.id);
-  const target = circle ? reachable.find(w => w.id === circle.workspace_id) : chosen[0];
-  check(circle || chosen.length <= 1, 400, 'Choose a workspace for the proposal');
+  const target = circle ? reachable.find(w => w.id === circle.workspace_id) : reachable[0];
+  check(circle || reachable.length <= 1, 400, 'Choose a workspace for the proposal');
   check(target, 403, 'Workspace access required');
   if (!circle && agent && agent.write_circle_ids != null)
     check(circles.some(c => c.workspace_id === target.id && canWriteCircle(agent, c)), 403, 'Write scope required');

@@ -213,9 +213,9 @@ test('real Postgres: legacy pre-tracker database bootstraps schema_migrations vi
     );
     assert.equal(before.rows[0].exists, false);
 
-    // Bootstrapping detects all 17 legacy migrations and applies 019–032 with 015 still deferred.
+    // Bootstrapping detects all 17 legacy migrations and applies 019–033 with 015 still deferred.
     const result = await applyMigrationsWithClient(pg);
-    assert.deepEqual(result.applied, ['019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql', '022_authorship_hardening.sql', '023_billing_tiers_and_history_storage.sql', '024_runtime_role_separation.sql', '025_protect_trigger_and_irreversible.sql', '026_webhook_row_match_and_compaction.sql', '027_compaction_circle_index.sql', '028_history_skeleton_and_views.sql', '029_durable_oauth_grants_and_audit.sql', '030_commit_idempotency.sql', '031_oauth_workspace_grants.sql', '032_protect_revert_requires_admin.sql']);
+    assert.deepEqual(result.applied, ['019_workspace_guidance.sql', '020_template_triggers.sql', '021_subscriptions_billing.sql', '022_authorship_hardening.sql', '023_billing_tiers_and_history_storage.sql', '024_runtime_role_separation.sql', '025_protect_trigger_and_irreversible.sql', '026_webhook_row_match_and_compaction.sql', '027_compaction_circle_index.sql', '028_history_skeleton_and_views.sql', '029_durable_oauth_grants_and_audit.sql', '030_commit_idempotency.sql', '031_oauth_workspace_grants.sql', '032_protect_revert_requires_admin.sql', '033_workspace_slug_aliases.sql']);
     assert.deepEqual(result.skippedDeferred, ['015_mcp_events.sql']);
     assert.equal(result.totalTracked, all.length - 1);
 

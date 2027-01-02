@@ -181,6 +181,7 @@ END $$;
 CREATE TEMP VIEW legacy_history AS SELECT * FROM c_111111111111._commits;
 \ir ../migrations/028_history_skeleton_and_views.sql
 \ir ../migrations/032_protect_revert_requires_admin.sql
+\ir ../migrations/033_workspace_slug_aliases.sql
 DO $$
 BEGIN
   IF (SELECT count(*) FROM legacy_history)<>1 OR
@@ -206,6 +207,16 @@ RESET ROLE;
 CREATE ROLE worker_runtime LOGIN NOCREATEROLE NOCREATEDB NOBYPASSRLS;
 GRANT shared_context_app TO worker_runtime WITH INHERIT TRUE, SET TRUE;
 SET LOCAL ROLE worker_runtime;
+INSERT INTO workspace_slug_aliases(alias,workspace_id) SELECT 'former-slug',workspace_id FROM circles WHERE slug='one';
+UPDATE workspace_slug_aliases SET created_at=now() WHERE alias='former-slug';
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM workspace_slug_aliases WHERE alias='former-slug')
+     OR has_table_privilege('shared_context_sql_exec','public.workspace_slug_aliases','SELECT') THEN
+    RAISE EXCEPTION 'Incorrect workspace alias privileges';
+  END IF;
+END $$;
+DELETE FROM workspace_slug_aliases WHERE alias='former-slug';
 SELECT sc_instrument(id) FROM circles;
 INSERT INTO circles(slug,name,schema_name,role_name,workspace_id)
   SELECT 'three','Three','c_333333333333','role_c_333333333333',workspace_id FROM circles WHERE slug='one';

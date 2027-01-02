@@ -40,7 +40,6 @@ async function createCircle(c: Ctx, db: Store, p: Principal) {
     .parse(await c.req.json());
   const template = templates[input.template];
   const key = c.req.param('slug');
-  check(!key || !input.workspace_slug || key === input.workspace_slug, 400, 'Workspace mismatch');
   let target = key ?? input.workspace_slug;
   if (!target) {
     const memberships = await workspaces(db, p.user);
@@ -48,6 +47,8 @@ async function createCircle(c: Ctx, db: Store, p: Principal) {
     target = memberships[0]?.slug ?? (await primaryWorkspace(db, p.user)).slug;
   }
   const w = await workspace(db, p.user, slug.parse(target));
+  check(!key || !input.workspace_slug || (await workspaces(db, p.user, input.workspace_slug))[0]?.id === w.id,
+    400, 'Workspace mismatch');
   const seeds = [templateSeed(template)];
   const created = await provisionCircle(db, p, w.id, {
     ...input, description: input.description || template.description,

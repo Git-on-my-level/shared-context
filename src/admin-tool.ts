@@ -77,6 +77,12 @@ export async function runAdmin(
     return { workspace: w.slug, guidance: w.guidance };
   }
 
+  if (input.action === 'rename_workspace') {
+    const w = await updateWorkspace(db, p, input.workspace!, { slug: input.new_slug! });
+    usage.workspace_id = w.id;
+    return { ok: true, workspace: w.slug };
+  }
+
   if (input.action === 'mint_setup_code') {
     assertNoSecrets(input.label);
     check(
@@ -96,7 +102,7 @@ export async function runAdmin(
 
     if (input.workspace !== undefined) {
       check(agent.workspace_id !== null, 403, 'Workspace-scoped admin token required to mint workspace tokens');
-      const ws = (await workspaces(db, p.user)).find((w) => w.slug === input.workspace);
+      const [ws] = await workspaces(db, p.user, input.workspace);
       check(ws && ws.id === agent.workspace_id && adminWs.has(ws.id), 403, 'Workspace owner or admin required');
       workspaceId = ws.id;
       grantedWorkspaceSlug = ws.slug;
@@ -160,7 +166,7 @@ export async function runAdmin(
     const adminWs = await adminWorkspaceIds(db, p.user.id);
     if (input.workspace !== undefined) {
       check(agent.workspace_id !== null, 403, 'Workspace-scoped admin token required');
-      const ws = (await workspaces(db, p.user)).find((w) => w.slug === input.workspace);
+      const [ws] = await workspaces(db, p.user, input.workspace);
       check(ws && ws.id === agent.workspace_id && adminWs.has(ws.id), 403, 'Workspace owner or admin required');
       usage.workspace_id = ws.id;
     } else if (agent.workspace_id) {

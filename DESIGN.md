@@ -12,7 +12,7 @@ Workspace membership is required for all circle access. Circles own their data a
 
 Removing a workspace member atomically removes their circle grants there, revokes their workspace tokens and pending invites, and deletes their webhooks there. Removing a circle member deletes their webhooks on that circle. Both operations prune the relevant circle grants from their tokens and revoke any circle token with an empty grant. Revoking a token deletes the webhooks created with it. Projections belong to circles and survive these operations.
 
-`POST /api/circles` accepts `workspace_slug` and defaults to the sole workspace for a user with one membership. With multiple memberships, pass `workspace_slug` or use `POST /api/workspaces/:slug/circles`. Bootstrap login and unscoped creation provision a workspace named `<display name>’s workspace` if none exists. Only its name can change. A workspace slug is permanent, so links, `workspace/circle` references and connected agents survive every rename.
+`POST /api/circles` accepts `workspace_slug` and defaults to the sole workspace for a user with one membership. With multiple memberships, pass `workspace_slug` or use `POST /api/workspaces/:slug/circles`. Bootstrap login and unscoped creation provision a workspace named `<display name>’s workspace` if none exists. Changing its name leaves the slug alone. Owners can change the slug separately, and former slugs remain aliases, so links, `workspace/circle` references and connected agents survive every rename.
 
 `GET /invite/:token` serves the same SPA shell for every token without looking up the invite, setting cookies or redeeming it. The UI can fetch the public preview from `GET /api/invites/:token` and check sign-in separately through `GET /api/me`.
 
@@ -27,7 +27,7 @@ Two display fields say whose a workspace is. `owner_name` is the creator while t
 | Route | Methods |
 | --- | --- |
 | `/api/workspaces` | GET list with roles, counts and `owner_name`, POST create |
-| `/api/workspaces/:slug` | PATCH name or guidance |
+| `/api/workspaces/:slug` | PATCH name or guidance. Only owners can PATCH slug |
 | `/api/workspaces/:slug/audit-log` | GET newest events for an owner or admin, by session or matching workspace admin token |
 | `/api/workspaces/:slug/members` | GET roster, POST email and role, PATCH role or DELETE by email in body or path |
 | `/api/workspaces/:slug/invites` | GET list, POST create with optional circle_ids, workspace_role and circle_role |
@@ -73,6 +73,8 @@ Protected resource metadata lives at `/.well-known/oauth-protected-resource/mcp`
 The optional `write_circle_ids` UUID array narrows writes on both token and setup-code grants. Null preserves ordinary scope checks. The empty array grants no circle writes. `canWriteCircle` intersects write scope, read reach and this list. Role, archive and schema restrictions still apply. Offboarding and deletion filter explicit lists, preserving an empty list when the last writable ID goes away. Delegated setup codes inherit the restriction.
 
 Publishing a projection requires a live owner or editor role on the source plus target write access. Agent publication checks target DDL and write permission. Existing projections survive permission changes. A source owner can list outgoing destinations alongside incoming views and revoke with a token permitted to write the source, even without target access.
+
+Workspace slugs are globally unique. Owners rename one with `PATCH /api/workspaces/:slug` or MCP `admin` `rename_workspace`. The old slug moves to `workspace_slug_aliases` and keeps resolving, including in `workspace/slug` circle references. Responses use the current slug. `GET /api/workspaces` lists former slugs as `aliases`, and the web viewer rewrites old links to the current slug. No other workspace can take an alias, and its own workspace can reclaim it. Renames are audited as `workspace.slug_changed`.
 
 Circle slugs are unique within a workspace. Use `workspace/slug` or the circle ID when a bare slug matches multiple accessible circles. Circle owners and workspace admins can archive or unarchive through `POST /api/circles/:slug/archive` and `POST /api/circles/:slug/unarchive` with a human session. Archived circles remain readable by explicit reference and return `409 circle_archived` for writes. Pass `include_archived=true` to circle listings or `include_archived: true` to MCP `discover` to see them alongside active circles.
 

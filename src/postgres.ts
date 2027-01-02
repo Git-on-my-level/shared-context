@@ -1,5 +1,5 @@
 import { membershipChanged, tokenChanging, tokenIssued, tokenMetadataChanged } from './head-cache.ts';
-import { Problem } from './model.ts';
+import { Problem, workspaceAliases } from './model.ts';
 import type { Database, TransactionOptions, Store, Query, User, Token, Circle, Code, ClientInfo, Seen } from './model.ts';
 export interface SqlConnection {
   connect(): Promise<unknown>;
@@ -246,7 +246,7 @@ function store(query: Query, readOnly: boolean, deadline: number, afterCommit: S
       ),
     async memberships(p, includeArchived = false) {
       return query<Circle>(
-        `SELECT c.workspace_id,w.slug workspace_slug,w.name workspace_name,w.guidance workspace_guidance,
+        `SELECT c.workspace_id,w.slug workspace_slug,${workspaceAliases('w')},w.name workspace_name,w.guidance workspace_guidance,
         c.id,c.name,c.slug,c.description,c.head_commit_id,c.schema_name,c.role_name,c.shared_executor,c.allow_agent_ddl,c.archived_at,m.role,
         coalesce(h.seq,0) AS head,h.created_at AS head_created_at,
         (SELECT count(*)::int FROM circle_members WHERE circle_id=c.id) members_count

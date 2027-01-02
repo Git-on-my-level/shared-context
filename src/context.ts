@@ -64,7 +64,7 @@ import type { WebhookAction } from './model.ts';
 import type { z } from 'zod';
 
 export function visible(c: Circle, agent?: Principal['agent']) {
-  const { schema_name, role_name, shared_executor, workspace_id, workspace_guidance, head, head_created_at, ...info } = c;
+  const { schema_name, role_name, shared_executor, workspace_id, workspace_aliases, workspace_guidance, head, head_created_at, ...info } = c;
   return {
     ...info,
     permissions: {
