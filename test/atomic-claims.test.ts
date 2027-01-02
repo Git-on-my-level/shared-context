@@ -61,6 +61,13 @@ test('guard allows RETURNING and row-lock subqueries only in commit row changes'
     assert.throws(() => guardQuery(sql), sql);
 });
 
+// One copy of the payload stays within 32 KiB. The escaped text copy can at most double it again.
+function withinBudget(r: { value: unknown; size: number }) {
+  const payload = Buffer.byteLength(JSON.stringify(r.value));
+  assert.ok(payload <= 32 * 1024, 'payload is ' + payload);
+  assert.ok(r.size <= 3 * payload + 1024, 'wire response is ' + r.size);
+}
+
 async function hub() {
   const { pg, database } = await openPglite();
   const secret = crypto.randomUUID();
@@ -212,7 +219,7 @@ test('RETURNING output is capped by rows and bytes while the row change still ru
     await h.commit("INSERT INTO tasks (id,title) SELECT n, 'task ' || n FROM generate_series(1, 2000) AS n");
     const big = await h.raw('commit', { circle: 'family', message: 'Drain', sql: 'DELETE FROM tasks RETURNING id', allow_irreversible: true });
     assert.equal(big.isError, false);
-    assert.ok(big.size <= 32 * 1024, 'MCP envelope stays within 32 KiB: ' + big.size);
+    withinBudget(big);
     const [r] = big.value.returning;
     assert.equal(r.row_count, 2000);
     assert.equal(r.truncated, true);
@@ -232,7 +239,7 @@ test('RETURNING output is capped by rows and bytes while the row change still ru
     assert.equal(wide.isError, false);
     const [a, b] = wide.value.returning;
     assert.deepEqual([a.statement, a.row_count, a.truncated, b.statement, b.row_count, b.truncated], [0, 20, true, 1, 20, true]);
-    assert.ok(wide.size <= 32 * 1024, 'MCP envelope stays within 32 KiB: ' + wide.size);
+    withinBudget(wide);
     assert.deepEqual([a.truncated_by, a.returned, b.truncated_by, b.returned],
       ['bytes', a.rows.length, 'bytes', b.rows.length]);
     assert.ok(a.rows.length >= 2);
@@ -240,14 +247,14 @@ test('RETURNING output is capped by rows and bytes while the row change still ru
     assert.equal(b.rows.length, 1, 'the first row survives the remaining shared byte budget');
     assert.equal((await h.query("SELECT count(*)::int AS n FROM tasks WHERE claimed_by IS NOT NULL"))[0].n, 40);
 
-    const columns = "id, payload, repeat('y', 4000) AS extra, repeat('z', 4000) AS more";
+    const columns = "id, payload, repeat('y', 4000) AS extra, repeat('z', 4000) AS more, repeat('w', 4000) AS rest, repeat('v', 4000) AS last";
     const firstRows = await h.raw('commit', {
       circle: 'family', message: 'Return two wide first rows',
       sql: "UPDATE tasks SET claimed_by='c' WHERE id=1 RETURNING " + columns +
         "; UPDATE tasks SET claimed_by='d' WHERE id=21 RETURNING " + columns,
     });
     assert.equal(firstRows.isError, false);
-    assert.ok(firstRows.size <= 32768);
+    withinBudget(firstRows);
     assert.deepEqual(firstRows.value.returning.map((entry: { rows: Array<{ id: number }> }) => entry.rows[0].id), [1, 21]);
     assert.ok(firstRows.value.returning.some((entry: { truncated_by?: string; returned?: number }) =>
       entry.truncated_by === 'bytes' && entry.returned === 1));
@@ -294,7 +301,7 @@ test('query and RETURNING cap a 60 KiB column and preserve the first row', async
     assert.deepEqual(wide.rows[0].biggest, { $truncated_bytes: 4002 });
     assert.equal(Object.keys(wide.rows[0]).length, 300);
     assert.ok(Object.values(wide.rows[0]).some((value) => JSON.stringify(value) === '{"$truncated_bytes":2002}'));
-    assert.ok(size <= 32768);
+    withinBudget({ size, value: wide });
     assert.equal(wide.truncated, true);
     assert.deepEqual([wide.truncated_by, wide.returned, wide.matched_at_least], ['bytes', 1, 1]);
 
@@ -352,7 +359,8 @@ test('query truncation reports row limits and MCP envelope byte limits', async (
       for (const result of [value, JSON.parse(content)])
         assert.deepEqual(Object.keys(result).slice(-5), ['truncated', 'truncated_by', 'returned', 'matched_at_least', 'rows']);
       assert.equal(isError, false);
-      assert.ok(size <= 32768);
+      withinBudget({ size, value });
+      assert.match(value.hint, /ORDER BY <key>.*WHERE <key> > \$1 LIMIT N/);
       assert.equal(value.truncated, true);
       assert.equal(value.returned, value.rows.length);
       assert.equal(value.rows[0].id, 1);
@@ -360,11 +368,35 @@ test('query truncation reports row limits and MCP envelope byte limits', async (
     };
     const rows = await page('SELECT id FROM generate_series(1,600) AS id ORDER BY id');
     assert.deepEqual([rows.truncated_by, rows.returned, rows.matched_at_least], ['rows', 500, 501]);
-    // Five 4 KiB rows fit the engine budget but their duplicated MCP payload does not.
-    const bytes = await page("SELECT id, repeat('x',4000) AS payload FROM generate_series(1,5) AS id ORDER BY id");
+    const bytes = await page("SELECT id, repeat('x',4000) AS payload FROM generate_series(1,12) AS id ORDER BY id");
     assert.equal(bytes.truncated_by, 'bytes');
-    assert.equal(bytes.matched_at_least, 5);
-    assert.ok(bytes.returned > 0 && bytes.returned < 5);
+    assert.equal(bytes.matched_at_least, 12);
+    assert.ok(bytes.returned >= 7 && bytes.returned < 12);
+    assert.match(bytes.hint, /narrower columns/);
+    assert.doesNotMatch(rows.hint, /narrower columns/);
+  } finally {
+    await close();
+  }
+});
+
+test('query spends the whole 32 KiB budget on one copy of the rows', async () => {
+  const { raw, commit, close } = await hub();
+  try {
+    await commit('CREATE TABLE notes (id int PRIMARY KEY, body text)');
+    await commit("INSERT INTO notes SELECT n, repeat('x',2000) FROM generate_series(1,200) n");
+    const page = await raw('query', { circle: 'family', sql: 'SELECT id, body FROM notes ORDER BY id' });
+    withinBudget(page);
+    const { value } = page;
+    assert.ok(value.rows.length >= 14, 'returned ' + value.rows.length);
+    assert.ok(Buffer.byteLength(JSON.stringify(value.rows)) >= 28 * 1024);
+    assert.deepEqual([value.truncated, value.truncated_by, value.returned], [true, 'bytes', value.rows.length]);
+    assert.ok(value.matched_at_least > value.returned);
+    assert.match(value.hint, /narrower columns.*ORDER BY <key>/);
+    assert.deepEqual(JSON.parse(page.content), value);
+    const next = await raw('query', { circle: 'family', params: [value.rows.at(-1).id],
+      sql: 'SELECT id, body FROM notes WHERE id > $1 ORDER BY id LIMIT 5' });
+    assert.deepEqual(next.value.rows.map((r: { id: number }) => r.id), [1, 2, 3, 4, 5].map(n => n + value.returned));
+    assert.ok(!('hint' in next.value));
   } finally {
     await close();
   }

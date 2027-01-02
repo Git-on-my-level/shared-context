@@ -5,6 +5,27 @@ import { checkLegacyViews, identifier as quote } from '../schema-refactor.ts';
 import { shared, readTimeout, enter, identify, resetSession } from './session.ts';
 import { boundRows } from './rows.ts';
 
+export const truncationHint = (by?: 'bytes' | 'rows') =>
+  (by === 'bytes' ? 'Byte limit reached. Select fewer or narrower columns, or page: ' : 'Row limit reached. Page: ') +
+  'ORDER BY <key> with WHERE <key> > $1 LIMIT N, passing the last key returned.';
+
+// Accept ISO text, PostgreSQL text and Date values. Values without a zone are UTC, as in the database session.
+function timestamp(value: unknown) {
+  if (value instanceof Date) return value.getTime();
+  const match = typeof value === 'string' &&
+    /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}:\d{2}(?:\.\d+)?) ?(?:(Z)|([+-]\d{2})(?::?(\d{2}))?)?)?$/i.exec(value);
+  if (!match) return NaN;
+  const [, day, time = '00:00:00', , hours, minutes = '00'] = match;
+  return Date.parse(day + 'T' + time + (hours ? hours + ':' + minutes : 'Z'));
+}
+
+// Flag past expires_at values beside the rows, which stay exactly as the SQL returned them.
+export function expiredRows(rows: unknown[]) {
+  const now = Date.now();
+  const indices = rows.flatMap((row, i) => timestamp((row as Record<string, unknown>).expires_at) < now ? [i] : []);
+  return indices.length ? { expired_rows: { count: indices.length, column: 'expires_at' as const, indices } } : {};
+}
+
 export async function read(
   q: Query,
   p: Principal,
@@ -60,7 +81,10 @@ export async function read(
     const cursor = multi
       ? { heads: Object.fromEntries(selected.map(c => [c.slug, Number(c.head)])) }
       : { head: Number(first.head) };
-    return { ...cursor, ...result, ...(result.truncated ? { matched_at_least: row_count } : {}), rows };
+    return {
+      ...cursor, ...expiredRows(rows), ...(result.truncated ? { hint: truncationHint(result.truncated_by) } : {}),
+      ...result, ...(result.truncated ? { matched_at_least: row_count } : {}), rows,
+    };
   } finally {
     // Release role and schema search_path so a later read() in the same transaction starts clean.
     await resetSession(q, mirror).catch(() => {});

@@ -19,7 +19,7 @@ import { RETURNING_ROWS, RETURNING_BYTES, boundRows, type Returned } from './row
 import { type Statement, commitStatements } from './statements.ts';
 import { gate, isCircleAdmin } from './gate.ts';
 import { checkRevertAuthor, revertPlan, revertConflict } from './revert.ts';
-import { type SchemaMetadata, type Written, insertCommit, advanceHead } from './audit.ts';
+import { type SchemaMetadata, type Written, findOverwrites, insertCommit, advanceHead } from './audit.ts';
 
 const protectedRevertMessage = 'Protected reverts require a circle owner or workspace admin. Agents need admin token scope.';
 
@@ -33,7 +33,7 @@ type Skipped = {
 
 type PreviewStatement = { statement: number; row_count: number };
 type PreviewSchema = { statement: number; table: string };
-type PreviewResult = {
+type PreviewResult = Pick<Written, 'overwrote' | 'overwrote_truncated'> & {
   dry_run: true; head: number; warning?: string; statements: PreviewStatement[]; schema_changes: PreviewSchema[];
 } & ({ would_commit: true } | { would_commit: false; skipped: true });
 // Escape the transaction so the database rolls back even on successful validation.
@@ -296,6 +296,7 @@ async function executeBatch(
   if (schemaChanges.operations.length)
     await q('UPDATE commits SET schema_changes=$1::jsonb WHERE id=$2', [JSON.stringify(schemaChanges), id]);
   if (c.shared_executor) await q(`REVOKE ALL ON SCHEMA ${schema} FROM ${shared}`);
+  const overwrites = reverting || statements.every(s => s.ddl) ? {} : await findOverwrites(q, c.id, id, p);
   // Read the gate in a separate statement so its snapshot includes changes made while waiting.
   await q('SELECT id FROM circles WHERE id=$1 FOR NO KEY UPDATE', [c.id]);
   const current = await gate(q, c, p, expected, ddl, reverting);
@@ -329,13 +330,14 @@ async function executeBatch(
     // Surface deferred constraints just as COMMIT would, while the head and user rows are still locked.
     await q('SET CONSTRAINTS ALL IMMEDIATE');
     throw new CommitPreview({
-      dry_run: true, head, statements: preview, ...(warning && { warning }),
+      dry_run: true, head, statements: preview, ...(warning && { warning }), ...overwrites,
       ...(skipped ? { would_commit: false, skipped: true } : { would_commit: true }),
       schema_changes: skipped ? [] : statements.flatMap((s, statement) => s.ddl ? [{ statement, table: s.table }] : []),
     });
   }
   if (!out) return { skipped: true, commit_id: null, head, head_commit_id, returning };
   if (warning) out.warning = warning;
+  Object.assign(out, overwrites);
   // returning is only present when a statement used RETURNING, so older callers see the same shape.
   if (returning.length) out.returning = returning;
   if (revert?.schema) {

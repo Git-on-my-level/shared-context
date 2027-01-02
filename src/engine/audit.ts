@@ -1,12 +1,26 @@
+import { parseExact, takeWithin } from '../bounds.ts';
 import { recordHead } from '../head-cache.ts';
 import { found, type Principal, type Query } from '../model.ts';
 import { assertNoSecrets } from '../secret-guard.ts';
 import type { SchemaChange } from '../schema-refactor.ts';
-import type { Returned } from './rows.ts';
+import { boundRow, type Returned } from './rows.ts';
 
 export type SchemaMetadata = { operations: SchemaChange[]; other_ddl: boolean };
 
-export type Written = {
+const OVERWROTE_ROWS = 25;
+const OVERWROTE_BYTES = 8192;
+type Overwritten = {
+  table: string;
+  pk: Record<string, unknown>;
+  op: 'UPDATE' | 'DELETE';
+  columns: string[];
+  columns_total?: number;
+  last_author: string;
+  last_commit_id: string;
+};
+type Overwrites = { overwrote?: Overwritten[]; overwrote_truncated?: true };
+
+export type Written = Overwrites & {
   commit_id: string;
   head: number;
   parent_commit_id: string | null;
@@ -54,6 +68,48 @@ export async function insertCommit(q: Query, circleId: string, p: Principal, met
     ],
   );
   return id;
+}
+
+// Rows this commit changed whose latest earlier change came from someone else. Call before taking the
+// head lock: this commit already holds the row locks, so no other author can change them meanwhile.
+export async function findOverwrites(q: Query, circleId: string, id: string, p: Principal): Promise<Overwrites> {
+  const rows = await q<Omit<Overwritten, 'pk'> & { pk: string }>(
+    `WITH mine AS MATERIALIZED (
+       SELECT d.id,d.table_name,d.pk,d.op,coalesce(d.after_diff,d.before_diff) AS diff,
+         -- A key change is audited under the new key. Look up history under the old one.
+         CASE d.op WHEN 'UPDATE' THEN (SELECT jsonb_object_agg(k,coalesce(d.before_diff->k,d.pk->k))
+           FROM jsonb_object_keys(d.pk) k) ELSE d.pk END AS key
+       FROM commit_changes d WHERE d.circle_id=$1 AND d.commit_id=$2
+     ), touched AS (
+       SELECT table_name,key,min(id) AS id,(array_agg(pk ORDER BY id DESC))[1] AS pk,
+         (array_agg(op ORDER BY id DESC))[1] AS op
+       FROM mine GROUP BY table_name,key HAVING (array_agg(op ORDER BY id))[1]<>'INSERT'
+     ), overwritten AS (
+       SELECT t.*,prior.last_author,prior.last_commit_id FROM touched t CROSS JOIN LATERAL (
+         SELECT h.id AS last_commit_id,coalesce(h.author_agent_label,h.author_email) AS last_author,
+           h.author_token_id,h.author_user_id
+         FROM commit_changes d JOIN commits h ON h.id=d.commit_id
+         WHERE d.circle_id=$1 AND d.table_name=t.table_name AND d.pk=t.key AND d.commit_id<>$2
+         ORDER BY d.id DESC LIMIT 1
+       ) prior
+       WHERE CASE WHEN $3::uuid IS NOT NULL THEN prior.author_token_id IS DISTINCT FROM $3::uuid
+         ELSE prior.author_token_id IS NOT NULL OR prior.author_user_id IS DISTINCT FROM $4::uuid END
+       ORDER BY t.id LIMIT ${OVERWROTE_ROWS + 1}
+     )
+     SELECT o.table_name AS "table",o.pk::text AS pk,o.op,o.last_author,o.last_commit_id,
+       ARRAY(SELECT DISTINCT k COLLATE "C" FROM mine m,jsonb_object_keys(m.diff) k
+         WHERE m.table_name=o.table_name AND m.key=o.key AND left(lower(k),11)<>'__sc_trash_' ORDER BY 1) AS columns
+     FROM overwritten o ORDER BY o.id`,
+    [circleId, id, p.agent?.id ?? null, p.user.id],
+  );
+  if (!rows.length) return {};
+  // Long keys and very wide rows must not crowd out the rest of the commit response.
+  const entries = rows.slice(0, OVERWROTE_ROWS).map(({ table, pk, op, columns, last_author, last_commit_id }) => ({
+    table, pk: boundRow(parseExact(pk), 1024).row, op, columns: columns.slice(0, 50),
+    ...(columns.length > 50 ? { columns_total: columns.length } : {}), last_author, last_commit_id,
+  }));
+  const { kept, truncated } = takeWithin(entries, OVERWROTE_BYTES);
+  return { overwrote: kept, ...(truncated || rows.length > OVERWROTE_ROWS ? { overwrote_truncated: true } : {}) };
 }
 
 // The caller holds FOR NO KEY UPDATE on the circle and has read its current head under that lock.

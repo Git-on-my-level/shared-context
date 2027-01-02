@@ -31,7 +31,7 @@ test('a workspace-wide setup code works with zero circles and sees circles creat
   assert.deepEqual(empty.circles, []);
   assert.deepEqual(empty.caller, {
     token_id: out.token_id, label: grant.label, scopes: grant.scopes, write_circle_ids: null, expires_at: null,
-    reach: { workspace: workspace.slug },
+    reach: { workspace: workspace.slug }, covers_new_circles: true,
   });
   await f.call(out.token, 'query', { sql: 'SELECT 1' }, 400);
 
@@ -116,12 +116,12 @@ test('discover identifies a circle-scoped caller and counts other circles withou
   const hint = 'ask the token owner to edit its circle access under Agents in the web UI';
   assert.deepEqual(result.structuredContent.caller, {
     token_id: token.id, label: grant.label, scopes: grant.scopes, write_circle_ids: null, expires_at,
-    reach: { circles: [f.circle.slug] }, other_circles_count: 1, hint,
+    reach: { circles: [f.circle.slug] }, covers_new_circles: false, other_circles_count: 1, hint,
   });
   assert.deepEqual(result.structuredContent.circles.map((circle: { slug: string }) => circle.slug), ['family']);
   assert.doesNotMatch(JSON.stringify(result), /(?:hidden|archived|shared).topic|unrelated/i);
   const line = result.content[0].text.split('\n').find((s: string) => s.startsWith('caller:'));
-  for (const part of [token.id, grant.label, expires_at, '"circles":["family"]', 'outside reach=1', hint])
+  for (const part of [token.id, grant.label, expires_at, '"circles":["family"]', 'outside reach=1', 'covers_new_circles=false', hint])
     assert.ok(line.includes(part), part);
   const rest = await json(await f.request('/api/discover', { headers: { authorization: 'Bearer ' + token.token } }));
   assert.deepEqual(rest.caller, result.structuredContent.caller);

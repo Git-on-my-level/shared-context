@@ -222,8 +222,11 @@ export function local(legacy = false) {
   const arrays = ['workspace_aliases', 'write_circle_ids', 'allowed_circle_ids', 'scopes', 'redirect_uris', 'tables_touched', 'tables_filter'];
   const json = ['details', 'pk', 'before_diff', 'after_diff', 'circle_ids', 'schema_changes', 'row_match', 'response_json'];
   function reviewFlags(columns: Record<string, unknown>[]) {
+    const review_columns = columns.filter(c => ['review_by', 'expires_at'].includes(String(c.name)) &&
+      /^(date|timestamp|timestamptz)$/i.test(String(c.type))).map(c => String(c.name));
     return {
-      has_review_by: columns.some(c => c.name === 'review_by' && /^(date|timestamp|timestamptz)$/i.test(String(c.type))),
+      has_review_by: review_columns.length > 0,
+      review_columns,
       has_status: columns.some(c => c.name === 'status' && /^(text|varchar)/i.test(String(c.type))),
     };
   }
@@ -395,6 +398,8 @@ export function local(legacy = false) {
     if (/^COMMENT ON VIEW "c_[a-f0-9]+"\./.test(s)) return [];
     if (s.includes('a.attidentity') && s.includes('pg_attrdef')) return [];
     if (s === 'SET CONSTRAINTS ALL IMMEDIATE') return [];
+    // Overwrite notices need LATERAL and jsonb keys. commit-overwrites.test.ts covers them on PGlite.
+    if (s.startsWith('WITH mine AS MATERIALIZED')) return [];
     if (s.includes("FROM jsonb_array_elements(current_setting('app.refresh_keys')")) return [];
     // SQLite fixtures only install normalized triggers through the current gateway.
     if (s.startsWith('SELECT public.sc_repair_stamp(')) return [];

@@ -132,6 +132,28 @@ test('setup and reconnect prompts point to live guidance and allow only a saved 
   }
 });
 
+test('the page and setup prompt say whether access covers new circles', async () => {
+  const buildPrompt = load<(o: Record<string, unknown>) => string>('buildPrompt');
+  const options = { origin: 'https://hub.test', workspaceName: 'Personal', bootstrap: { code: 'scb_CODE' } };
+  const whole = buildPrompt(options);
+  assert.match(whole, /grants access to the entire workspace, including new circles\./);
+  const scoped = buildPrompt({ ...options, circle: { id: 'c1', slug: 'family', name: 'Family' } });
+  assert.match(scoped, /grants access only to the circle Family and will not cover new circles\./);
+  assert.doesNotMatch(scoped, /entire workspace/);
+  for (const prompt of [whole, scoped]) assert.match(prompt, /separate space.*proposals.*propose_circle/);
+
+  const js = readFileSync('public/app.js', 'utf8');
+  const start = js.indexOf('function tokenScope(');
+  const state = { ws: { slug: 'w' }, wsCircles: [], circles: ['Family', 'Work', 'Notes'].map(name => ({ id: name, name, workspace_slug: 'w' })) };
+  const tokenScope = new Function('state', 'plural', js.slice(start, js.indexOf('\n}\n', start) + 2) + '\nreturn tokenScope;')(
+    state, (n: number, word: string) => n + ' ' + word + (n === 1 ? '' : 's')) as (t: object) => string;
+  assert.equal(tokenScope({ workspace_id: 'w1', allowed_circle_ids: [] }), 'Entire workspace (includes new circles)');
+  assert.equal(tokenScope({ workspace_id: null, allowed_circle_ids: ['Family', 'Work'] }), 'Only Family, Work (not new circles)');
+  assert.equal(tokenScope({ workspace_id: null, allowed_circle_ids: ['Family', 'Work', 'Notes', 'x'] }), 'Only Family and 2 more +1 elsewhere (not new circles)');
+  assert.equal(tokenScope({ workspace_id: null, allowed_circle_ids: ['x'] }), 'Only 1 circle (not new circles)');
+  assert.match(js, /'': 'Entire workspace \(includes new circles\)'/);
+});
+
 // Native replaceChildren/append stringify null as the text "null"; the h()/append() helpers skip it.
 // trendTag() returns null for quiet trends, so the circle status must go through the helper.
 test('circle status never renders a literal "null" when the trend is quiet', async () => {

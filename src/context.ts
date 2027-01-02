@@ -814,6 +814,7 @@ export async function context(
       const caller = {
         token_id: agent.id, label: agent.label, scopes: agent.scopes, write_circle_ids: agent.write_circle_ids ?? null,
         expires_at: agent.expires_at ? new Date(agent.expires_at).toISOString() : null,
+        covers_new_circles: agent.workspace_id != null,
       };
       if (agent.workspace_id) {
         const emptyWorkspace = selected.length ? undefined :
