@@ -2506,7 +2506,7 @@ async function discover() {
       circles_total: circles.length,
       ...more ? { truncated: true, next_cursor: cursor + page2.length } : {},
       ...caller ? { caller: {
-        ...compact({ token_id: caller.token_id, label: caller.label, scopes: caller.scopes, expires_at: caller.expires_at, reach: caller.reach }),
+        ...compact({ token_id: caller.token_id, label: caller.label, scopes: caller.scopes, expires_at: caller.expires_at, reach: caller.reach, covers_new_circles: caller.covers_new_circles }),
         // Keep []: it means the token cannot write to any circle. Null means no restriction.
         ...caller.write_circle_ids ? { write_circle_ids: caller.write_circle_ids } : {}
       } } : {}
@@ -2559,6 +2559,7 @@ async function queryAll(circle, sql, key) {
   const head = async () => (await hub2.call("discover", { circle, detail: "summary", tables: [] })).circles[0]?.head;
   const start = await head();
   const rows2 = [];
+  const expired = [];
   const seen = /* @__PURE__ */ new Set();
   let cursor;
   const fail = (message) => new CliError("failed", message, "ctx help query", { code: "pagination_failed" });
@@ -2572,6 +2573,7 @@ ${source}
       ...cursor === void 0 ? {} : { params: [cursor] }
     });
     if (!result.rows.length && result.truncated) throw fail("Truncated page returned no cursor");
+    for (const i of result.expired_rows?.indices ?? []) expired.push(rows2.length + i);
     for (const row of result.rows) {
       const value = row[key];
       if (typeof value !== "string" && typeof value !== "number")
@@ -2587,7 +2589,11 @@ ${source}
     if (!result.truncated) {
       const end = await head();
       const warning = start === void 0 || end === void 0 ? "Could not verify circle head during pagination" : start !== end ? `Circle head moved from ${start} to ${end} during pagination. Rows may be inconsistent` : void 0;
-      return show("rows", { ...warning ? { warning } : {}, rows: rows2 });
+      return show("rows", {
+        ...warning ? { warning } : {},
+        ...expired.length ? { expired_rows: { count: expired.length, column: "expires_at", indices: expired } } : {},
+        rows: rows2
+      });
     }
   }
   throw fail("Pagination exceeded 10000 pages. Narrow the query");
@@ -2600,11 +2606,13 @@ async function query() {
   integer("limit", 1, HUB_ROWS, DEFAULT_ROWS);
   if (has("key")) preflight("query", { circle, sql });
   if (has("key")) return queryAll(circle, sql, options.values.key);
-  const { head, rows: rows2, truncated, truncated_by, matched_at_least } = await connect2().call("query", { circle, sql });
+  const { head, rows: rows2, truncated, truncated_by, matched_at_least, expired_rows } = await connect2().call("query", { circle, sql });
   const page = pageOf(rows2);
   const cut = page.length < rows2.length;
+  const expired = expired_rows?.indices.filter((i) => i < page.length) ?? [];
   show("rows", {
     ...head === void 0 ? {} : { head },
+    ...expired.length ? { expired_rows: { ...expired_rows, count: expired.length, indices: expired } } : {},
     ...cut || truncated ? {
       truncated: true,
       truncated_by: cut ? page.length === integer("limit", 1, HUB_ROWS, DEFAULT_ROWS) ? "limit" : "default 4 KB" : truncated_by,

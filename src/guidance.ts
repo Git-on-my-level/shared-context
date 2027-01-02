@@ -1,6 +1,12 @@
 // Keep up to ten entries, newest first. Changes before versioning use their PR numbers.
 const entries = [
   {
+    version: '2027-01-02.1',
+    date: '2027-01-02',
+    title: 'Fuller queries, overwrite and expiry notices',
+    summary: 'MCP query and commit count one copy of the result toward 32 KiB, and truncated queries add a paging hint. Commits and dry runs list rows last changed by another author in overwrote. Query flags past expires_at values in expired_rows, and discover counts them in freshness.review_due. discover.caller.covers_new_circles shows whether a token reaches new circles. To edit a circle description, use proposals with propose_description for an owner or admin to approve.',
+  },
+  {
     version: '2027-01-01.3',
     date: '2027-01-01',
     title: 'Workspace slug renames',
@@ -53,12 +59,6 @@ const entries = [
     date: '2026-12-31',
     title: 'Webhook metadata and change waits',
     summary: 'Webhook deliveries replace credential-shaped metadata with [redacted]. Use public HTTPS hostnames with valid label lengths. Changes requests validate page limits and table filters before waiting.',
-  },
-  {
-    version: '2026-12-30.7',
-    date: '2026-12-30',
-    title: 'Safe retries, search and head waits',
-    summary: 'Use query heads, commit idempotency_key and expect_rows. Inspect defaults, constraints, indexes and triggers with full discover. Search across circles, wait with ctx wait and match unchanged columns in webhook updates.',
   },
 ] as const;
 

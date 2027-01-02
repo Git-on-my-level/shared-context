@@ -1,7 +1,7 @@
 import { cachedPoll, cachedStateless, databaseHead, preparePoll, primeAuth, primeStateless } from './poll.ts';
 import { withViewRepair } from './schema-refactor.ts';
-import { largestFit, LIST_BYTES } from './bounds.ts';
-import { boundRow, CommitPreview, RETURNING_BYTES } from './engine.ts';
+import { jsonBytes, largestFit, LIST_BYTES } from './bounds.ts';
+import { boundRow, CommitPreview, expiredRows, RETURNING_BYTES, truncationHint } from './engine.ts';
 import { scheduleUsage } from './usage.ts';
 import type { Hono } from 'hono';
 import * as z from 'zod';
@@ -181,6 +181,8 @@ const fits = (response: ReturnType<typeof reply>) =>
   bytes(JSON.stringify({ ...response, result: complete(response.result) })).length <= LIST_BYTES;
 // Largest n in [0, max] whose response fits, assuming 0 always does.
 const largest = (max: number, build: (n: number) => ReturnType<typeof reply>) => largestFit(max, (n) => fits(build(n)));
+// Query and commit budget one copy of the payload. The text copy for older clients repeats it on top.
+const fitsPayload = (value: unknown) => jsonBytes(value) <= LIST_BYTES;
 // Keep the first statements of a large preview with their DDL targets, and the totals for the rest.
 function fitPreview(id: RpcId, value: CommitPreview['result']) {
   const full = result(id, value);
@@ -195,14 +197,14 @@ function fitPreview(id: RpcId, value: CommitPreview['result']) {
   });
   return prefix(largest(value.statements.length, prefix));
 }
-// Keep the first match per statement and fit as many additional rows as the envelope allows.
+// Keep the first match per statement and fit as many additional rows as the payload budget allows.
+// write() already bounds overwrote, so trimming returning is enough.
 function fitCommit(id: RpcId, value: Awaited<ReturnType<Hub['commit']>>) {
-  const full = result(id, value);
   const returned = value.returning;
-  if (!returned || fits(full)) return full;
+  if (!returned || fitsPayload(value)) return result(id, value);
   const prefix = (n: number) => {
     let left = n;
-    return result(id, {
+    return {
       ...value,
       returning: returned.map((r) => {
         const rows = r.rows.slice(0, left + 1);
@@ -211,11 +213,11 @@ function fitCommit(id: RpcId, value: Awaited<ReturnType<Hub['commit']>>) {
           ? { ...r, rows, truncated: true, truncated_by: 'bytes', returned: rows.length }
           : r;
       }),
-    });
+    };
   };
-  if (!fits(prefix(0))) {
-    // Large first rows can fill the envelope even after removing every extra row.
-    const compact = (ceiling: number) => result(id, {
+  if (!fitsPayload(prefix(0))) {
+    // Large first rows can fill the payload even after removing every extra row.
+    const compact = (ceiling: number) => ({
       ...value,
       returning: returned.map((r) => {
         if (!r.rows.length) return r;
@@ -225,26 +227,26 @@ function fitCommit(id: RpcId, value: Awaited<ReturnType<Hub['commit']>>) {
           : r;
       }),
     });
-    return compact(largest(RETURNING_BYTES, compact));
+    return result(id, compact(largestFit(RETURNING_BYTES, n => fitsPayload(compact(n)))));
   }
-  return prefix(largest(returned.reduce((n, r) => n + Math.max(0, r.rows.length - 1), 0), prefix));
+  const extra = returned.reduce((n, r) => n + Math.max(0, r.rows.length - 1), 0);
+  return result(id, prefix(largestFit(extra, n => fitsPayload(prefix(n)))));
 }
 function page(id: RpcId, value: Awaited<ReturnType<Hub['query']>>) {
-  const full = result(id, value);
-  if (fits(full)) return full;
+  if (fitsPayload(value)) return result(id, value);
   check(value.rows.length, 400, 'Query metadata exceeds 32 KiB');
-  const { rows: original, ...metadata } = value;
-  const render = (rows: unknown[]) => result(id, {
-    ...metadata, truncated: true, truncated_by: 'bytes', returned: rows.length,
+  const { rows: original, expired_rows: _, ...metadata } = value;
+  const render = (rows: unknown[]) => ({
+    ...metadata, ...expiredRows(rows), hint: truncationHint('bytes'), truncated: true, truncated_by: 'bytes', returned: rows.length,
     matched_at_least: value.matched_at_least ?? original.length, rows,
   });
-  const prefix = (extra: number) => render(value.rows.slice(0, extra + 1));
-  if (fits(prefix(0))) return prefix(largest(value.rows.length - 1, prefix));
-  // Keep the first row even when duplicating it in the text and structured result fills the envelope.
-  const first = value.rows[0] as Record<string, unknown>;
+  const prefix = (extra: number) => render(original.slice(0, extra + 1));
+  if (fitsPayload(prefix(0))) return result(id, prefix(largestFit(original.length - 1, n => fitsPayload(prefix(n)))));
+  // Keep the first row even when it fills the payload budget alone.
+  const first = original[0] as Record<string, unknown>;
   const compact = (ceiling: number) => render([boundRow({ ...first }, Math.max(2, ceiling)).row]);
-  check(fits(compact(0)), 400, 'Query metadata exceeds 32 KiB');
-  return compact(largest(RETURNING_BYTES, compact));
+  check(fitsPayload(compact(0)), 400, 'Query metadata exceeds 32 KiB');
+  return result(id, compact(largestFit(RETURNING_BYTES, n => fitsPayload(compact(n)))));
 }
 
 export function mcp(app: Hono<Bindings>) {

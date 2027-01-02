@@ -148,7 +148,7 @@ export async function describe(q: Query, c: Circle, detail: 'summary' | 'full' =
       if (typeof col.comment === 'string') col.comment = clipComment(col.comment);
   }
   const recent = await log(q, c, { action: 'log', limit: 5 });
-  return { tables: tables.map(({ projection_source_id, has_review_by, has_status, ...table }) => {
+  return { tables: tables.map(({ projection_source_id, has_review_by, review_columns, has_status, ...table }) => {
     if (!projection_source_id) return table;
     const source = readable.get(projection_source_id);
     return {

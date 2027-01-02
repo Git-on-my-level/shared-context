@@ -1005,7 +1005,8 @@ test('row_match checks a single audited row in scope, sends only metadata and by
     const f = await setupAgent(appFixture({
       transaction: (fn, options) => database.transaction(store => fn({
         ...store, query: (sql, params, count) => {
-          if (sql.includes('FROM commit_changes')) loads++;
+          // Skip the commit's own overwrite check. This counts webhook loads.
+          if (sql.includes('FROM commit_changes') && !sql.startsWith('WITH mine')) loads++;
           return store.query(sql, params, count);
         },
       }), options),

@@ -73,7 +73,10 @@ test('query max_cell_bytes raises the per-cell cap but stays inside the 32 KiB e
     const rpc = await f.rpc(token.token, 'tools/call', { name: 'query',
       arguments: { circle: 'family', sql: 'SELECT id, body FROM notes WHERE id=1', max_cell_bytes: 28672 } }, 1);
     const text = await rpc.text();
-    assert.ok(Buffer.byteLength(text) <= 32 * 1024, 'envelope <= 32 KiB');
+    const { structuredContent } = JSON.parse(text).result;
+    assert.equal(structuredContent.rows[0].body.length, 15000);
+    assert.ok(Buffer.byteLength(JSON.stringify(structuredContent)) <= 32 * 1024, 'payload <= 32 KiB');
+    assert.ok(Buffer.byteLength(text) <= 3 * 32 * 1024, 'wire response stays bounded');
 
     // Invalid bounds get rejected by the schema (ZodError returns a JSON-RPC error envelope).
     for (const bad of [255, 28673]) {
