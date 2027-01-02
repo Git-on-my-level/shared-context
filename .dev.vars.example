@@ -1,10 +1,12 @@
 # Copy to .dev.vars for `wrangler dev`. Configure production secrets with `wrangler secret put`.
-# APP_ORIGIN and ALLOWED_EMAILS are deliberately NOT in wrangler.toml, so a plain `wrangler deploy`
-# can never overwrite the live values. Set them here for local runs and in the Cloudflare dashboard for production.
+# APP_ORIGIN is deliberately NOT in wrangler.toml, so a plain `wrangler deploy` can never overwrite
+# the live value. Set it here for local runs and in the Cloudflare dashboard for production.
 APP_ORIGIN=http://localhost:8787
-ALLOWED_EMAILS=you@example.com
-DATABASE_URL=
+# `wrangler dev` reads the database URL from its own environment, not from this file:
+# export CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE=postgres://...
 SESSION_SECRET=
+# Optional. Set to the old SESSION_SECRET while rotating so stored webhook secrets stay readable.
+# PREVIOUS_SESSION_SECRET=
 GOOGLE_CLIENT_ID=
 GOOGLE_CLIENT_SECRET=
 S3_ENDPOINT=

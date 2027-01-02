@@ -53,7 +53,6 @@ test('query max_cell_bytes raises the per-cell cap but stays inside the 32 KiB e
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local';
     const a = f.api(await f.login('owner@dev.local'));
     const [{ id: circle }] = (await pg.query<{ id: string }>("SELECT id FROM circles WHERE slug='family'")).rows;
     const token = await a('/tokens', 'POST', { label: 'Query', scopes: ['read', 'write'], allowed_circle_ids: [circle] }, 201);
@@ -97,7 +96,6 @@ test('REST /api/circles/:slug/query accepts max_cell_bytes too', { timeout: 60_0
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local';
     const a = f.api(await f.login('owner@dev.local'));
     const [{ id: circle }] = (await pg.query<{ id: string }>("SELECT id FROM circles WHERE slug='family'")).rows;
     const token = await a('/tokens', 'POST', { label: 'REST', scopes: ['read', 'write'], allowed_circle_ids: [circle] }, 201);
@@ -126,7 +124,6 @@ test('ddl feed lists DDL commits and restorable trash, enforces read access', { 
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local, stranger@dev.local';
     const owner = f.api(await f.login('owner@dev.local'));
     const { circle: family } = await owner('/circles/family');
     const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
@@ -166,7 +163,6 @@ test('trash restore builds a new audited commit, is write-gated, and rejects exp
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local, stranger@dev.local';
     const owner = f.api(await f.login('owner@dev.local'));
     const { circle: family } = await owner('/circles/family');
     const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
@@ -217,7 +213,6 @@ test('search returns bounded matches, escapes LIKE wildcards and requires circle
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local, stranger@dev.local';
     const owner = f.api(await f.login('owner@dev.local'));
     const { circle: family } = await owner('/circles/family');
     const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
@@ -269,7 +264,6 @@ test('export returns a bounded JSON snapshot with export headers for humans and 
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local, stranger@dev.local';
     const owner = f.api(await f.login('owner@dev.local'));
     const { circle: family } = await owner('/circles/family');
     const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
@@ -414,7 +408,6 @@ test('ddl feed response and search results stay inside 32 KiB', { timeout: 60_00
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local';
     const owner = f.api(await f.login('owner@dev.local'));
     const { circle: family } = await owner('/circles/family');
     const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
@@ -437,7 +430,6 @@ test('export rejects a bearer token asking for any circle outside its scope', { 
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local';
     const owner = f.api(await f.login('owner@dev.local'));
     // Two sibling circles in the same workspace. A token scoped to one must not export the other.
     const { circle: family } = await owner('/circles/family');
@@ -485,7 +477,6 @@ test('cross-table search and export tolerate a broken per-table read on real PGl
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local';
     const owner = f.api(await f.login('owner@dev.local'));
     const { circle: family } = await owner('/circles/family');
     const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
@@ -643,7 +634,6 @@ test('search response is capped at 32 KiB even with many large matches', { timeo
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local';
     const owner = f.api(await f.login('owner@dev.local'));
     const { circle: family } = await owner('/circles/family');
     const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
@@ -668,7 +658,6 @@ test('REST query response stays inside 32 KiB even when max_cell_bytes raises th
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local';
     const owner = f.api(await f.login('owner@dev.local'));
     const { circle: family } = await owner('/circles/family');
     const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
@@ -698,7 +687,6 @@ test('DDL feed splits a DML-first batch correctly and ignores literal CREATE in 
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local';
     const owner = f.api(await f.login('owner@dev.local'));
     const { circle: family } = await owner('/circles/family');
     const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
@@ -732,7 +720,6 @@ test('DDL feed caps the response at 32 KiB and sets truncated=true', { timeout: 
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local';
     const owner = f.api(await f.login('owner@dev.local'));
     const { circle: family } = await owner('/circles/family');
     const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
@@ -763,7 +750,6 @@ test('restoring a trash item rejects a credential-shaped identifier', { timeout:
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local';
     const owner = f.api(await f.login('owner@dev.local'));
     const { circle: family } = await owner('/circles/family');
     const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
@@ -891,7 +877,6 @@ test('search envelope is bounded to exactly <= 32768 bytes regardless of truncat
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local';
     const owner = f.api(await f.login('owner@dev.local'));
     const { circle: family } = await owner('/circles/family');
     const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
@@ -930,7 +915,6 @@ test('/ddl never publishes DML as DDL even when prefixed with "-- restore trash"
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local';
     const owner = f.api(await f.login('owner@dev.local'));
     const { circle: family } = await owner('/circles/family');
     const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
@@ -971,7 +955,6 @@ test('/ddl keeps the legacy "-- restore trash" synthetic label when nothing else
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local';
     const owner = f.api(await f.login('owner@dev.local'));
     const { circle: family } = await owner('/circles/family');
     const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
@@ -1003,7 +986,6 @@ test('/ddl caps the trash list at 100 even when the circle has more under the wi
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local';
     const owner = f.api(await f.login('owner@dev.local'));
     const { circle: family } = await owner('/circles/family');
     const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
@@ -1042,7 +1024,6 @@ test('/ddl captures comment-prefixed DDL commits and appends ellipsis on UTF-8 b
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local';
     const owner = f.api(await f.login('owner@dev.local'));
     const { circle: family } = await owner('/circles/family');
     const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);
@@ -1073,7 +1054,6 @@ test('radar and circle summary hide soft-dropped __sc_trash_ tables in Postgres'
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local';
     const owner = f.api(await f.login('owner@dev.local'));
     const { circle: family } = await owner('/circles/family');
     const token = await owner('/tokens', 'POST', { label: 't', scopes: ['read', 'write'], allowed_circle_ids: [family.id] }, 201);

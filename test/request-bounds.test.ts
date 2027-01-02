@@ -127,7 +127,6 @@ test('projection list and discover enforce byte budgets and the incoming project
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local';
     const a = f.api(await f.login('owner@dev.local'));
     const [{ id: source, schema_name }] = (await pg.query<{ id: string; schema_name: string }>("SELECT id,schema_name FROM circles WHERE slug='family'")).rows;
     const [{ id: target }] = (await pg.query<{ id: string }>("SELECT id FROM circles WHERE slug='japan-trip'")).rows;
@@ -313,7 +312,6 @@ test('discover pages large table lists and retains a wide table with clipped col
   try {
     await seed(database, origin);
     const f = appFixture(database);
-    f.env.ALLOWED_EMAILS = 'owner@dev.local';
     const a = f.api(await f.login('owner@dev.local'));
     const [{ id: circle, schema_name }] = (await pg.query<{ id: string; schema_name: string }>(
       "SELECT id,schema_name FROM circles WHERE slug='family'",

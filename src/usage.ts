@@ -1,4 +1,4 @@
-import { circleCache, USAGE_FLUSH_THRESHOLD, type PendingUsage, type UsageBatch, type HeadCacheStub } from './head-cache.ts';
+import { circleCache, USAGE_FLUSH_THRESHOLD, type PendingTable, type PendingUsage, type UsageBatch, type HeadCacheStub } from './head-cache.ts';
 import { getPlan, historyRetentionDays, PAID_PLANS } from './plans.ts';
 import type { Ctx } from './auth.ts';
 import { hasLiveSubscription } from './billing.ts';
@@ -32,9 +32,10 @@ export function touchTables(event: Activity, circle_id: string, names: Iterable<
   }
 }
 
-async function recordTables(db: Store, tables: NonNullable<Activity['tables']>, day: string) {
+type TableActivity = { circle_id: string; table_name: string; reads: number; writes: number };
+async function recordTables(db: Store, tables: TableActivity[], day: string) {
   const params: unknown[] = [day];
-  const values = Array.from(tables.values(), t => {
+  const values = tables.map(t => {
     const i = params.length;
     params.push(t.circle_id, t.table_name, t.reads, t.writes);
     return `($1,$${i + 1},$${i + 2},$${i + 3},$${i + 4})`;
@@ -48,10 +49,20 @@ async function recordTables(db: Store, tables: NonNullable<Activity['tables']>, 
   );
 }
 
-async function record(db: Store, p: Principal | undefined, event: Activity, day: string) {
+function usageRow(p: Principal | undefined, event: Activity, day: string): PendingUsage | undefined {
   const agent = p?.agent;
   if (!agent?.allowed_circle_ids.length) event.workspace_id ??= agent?.workspace_id ?? undefined;
-  if (!event.workspace_id && p) {
+  if (!event.workspace_id) return;
+  return {
+    day, workspace_id: event.workspace_id, circle_id: event.circle_id ?? '', user_id: p?.user.id ?? '',
+    token_id: agent?.id ?? '', agent_label: agent?.label ?? '', api_calls: agent ? 0 : 1, mcp_calls: agent ? 1 : 0,
+  };
+}
+
+async function record(db: Store, p: Principal | undefined, event: Activity, day: string) {
+  let row = usageRow(p, event, day);
+  if (!row && p) {
+    const { agent } = p;
     const ids = agent?.allowed_circle_ids ?? event.tokenCircles;
     if (ids) {
       const [first] = await db.query<{ workspace_id: string; id: string }>(
@@ -67,11 +78,8 @@ async function record(db: Store, p: Principal | undefined, event: Activity, day:
     if (!agent && !event.workspace_id)
       event.workspace_id = (await primaryMembership(db, p.user))?.id;
   }
-  if (!event.workspace_id) return;
-  await addUsage(db, {
-    day, workspace_id: event.workspace_id, circle_id: event.circle_id ?? '', user_id: p?.user.id ?? '',
-    token_id: agent?.id ?? '', agent_label: agent?.label ?? '', api_calls: agent ? 0 : 1, mcp_calls: agent ? 1 : 0,
-  }, event.commits, event.bytes_uploaded);
+  row ??= usageRow(p, event, day);
+  if (row) await addUsage(db, row, event.commits, event.bytes_uploaded);
 }
 
 async function addUsage(db: Store, input: PendingUsage | PendingUsage[], commits = 0, bytes = 0) {
@@ -115,12 +123,19 @@ export async function withUsageDrain<T>(
   const drained = new Map<HeadCacheStub, UsageBatch>();
   try {
     const rows = new Map<string, PendingUsage>();
+    const days = new Map<string, Map<string, TableActivity>>();
     for (const stub of stubs) {
       const batch = await stub.drainPendingUsage().catch(() => {
         console.warn('Cached usage drain failed');
       });
       if (!batch?.rows.length) continue;
       drained.set(stub, batch);
+      for (const { day, circle_id, table_name, reads } of batch.tables ?? []) {
+        const tables = days.get(day) ?? new Map<string, TableActivity>();
+        days.set(day, tables);
+        const key = circle_id + '\0' + table_name;
+        tables.set(key, { circle_id, table_name, reads: (tables.get(key)?.reads ?? 0) + reads, writes: 0 });
+      }
       // SQLite keys include the label. Postgres may update each key only once per INSERT.
       for (const row of batch.rows) {
         const key = [row.day, row.workspace_id, row.circle_id, row.user_id, row.token_id].join(':');
@@ -131,6 +146,10 @@ export async function withUsageDrain<T>(
     }
     return await c.var.db.transaction(async db => {
       if (rows.size) await addUsage(db, [...rows.values()]);
+      // Table activity is best effort, so a failure must not requeue the usage forever.
+      for (const [day, tables] of days)
+        await savepoint(db.query, 'record_tables', () => recordTables(db, [...tables.values()], day))
+          .catch(() => console.warn('Table activity recording failed'));
       return run(db);
     });
   } catch (error) {
@@ -142,22 +161,26 @@ export async function withUsageDrain<T>(
   }
 }
 
+async function bufferUsage(c: Ctx, row: PendingUsage, tables?: PendingTable[]) {
+  const ns = c.env.HEAD_CACHE!;
+  const stub = row.circle_id ? circleCache(ns, row.circle_id) : ns.getByName('workspace:' + row.workspace_id);
+  const { totalPending } = await stub.recordCachedUsage(row, tables);
+  if (totalPending >= USAGE_FLUSH_THRESHOLD) {
+    const task = withUsageDrain(c, [stub], async () => {})
+      .catch(() => console.warn('Cached usage flush failed'));
+    try { c.executionCtx.waitUntil(task); }
+    catch { await task; }
+  }
+}
+
 export async function cachedUsage(c: Ctx, p: Principal, circle: { id: string; workspace_id: string }) {
   const agent = p.agent!;
   const day = new Date().toISOString().slice(0, 10);
   try {
-    const ns = c.env.HEAD_CACHE!;
-    const stub = circle.id ? circleCache(ns, circle.id) : ns.getByName('workspace:' + circle.workspace_id);
-    const { totalPending } = await stub.recordCachedUsage({
+    await bufferUsage(c, {
       day, workspace_id: circle.workspace_id, circle_id: circle.id, user_id: p.user.id,
       token_id: agent.id, agent_label: agent.label, api_calls: 0, mcp_calls: 1,
     });
-    if (totalPending >= USAGE_FLUSH_THRESHOLD) {
-      const task = withUsageDrain(c, [stub], async () => {})
-        .catch(() => console.warn('Cached usage flush failed'));
-      try { c.executionCtx.waitUntil(task); }
-      catch { await task; }
-    }
   } catch {
     console.warn('Cached usage recording failed');
   }
@@ -170,19 +193,26 @@ export function scheduleUsage(c: Ctx, p?: Principal, prime?: (c: Ctx, principal:
   const { seen, tables } = event;
   const ids = event.circleIds ?? new Set<string>();
   if (event.circle_id) ids.add(event.circle_id);
-  const task = Promise.resolve()
-    .then(() => withUsageDrain(c, usageStubs(c, ids), async db => {
+  // Commits, uploads, due token updates and workspaces that need a lookup write directly.
+  const buffered = c.env.HEAD_CACHE && !seen && !event.commits && !event.bytes_uploaded
+    ? usageRow(p, event, day) : undefined;
+  const write = () => withUsageDrain(c, usageStubs(c, ids), async db => {
       // No savepoint needed when usage is the only operation.
       if (!tables?.size && !seen) return record(db, p, event, day);
       await savepoint(db.query, 'record_usage', () => record(db, p, event, day))
         .catch(() => console.warn('Usage recording failed'));
       if (tables?.size)
-        await savepoint(db.query, 'record_tables', () => recordTables(db, tables, day))
+        await savepoint(db.query, 'record_tables', () => recordTables(db, [...tables.values()], day))
           .catch(() => console.warn('Table activity recording failed'));
       if (seen)
         return savepoint(db.query, 'record_seen', () => recordTokenSeen(db.query, seen.hash, seen, !!prime))
           .catch(() => console.warn('Token activity recording failed'));
-    }))
+    });
+  const task = Promise.resolve()
+    .then(() => buffered
+      ? bufferUsage(c, buffered, Array.from(tables?.values() ?? [],
+        ({ circle_id, table_name, reads }) => ({ day, circle_id, table_name, reads }))).then(() => undefined, write)
+      : write())
     .then(updated => {
       // Only prime after commit, using the persisted host/client. A failed
       // update must fall through to the database on the next initialize.

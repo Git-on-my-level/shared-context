@@ -11,7 +11,6 @@ async function projectionFixture() {
   const { pg, database } = await openPglite();
   await seed(database, origin);
   const fixture = appFixture(database);
-  fixture.env.ALLOWED_EMAILS = 'owner@dev.local';
   return { ...fixture, pg };
 }
 

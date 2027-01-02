@@ -21,7 +21,7 @@ test('modern HTTP discovery, events, headers and legacy fallbacks on actual Hono
     });
     const app=createApp(()=>database,()=>({} as Storage),async()=>{throw Error('external network disabled')},async()=>{throw Error('external callback disabled')});
     const env={APP_ORIGIN:'https://sc.example.com',SESSION_SECRET:'x'.repeat(40),GOOGLE_CLIENT_ID:'test',GOOGLE_CLIENT_SECRET:'test',
-      DATABASE_URL:'',S3_ENDPOINT:'',S3_REGION:'local',S3_BUCKET:'test',S3_ACCESS_KEY_ID:'',S3_SECRET_ACCESS_KEY:'',
+      S3_ENDPOINT:'',S3_REGION:'local',S3_BUCKET:'test',S3_ACCESS_KEY_ID:'',S3_SECRET_ACCESS_KEY:'',
       ASSETS:{fetch:async()=>new Response(null,{status:404})}} as Env;
     const req=async(method:string,params:Record<string,unknown>={},token=reader.token,modern=true,headers:Record<string,string>={})=>{
       const version='2026-07-28';
@@ -103,7 +103,7 @@ test('opt-in HTTP callbacks verify, deliver both profiles, retry with stable ide
     };
     const app=createApp(()=>database,()=>({} as Storage),async()=>{throw Error('external network disabled')},async()=>{throw Error('external callback disabled')},injected);
     const env={APP_ORIGIN:'https://sc.example.com',SESSION_SECRET:'x'.repeat(40),GOOGLE_CLIENT_ID:'test',GOOGLE_CLIENT_SECRET:'test',
-      DATABASE_URL:'',S3_ENDPOINT:'',S3_REGION:'local',S3_BUCKET:'test',S3_ACCESS_KEY_ID:'',S3_SECRET_ACCESS_KEY:'',
+      S3_ENDPOINT:'',S3_REGION:'local',S3_BUCKET:'test',S3_ACCESS_KEY_ID:'',S3_SECRET_ACCESS_KEY:'',
       ASSETS:{fetch:async()=>new Response(null,{status:404})}} as Env;
     const req=async(method:string,params:Record<string,unknown>={},token=reader.token,modern=true,finalProfile=true)=>{
       const version='2026-07-28';

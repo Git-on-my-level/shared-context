@@ -330,10 +330,7 @@ export function lintMigration(migration) {
   return issues;
 }
 
-export const DEFAULT_NEON_PROJECT_NAME = 'shared-context';
-export const DEFAULT_NEON_DATABASE_NAME = 'shared_context';
-
-export function isPooledNeonUrl(urlString) {
+export function isPooledUrl(urlString) {
   try {
     const parsed = new URL(urlString);
     return /-pooler\./i.test(parsed.hostname);
@@ -342,53 +339,19 @@ export function isPooledNeonUrl(urlString) {
   }
 }
 
-export function isNeonUrl(urlString) {
-  try {
-    const parsed = new URL(urlString);
-    return /\.neon\.tech$/i.test(parsed.hostname);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Resolves the Neon project ID matching projectName from `neonctl projects list -o json` output.
- */
-export function findNeonProjectId(projectsJson, projectName = DEFAULT_NEON_PROJECT_NAME) {
-  const parsed = typeof projectsJson === 'string' ? JSON.parse(projectsJson) : projectsJson;
-  const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.projects) ? parsed.projects : [];
-  const matches = list.filter((p) => p && p.name === projectName && typeof p.id === 'string');
-  if (matches.length === 1) return matches[0].id;
-  if (matches.length > 1) {
-    throw new Error(
-      `Multiple Neon projects named "${projectName}" (${matches.map((m) => m.id).join(', ')}). Pass NEON_PROJECT_ID or --project-id.`,
-    );
-  }
-  const available = list.map((p) => `${p.name} (${p.id})`).join(', ') || 'none';
-  throw new Error(
-    `No Neon project named "${projectName}" found (available: ${available}). Pass NEON_PROJECT_ID or --project-id.`,
-  );
-}
-
 export function configuredProvider(toml) {
   let vars = false;
   for (const line of toml.split(/\r?\n/)) {
     if (/^\s*\[/.test(line)) vars = /^\s*\[\s*vars\s*\]\s*(?:#.*)?$/.test(line);
     if (vars) {
-      const match = /^\s*DB_PROVIDER\s*=\s*(["'])(neon|planetscale)\1\s*(?:#.*)?$/.exec(line);
+      const match = /^\s*DB_PROVIDER\s*=\s*(["'])(planetscale)\1\s*(?:#.*)?$/.exec(line);
       if (match) return match[2];
     }
   }
 }
 
 export function migrationProvider(url, requested) {
-  if (requested !== undefined && !['neon', 'planetscale'].includes(requested))
-    throw new Error('Expected --provider=neon|planetscale');
-  const host = url ? new URL(url).hostname : '';
-  const detected = /\.psdb\.cloud$/i.test(host) ? 'planetscale' : isNeonUrl(url) ? 'neon' : undefined;
-  if (requested && detected && requested !== detected)
-    throw new Error('Database URL does not match the requested provider');
-  if (requested === 'planetscale' && !url)
-    throw new Error('PlanetScale requires a direct --url or DATABASE_URL_UNPOOLED');
-  return requested ?? detected ?? 'neon';
+  if (requested !== undefined && requested !== 'planetscale') throw new Error('Expected --provider=planetscale');
+  if (!url) throw new Error('PlanetScale requires a direct --url or DATABASE_URL_UNPOOLED');
+  return requested ?? (/\.psdb\.cloud$/i.test(new URL(url).hostname) ? 'planetscale' : undefined);
 }

@@ -99,7 +99,7 @@ export const commands: Record<string, Command> = {
   },
   call: {
     args: '<tool> --json-body <json>', max: 1, bareHelp: true, flags: ['json-body', 'yes'],
-    summary: 'Call any hub tool: files, webhooks, projections, proposals, changes',
+    summary: 'Call any hub tool: search, files, webhooks, projections, proposals, changes, admin',
     example: `ctx call webhooks --json-body '{"action":"list","circle":"research"}'`,
     notes: 'Prints the tool’s raw result.',
   },

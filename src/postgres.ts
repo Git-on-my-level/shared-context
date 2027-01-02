@@ -41,7 +41,7 @@ export function postgres(open: () => SqlConnection, { simpleQuery = false, tags 
           ? (readOnly ? 'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ')
           : (readOnly ? 'BEGIN TRANSACTION READ ONLY' : 'BEGIN');
         if (simpleQuery) {
-          // Both drivers send parameterless text via the simple protocol. Ignore the array of command results.
+          // pg sends parameterless text via the simple protocol. Ignore the array of command results.
           began = true; // A later SET could fail after BEGIN succeeded.
           await client.query(begin + '; SET LOCAL search_path = public; SET LOCAL standard_conforming_strings = on');
         } else {

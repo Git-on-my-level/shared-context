@@ -15,14 +15,21 @@ export async function preparePoll(c: Ctx) {
       !(method === 'GET' && /^\/api\/circles\/[^/]+\/(head|changes)$/.test(path))) return;
   const ns = c.env.HEAD_CACHE;
   const token = agentBearer(c);
-  if (!ns || !token || hasSessionCookie(c) || c.var.primeRate) {
+  if (!ns || !token || hasSessionCookie(c)) {
     c.header(header, 'bypass');
     return;
   }
   c.header(header, 'miss');
   try {
-    const stub = authCache(ns, await hash(token));
-    c.set('poll', { stub, auth: await stub.getAuth() });
+    let poll = c.var.cachedAuth;
+    if (!poll) {
+      const stub = authCache(ns, await hash(token));
+      poll = { stub, auth: await stub.getAuth() };
+    }
+    // No rate route was ever stored for this credential. Authenticate once against the
+    // database to learn it, and prime both cache entries from that request.
+    if (c.var.primeRate) poll = { stub: poll.stub, auth: { hit: false, generation: poll.auth.generation } };
+    c.set('poll', poll);
   } catch {
     console.warn('Auth cache read failed');
   }

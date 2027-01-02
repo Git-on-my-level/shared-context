@@ -406,14 +406,17 @@ function modernHeaders(message) {
   return headers;
 }
 
+// BEGIN TOOL TABLE: generated from src/tool-manifest.ts by `npm run build:cli`.
+const readTools = new Set(['discover', 'query', 'search', 'changes']);
 const readActions = {
   history: new Set(['log', 'diff', 'blame', 'trash']),
-  files: new Set(['list', 'versions', 'get_download_url']),
   proposals: new Set(['list']),
+  files: new Set(['versions', 'get_download_url']),
   projections: new Set(['list']),
   webhooks: new Set(['list']),
+  admin: new Set(['list_tokens']),
 };
-const readTools = new Set(['discover', 'query', 'search', 'changes', 'wait', 'export']);
+// END TOOL TABLE
 /** Whether a call can change hub state. Unknown tools count as writes. */
 export const isWrite = (tool, args) =>
   !readTools.has(tool) &&

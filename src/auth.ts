@@ -40,11 +40,11 @@ export interface Env extends StorageConfig, EmailEnv {
   HEAD_CACHE?: import('./head-cache.ts').HeadCacheNamespace;
   APP_ORIGIN: string;
   SESSION_SECRET: string;
+  /** The SESSION_SECRET before the last rotation. Only opens webhook secrets sealed under it. */
+  PREVIOUS_SESSION_SECRET?: string;
   GOOGLE_CLIENT_ID: string;
   GOOGLE_CLIENT_SECRET: string;
-  ALLOWED_EMAILS?: string;
   ASSETS: { fetch: (r: Request) => Promise<Response> };
-  DATABASE_URL?: string;
   HYPERDRIVE?: { connectionString: string };
   DB_PROVIDER?: string;
   MAINTENANCE_FREEZE?: string;
@@ -62,6 +62,7 @@ export type Bindings = {
   Variables: {
     primeRate?: (q: Store['query'], grant: import('./rate-limit.ts').RateGrant | string) => Promise<void>;
     poll?: import('./poll.ts').Poll;
+    cachedAuth?: import('./poll.ts').Poll;
     db: Database;
     sqlTags: import('./postgres.ts').SqlTags;
     s3: Storage;

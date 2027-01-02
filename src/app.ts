@@ -75,7 +75,7 @@ export function createApp(
     c.header('X-Shared-Context-Cli-Build', cliBuildHeader);
     const info = {
       ...versionInfo(c.env),
-      db_provider: c.env.DB_PROVIDER === 'planetscale' ? 'planetscale' : 'neon',
+      db_provider: c.env.DB_PROVIDER ?? null,
       frozen: frozen(c.env),
     };
     try {

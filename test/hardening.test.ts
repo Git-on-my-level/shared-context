@@ -58,7 +58,7 @@ test('GET /api/health checks the database without leaking errors', async () => {
   const f = fixture();
   const ok = await f.request('/api/health');
   assert.equal(ok.status, 200);
-  assert.deepEqual(await ok.json(), { ok: true, db: 'ok', db_name: 'test', db_provider: 'neon', frozen: false, version: null });
+  assert.deepEqual(await ok.json(), { ok: true, db: 'ok', db_name: 'test', db_provider: null, frozen: false, version: null });
   const broken = createApp(() => ({
     transaction: async () => {
       throw new Error('connection refused postgres://user:secret@host/db');
@@ -71,7 +71,7 @@ test('GET /api/health checks the database without leaking errors', async () => {
   });
   assert.equal(down.status, 503);
   const text = await down.text();
-  assert.deepEqual(JSON.parse(text), { ok: false, db: 'error', db_name: null, db_provider: 'neon', frozen: false, version: null });
+  assert.deepEqual(JSON.parse(text), { ok: false, db: 'error', db_name: null, db_provider: null, frozen: false, version: null });
   assert.doesNotMatch(text, /secret|postgres/);
 });
 

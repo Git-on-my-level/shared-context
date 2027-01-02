@@ -97,7 +97,6 @@ export async function startDevServer(options: DevOptions = {}) {
     SESSION_SECRET: secret,
     GOOGLE_CLIENT_ID: 'dev-local',
     GOOGLE_CLIENT_SECRET: 'dev-local',
-    DATABASE_URL: '',
     S3_ENDPOINT: '',
     S3_REGION: 'local',
     S3_BUCKET: 'local',

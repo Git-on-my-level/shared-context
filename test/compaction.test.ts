@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { openPglite } from '../dev/pglite.ts';
-import { compactExpiredHistory } from '../src/compaction.ts';
+import { compactBacklog, compactExpiredHistory } from '../src/compaction.ts';
 import { appFixture, setupAgent } from './fixture.ts';
 import { test } from './runner.ts';
 
@@ -134,6 +134,51 @@ test('compaction preserves the chain, DDL and active trash, accounts for storage
     await f.run('history', { action: 'revert', commit_id: drop.commit_id });
     assert.equal((await compactExpiredHistory(database, { now })).compacted, 1);
     await historyBytes();
+  } finally {
+    await pg.close();
+  }
+});
+
+test('the scheduled backlog loop stops when drained or when its time budget is spent', async () => {
+  const { pg, database } = await openPglite();
+  try {
+    await pg.exec(`
+      INSERT INTO workspaces(slug,name,plan) VALUES ('small','Small','free');
+      INSERT INTO circles(workspace_id,slug,name,schema_name,role_name)
+        SELECT id,slug,name,'c_'||left(md5(slug),12),'role_c_'||left(md5(slug),12) FROM workspaces;`);
+    const fill = (n: number) => pg.query(`INSERT INTO commits(circle_id,author_email,message,sql_text,created_at)
+      SELECT c.id,'agent@example.test','old','SELECT 1',$2 FROM circles c, generate_series(1,$1::int)`, [n, daysAgo(45)]);
+    const remaining = async () => (await pg.query<{ n: number }>(
+      'SELECT count(*)::int AS n FROM commits WHERE compacted_at IS NULL')).rows[0].n;
+    let batches = 0;
+    const counted: typeof database = { transaction(fn, options) { batches++; return database.transaction(fn, options); } };
+
+    await fill(5);
+    assert.deepEqual(await compactBacklog(counted, { now, maxCommits: 2 }), { compacted: 5, backlog: false });
+    assert.equal(batches, 3);
+    // An exact multiple needs one empty batch to confirm the backlog is gone.
+    await fill(4);
+    batches = 0;
+    assert.deepEqual(await compactBacklog(counted, { now, maxCommits: 2 }), { compacted: 4, backlog: false });
+    assert.equal(batches, 3);
+
+    await fill(7);
+    batches = 0;
+    const start = Date.now();
+    const clock = Date.now;
+    // Each finished batch takes ten seconds of the twenty second budget.
+    Date.now = () => start + batches * 10_000;
+    try {
+      assert.deepEqual(await compactBacklog({
+        async transaction(fn, options) {
+          Date.now = clock;
+          try { return await counted.transaction(fn, options); }
+          finally { Date.now = () => start + batches * 10_000; }
+        },
+      }, { now, maxCommits: 2 }), { compacted: 4, backlog: true });
+    } finally { Date.now = clock; }
+    assert.equal(batches, 2);
+    assert.equal(await remaining(), 3);
   } finally {
     await pg.close();
   }
