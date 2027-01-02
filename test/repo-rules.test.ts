@@ -11,7 +11,7 @@ test('the repository has no GitHub workflows', async () => {
 });
 
 test('ALLOWED_EMAILS and the Neon driver stay deleted', async () => {
-  // CI swaps in main's package.json and lockfile, so check the code that would load the driver.
+  for (const manifest of ['package.json', 'package-lock.json']) assert.doesNotMatch(read(manifest), /@neondatabase\/serverless/, manifest);
   for (const dir of ['src', 'scripts', 'dev', 'bin'])
     for (const file of readdirSync(join(root, dir), { recursive: true, encoding: 'utf8' })) {
       if (!/\.m?[jt]s$/.test(file)) continue;

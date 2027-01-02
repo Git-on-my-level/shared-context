@@ -24,13 +24,20 @@ function escapeLike(value: string) {
   return value.replace(/[\\%_]/g, (char) => '\\' + char);
 }
 
-type Match = { circle: string; table: string; matched_column: string; snippet: string; row: Record<string, unknown> };
+// Words must all match somewhere in the row. "Quoted words" match as one phrase. Quotes inside a word stay literal.
+function searchTerms(query: string) {
+  const terms = [...query.matchAll(/(?<!\S)"([^"]*[^"\s][^"]*)"(?!\S)|\S+/g)].map(([word, phrase]) => phrase ?? word);
+  return [...new Set(terms)];
+}
+
+type Match = { circle: string; table: string; matched_column: string; snippet: string } &
+  ({ row: Record<string, unknown> } | { pk: Record<string, unknown> | null });
 
 // One deadline and one serialized budget for all selected circles, including coverage.
 // MCP supplies its own renderer because it also duplicates the JSON as text.
 export async function searchCircles(
   db: Store, p: Principal, circles: Circle[], q: string, limit = 25,
-  fits: (value: unknown) => boolean = value => jsonBytes(value) <= LIST_BYTES,
+  fits: (value: unknown) => boolean = value => jsonBytes(value) <= LIST_BYTES, includeRow = true,
 ) {
   // Filter before building even the coverage metadata or probing the catalog.
   const { agent } = p;
@@ -50,7 +57,9 @@ export async function searchCircles(
       list.pop();
       return false;
     }
-    const pattern = '%' + escapeLike(q) + '%';
+    const terms = searchTerms(q);
+    const patterns = terms.map(term => '%' + escapeLike(term) + '%');
+    const needles = terms.map(term => term.toLowerCase());
     const deadline = Date.now() + 2500;
     const previewBudget = 300;
     let truncated = false;
@@ -79,33 +88,38 @@ export async function searchCircles(
           /^(text\b|character|varchar|citext|uuid$|name$|json)/i.test(col.type));
         if (!textColumns.length) continue;
         const remaining = limit - matches.length;
-        const matchExpr = textColumns.map(col => identifier(col.name) + "::text ILIKE $1 ESCAPE '\\'").join(' OR ');
+        const keys = table.columns.filter(col => col.pk !== null).sort((a, b) => a.pk! - b.pk!);
+        const matchExpr = patterns.map((_, i) =>
+          '(' + textColumns.map(col => identifier(col.name) + `::text ILIKE $${i + 1} ESCAPE '\\'`).join(' OR ') + ')').join(' AND ');
         try {
           const page = await probe(() =>
             read(db.query, p, [member], false,
               `SELECT * FROM ${identifier(table.name)} WHERE ${matchExpr} LIMIT ${remaining + 1}`,
-              [pattern], undefined, { deadlineMs: deadline }));
+              // Without rows only a snippet is returned, so wide rows must not use up the read budget first.
+              patterns, includeRow ? undefined : 28672,
+              { deadlineMs: deadline, ...(includeRow ? {} : { byteBudget: 1024 * 1024 }) }));
           if (!append(searched_tables, handle + '.' + table.name)) { truncated = true; break outer; }
           // Limit wildcard results to the visible catalog snapshot, including when
           // a concurrent schema change adds columns between discovery and read.
           const visible = new Set(table.columns.map(col => col.name));
           for (const r of page.rows.slice(0, remaining)) {
             const rowData = Object.fromEntries(Object.entries(r as Record<string, unknown>).filter(([key]) => visible.has(key)));
-            const hitColumn = textColumns.find((col) => {
-              if (!Object.hasOwn(rowData, col.name)) return false;
-              const value = rowData[col.name];
-              if (value === null || value === undefined) return false;
+            const hits = textColumns.map(({ name }) => {
+              const value = Object.hasOwn(rowData, name) ? rowData[name] ?? '' : '';
               const text = typeof value === 'string' ? value : JSON.stringify(value);
-              return text.toLowerCase().includes(q.toLowerCase());
-            }) ?? textColumns[0];
-            const rawValue = Object.hasOwn(rowData, hitColumn.name) ? rowData[hitColumn.name] : undefined;
-            const rawText = typeof rawValue === 'string' ? rawValue :
-              rawValue === null || rawValue === undefined ? '' : JSON.stringify(rawValue);
-            const needle = rawText.toLowerCase().indexOf(q.toLowerCase());
+              const lower = text.toLowerCase();
+              const found = needles.map(needle => lower.indexOf(needle)).filter(at => at >= 0);
+              return { name, text, needle: found[0] ?? -1, count: found.length };
+            });
+            // Show the column that matches the most terms, or the first of equals.
+            const hit = hits.reduce((best, next) => next.count > best.count ? next : best);
+            const { text: rawText, needle } = hit;
             const start = Math.max(0, needle - 40);
             const snippetRaw = rawText.slice(start, start + previewBudget);
             const snippet = (start > 0 ? '…' : '') + snippetRaw + (start + previewBudget < rawText.length ? '…' : '');
-            if (!append(matches, { circle: handle, table: table.name, matched_column: hitColumn.name, snippet, row: rowData })) {
+            if (!append(matches, { circle: handle, table: table.name, matched_column: hit.name, snippet,
+              ...(includeRow ? { row: rowData }
+                : { pk: keys.length ? Object.fromEntries(keys.map(({ name }) => [name, rowData[name]])) : null }) })) {
               truncated = true;
               break outer;
             }

@@ -16,6 +16,7 @@ export const flags: Record<string, Flag> = {
   sql: { value: 'sql', help: 'SQL text' },
   'since-head': { value: 'N', help: 'wait for a newer head (default: current head)' },
   'expected-head': { value: 'head', help: 'head you last read (0 for empty history)' },
+  'no-head-check': { help: 'commit without a head check, for atomic claims and independent writes' },
   message: { value: 'text', help: 'commit message (default: derived from the SQL source)' },
   'dry-run': { help: 'run the batch on the hub, then roll it back' },
   key: { value: 'key', help: 'commit idempotency key or query pagination column' },
@@ -62,11 +63,11 @@ export const commands: Record<string, Command> = {
     notes: '--timeout sets the total wait in seconds (default 300). Exit 0 on change, 124 on timeout.',
   },
   commit: {
-    args: '<circle> (--file <path> | --sql "<sql>" | -) --expected-head <head>', max: 2, bareHelp: true,
-    flags: ['file', 'sql', 'expected-head', 'message', 'dry-run', 'key'],
+    args: '<circle> (--file <path> | --sql "<sql>" | -) (--expected-head <head> | --no-head-check)', max: 2, bareHelp: true,
+    flags: ['file', 'sql', 'expected-head', 'no-head-check', 'message', 'dry-run', 'key'],
     summary: 'Apply one atomic, audited SQL batch',
     example: 'ctx commit research --file change.sql --expected-head 12 --dry-run',
-    notes: 'A stale head exits 4 and writes nothing. Reuse --key with the identical request for safe retries. Dry runs leave the key unused. For writes without a head check, use ctx call commit.',
+    notes: 'A stale head exits 4 and writes nothing. Reuse --key with the identical request for safe retries. Dry runs leave the key unused. Use --no-head-check for one-statement claims that lock their own rows.',
   },
   history: {
     args: '<circle>', max: 1, flags: ['limit'],

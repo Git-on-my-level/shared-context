@@ -46,7 +46,7 @@ type Run = Awaited<ReturnType<typeof run>>;
 function failed(result: Run, exit: number, code?: string) {
   assert.equal(result.code, exit, result.stdout + result.stderr);
   assert.equal(result.stdout, '');
-  assert.ok(Buffer.byteLength(result.stderr) <= 300, result.stderr);
+  assert.ok(Buffer.byteLength(result.stderr) <= 1024, result.stderr);
   assert.equal(result.stderr.indexOf('\n'), result.stderr.length - 1, 'one line');
   const error = JSON.parse(result.stderr);
   assert.deepEqual(Object.keys(error), ['code', 'message', 'retryable', 'write_sent', 'next']);
@@ -692,15 +692,37 @@ test('ctx works against the real hub: discover, commit, replay, query, history a
   }
 });
 
-test('ctx report terminates under 300 bytes with heavily escaped next flags and accepts uppercase --expected-head NULL', async () => {
-  // A --token-file path <= 100 bytes raw can expand past 300 bytes once JSON-escaped (\u0001 = 6 bytes).
+test('ctx shows review_due, keeps long SQL errors and can commit without a head check', async () => {
+  const detail = 'column "missing" does not exist ' + 'x'.repeat(500) + ' END';
+  let review_due: unknown = { total: 2, by_table: { notes: 2 } };
+  const hub = await mockHub((tool, args) => tool === 'discover'
+    ? value({ circles: [{ workspace_slug: 'w', slug: 'c', description: '', head: 7, allow_agent_ddl: true, permissions: { write: true },
+      tables: [], tables_total: 0, freshness: { last_commit_at: null, stale_count: 0, unregistered_files_count: 0, review_due } }] })
+    : tool === 'commit' ? value({ commit_id: 'c1', head: 8, sent: Object.keys(args) })
+    : value({ error: detail, status: 400, code: 'invalid_sql' }, true));
+  try {
+    assert.deepEqual(ok(await hub.run(['discover'])).circles[0].review_due, review_due);
+    assert.deepEqual(ok(await hub.run(['discover', 'c'])).review_due, review_due);
+    review_due = null;
+    assert.equal('review_due' in ok(await hub.run(['discover', 'c'])), false);
+    assert.equal(failed(await hub.run(['query', 'c', 'SELECT missing']), 1, 'invalid_sql').message, detail);
+    const claim = ['commit', 'c', '--sql', 'UPDATE t SET a=1', '--no-head-check'];
+    assert.ok(!ok(await hub.run(claim)).sent.includes('expected_head'));
+    assert.match(failed(await hub.run([...claim, '--expected-head', '7']), 2, 'usage').message, /either/);
+  } finally {
+    await hub.close();
+  }
+});
+
+test('ctx report terminates within 1,024 bytes with heavily escaped next flags and accepts uppercase --expected-head NULL', async () => {
+  // A --token-file path <= 100 bytes raw can expand to six times its size once JSON-escaped (\u0001 = 6 bytes).
   // Use a malformed token so credentials() puts --token-file into `next` via again('doctor').
   const { home } = newHome();
   const relWeirdPath = './' + '\x01'.repeat(40);
   writeFileSync(join(home, relWeirdPath), 'bad\ntoken');
   const escaped = await run(['doctor', '--token-file', relWeirdPath], { home, cwd: home });
   assert.equal(escaped.code, 5);
-  assert.ok(Buffer.byteLength(escaped.stderr.trim()) <= 300, 'error line stays within 300 bytes: ' + escaped.stderr);
+  assert.ok(Buffer.byteLength(escaped.stderr.trim()) <= 1024, 'error line stays within 1,024 bytes: ' + escaped.stderr);
   const parsed = JSON.parse(escaped.stderr.trim());
   assert.equal(parsed.code, 'invalid_token_format');
   assert.equal(parsed.next, 'ctx help');
@@ -721,7 +743,7 @@ test('ctx report terminates under 300 bytes with heavily escaped next flags and 
   }
 });
 
-test('ctx redacts custom and rotated tokens in error codes/messages, enforces 300-byte cap on control-char codes, and hardens CLI parsing', async () => {
+test('ctx redacts custom and rotated tokens in error codes/messages, enforces 1,024-byte cap on control-char codes, and hardens CLI parsing', async () => {
   // 1. Hostile hub echoing a custom non-sc_ bearer token and control chars inside HTTP error code/body.
   const secretToken = 'custom-secret-value-98765';
   const rotatedToken = 'rotated-secret-value-54321';
@@ -761,7 +783,7 @@ test('ctx redacts custom and rotated tokens in error codes/messages, enforces 30
     mode = 'control';
     const ctrlRes = await run(['discover'], { home, env: { SHARED_CONTEXT_URL: url, SHARED_CONTEXT_WORKSPACE: 'team' } });
     const ctrlErr = failed(ctrlRes, 1, 'failed');
-    assert.ok(Buffer.byteLength(ctrlRes.stderr) <= 300, ctrlRes.stderr);
+    assert.ok(Buffer.byteLength(ctrlRes.stderr) <= 1024, ctrlRes.stderr);
     assert.equal(ctrlErr.code, 'failed');
 
     mode = 'rotate_echo';
@@ -891,7 +913,7 @@ test('F1: ctx and createClient recursively redact rotated tokens echoed in detai
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
   const url = 'http://127.0.0.1:' + (server.address() as { port: number }).port;
   try {
-    // 1. CLI end-to-end: rotated token echoed in details.head must never leak to stderr, and huge non-bool retryable stays boolean & <= 300 bytes.
+    // 1. CLI end-to-end: rotated token echoed in details.head must never leak to stderr, and huge non-bool retryable stays boolean & <= 1,024 bytes.
     const rotRes = await run(['commit', 'family', '--sql', 'SELECT 1', '--expected-head', '1'], {
       home, env: { SHARED_CONTEXT_URL: url, SHARED_CONTEXT_WORKSPACE: 'team' },
     });

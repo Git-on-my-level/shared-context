@@ -1,7 +1,7 @@
 import { cachedPoll, cachedStateless, databaseHead, preparePoll, primeAuth, primeStateless } from './poll.ts';
 import { withViewRepair } from './schema-refactor.ts';
 import { jsonBytes, largestFit, LIST_BYTES } from './bounds.ts';
-import { boundRow, CommitPreview, expiredRows, RETURNING_BYTES, truncationHint } from './engine.ts';
+import { boundRow, CommitPreview, expiredRows, readSnapshot, RETURNING_BYTES, truncationHint } from './engine.ts';
 import { scheduleUsage } from './usage.ts';
 import type { Hono } from 'hono';
 import * as z from 'zod';
@@ -78,7 +78,9 @@ const tools = [
     (h, s) => h.query(s),
     page,
   ),
-  tool('search', 'Search', search, (h, s, id) => h.search(s, value => fits(result(id, value)))),
+  tool('search', 'Search', search, (h, s, id) =>
+    // Without rows, count one copy of the result, as query does.
+    h.search(s, s.include_row === false ? undefined : value => fits(result(id, value)))),
   tool(
     'commit',
     'Commit',
@@ -238,7 +240,7 @@ function fitCommit(id: RpcId, value: Awaited<ReturnType<Hub['commit']>>) {
   return result(id, prefix(largestFit(extra, n => fitsPayload(prefix(n)))));
 }
 function page(id: RpcId, value: Awaited<ReturnType<Hub['query']>>) {
-  if (fitsPayload(value)) return result(id, value);
+  if ('results' in value || fitsPayload(value)) return result(id, value);
   check(value.rows.length, 400, 'Query metadata exceeds 32 KiB');
   const { rows: original, expired_rows: _, ...metadata } = value;
   const render = (rows: unknown[]) => ({
@@ -287,6 +289,7 @@ export function mcp(app: Hono<Bindings>) {
       const action = typeof args === 'object' && args !== null && 'action' in args ? args.action : undefined;
       const contract = request?.method === 'tools/call' ? callContract(name, action) : undefined;
       const readOnly = stateless || request?.method === 'events/poll' || request?.method === 'events/list' || !!contract?.readOnly;
+      const batch = name === 'query' && typeof args === 'object' && args !== null && 'queries' in args;
       const makeWebhook = request?.method === 'tools/call' && request.params?.name === 'webhooks' &&
         typeof args === 'object' && args !== null && 'action' in args && args.action === 'create';
       const lockToken = request?.method === 'events/subscribe' || !!contract?.lockToken;
@@ -435,7 +438,7 @@ export function mcp(app: Hono<Bindings>) {
           default:
             return failure(id, -32601, 'Method not found');
         }
-      }, readOnly);
+      }, readOnly && batch ? readSnapshot : readOnly);
       if (!hit) await scheduleUsage(c, principal, stateless && c.var.poll ? primeStateless : undefined);
       // Only after the transaction committed, and never on the response path.
       scheduleWebhooks(c, outbox);

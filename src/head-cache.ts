@@ -250,12 +250,12 @@ export class HeadCacheStorage {
       row.day, row.circle_id, row.table_name, row.reads);
   }
 
-  recordCachedUsage(row: PendingUsage, tables: PendingTable[] = []) {
+  recordCachedUsage(row: PendingUsage | undefined, tables: PendingTable[] = []) {
     return this.#atomic(() => {
-      this.#add(row);
+      if (row) this.#add(row);
       for (const table of tables) this.#addTable(table);
       return this.#sql.exec<{ totalPending: number }>(
-        'SELECT sum(api_calls+mcp_calls) AS totalPending FROM pending_usage').toArray()[0];
+        'SELECT coalesce(sum(api_calls+mcp_calls),0) AS totalPending FROM pending_usage').toArray()[0];
     });
   }
 

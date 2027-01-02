@@ -2161,6 +2161,7 @@ var flags = {
   sql: { value: "sql", help: "SQL text" },
   "since-head": { value: "N", help: "wait for a newer head (default: current head)" },
   "expected-head": { value: "head", help: "head you last read (0 for empty history)" },
+  "no-head-check": { help: "commit without a head check, for atomic claims and independent writes" },
   message: { value: "text", help: "commit message (default: derived from the SQL source)" },
   "dry-run": { help: "run the batch on the hub, then roll it back" },
   key: { value: "key", help: "commit idempotency key or query pagination column" },
@@ -2201,13 +2202,13 @@ var commands = {
     notes: "--timeout sets the total wait in seconds (default 300). Exit 0 on change, 124 on timeout."
   },
   commit: {
-    args: '<circle> (--file <path> | --sql "<sql>" | -) --expected-head <head>',
+    args: '<circle> (--file <path> | --sql "<sql>" | -) (--expected-head <head> | --no-head-check)',
     max: 2,
     bareHelp: true,
-    flags: ["file", "sql", "expected-head", "message", "dry-run", "key"],
+    flags: ["file", "sql", "expected-head", "no-head-check", "message", "dry-run", "key"],
     summary: "Apply one atomic, audited SQL batch",
     example: "ctx commit research --file change.sql --expected-head 12 --dry-run",
-    notes: "A stale head exits 4 and writes nothing. Reuse --key with the identical request for safe retries. Dry runs leave the key unused. For writes without a head check, use ctx call commit."
+    notes: "A stale head exits 4 and writes nothing. Reuse --key with the identical request for safe retries. Dry runs leave the key unused. Use --no-head-check for one-statement claims that lock their own rows."
   },
   history: {
     args: "<circle>",
@@ -2549,7 +2550,8 @@ function describe(c) {
     last_commit_at: c.freshness?.last_commit_at,
     stale: c.freshness?.stale_count || void 0,
     unregistered_files: c.freshness?.unregistered_files_count || void 0,
-    files_table_issue: c.freshness?.files_table_issue
+    files_table_issue: c.freshness?.files_table_issue,
+    review_due: c.freshness?.review_due?.total ? c.freshness.review_due : void 0
   });
 }
 async function discover() {
@@ -2723,8 +2725,9 @@ async function commit() {
   const sources = [values.file, values.sql, positionals[1]].filter((v) => v !== void 0);
   if (sources.length !== 1) throw usage('Pass the SQL once: --file <path>, --sql "<sql>" or - for stdin');
   const head = values["expected-head"];
-  if (head === void 0) throw usage("Missing --expected-head. Read the current head first", again("discover", circle));
-  if (!/^(?:\d+|null|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(head) || /^\d+$/.test(head) && !Number.isSafeInteger(Number(head)))
+  if (has("no-head-check") ? head !== void 0 : head === void 0)
+    throw usage(head === void 0 ? "Missing --expected-head. Read the current head first, or pass --no-head-check for an atomic claim" : "Use either --expected-head or --no-head-check", again("discover", circle));
+  if (head !== void 0 && (!/^(?:\d+|null|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(head) || /^\d+$/.test(head) && !Number.isSafeInteger(Number(head))))
     throw usage("--expected-head must be a head number or commit ID, not " + head);
   const { key } = values;
   if (key !== void 0 && !/^[\w.:-]{1,128}$/.test(key)) throw usage("--key takes 1-128 letters, digits, dots, colons, dashes or underscores");
@@ -2737,7 +2740,7 @@ async function commit() {
     sql,
     message: title,
     idempotency_key: key,
-    expected_head: /^\d+$/.test(head) ? Number(head) : head.toLowerCase() === "null" ? null : head,
+    ...head === void 0 ? {} : { expected_head: /^\d+$/.test(head) ? Number(head) : head.toLowerCase() === "null" ? null : head },
     ...has("dry-run") ? { dry_run: true } : {}
   };
   if (key && !has("dry-run")) preflight("commit", args);
@@ -2976,7 +2979,7 @@ function explain(error) {
   return new CliError("failed", message, "ctx help " + command);
 }
 function report(error) {
-  const redact = (text) => redactForMessage(client ? client.redact(text) : text, secret);
+  const redact = (text) => redactSecrets(client ? client.redact(text) : text, secret);
   const redactNext = (text) => client ? client.redactExact(text) : redactExactSecrets(text, secret);
   const code = redact(error.code).replace(/[\x00-\x1f\x7f]/g, "").slice(0, 40) || "failed";
   let message = redact(error.message);
@@ -2984,11 +2987,11 @@ function report(error) {
   if (Buffer.byteLength(next) > 100) next = "ctx help " + (options.command ?? "");
   if (/[\x00-\x1f\x7f]/.test(next)) next = "ctx help";
   const line = () => JSON.stringify({ code, message, retryable: error.retryable, write_sent: !!client?.wrote, next: next.trim() });
-  while (Buffer.byteLength(line()) > 299 && message) {
+  while (Buffer.byteLength(line()) > 1023 && message) {
     const body = [...message.replace(/…$/, "")];
     message = body.length > 4 ? body.slice(0, -4).join("") + "\u2026" : "";
   }
-  if (Buffer.byteLength(line()) > 299) next = "ctx help";
+  if (Buffer.byteLength(line()) > 1023) next = "ctx help";
   process.stderr.write(line() + "\n");
   process.exitCode = error.exit;
 }

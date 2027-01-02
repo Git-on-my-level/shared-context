@@ -640,7 +640,7 @@ export function redactExactSecrets(text, ...secrets) {
 }
 
 // Strip any leaked token text or Bearer/sc_ prefix from a string without truncating it.
-function redactSecrets(text, ...secrets) {
+export function redactSecrets(text, ...secrets) {
   let out = redactExactSecrets(text, ...secrets);
   // Also catch the forms that frequently appear in error text even when the raw secret is not here.
   out = out.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]');

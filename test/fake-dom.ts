@@ -6,7 +6,7 @@ import { test } from './runner.ts';
 /* ---------- the UI source as text, for rules about how it is written ---------- */
 
 const root = new URL('../public/', import.meta.url);
-export const appModules = new Map(['app.js', ...readdirSync(new URL('app/', root)).sort().map((f) => 'app/' + f)]
+export const appModules = new Map(['app.js', ...readdirSync(new URL('app/', root)).filter((f) => f.endsWith('.js')).sort().map((f) => 'app/' + f)]
   .map((file) => [file, readFileSync(new URL(file, root), 'utf8')]));
 export const appSource = [...appModules.values()].join('\n');
 /** The source of one top-level function. Import the function to run it; use this only to check how it is written. */

@@ -1,9 +1,9 @@
-import { parseExact } from '../bounds.ts';
-import { check, Problem, type Circle, type Principal, type Query } from '../model.ts';
+import { largestFit, parseExact, takeWithin } from '../bounds.ts';
+import { check, Problem, type Circle, type Principal, type Query, type TransactionOptions } from '../model.ts';
 import { guardQuery, readTables } from '../sql-guard.ts';
 import { checkLegacyViews, identifier as quote } from '../schema-refactor.ts';
 import { shared, readTimeout, enter, identify, resetSession } from './session.ts';
-import { boundRows } from './rows.ts';
+import { boundRow, boundRows, RETURNING_BYTES } from './rows.ts';
 
 export const truncationHint = (by?: 'bytes' | 'rows') =>
   (by === 'bytes' ? 'Byte limit reached. Select fewer or narrower columns, or page: ' : 'Row limit reached. Page: ') +
@@ -26,7 +26,72 @@ export function expiredRows(rows: unknown[]) {
   return indices.length ? { expired_rows: { count: indices.length, column: 'expires_at' as const, indices } } : {};
 }
 
-export async function read(
+export const cursorOf = (selected: Circle[], multi: boolean) => multi
+  ? { heads: Object.fromEntries(selected.map(c => [c.slug, Number(c.head)])) }
+  : { head: Number(selected[0].head) };
+
+function sqlAliases(selected: Circle[], multi: boolean) {
+  const aliases = new Map<string, string>();
+  if (multi)
+    for (const c of selected) {
+      const alias = c.slug.replaceAll('-', '_');
+      check(!aliases.has(alias), 400, 'Duplicate SQL circle alias "' + alias + '". Query these circles separately.');
+      aliases.set(alias, quote('r_' + c.schema_name));
+    }
+  return aliases;
+}
+
+/** Transaction mode for readBatch: every statement, including the head lookup, sees one snapshot. */
+export const readSnapshot: TransactionOptions = { readOnly: true, repeatableRead: true };
+
+/** The caller owns a readSnapshot transaction. Errors name the zero-based query as `statement`, like commit. */
+export async function readBatch(
+  q: Query, p: Principal, selected: Circle[], multi: boolean,
+  queries: { name?: string; sql: string; params?: unknown[] }[], maxCellBytes?: number,
+) {
+  async function at<T>(statement: number, run: () => T | Promise<T>) {
+    try {
+      return await run();
+    } catch (error) {
+      if (error instanceof Problem) {
+        error.message = `queries[${statement}]: ${error.message}`;
+        error.details.statement = statement;
+      } else if (error instanceof Error) Object.assign(error, { statement });
+      throw error;
+    }
+  }
+  // Reject the whole batch before running any of it.
+  const aliases = sqlAliases(selected, multi);
+  for (const [i, { sql }] of queries.entries()) await at(i, () => guardQuery(sql, aliases));
+  const results = [];
+  for (const [i, { name, sql, params }] of queries.entries())
+    results.push({ ...(name === undefined ? {} : { name }), ...await at(i, () => readRows(q, p, selected, multi, sql, params, maxCellBytes)) });
+  return results;
+}
+
+/** Clip the largest results first, so small ones come back whole. */
+export function fitResults<T extends Awaited<ReturnType<typeof readBatch>>[number]>(results: T[], fits: (results: T[]) => boolean) {
+  if (fits(results)) return results;
+  const clip = (share: number) => results.map((result) => {
+    const { kept, truncated } = takeWithin(result.rows, share);
+    if (!truncated) return result;
+    const rows = kept.length ? kept : [boundRow({ ...result.rows[0] as Record<string, unknown> }, Math.max(2, share)).row];
+    const { expired_rows: _, rows: original, ...rest } = result;
+    return {
+      ...rest, ...expiredRows(rows), hint: truncationHint('bytes'), truncated: true, truncated_by: 'bytes', returned: rows.length,
+      matched_at_least: result.matched_at_least ?? original.length, rows,
+    } as T;
+  });
+  check(fits(clip(0)), 400, 'Query metadata exceeds 32 KiB');
+  return clip(largestFit(RETURNING_BYTES, share => fits(clip(share))));
+}
+
+export async function read(...args: Parameters<typeof readRows>) {
+  const [, , selected, multi] = args;
+  return { ...cursorOf(selected, multi), ...await readRows(...args) };
+}
+
+async function readRows(
   q: Query,
   p: Principal,
   selected: Circle[],
@@ -38,14 +103,7 @@ export async function read(
 ) {
   const first = selected[0];
   const mirror = multi || first.shared_executor;
-  const aliases = new Map<string, string>();
-  if (multi)
-    for (const c of selected) {
-      const alias = c.slug.replaceAll('-', '_');
-      check(!aliases.has(alias), 400, 'Duplicate SQL circle alias "' + alias + '". Query these circles separately.');
-      aliases.set(alias, quote('r_' + c.schema_name));
-    }
-  const statement = guardQuery(sql, aliases);
+  const statement = guardQuery(sql, sqlAliases(selected, multi));
   // A shared wall-clock deadline (epoch ms) means EVERY subsequent SQL statement in this read()
   // runs with statement_timeout set to the remaining budget, not the original full budget. Without
   // this, Postgres would let each statement — checkAmbiguousTables, checkLegacyViews, the metadata
@@ -78,11 +136,8 @@ export async function read(
     await tick(() => enter(q, mirror ? shared : first.role_name, (mirror ? 'r_' : '') + first.schema_name, !mirror));
     const { bytes: _, row_count, rows, ...result } = await tick(() => boundRows(q, statement, params,
       { cellBytes: maxCellBytes, ...(byteBudget !== undefined ? { bytes: byteBudget } : {}) }));
-    const cursor = multi
-      ? { heads: Object.fromEntries(selected.map(c => [c.slug, Number(c.head)])) }
-      : { head: Number(first.head) };
     return {
-      ...cursor, ...expiredRows(rows), ...(result.truncated ? { hint: truncationHint(result.truncated_by) } : {}),
+      ...expiredRows(rows), ...(result.truncated ? { hint: truncationHint(result.truncated_by) } : {}),
       ...result, ...(result.truncated ? { matched_at_least: row_count } : {}), rows,
     };
   } finally {
